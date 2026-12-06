@@ -1765,6 +1765,7 @@ pub(super) async fn branch(
                 thread: thread.clone(),
                 leaf,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(16).unwrap(),
             },
         )

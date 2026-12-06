@@ -676,6 +676,7 @@ pub fn spawn_pg_revocation_listener_with_fallback(
     shutdown: Cancellation,
     fallback_interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
+    let fallback_interval = fallback_interval.max(Duration::from_millis(1));
     // Fail closed immediately on startup until LISTEN is attached and the
     // initial revocation catch-up drain succeeds.
     registry.mark_authority_lost();
@@ -758,7 +759,10 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                 break;
             }
             registry.mark_authority_healthy();
-            let start = tokio::time::Instant::now() + fallback_interval;
+            let now = tokio::time::Instant::now();
+            let start = now
+                .checked_add(fallback_interval)
+                .unwrap_or_else(|| now + PG_POLL_FALLBACK_INTERVAL);
             let mut fallback = tokio::time::interval_at(start, fallback_interval);
             fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {

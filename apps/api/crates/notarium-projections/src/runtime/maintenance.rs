@@ -18,7 +18,7 @@ use sqlx::PgPool;
 
 use crate::derived::{DerivedStore, GenerationControl, GenerationDescriptor, GenerationFiles};
 
-use super::{ProjectionEngine, rotation};
+use super::{PostgresRuntimeGuard, ProjectionEngine, rotation};
 
 type Catalog = [(Space, HistoryScope, FolderId, SpaceSeq)];
 
@@ -78,25 +78,98 @@ impl Source {
     }
 }
 
+/// RAII lease acquired before candidate reservation so any error or dropped
+/// startup future cancels the reserved candidate while holding cache ownership.
+pub(super) struct CandidateLease {
+    control: GenerationControl,
+    coordinator: GenerationControl,
+    candidate: Option<GenerationDescriptor>,
+    local_owner: Option<Arc<std::fs::File>>,
+    postgres_runtime_guard: Option<Arc<PostgresRuntimeGuard>>,
+}
+
+impl CandidateLease {
+    pub(super) fn new(
+        control: GenerationControl,
+        coordinator: GenerationControl,
+        local_owner: Option<Arc<std::fs::File>>,
+        postgres_runtime_guard: Option<Arc<PostgresRuntimeGuard>>,
+    ) -> Self {
+        Self {
+            control,
+            coordinator,
+            candidate: None,
+            local_owner,
+            postgres_runtime_guard,
+        }
+    }
+
+    fn arm(&mut self, candidate: GenerationDescriptor) {
+        self.candidate = Some(candidate);
+    }
+
+    pub(super) fn candidate(&self) -> Option<&GenerationDescriptor> {
+        self.candidate.as_ref()
+    }
+
+    pub(super) fn disarm(&mut self) -> Option<GenerationDescriptor> {
+        self.candidate.take()
+    }
+
+    pub(super) async fn cancel(mut self) {
+        let Some(candidate) = self.candidate.take() else {
+            return;
+        };
+        let _local_owner = self.local_owner.take();
+        let _pg_guard = self.postgres_runtime_guard.take();
+        let _ = rotation::cancel_candidate_recovering(&self.control, &self.coordinator, &candidate)
+            .await;
+    }
+}
+
+impl Drop for CandidateLease {
+    fn drop(&mut self) {
+        if let Some(candidate) = self.candidate.take() {
+            let control = self.control.clone();
+            let coordinator = self.coordinator.clone();
+            let local_owner = self.local_owner.take();
+            let postgres_runtime_guard = self.postgres_runtime_guard.take();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _local_owner = local_owner;
+                    let _pg_guard = postgres_runtime_guard;
+                    let _ =
+                        rotation::cancel_candidate_recovering(&control, &coordinator, &candidate)
+                            .await;
+                });
+            }
+        }
+    }
+}
+
 pub(super) struct Selection {
     pub(super) old: GenerationDescriptor,
     pub(super) store: DerivedStore,
-    pub(super) recovery: Option<GenerationDescriptor>,
+    pub(super) recovery: Option<CandidateLease>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn select(
     source: &Source,
     root: &DataRoot,
     control: &GenerationControl,
+    coordinator: &GenerationControl,
+    local_owner: Option<Arc<std::fs::File>>,
+    postgres_runtime_guard: Option<Arc<PostgresRuntimeGuard>>,
     initial: ProjectionGeneration,
     catalog: &Catalog,
 ) -> Result<Selection, PortError> {
-    let (mut old, mut opened) = match control.active().await? {
+    let (mut old, mut opened) = match coordinator.active().await? {
         Some(old) => (old, None),
         None => {
             // Prove the initial format before installing its first descriptor.
             let store = source.open(root, initial).await?.ok_or_else(mismatch)?;
-            let descriptor = rotation::start_generation(control, initial, catalog).await?;
+            let descriptor = rotation::start_generation(coordinator, initial, catalog).await?;
             let store = (descriptor.generation == initial).then_some(store);
             (descriptor, store)
         }
@@ -108,7 +181,7 @@ pub(super) async fn select(
             None => source.open(root, old.generation).await?,
         };
         if let Some(store) = probe {
-            if !control.is_postgres() || control.active().await?.as_ref() == Some(&old) {
+            if !coordinator.is_postgres() || coordinator.active().await?.as_ref() == Some(&old) {
                 return Ok(Selection {
                     old,
                     store,
@@ -124,12 +197,21 @@ pub(super) async fn select(
                     .ok_or_else(|| DomainError::validation(ValidationReason::SequenceOverflow))?,
                 cut_fingerprint: rotation::fingerprint(catalog)?,
             };
-            let candidate = reserve_candidate(control, &old, &planned).await?;
+            // Construct the RAII lease BEFORE reservation so any cancellation or
+            // failure between reservation and store activation cancels cleanly.
+            let mut lease = CandidateLease::new(
+                control.clone(),
+                coordinator.clone(),
+                local_owner.clone(),
+                postgres_runtime_guard.clone(),
+            );
+            let candidate = reserve_candidate(coordinator, &old, &planned).await?;
+            lease.arm(candidate.clone());
             let open_candidate = async {
                 if let Some(store) = source.open(root, candidate.generation).await? {
                     return Ok(store);
                 }
-                reset_obsolete_candidate(root, control, &old, &candidate).await?;
+                reset_obsolete_candidate(root, coordinator, &old, &candidate).await?;
                 source
                     .open(root, candidate.generation)
                     .await?
@@ -138,17 +220,17 @@ pub(super) async fn select(
             let store = match open_candidate.await {
                 Ok(store) => store,
                 Err(error) => {
-                    let _ = control.cancel_candidate(&candidate).await;
+                    lease.cancel().await;
                     return Err(error);
                 }
             };
             return Ok(Selection {
                 old,
                 store,
-                recovery: Some(candidate),
+                recovery: Some(lease),
             });
         }
-        let active = control.active().await?.ok_or_else(not_ready)?;
+        let active = coordinator.active().await?.ok_or_else(not_ready)?;
         if active == old {
             return Err(not_ready());
         }

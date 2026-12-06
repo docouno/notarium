@@ -2,7 +2,6 @@
 //! stored as `.abilities/*.md` (`DocClass::Skill`) notes plus shipped built-ins.
 use std::collections::{BTreeMap, BTreeSet};
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use notarium_core::{
     DomainError,
     auth::{ChatAudience, PrincipalKind, SpaceKind},
@@ -24,7 +23,9 @@ use serde_json::{Value, json};
 
 use super::{
     EgressTarget, ToolCallContext, ToolName, ToolRegistry, corpus, decode, invalid,
-    runtime_abilities::validate_summary, session,
+    pagination::{PageWitnesser, Step},
+    runtime_abilities::validate_summary,
+    session,
 };
 use crate::abilities::{list_system_abilities, read_system_ability};
 
@@ -89,44 +90,89 @@ struct ListArgs {
     session: Option<EpisodeId>,
 }
 
-const ABILITY_CURSOR_PREFIX: &str = "ab1:";
+type AbilitySortKey = (u8, String, String);
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AbilityListCursor {
-    v: u8,
-    p: u8,
-    n: String,
-    k: String,
+#[derive(Clone)]
+pub(super) struct AbilityContinuation {
+    fingerprint: ContentDigest,
+    after: AbilitySortKey,
 }
 
-fn decode_ability_cursor(raw: &str) -> Result<(u8, String, String), PortError> {
-    let Some(body) = raw.strip_prefix(ABILITY_CURSOR_PREFIX) else {
-        return Err(invalid(ValidationReason::InvalidQuery));
-    };
-    let bytes = URL_SAFE_NO_PAD
-        .decode(body)
-        .map_err(|_| invalid(ValidationReason::InvalidQuery))?;
-    let parsed: AbilityListCursor =
-        serde_json::from_slice(&bytes).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
-    if parsed.v != 1 || parsed.k.is_empty() {
-        return Err(invalid(ValidationReason::InvalidQuery));
+pub(super) struct SessionAbilities {
+    pub items: Vec<Value>,
+    pub truncated: bool,
+    pub next_cursor: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ability_list_fingerprint(
+    view: View,
+    kind: Option<AbilityKind>,
+    scope: Option<ScopeFilter>,
+    space: Option<&str>,
+    resolved_project: Option<&FolderRef>,
+    include_muted: bool,
+    needle: Option<&str>,
+    target: &EgressTarget,
+) -> ContentDigest {
+    let mut h = blake3::Hasher::new();
+    h.update(b"notarium.mcp.list_abilities.cursor.v1\0");
+    h.update(&[match view {
+        View::Runtime => 1,
+        View::Authoring => 2,
+    }]);
+    h.update(&[match kind {
+        None => 0,
+        Some(AbilityKind::Role) => 1,
+        Some(AbilityKind::Skill) => 2,
+    }]);
+    h.update(&[match scope {
+        None => 0,
+        Some(ScopeFilter::System) => 1,
+        Some(ScopeFilter::Instance) => 2,
+        Some(ScopeFilter::Space) => 3,
+        Some(ScopeFilter::Project) => 4,
+    }]);
+    h.update(&[u8::from(include_muted)]);
+    if let Some(s) = space {
+        h.update(b"sp:");
+        h.update(s.as_bytes());
     }
-    Ok((parsed.p, parsed.n, parsed.k))
-}
-
-fn encode_ability_cursor(prec: u8, name: String, key: String) -> Result<String, PortError> {
-    let raw = AbilityListCursor {
-        v: 1,
-        p: prec,
-        n: name,
-        k: key,
-    };
-    let json = serde_json::to_vec(&raw).map_err(|_| invalid(ValidationReason::InvalidState))?;
-    Ok(format!(
-        "{ABILITY_CURSOR_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(json)
-    ))
+    h.update(&[0]);
+    if let Some(p) = resolved_project {
+        h.update(b"pr:");
+        h.update(p.space_id.as_str().as_bytes());
+        h.update(b":");
+        h.update(p.folder_id.as_str().as_bytes());
+    }
+    h.update(&[0]);
+    if let Some(q) = needle {
+        h.update(b"q:");
+        h.update(q.as_bytes());
+    }
+    h.update(&[0]);
+    match target {
+        EgressTarget::ExternalMcp => {
+            h.update(b"ext");
+        }
+        EgressTarget::InAppProvider {
+            provider,
+            model,
+            primary_project,
+        } => {
+            h.update(b"iap:");
+            h.update(provider.as_str().as_bytes());
+            h.update(b":");
+            h.update(model.as_str().as_bytes());
+            if let Some(pp) = primary_project {
+                h.update(b":");
+                h.update(pp.space_id.as_str().as_bytes());
+                h.update(b":");
+                h.update(pp.folder_id.as_str().as_bytes());
+            }
+        }
+    }
+    ContentDigest::from_bytes(*h.finalize().as_bytes())
 }
 
 #[derive(Deserialize)]
@@ -783,24 +829,33 @@ async fn collect_candidates_in_scope(
 }
 
 async fn list(call: &mut ToolCallContext<'_>, args: ListArgs) -> Result<Value, PortError> {
-    list_with_project(call, args, None).await
+    let page = list_with_project(call, args, None).await?;
+    let mut payload = json!({ "items": page.items });
+    if let Some(next_cursor) = page.next_cursor {
+        payload["nextCursor"] = json!(next_cursor);
+    }
+    Ok(payload)
 }
 
 async fn list_with_project(
     call: &mut ToolCallContext<'_>,
     args: ListArgs,
     project_ref: Option<&FolderRef>,
-) -> Result<Value, PortError> {
+) -> Result<SessionAbilities, PortError> {
     let view = args.view.unwrap_or(View::Runtime);
     let external = matches!(call.target, EgressTarget::ExternalMcp);
     let include_muted = external && args.include_muted.unwrap_or(view == View::Authoring);
     let limit = usize::from(args.limit.unwrap_or(DEFAULT_LIST_LIMIT as u16));
     let filter_kind = args.kind.map(AbilityKind::from);
     let needle = args.q.as_deref().map(notarium_syntax::unicode::lookup_key);
-    let cursor_after = args
+    let continuation = args
         .cursor
         .as_deref()
-        .map(decode_ability_cursor)
+        .map(|raw| {
+            call.registry
+                .ability_cursors
+                .open(call.auth.principal(), raw)
+        })
         .transpose()?;
     let system_only = args.scope == Some(ScopeFilter::System) && view == View::Authoring;
 
@@ -809,7 +864,7 @@ async fn list_with_project(
         .control
         .list_ability_mutes(call.account())
         .await?;
-    let (candidates, _resolved_project, mut space_cache) = collect_candidates(
+    let (candidates, resolved_project, mut space_cache) = collect_candidates(
         call,
         args.space.as_deref(),
         args.project.as_deref(),
@@ -819,6 +874,26 @@ async fn list_with_project(
         view == View::Authoring && args.project.is_none() && project_ref.is_none(),
     )
     .await?;
+
+    let fingerprint = ability_list_fingerprint(
+        view,
+        filter_kind,
+        args.scope,
+        args.space.as_deref(),
+        resolved_project.as_ref(),
+        include_muted,
+        needle.as_deref(),
+        &call.target,
+    );
+    let cursor_after = match continuation {
+        Some(saved) => {
+            if saved.fingerprint != fingerprint {
+                return Err(invalid(ValidationReason::CursorScopeMismatch));
+            }
+            Some(saved.after)
+        }
+        None => None,
+    };
 
     let mut best_prec: BTreeMap<(u8, String), u8> = BTreeMap::new();
     let eligible: Vec<(AbilitySummary, bool)> = candidates
@@ -871,11 +946,11 @@ async fn list_with_project(
                 .is_some_and(|d| notarium_syntax::unicode::lookup_key(d).contains(q))
     };
 
-    let track_shadow_witnesses =
-        view == View::Runtime && (args.scope.is_some() || needle.is_some());
-    let mut shadowed_keys: BTreeSet<(u8, String)> = BTreeSet::new();
+    // Unconditionally collect runtime shadow winners and shadowed candidates so
+    // interval witnessing covers `scope`, `q`, and multi-page `cursor` uniformly.
+    let mut shadowed_candidates: Vec<(AbilitySortKey, (u8, String))> = Vec::new();
     let mut winners_by_key: BTreeMap<(u8, String), Vec<AbilitySummary>> = BTreeMap::new();
-    if track_shadow_witnesses {
+    if view == View::Runtime {
         for (item, muted) in &eligible {
             if !*muted {
                 let key = (
@@ -885,9 +960,7 @@ async fn list_with_project(
                     },
                     item.name.clone(),
                 );
-                if best_prec.get(&key) == Some(&item.reference.scope.precedence())
-                    && item.metadata.is_some()
-                {
+                if best_prec.get(&key) == Some(&item.reference.scope.precedence()) {
                     winners_by_key.entry(key).or_default().push(item.clone());
                 }
             }
@@ -908,13 +981,16 @@ async fn list_with_project(
             if let Some(&best) = best_prec.get(&key)
                 && best != item.reference.scope.precedence()
             {
-                if track_shadow_witnesses
-                    && args.scope.is_none_or(|scope_filter| {
-                        scope_matches_filter(&item.reference.scope, scope_filter)
-                    })
-                    && matches_needle(&item)
+                if args.scope.is_none_or(|scope_filter| {
+                    scope_matches_filter(&item.reference.scope, scope_filter)
+                }) && matches_needle(&item)
                 {
-                    shadowed_keys.insert(key);
+                    let sort_key = (
+                        item.reference.scope.precedence(),
+                        item.name.clone(),
+                        item.reference.identity.mute_key(),
+                    );
+                    shadowed_candidates.push((sort_key, key));
                 }
                 continue;
             }
@@ -932,7 +1008,7 @@ async fn list_with_project(
             items.push((item, muted));
         }
     }
-    let mut keyed: Vec<((u8, String, String), AbilitySummary, bool)> = items
+    let mut keyed: Vec<(AbilitySortKey, AbilitySummary, bool)> = items
         .into_iter()
         .map(|(item, muted)| {
             let key = (
@@ -944,66 +1020,82 @@ async fn list_with_project(
         })
         .collect();
     keyed.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
-    if let Some(after) = cursor_after {
-        keyed.retain(|(key, _, _)| *key > after);
+    if let Some(after) = &cursor_after {
+        keyed.retain(|(key, _, _)| key > after);
     }
 
-    let mut rendered = Vec::with_capacity(keyed.len().min(limit));
-    let mut returned_ids = BTreeSet::new();
-    let mut last_emitted_key: Option<(u8, String, String)> = None;
-    let mut has_more = false;
+    let mut witnesser = PageWitnesser::<Value, AbilitySortKey>::new(limit);
+    let mut witnessed_ids = BTreeSet::new();
     for (key, item, muted) in keyed {
-        if rendered.len() >= limit {
-            has_more = true;
+        let step = witnesser
+            .push_candidate(
+                key,
+                || async {
+                    if let Some(meta) = &item.metadata {
+                        let space_id = &meta.reference().space_id;
+                        let scope = match space_cache.get(space_id) {
+                            Some(Some(cached)) => cached.clone(),
+                            _ => {
+                                let fetched = session::space(call, space_id).await?;
+                                space_cache.insert(space_id.clone(), Some(fetched.clone()));
+                                fetched
+                            }
+                        };
+                        corpus::note_metadata(call, &scope, meta).await?;
+                    } else if matches!(item.reference.identity, AbilityIdentity::System { .. })
+                        && !record_omitted_skill_metadata(call, &item).await?
+                    {
+                        return Ok(None);
+                    }
+                    witnessed_ids.insert(item.reference.identity.clone());
+                    Ok(Some((item, muted)))
+                },
+                |(item, muted)| {
+                    let mut row = json!({
+                        "ref": item.reference.identity.mute_key(),
+                        "versionToken": item.reference.revision,
+                        "kind": kind_name(item.kind),
+                        "name": item.name,
+                        "description": item.description,
+                        "scope": scope_json(&item.reference.scope),
+                        "muted": muted,
+                        "healthy": item.healthy,
+                        "editable": is_editable(call, &item),
+                        "skills": item.skill_links.iter().map(format_skill_link_json).collect::<Vec<_>>(),
+                    });
+                    if let AbilityIdentity::Note { note } = &item.reference.identity {
+                        row["noteId"] = json!(note.note_id);
+                        row["spaceId"] = json!(note.space_id);
+                    }
+                    Ok(row)
+                },
+            )
+            .await?;
+        if step == Step::Stop {
             break;
         }
-        if let Some(meta) = &item.metadata {
-            let space_id = &meta.reference().space_id;
-            let scope = match space_cache.get(space_id) {
-                Some(Some(cached)) => cached.clone(),
-                _ => {
-                    let fetched = session::space(call, space_id).await?;
-                    space_cache.insert(space_id.clone(), Some(fetched.clone()));
-                    fetched
-                }
-            };
-            corpus::note_metadata(call, &scope, meta).await?;
-        } else if matches!(item.reference.identity, AbilityIdentity::System { .. })
-            && !record_omitted_skill_metadata(call, &item).await?
-        {
-            continue;
-        }
-        returned_ids.insert(item.reference.identity.clone());
-        let mut row = json!({
-            "ref": item.reference.identity.mute_key(),
-            "versionToken": item.reference.revision,
-            "kind": kind_name(item.kind),
-            "name": item.name,
-            "description": item.description,
-            "scope": scope_json(&item.reference.scope),
-            "muted": muted,
-            "healthy": item.healthy,
-            "editable": is_editable(call, &item),
-            "skills": item.skill_links.iter().map(format_skill_link_json).collect::<Vec<_>>(),
-        });
-        if let AbilityIdentity::Note { note } = &item.reference.identity {
-            row["noteId"] = json!(note.note_id);
-            row["spaceId"] = json!(note.space_id);
-        }
-        last_emitted_key = Some(key);
-        rendered.push(row);
     }
+    let page = witnesser.finish();
 
-    // Witness every higher-precedence note ability that shadowed a filtered-in
-    // candidate (e.g., an Instance/Space/Project note shadowing a lower-precedence
-    // ability during `list_abilities(view: "runtime", scope: ... / q: ...)`) so the
-    // observable absence is backed by live egress witnesses and external audit
-    // metadata on both InAppProvider and ExternalMcp transports.
-    if !shadowed_keys.is_empty() {
-        for key in shadowed_keys {
+    // Interval shadow witnessing for `View::Runtime`: witness every higher-precedence
+    // winner whose suppressed candidate falls inside this page's observed key interval
+    // `(cursor_after, overflow_key]` (or `(cursor_after, +inf)` when exhausted).
+    if !shadowed_candidates.is_empty() {
+        let upper_bound = page.overflow_key();
+        let mut keys_to_witness: BTreeSet<(u8, String)> = BTreeSet::new();
+        for (shadowed_key, winner_key) in shadowed_candidates {
+            let after_lower = cursor_after
+                .as_ref()
+                .is_none_or(|lower| &shadowed_key > lower);
+            let within_upper = upper_bound.is_none_or(|upper| &shadowed_key <= upper);
+            if after_lower && within_upper {
+                keys_to_witness.insert(winner_key);
+            }
+        }
+        for key in keys_to_witness {
             if let Some(winners) = winners_by_key.remove(&key) {
                 for winner in winners {
-                    if returned_ids.contains(&winner.reference.identity) {
+                    if !witnessed_ids.insert(winner.reference.identity.clone()) {
                         continue;
                     }
                     if let Some(meta) = &winner.metadata {
@@ -1017,17 +1109,31 @@ async fn list_with_project(
                             }
                         };
                         corpus::note_metadata(call, &scope, meta).await?;
+                    } else if matches!(winner.reference.identity, AbilityIdentity::System { .. }) {
+                        let _ = record_omitted_skill_metadata(call, &winner).await?;
                     }
                 }
             }
         }
     }
 
-    let mut payload = json!({ "items": rendered });
-    if has_more && let Some((prec, name, key)) = last_emitted_key {
-        payload["nextCursor"] = json!(encode_ability_cursor(prec, name, key)?);
-    }
-    Ok(payload)
+    let truncated = page.has_more();
+    let next_cursor = if truncated && let Some(last_key) = page.last_key().cloned() {
+        Some(call.registry.ability_cursors.insert(
+            call.auth.principal().clone(),
+            AbilityContinuation {
+                fingerprint,
+                after: last_key,
+            },
+        )?)
+    } else {
+        None
+    };
+    Ok(SessionAbilities {
+        items: page.items,
+        truncated,
+        next_cursor,
+    })
 }
 
 pub(super) async fn parse_explicit_identity(
@@ -2372,7 +2478,7 @@ pub(super) async fn render_session_role(
 pub(super) async fn session_ability_summaries(
     call: &mut ToolCallContext<'_>,
     episode: &AgentEpisode,
-) -> Result<Value, PortError> {
+) -> Result<SessionAbilities, PortError> {
     list_with_project(
         call,
         ListArgs {

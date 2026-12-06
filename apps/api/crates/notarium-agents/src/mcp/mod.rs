@@ -5,6 +5,7 @@ mod get_note;
 mod memory;
 mod note_tools;
 mod organize;
+mod pagination;
 mod proposals;
 mod read_tools;
 #[cfg(any(test, feature = "test-support"))]
@@ -220,6 +221,7 @@ pub struct ToolRegistry {
     telemetry: Arc<dyn AgentTelemetryPort>,
     vector_search: bool,
     note_cursors: read_tools::NoteCursors,
+    ability_cursors: pagination::ContinuationStore<ability_tools::AbilityContinuation>,
 }
 
 pub(super) fn deadline_from(remaining: Duration) -> Instant {
@@ -310,6 +312,7 @@ impl ToolRegistry {
             telemetry,
             vector_search: false,
             note_cursors: Default::default(),
+            ability_cursors: pagination::ContinuationStore::new("ab_"),
         }
     }
 
@@ -719,10 +722,9 @@ impl ToolRegistry {
                     }
                     Err(error) => Err(error),
                 },
-                ToolName::ListNotes
-                | ToolName::RecentActivity
-                | ToolName::Search
-                | ToolName::Recall => box_tool(|| read_tools::handle(&mut call, tool, args)).await,
+                ToolName::ListNotes | ToolName::Search | ToolName::Recall => {
+                    box_tool(|| read_tools::handle(&mut call, tool, args)).await
+                }
                 ToolName::CreateNote
                 | ToolName::CreateNotes
                 | ToolName::EditNote
@@ -764,15 +766,7 @@ impl ToolRegistry {
                         call.abort_tentative_plans().await;
                     }
                     if matches!(call.target, EgressTarget::ExternalMcp)
-                        && matches!(
-                            error,
-                            PortError::Domain(ref domain)
-                                if !matches!(
-                                    domain,
-                                    DomainError::AuthenticationFailed
-                                        | DomainError::RateLimited { .. }
-                                )
-                        )
+                        && should_revalidate_external_error(&error)
                     {
                         call.revalidate_external_reads().await.map_err(|err| {
                             if !tool.read_only_hint() && call.has_committed() {
@@ -829,9 +823,10 @@ impl ToolRegistry {
         }
         // Final release gate for ExternalMcp: re-check live credential and grant
         // validity AFTER telemetry completion so a PAT/grant revoked during
-        // `finish_agent_call` can never receive already-built payload bytes.
+        // `finish_agent_call` can never receive already-built payload bytes OR
+        // canonical-state-disclosing DomainErrors (e.g., RevisionConflict / PathConflict).
         if matches!(call.target, EgressTarget::ExternalMcp)
-            && result.is_ok()
+            && (result.is_ok() || result.as_ref().is_err_and(should_revalidate_external_error))
             && let Err(error) = box_tool(|| call.revalidate_external_reads()).await
         {
             let mapped = if !tool.read_only_hint() && call.has_committed() {
@@ -856,6 +851,17 @@ impl ToolRegistry {
 pub(crate) struct ToolCallFailure {
     pub(crate) error: PortError,
     pub(crate) egress: BranchEgressScope,
+}
+
+pub(super) fn should_revalidate_external_error(error: &PortError) -> bool {
+    matches!(
+        error,
+        PortError::Domain(domain)
+            if !matches!(
+                domain,
+                DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
+            )
+    )
 }
 
 fn check_target(auth: &EngineAuthContext, target: &EgressTarget) -> Result<(), PortError> {
@@ -889,7 +895,6 @@ fn allowed(auth: &EngineAuthContext, tool: ToolName) -> bool {
                 | ToolName::GetAbility
                 | ToolName::ListNotes
                 | ToolName::GetNote
-                | ToolName::RecentActivity
                 | ToolName::Search
                 | ToolName::Recall
                 | ToolName::RememberAboutUser
@@ -1823,7 +1828,6 @@ mod tests {
                 "whoami",
                 "get_my_projects",
                 "list_notes",
-                "recent_activity",
                 "search",
                 "get_note",
                 "recall",

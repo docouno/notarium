@@ -245,6 +245,7 @@ async fn thread(fixture: &RuntimeFixture, reader: &SpaceContext, id: &ChatThread
                 thread: id.clone(),
                 leaf: ThreadEntrySeq::ZERO,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )

@@ -291,11 +291,13 @@ async fn describe_view(
             .await;
         let page = match result {
             Ok(page) => page,
-            Err(error) if optional_projection(&error) => {
-                item["status"] = json!("incomplete");
-                return Ok(item);
-            }
-            Err(error) => return Err(error),
+            Err(error) => match view_error_status(&error) {
+                Some(status) => {
+                    item["status"] = json!(status);
+                    return Ok(item);
+                }
+                None => return Err(error),
+            },
         };
         ctx.scope().check(&page.rows.scope)?;
         if &page.view_revision != note_revision {
@@ -538,6 +540,70 @@ fn note_error(error: PortError) -> PortError {
     }
 }
 
+fn view_error_status(error: &PortError) -> Option<&'static str> {
+    if matches!(error, PortError::Unavailable(_)) || corpus::hidden(error) {
+        return Some("incomplete");
+    }
+    let PortError::Domain(DomainError::ValidationFailed { diagnostic }) = error else {
+        return None;
+    };
+    match diagnostic.reason {
+        ValidationReason::InvalidView
+        | ValidationReason::DuplicateViewId
+        | ValidationReason::PendingView
+        | ValidationReason::UnsupportedQueryVersion
+        | ValidationReason::UnsupportedSortType
+        | ValidationReason::InvalidQuery
+        | ValidationReason::InvalidRange
+        | ValidationReason::InvalidDate
+        | ValidationReason::InvalidTimestamp
+        | ValidationReason::InvalidNumber
+        | ValidationReason::InvalidLimit => Some("invalid"),
+        ValidationReason::NotReady
+        | ValidationReason::CursorStale
+        | ValidationReason::GenerationMismatch => Some("incomplete"),
+        ValidationReason::InvalidId
+        | ValidationReason::InvalidDigest
+        | ValidationReason::SequenceOverflow
+        | ValidationReason::ZeroReceipt
+        | ValidationReason::InvalidSpan
+        | ValidationReason::InvalidUtf8
+        | ValidationReason::InvalidUtf16
+        | ValidationReason::SourceMismatch
+        | ValidationReason::OverlappingEdits
+        | ValidationReason::OriginMismatch
+        | ValidationReason::HistoryIncarnationMismatch
+        | ValidationReason::CursorScopeMismatch
+        | ValidationReason::InvalidCutoff
+        | ValidationReason::PurgeResync
+        | ValidationReason::ReceiptLimitExceeded
+        | ValidationReason::InvalidAuthority
+        | ValidationReason::ClassMismatch
+        | ValidationReason::ClassEgressForbidden
+        | ValidationReason::ProviderConsentRequired
+        | ValidationReason::ProviderContentFiltered
+        | ValidationReason::ProtectedField
+        | ValidationReason::InvalidPathComponent
+        | ValidationReason::FilenameTooLong
+        | ValidationReason::DisallowedCodePoint
+        | ValidationReason::ForbiddenKey
+        | ValidationReason::InvalidYaml
+        | ValidationReason::FmNotWritable
+        | ValidationReason::UnterminatedFrontmatter
+        | ValidationReason::DuplicateKey
+        | ValidationReason::AmbiguousClass
+        | ValidationReason::AmbiguousSection
+        | ValidationReason::UnsupportedContainer
+        | ValidationReason::InvalidAgeCarrier
+        | ValidationReason::InvalidArmor
+        | ValidationReason::MissingModelProfile
+        | ValidationReason::TokenBudgetExceeded
+        | ValidationReason::InvalidState
+        | ValidationReason::BudgetExceeded
+        | ValidationReason::ScopeMismatch => None,
+    }
+}
+
 fn optional_projection(error: &PortError) -> bool {
     matches!(error, PortError::Unavailable(_))
         || corpus::hidden(error)
@@ -546,7 +612,6 @@ fn optional_projection(error: &PortError) -> bool {
                 if matches!(
                     diagnostic.reason,
                     ValidationReason::NotReady
-                        | ValidationReason::InvalidView
                         | ValidationReason::CursorStale
                         | ValidationReason::GenerationMismatch
                 )

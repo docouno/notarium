@@ -276,6 +276,50 @@ pub fn encode_zstd_level3(raw: &[u8]) -> Result<Vec<u8>, PortError> {
     })
 }
 
+pub(super) async fn run_blob_io_with_deadline<T>(
+    budget: Option<&CallBudget>,
+    deadline: Option<tokio::time::Instant>,
+    fut: impl std::future::Future<Output = Result<T, PortError>>,
+) -> Result<T, PortError> {
+    let Some(budget) = budget else {
+        return fut.await;
+    };
+    if budget.cancellation.is_cancelled() {
+        return Err(crate::codec::cancelled_not_committed(
+            "blob_read_cancelled",
+            "canonical blob read cancelled",
+        ));
+    }
+    let deadline = deadline.unwrap_or_else(|| {
+        crate::runtime::deadline_after(tokio::time::Instant::now(), budget.remaining)
+    });
+    if tokio::time::Instant::now() >= deadline {
+        return Err(crate::codec::deadline_not_committed(
+            "blob_read_deadline",
+            "canonical blob read exceeded caller deadline",
+        ));
+    }
+    tokio::select! {
+        biased;
+        () = budget.cancellation.cancelled() => Err(crate::codec::cancelled_not_committed(
+            "blob_read_cancelled",
+            "canonical blob read cancelled",
+        )),
+        _ = tokio::time::sleep_until(deadline) => Err(crate::codec::deadline_not_committed(
+            "blob_read_deadline",
+            "canonical blob read exceeded caller deadline",
+        )),
+        res = fut => res,
+    }
+}
+
+async fn run_blob_io_with_budget<T>(
+    budget: Option<&CallBudget>,
+    fut: impl std::future::Future<Output = Result<T, PortError>>,
+) -> Result<T, PortError> {
+    run_blob_io_with_deadline(budget, None, fut).await
+}
+
 /// Hard upper bound on any single decompressed canonical blob payload (64 MiB).
 pub const MAX_BLOB_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -1093,6 +1137,7 @@ impl crate::CanonicalStore {
     ) -> Result<bool, PortError> {
         let space_cl = space_id.clone();
         let pub_cl = publication_id.to_owned();
+        let uses_s3 = self.uses_s3_blobs();
         let (state, part_count, completed, pending, s3_parts) = self
             .with_read_tx(|tx| {
                 Box::pin(async move {
@@ -1157,7 +1202,7 @@ impl crate::CanonicalStore {
                             internal_not_committed("test_blob_ret_counts", err.to_string())
                         })?,
                     };
-                    let parts = if matches!(tx, BackendConn::Postgres(_)) && part_count > 0 {
+                    let parts = if uses_s3 && part_count > 0 {
                         load_s3_manifest_parts_tx(tx, &space_cl, &pub_cl, part_count as u32)
                             .await?
                     } else {
@@ -2054,15 +2099,15 @@ impl crate::CanonicalStore {
                         "active local blob missing current_publication_id",
                     )
                 })?;
-                let outcome = FastLocalBlobReadPlan::new(
+                let local_fut = FastLocalBlobReadPlan::new(
                     Arc::clone(local),
                     scope.space_id.clone(),
                     pub_id.clone(),
                     digest,
                     meta.raw_size,
                 )
-                .read_verified_or_not_found_async()
-                .await?;
+                .read_verified_or_not_found_async();
+                let outcome = run_blob_io_with_budget(budget, local_fut).await?;
                 self.resolve_local_read_outcome(&scope.space_id, &pub_id, outcome, budget)
                     .await
             }
@@ -2100,7 +2145,12 @@ impl crate::CanonicalStore {
                     .await?;
                 let (meta, pub_id, parts) = meta_and_parts;
                 let outcome = s3
-                    .read_verified_chunked_or_missing(digest, meta.raw_size, &parts)
+                    .read_verified_chunked_or_missing_with_budget(
+                        digest,
+                        meta.raw_size,
+                        &parts,
+                        budget,
+                    )
                     .await?;
                 self.resolve_s3_read_outcome(&scope.space_id, &pub_id, outcome, budget)
                     .await
@@ -2125,21 +2175,26 @@ impl crate::CanonicalStore {
         }
         match &self.inner.blobs {
             BlobBackendDriver::Local(local) => {
-                let outcome = FastLocalBlobReadPlan::new(
+                let local_fut = FastLocalBlobReadPlan::new(
                     Arc::clone(local),
                     space_id.clone(),
                     plan.publication_id.clone(),
                     plan.digest,
                     plan.raw_size,
                 )
-                .read_verified_or_not_found_async()
-                .await?;
+                .read_verified_or_not_found_async();
+                let outcome = run_blob_io_with_budget(budget, local_fut).await?;
                 self.resolve_local_read_outcome(space_id, &plan.publication_id, outcome, budget)
                     .await
             }
             BlobBackendDriver::S3(s3) => {
                 let outcome = s3
-                    .read_verified_chunked_or_missing(plan.digest, plan.raw_size, &plan.s3_parts)
+                    .read_verified_chunked_or_missing_with_budget(
+                        plan.digest,
+                        plan.raw_size,
+                        &plan.s3_parts,
+                        budget,
+                    )
                     .await?;
                 self.resolve_s3_read_outcome(space_id, &plan.publication_id, outcome, budget)
                     .await
@@ -3732,6 +3787,100 @@ pub(crate) async fn release_owner_blob_refs_tx(
     Ok(zero_ref)
 }
 
+/// Batched variant of [`release_owner_blob_refs_tx`] for redaction/stale cleanup.
+pub(crate) async fn release_owners_blob_refs_batch_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    owner_kind: BlobOwnerKind,
+    owner_ids: &[String],
+) -> Result<Vec<ContentDigest>, PortError> {
+    if owner_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if owner_ids.len() == 1 {
+        return release_owner_blob_refs_tx(tx, space_id, owner_kind, &owner_ids[0]).await;
+    }
+    let now_ms = now_unix_ms()?;
+    let mut unique = BTreeSet::new();
+    for chunk in owner_ids.chunks(200) {
+        let raw_digests: Vec<Vec<u8>> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let encoded = serde_json::to_string(chunk).map_err(|_| {
+                    internal_not_committed("encode_owner_refs_batch", "json encode failed")
+                })?;
+                sqlx::query_scalar(
+                    "DELETE FROM blob_references
+                     WHERE space_id = ?1 AND owner_kind = ?2
+                       AND owner_id IN (SELECT value FROM json_each(?3))
+                     RETURNING content_blake3",
+                )
+                .bind(space_id.as_str())
+                .bind(owner_kind.as_db_str())
+                .bind(&encoded)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_del_owner_refs_batch", err.to_string())
+                })?
+            }
+            BackendConn::Postgres(conn) => sqlx::query_scalar(
+                "DELETE FROM blob_references
+                 WHERE space_id = $1 AND owner_kind = $2
+                   AND owner_id = ANY($3::text[])
+                 RETURNING content_blake3",
+            )
+            .bind(space_id.as_str())
+            .bind(owner_kind.as_db_str())
+            .bind(chunk)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("pg_del_owner_refs_batch", err.to_string()))?,
+        };
+        for bytes in raw_digests {
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| internal_not_committed("corrupt_ref_digest", "digest != 32 bytes"))?;
+            unique.insert(ContentDigest::from_bytes(arr));
+        }
+    }
+    let mut zero_ref = Vec::new();
+    for digest in unique {
+        let exact_count = count_reachable_refs_tx(tx, space_id, digest).await?;
+        match tx {
+            BackendConn::Sqlite(conn) => {
+                sqlx::query(
+                    "UPDATE blob_catalog SET ref_count = ?, touched_at_ms = ?
+                     WHERE space_id = ? AND content_blake3 = ?",
+                )
+                .bind(exact_count)
+                .bind(now_ms)
+                .bind(space_id.as_str())
+                .bind(digest.as_bytes().as_slice())
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| internal_not_committed("sqlite_recompute_ref", err.to_string()))?;
+            }
+            BackendConn::Postgres(conn) => {
+                sqlx::query(
+                    "UPDATE blob_catalog SET ref_count = $1, touched_at_ms = $2
+                     WHERE space_id = $3 AND content_blake3 = $4",
+                )
+                .bind(exact_count)
+                .bind(now_ms)
+                .bind(space_id.as_str())
+                .bind(digest.as_bytes().as_slice())
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| internal_not_committed("pg_recompute_ref", err.to_string()))?;
+            }
+        }
+        if exact_count == 0 {
+            zero_ref.push(digest);
+        }
+    }
+    Ok(zero_ref)
+}
+
 pub(crate) async fn count_reachable_refs_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
@@ -4476,24 +4625,21 @@ async fn disarm_publication_discard_tx(
     Ok(())
 }
 
-#[doc(hidden)]
-pub const PENDING_RETIREMENT_FOR_DIGEST_SQLITE_SQL: &str =
+const PENDING_RETIREMENT_FOR_DIGEST_SQLITE: &str =
     "SELECT r.retirement_id FROM blob_retirements r INDEXED BY idx_blob_retirements_status
         CROSS JOIN blob_retirement_targets t ON t.space_id = r.space_id AND t.retirement_id = r.retirement_id
         WHERE r.status = 'pending' AND r.space_id = $1 AND r.history_incarnation = $2 AND t.content_blake3 = $3
         AND r.retirement_id <> t.publication_id
         ORDER BY r.created_at_ms, r.retirement_id LIMIT 1";
 
-#[doc(hidden)]
-pub const PENDING_RETIREMENT_FOR_DIGEST_POSTGRES_SQL: &str =
+const PENDING_RETIREMENT_FOR_DIGEST_POSTGRES: &str =
     "SELECT r.retirement_id FROM blob_retirements r
         JOIN blob_retirement_targets t ON t.space_id = r.space_id AND t.retirement_id = r.retirement_id
         WHERE r.status = 'pending' AND r.space_id = $1 AND r.history_incarnation = $2 AND t.content_blake3 = $3
         AND r.retirement_id <> t.publication_id
         ORDER BY r.created_at_ms, r.retirement_id LIMIT 1";
 
-#[doc(hidden)]
-pub const RETIRE_UNUSED_DIGEST_SQL: &str =
+const RETIRE_UNUSED_DIGEST_BODY_SQL: &str =
     "UPDATE blob_catalog SET blob_state='retired', touched_at_ms=$1
         WHERE space_id=$2 AND content_blake3=$3 AND admission_state='open' AND blob_state='staging'
         AND ref_count=0 AND current_publication_id IS NULL
@@ -4503,6 +4649,27 @@ pub const RETIRE_UNUSED_DIGEST_SQL: &str =
         AND NOT EXISTS (
             SELECT 1 FROM blob_publications WHERE space_id=$2 AND content_blake3=$3 AND state <> 'active' AND state <> 'retired'
         )";
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub const PENDING_RETIREMENT_FOR_DIGEST_SQLITE_SQL: &str = PENDING_RETIREMENT_FOR_DIGEST_SQLITE;
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub const PENDING_RETIREMENT_FOR_DIGEST_POSTGRES_SQL: &str = PENDING_RETIREMENT_FOR_DIGEST_POSTGRES;
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub const RETIRE_UNUSED_DIGEST_SQL: &str = RETIRE_UNUSED_DIGEST_BODY_SQL;
+
+#[cfg(not(feature = "test-support"))]
+const PENDING_RETIREMENT_FOR_DIGEST_SQLITE_SQL: &str = PENDING_RETIREMENT_FOR_DIGEST_SQLITE;
+
+#[cfg(not(feature = "test-support"))]
+const PENDING_RETIREMENT_FOR_DIGEST_POSTGRES_SQL: &str = PENDING_RETIREMENT_FOR_DIGEST_POSTGRES;
+
+#[cfg(not(feature = "test-support"))]
+const RETIRE_UNUSED_DIGEST_SQL: &str = RETIRE_UNUSED_DIGEST_BODY_SQL;
 
 async fn pending_retirement_for_digest_tx(
     tx: &mut BackendConn<'_>,

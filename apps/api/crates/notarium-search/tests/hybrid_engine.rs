@@ -743,6 +743,7 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
                 thread: thread.clone(),
                 leaf: appended.value.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(8).unwrap(),
             },
         )
@@ -1363,6 +1364,7 @@ async fn reader_capacity(store: Arc<CanonicalStore>, root: DataRoot) {
                 thread: thread.clone(),
                 leaf: appended.value.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )
@@ -1927,6 +1929,7 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
                 thread: private.thread.clone(),
                 leaf: private.entry,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )
@@ -2428,6 +2431,7 @@ async fn writer_saturation_retires_redacted_chat_across_pages(
                 thread: thread.clone(),
                 leaf: appended.value.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )
@@ -4011,6 +4015,301 @@ async fn project_pinned_caller_uses_space_wide_remote_embedder() {
     assert!(
         provider.query_calls.load(Ordering::SeqCst) > calls_after_no_folder,
         "project-pinned caller with folder filter must invoke Space-wide remote query embedder"
+    );
+
+    engine.shutdown().await;
+    runtime.shutdown().await.unwrap();
+}
+
+/// Verify S4 search widening invariants (IMPL-721, IMPL-731):
+/// When pass-1 vector search overflows `initial_cap` (100) and recipient
+/// filtering triggers widening whose vector pass degrades with `BudgetExceeded`,
+/// the query preserves already-accepted pass-1 vector hits AND keeps
+/// `truncated == true` (carrying forward `pass1_vector_overflow`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn widening_degraded_vector_budget_preserves_pass1_vectors_and_overflow() {
+    use notarium_core::{
+        classes::{ProviderAudience, ProviderPolicy},
+        ids::{ContentDigest, ModelProfileId, PrincipalId, ProviderResourceId},
+        model::FolderRef,
+        ports::{
+            CallBudget, EmbeddingInput, EmbeddingProviderPort, EmbeddingRequest, EmbeddingResult,
+            PortFuture, ProviderRuntimeEpochs, ProviderUsage, SearchDegradation, SearchRecipient,
+            SpaceContext,
+        },
+    };
+    use notarium_search::ports::{
+        EmbeddingBackendTarget, RemoteIndexingGrant, ResolvedEmbeddingTarget,
+        SearchModelResolverPort,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct FixedResolver {
+        model: ModelProfileId,
+        provider: ProviderResourceId,
+    }
+    impl SearchModelResolverPort for FixedResolver {
+        fn resolve_model<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            _: &'a HistoryScope,
+            _: Option<&'a ModelProfileId>,
+            _: &'a CallBudget,
+        ) -> PortFuture<'a, Option<ResolvedEmbeddingTarget>> {
+            Box::pin(async move {
+                Ok(Some(ResolvedEmbeddingTarget {
+                    model: self.model.clone(),
+                    dimension: 64,
+                    max_input_tokens: 1024,
+                    backend: EmbeddingBackendTarget::Remote {
+                        provider: self.provider.clone(),
+                        runtime_epochs: ProviderRuntimeEpochs {
+                            resource: std::num::NonZeroU64::MIN,
+                            credential: None,
+                        },
+                        project: None,
+                    },
+                }))
+            })
+        }
+        fn remote_indexing_revision<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            _: &'a HistoryScope,
+            _: CallBudget,
+        ) -> PortFuture<'a, ContentDigest> {
+            Box::pin(async { Ok(ContentDigest::from_bytes([0x61; 32])) })
+        }
+        fn acquire_remote_indexing_grant<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            scope: &'a HistoryScope,
+            actor: &'a PrincipalId,
+            provider: &'a ProviderResourceId,
+            _: Option<&'a FolderRef>,
+            budget: CallBudget,
+        ) -> PortFuture<'a, Option<RemoteIndexingGrant>> {
+            let mut ctx = context(scope, actor);
+            ctx.budget = budget;
+            let provider = provider.clone();
+            let space = scope.space_id.clone();
+            Box::pin(async move {
+                Ok(Some(RemoteIndexingGrant {
+                    ctx,
+                    policy: ProviderPolicy {
+                        provider,
+                        audience: ProviderAudience::Shared {
+                            space,
+                            attached: true,
+                            space_consented: true,
+                            sender_consented: true,
+                        },
+                        allowed_classes: BTreeSet::from([DocClass::UserDoc]),
+                    },
+                }))
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct RankDifferentiatingProvider {
+        part_calls: AtomicUsize,
+    }
+    impl EmbeddingProviderPort for RankDifferentiatingProvider {
+        fn query_disclosure(
+            &self,
+            ctx: SpaceContext,
+            _: ProviderResourceId,
+            _: ModelProfileId,
+            project: Option<FolderRef>,
+            _: Option<FolderId>,
+        ) -> PortFuture<'_, BTreeSet<DocClass>> {
+            Box::pin(async move {
+                Ok(ctx.auth().readable_classes_for_project(
+                    &ctx.scope().space_id,
+                    project.as_ref().map(|p| &p.folder_id),
+                ))
+            })
+        }
+        fn embed(
+            &self,
+            _: SpaceContext,
+            request: EmbeddingRequest,
+        ) -> PortFuture<'_, EmbeddingResult> {
+            Box::pin(async move {
+                let vectors = request
+                    .inputs
+                    .iter()
+                    .map(|input| {
+                        let mut v = vec![0.0_f32; 64];
+                        match input {
+                            EmbeddingInput::Query(_) => {
+                                v[0] = 1.0;
+                            }
+                            EmbeddingInput::Part(part) => {
+                                self.part_calls.fetch_add(1, Ordering::SeqCst);
+                                // Allowed notes get exact alignment `[1.0, 0.0, ...]`, denied notes
+                                // get slightly lower alignment `[0.99, 0.14, ...]` so all 5 allowed
+                                // notes are guaranteed inside pass-1's 100-hit vector window.
+                                if part.text().contains("allowed-vector-seed") {
+                                    v[0] = 1.0;
+                                } else {
+                                    v[0] = 0.99;
+                                    v[1] = 0.141;
+                                }
+                            }
+                        }
+                        Ok(v)
+                    })
+                    .collect();
+                Ok(EmbeddingResult {
+                    model: request.model,
+                    dimension: 64,
+                    vectors,
+                    usage: ProviderUsage::Unknown,
+                })
+            })
+        }
+    }
+
+    struct SlowFilteringRecipient {
+        allowed: BTreeSet<NoteId>,
+        slept: AtomicBool,
+    }
+    impl SearchRecipient for SlowFilteringRecipient {
+        fn admit<'a>(
+            &'a self,
+            card: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            let allow = self.allowed.contains(&card.reference().note_id);
+            let should_sleep = !self.slept.swap(true, Ordering::AcqRel);
+            Box::pin(async move {
+                if should_sleep {
+                    // Exhaust the 150ms interactive vector budget during pass-1 recipient checks
+                    // while the 30s request clock stays healthy, forcing widened vector search
+                    // to degrade cleanly with `BudgetExceeded`.
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                }
+                Ok(allow)
+            })
+        }
+    }
+
+    let _guard = INTEGRATION_LOCK.lock().await;
+    let data = TempDataRoot::new("widen-degraded-pass1-vec");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(101),
+        data.data_root(),
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(store);
+    let owner = sample_principal_id(101);
+    let root = sample_folder_id(101);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(101),
+            incarnation: sample_incarnation(101),
+            root_folder_id: root.clone(),
+            slug: "widen-degraded-pass1".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+
+    let mut view = View::new(scope.clone(), root.clone());
+    let mut live = BTreeSet::new();
+    let mut allowed = BTreeSet::new();
+    let mut batch = Vec::new();
+    for i in 0u16..110 {
+        let mut raw = [0u8; 16];
+        raw[0] = 0xA1;
+        raw[14..16].copy_from_slice(&i.to_be_bytes());
+        let nid = NoteId::from_bytes(raw);
+        let body = if i < 5 {
+            allowed.insert(nid.clone());
+            format!("allowed-vector-seed item {i}")
+        } else {
+            format!("denied-vector-filler item {i}")
+        };
+        batch.push(note(&nid, &root, &format!("VecNote {i}"), &body));
+        view.index(nid.clone(), root.clone());
+        live.insert(nid);
+    }
+    let (written, _) = store
+        .commit_synthetic_note_batch_for_test(&scope, epoch, &owner, batch)
+        .await
+        .unwrap();
+    view.advance(written.last_seq);
+
+    let projection = Arc::new(Projection {
+        store: store.clone(),
+        snapshot: RwLock::new(view),
+        live: RwLock::new(live),
+    });
+    let provider = Arc::new(RankDifferentiatingProvider::default());
+    let mut deps = SearchDependencies::new(store.clone(), projection);
+    deps.model_resolver = Some(Arc::new(FixedResolver {
+        model: ModelProfileId::from_bytes([0xA2; 16]),
+        provider: ProviderResourceId::from_bytes([0xA3; 16]),
+    }));
+    deps.providers = Some(provider.clone());
+    let cfg = SearchConfig::new(data.data_root(), VectorMode::RemoteOnly);
+    let engine = SearchEngine::start(cfg, deps);
+    engine.start_space(scope.clone()).unwrap();
+    acknowledged(&store, &data.data_root(), &scope, written.last_seq).await;
+
+    // Wait until all 110 notes are embedded and the vector epoch is live (zero degradation).
+    let warmup_ctx = context(&scope, &owner);
+    let mut warmup_req = query("unrelatedsemanticquery");
+    warmup_req.top_k = PageLimit::new(10).unwrap();
+    warmup_req.causal = CausalBasis::Await(AwaitWatermarks::at(scope.clone(), written.last_seq));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let probe = engine
+                .search(warmup_ctx.clone(), warmup_req.clone())
+                .await
+                .unwrap();
+            if probe.degraded.is_none() && probe.hits.len() == 10 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("vector epoch must become ready for all 110 notes");
+
+    let recipient = SlowFilteringRecipient {
+        allowed: allowed.clone(),
+        slept: AtomicBool::new(false),
+    };
+    let result = engine
+        .search_for(context(&scope, &owner), warmup_req, Some(&recipient))
+        .await
+        .expect("degraded widening must fall back to pass-1 vector hits");
+    assert!(
+        matches!(result.degraded, Some(SearchDegradation::BudgetExceeded)),
+        "widened vector pass must report BudgetExceeded, got {:?}",
+        result.degraded
+    );
+    assert!(
+        result.truncated,
+        "fallback to pass-1 vectors must preserve pass1_vector_overflow on truncated"
+    );
+    let returned: BTreeSet<NoteId> = result
+        .hits
+        .iter()
+        .map(|h| h.card.document.provenance().reference().note_id.clone())
+        .collect();
+    assert_eq!(
+        returned, allowed,
+        "all 5 accepted pass-1 vector hits must survive degraded widening"
     );
 
     engine.shutdown().await;

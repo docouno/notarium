@@ -34,7 +34,7 @@ fn position(page: &ControlPageRequest, access: &ContentDigest) -> Result<String,
     let Some(value) = page.continuation() else {
         return Ok(String::new());
     };
-    let cursor: OfferCursor = parse(value)?;
+    let cursor: OfferCursor = parse_closed(value)?;
     if cursor.version != 1
         || cursor.access != *access
         || cursor.last.is_empty()

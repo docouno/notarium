@@ -573,7 +573,7 @@ impl ProviderService {
                         || input.resource_consent_epoch != resource.consent_epoch as u64
                         || input.credential_consent_epoch
                             != credential_epoch.map(|epoch| epoch as u64)
-                        || parse::<ProviderDisclosure>(&row.disclosure)?
+                        || parse_closed::<ProviderDisclosure>(&row.disclosure)?
                             != *input.consent.disclosure()
                     {
                         return Err(DomainError::AccessDenied.into());

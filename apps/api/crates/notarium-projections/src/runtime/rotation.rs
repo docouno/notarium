@@ -745,10 +745,13 @@ pub(super) async fn cancel_candidate_recovering(
     {
         Ok(cancelled) => Ok(cancelled),
         Err(error) if control.is_postgres() => {
-            // Explicitly close the previous coordinator session so its advisory lock is
-            // released before attempting to acquire a fresh bounded coordinator session.
-            coordinator.close_coordinator().await;
             let deadline = Instant::now() + cancel_budget;
+            // Explicitly close the previous coordinator session within the
+            // remaining recovery budget so its advisory lock is released before
+            // attempting to acquire a fresh bounded coordinator session.
+            coordinator
+                .close_coordinator_bounded(tokio::time::Instant::now() + cancel_budget)
+                .await;
             let mut backoff = Duration::from_millis(25);
             let fresh = loop {
                 let left = deadline.saturating_duration_since(Instant::now());

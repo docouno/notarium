@@ -2758,7 +2758,10 @@ impl CanonicalBackupSnapshot {
                 .as_mut()
                 .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?;
             lease.begin_publication();
+            #[cfg(feature = "test-support")]
             let step_delay_us = self.store.inner.backup_step_delay_us.load(Ordering::SeqCst);
+            #[cfg(not(feature = "test-support"))]
+            let step_delay_us = 0u64;
 
             let (encoding, rel_name, bytes, digest, stats) = match pinned {
                 PinnedSnapshotDriver::Sqlite {
@@ -3978,140 +3981,181 @@ async fn apply_restore_cursor_tx(
     target: &ChangeCursor,
     next_epoch: LeaseEpoch,
 ) -> Result<bool, PortError> {
+    use crate::schema::manifest::{CANONICAL_TABLES, HistoryIncarnationPolicy};
+
     let next_epoch_i64 = next_epoch.get() as i64;
     let sid = target.scope.space_id.as_str();
     let new_inc = target.scope.incarnation.as_bytes().as_slice();
 
     let mut rebound_retirements = false;
-    let history_scoped_tables = [
-        "revisions",
-        "revision_purge_fences",
-        "blob_retirements",
-        "change_commands",
-        "change_log",
-        "agent_run_heads",
-        "chat_threads",
-        "pending_purges",
-    ];
 
-    match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query("DELETE FROM command_receipts WHERE space_id = ?")
-                .bind(sid)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("sqlite_restore_clear_receipts", err.to_string())
-                })?;
-
-            sqlx::query(
-                "DELETE FROM payload_owners
-                 WHERE space_id = ? AND payload_kind = 'command_receipt'",
-            )
-            .bind(sid)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| {
-                internal_not_committed("sqlite_restore_clear_receipt_owners", err.to_string())
-            })?;
-
-            sqlx::query(
-                "DELETE FROM change_payloads
-                 WHERE space_id = ? AND codec = 'receipt_detail_v1'",
-            )
-            .bind(sid)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| {
-                internal_not_committed("sqlite_restore_clear_receipt_payloads", err.to_string())
-            })?;
-
-            for table in history_scoped_tables {
-                let result = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "UPDATE {table} SET history_incarnation = ? WHERE space_id = ?"
-                )))
-                .bind(new_inc)
-                .bind(sid)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("sqlite_restore_rebind_inc", err.to_string())
-                })?;
-                if table == "blob_retirements" {
-                    rebound_retirements = result.rows_affected() > 0;
-                }
+    for table in CANONICAL_TABLES {
+        match table.history_incarnation {
+            HistoryIncarnationPolicy::None => {}
+            HistoryIncarnationPolicy::MustBeEmptyOnRestore => {
+                // Verified hold-free by `prepare_restore_cursor_tx` prior to rotation.
             }
-
-            sqlx::query(
-                "UPDATE spaces
-                 SET history_incarnation = ?, active_epoch = ?
-                 WHERE space_id = ?",
-            )
-            .bind(new_inc)
-            .bind(next_epoch_i64)
-            .bind(sid)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| {
-                internal_not_committed("sqlite_restore_update_space", err.to_string())
-            })?;
+            HistoryIncarnationPolicy::DeleteOnRestore => match tx {
+                BackendConn::Sqlite(conn) => {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DELETE FROM {} WHERE space_id = ?",
+                        table.name
+                    )))
+                    .bind(sid)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_restore_clear_receipts", err.to_string())
+                    })?;
+                    if table.name == "command_receipts" {
+                        sqlx::query(
+                            "DELETE FROM payload_owners
+                             WHERE space_id = ? AND payload_kind = 'command_receipt'",
+                        )
+                        .bind(sid)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed(
+                                "sqlite_restore_clear_receipt_owners",
+                                err.to_string(),
+                            )
+                        })?;
+                        sqlx::query(
+                            "DELETE FROM change_payloads
+                             WHERE space_id = ? AND codec = 'receipt_detail_v1'",
+                        )
+                        .bind(sid)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed(
+                                "sqlite_restore_clear_receipt_payloads",
+                                err.to_string(),
+                            )
+                        })?;
+                    }
+                }
+                BackendConn::Postgres(conn) => {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DELETE FROM {} WHERE space_id = $1",
+                        table.name
+                    )))
+                    .bind(sid)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("pg_restore_clear_receipts", err.to_string())
+                    })?;
+                    if table.name == "command_receipts" {
+                        sqlx::query(
+                            "DELETE FROM payload_owners
+                             WHERE space_id = $1 AND payload_kind = 'command_receipt'",
+                        )
+                        .bind(sid)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed(
+                                "pg_restore_clear_receipt_owners",
+                                err.to_string(),
+                            )
+                        })?;
+                        sqlx::query(
+                            "DELETE FROM change_payloads
+                             WHERE space_id = $1 AND codec = 'receipt_detail_v1'",
+                        )
+                        .bind(sid)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed(
+                                "pg_restore_clear_receipt_payloads",
+                                err.to_string(),
+                            )
+                        })?;
+                    }
+                }
+            },
+            HistoryIncarnationPolicy::RebindOnRestore => match tx {
+                BackendConn::Sqlite(conn) => {
+                    let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "UPDATE {} SET history_incarnation = ? WHERE space_id = ?",
+                        table.name
+                    )))
+                    .bind(new_inc)
+                    .bind(sid)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_restore_rebind_inc", err.to_string())
+                    })?;
+                    if table.name == "blob_retirements" {
+                        rebound_retirements |= result.rows_affected() > 0;
+                    }
+                }
+                BackendConn::Postgres(conn) => {
+                    let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "UPDATE {} SET history_incarnation = $1 WHERE space_id = $2",
+                        table.name
+                    )))
+                    .bind(new_inc)
+                    .bind(sid)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("pg_restore_rebind_inc", err.to_string())
+                    })?;
+                    if table.name == "blob_retirements" {
+                        rebound_retirements |= result.rows_affected() > 0;
+                    }
+                }
+            },
+            HistoryIncarnationPolicy::SpaceRoot => {
+                // Updated last after all child history tables are rebound.
+            }
         }
-        BackendConn::Postgres(conn) => {
-            sqlx::query("DELETE FROM command_receipts WHERE space_id = $1")
-                .bind(sid)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("pg_restore_clear_receipts", err.to_string())
-                })?;
+    }
 
-            sqlx::query(
-                "DELETE FROM payload_owners
-                 WHERE space_id = $1 AND payload_kind = 'command_receipt'",
-            )
-            .bind(sid)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| {
-                internal_not_committed("pg_restore_clear_receipt_owners", err.to_string())
-            })?;
-
-            sqlx::query(
-                "DELETE FROM change_payloads
-                 WHERE space_id = $1 AND codec = 'receipt_detail_v1'",
-            )
-            .bind(sid)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| {
-                internal_not_committed("pg_restore_clear_receipt_payloads", err.to_string())
-            })?;
-
-            for table in history_scoped_tables {
-                let result = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "UPDATE {table} SET history_incarnation = $1 WHERE space_id = $2"
-                )))
-                .bind(new_inc)
-                .bind(sid)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| internal_not_committed("pg_restore_rebind_inc", err.to_string()))?;
-                if table == "blob_retirements" {
-                    rebound_retirements = result.rows_affected() > 0;
+    for table in CANONICAL_TABLES {
+        if matches!(
+            table.history_incarnation,
+            HistoryIncarnationPolicy::SpaceRoot
+        ) {
+            match tx {
+                BackendConn::Sqlite(conn) => {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "UPDATE {}
+                         SET history_incarnation = ?, active_epoch = ?
+                         WHERE space_id = ?",
+                        table.name
+                    )))
+                    .bind(new_inc)
+                    .bind(next_epoch_i64)
+                    .bind(sid)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_restore_update_space", err.to_string())
+                    })?;
+                }
+                BackendConn::Postgres(conn) => {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "UPDATE {}
+                         SET history_incarnation = $1, active_epoch = $2
+                         WHERE space_id = $3",
+                        table.name
+                    )))
+                    .bind(new_inc)
+                    .bind(next_epoch_i64)
+                    .bind(sid)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("pg_restore_update_space", err.to_string())
+                    })?;
                 }
             }
-
-            sqlx::query(
-                "UPDATE spaces
-                 SET history_incarnation = $1, active_epoch = $2
-                 WHERE space_id = $3",
-            )
-            .bind(new_inc)
-            .bind(next_epoch_i64)
-            .bind(sid)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_restore_update_space", err.to_string()))?;
         }
     }
 

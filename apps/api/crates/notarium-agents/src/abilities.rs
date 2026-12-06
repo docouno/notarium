@@ -161,6 +161,42 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
         }
     }
 
+    fn ability_summaries(
+        &self,
+        ctx: AccountContext,
+        identities: Vec<AbilityIdentity>,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
+        Box::pin(async move {
+            let mut slots: Vec<Option<AbilitySummary>> = vec![None; identities.len()];
+            let mut note_positions = Vec::new();
+            let mut note_identities = Vec::new();
+            for (idx, identity) in identities.into_iter().enumerate() {
+                match identity {
+                    AbilityIdentity::System { name } => {
+                        slots[idx] = Some(system_ability_summary(&ctx, &name)?);
+                    }
+                    other => {
+                        note_positions.push(idx);
+                        note_identities.push(other);
+                    }
+                }
+            }
+            if !note_identities.is_empty() {
+                let loaded = self.owned.ability_summaries(ctx, note_identities).await?;
+                if loaded.len() != note_positions.len() {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                for (pos, summary) in note_positions.into_iter().zip(loaded) {
+                    slots[pos] = Some(summary);
+                }
+            }
+            slots
+                .into_iter()
+                .map(|slot| slot.ok_or_else(|| DomainError::ResourceNotFound.into()))
+                .collect()
+        })
+    }
+
     fn pin_schedule_abilities(
         &self,
         ctx: AccountContext,

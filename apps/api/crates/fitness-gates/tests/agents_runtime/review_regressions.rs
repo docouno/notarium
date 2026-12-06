@@ -214,7 +214,6 @@ async fn exercise_encrypted_note_zero_leak(pg: bool) {
     let vault_ref = format!("{}/vault", space_rec.slug);
     for (tag, tool, args, expect_plain) in [
         (10u8, "list_notes", json!({"project": vault_ref}), true),
-        (11, "recent_activity", json!({"project": vault_ref}), true),
         (
             12,
             "search",
@@ -717,6 +716,7 @@ async fn exercise_shared_proposals_abilities_and_viewer_logout(pg: bool) {
                 thread: shared_thread.clone(),
                 leaf: shared_tool.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(20).unwrap(),
             },
         )
@@ -5401,9 +5401,8 @@ async fn exercise_provider_cursor_role_replay_and_handoff_slot_bounds(pg: bool) 
         mem_res.err()
     );
 
-    // 4. `recent_activity(since: ...)` under `InAppProvider` must record foreign Space
-    //    `space_metadata` in `BranchEgressScope` when emitting `cursor`, AND `resolve_ability`
-    //    bare-name miss with a consented foreign Space ability must commit `BranchTaint`.
+    // 4. `resolve_ability` bare-name miss with a consented foreign Space ability
+    //    must commit `BranchTaint`.
     let _foreign_role = call(
         &fixture,
         &human,
@@ -5456,47 +5455,6 @@ async fn exercise_provider_cursor_role_replay_and_handoff_slot_bounds(pg: bool) 
         [DocClass::UserDoc, DocClass::Skill].into(),
     )
     .await;
-
-    let agent_auth_recent = human
-        .auth()
-        .for_agent_run(
-            AgentRunId::from_bytes([0xD7; 16]),
-            personal_space.history.space_id.clone(),
-            ChatAudience::Personal,
-            human.auth().spaces().clone(),
-        )
-        .unwrap();
-    let recent_out = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(agent_auth_recent, budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: local.resource.id.clone(),
-                    model: local.model.clone(),
-                    primary_project: None,
-                },
-                request_key: CommandKey::from_bytes([40; 16]),
-            },
-            "recent_activity",
-            json!({
-                "since": "2099-01-01T00:00:00Z",
-            }),
-        )
-        .await
-        .unwrap();
-    assert!(
-        recent_out.structured_content["cursor"].is_string(),
-        "pg={pg}: recent_activity(since) must return cursor"
-    );
-    assert!(
-        recent_out
-            .egress
-            .space_metadata
-            .contains(&shared.history.space_id),
-        "pg={pg}: recent_activity(since) cursor covering empty-match foreign Space must record space_metadata in BranchEgressScope: {:?}",
-        recent_out.egress.space_metadata
-    );
 
     let agent_auth_miss = human
         .auth()
@@ -6346,40 +6304,7 @@ async fn exercise_provider_reconciliation_egress_and_replay_invariants(pg: bool)
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
 
-    // 3. In-app `recent_activity(since)` on project-confined Space must NOT leak unconsented
-    //    sibling-project edit volume (>200 creations in `p3_secret`) via `truncated: true`.
-    for step in 1u16..=205 {
-        let mut id_bytes = [0u8; 16];
-        id_bytes[0] = 0x75;
-        id_bytes[1..3].copy_from_slice(&step.to_be_bytes());
-        let mut hash_bytes = [0u8; 32];
-        hash_bytes[0] = 0x75;
-        hash_bytes[1..3].copy_from_slice(&step.to_be_bytes());
-        fixture
-            .canonical
-            .create_note(
-                shared_ctx.clone(),
-                Mutation {
-                    identity: CommandIdentity {
-                        scope: shared_s.history.clone(),
-                        actor: owner_id.clone(),
-                        key: CommandKey::from_bytes(id_bytes),
-                        hash: ContentDigest::from_bytes(hash_bytes),
-                    },
-                    preconditions: Preconditions::default(),
-                    input: CreateNote {
-                        note: NoteId::from_bytes(id_bytes),
-                        parent: Some(p3_secret.folder_id.clone()),
-                        class: DocClass::UserDoc,
-                        slug: format!("secret-churn-{step}"),
-                        carrier: format!("# Secret Churn {step}\n\nbody\n"),
-                        folder_page: false,
-                    },
-                },
-            )
-            .await
-            .unwrap();
-    }
+    // 3. Approve disclosure for personal and foreign spaces used in section 4 below.
     super::runtime_ability_cases::approve_disclosure(
         &fixture,
         &human,
@@ -6413,56 +6338,6 @@ async fn exercise_provider_reconciliation_egress_and_replay_invariants(pg: bool)
         [DocClass::UserDoc, DocClass::Skill].into(),
     )
     .await;
-
-    let recent_confined_auth = human
-        .auth()
-        .for_agent_run(
-            AgentRunId::from_bytes([0x79; 16]),
-            shared_s.history.space_id.clone(),
-            ChatAudience::Personal,
-            human.auth().spaces().clone(),
-        )
-        .unwrap()
-        .for_in_app_provider(
-            InAppProviderScope {
-                provider: local.resource.id.clone(),
-                model: local.model.clone(),
-                primary_space: shared_s.history.space_id.clone(),
-                primary_project: Some(p1.clone()),
-                primary_classes: BTreeSet::from([DocClass::UserDoc]),
-            },
-            BTreeMap::from([(
-                shared_s.history.space_id.clone(),
-                ProviderSpaceGrant {
-                    read_classes: BTreeSet::from([DocClass::UserDoc]),
-                    project_root: Some(p1.folder_id.clone()),
-                },
-            )]),
-        )
-        .unwrap();
-    let recent_out = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(recent_confined_auth, budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: local.resource.id.clone(),
-                    model: local.model.clone(),
-                    primary_project: Some(p1.clone()),
-                },
-                request_key: CommandKey::from_bytes([0x82; 16]),
-            },
-            "recent_activity",
-            json!({"since": "2099-01-01T00:00:00Z"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        recent_out.structured_content["truncated"],
-        json!(false),
-        "pg={pg}: project-confined recent_activity(since) must not leak sibling-project volume via truncated"
-    );
-    assert!(recent_out.structured_content.get("cursor").is_none());
 
     // 4. Bare-name `get_ability` miss under `InAppProvider` stays strictly
     //    local (zero foreign taint), whereas explicit foreign `space` / `project` target
@@ -7849,103 +7724,6 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
             && !explicit_sys.egress.folders.is_empty(),
         "pg={pg}: get_ability(system:..., foreign project) must witness foreign Space and folder: {:?}",
         explicit_sys.egress
-    );
-
-    // 5. Project-confined `recent_activity(since, limit: 1)` must witness the overflowing
-    //    visible foreign candidate before setting `truncated: true`, and return `truncated: false`
-    //    when foreign candidates are unconsented/trashed.
-    let recent_auth = human
-        .auth()
-        .for_agent_run(
-            AgentRunId::from_bytes([0xAE; 16]),
-            personal_space.history.space_id.clone(),
-            ChatAudience::Personal,
-            human.auth().spaces().clone(),
-        )
-        .unwrap();
-    let recent_res = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(recent_auth, budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: local.resource.id.clone(),
-                    model: local.model.clone(),
-                    primary_project: None,
-                },
-                request_key: CommandKey::from_bytes([0xAE; 16]),
-            },
-            "recent_activity",
-            json!({ "since": "2020-01-01T00:00:00Z", "limit": 1 }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(recent_res.structured_content["truncated"], json!(true));
-    let recent_items = recent_res.structured_content["items"].as_array().unwrap();
-    assert_eq!(
-        recent_items.len(),
-        1,
-        "pg={pg}: limit: 1 must return exactly one recent_activity item"
-    );
-    let returned_note_id = recent_items[0]["noteId"].as_str().unwrap();
-    assert!(
-        recent_res.egress.notes.len() >= 2
-            && recent_res
-                .egress
-                .notes
-                .iter()
-                .any(|witness| witness.reference.note_id.as_str() != returned_note_id),
-        "pg={pg}: truncated project-confined recent_activity must witness overflowing candidate distinct from returned note {returned_note_id}, got {:?}",
-        recent_res.egress.notes
-    );
-    // Negative control: when the single project target has only 1 active consented
-    // note (while sibling `sec-p2` has unconsented notes), `limit: 1` MUST report
-    // `truncated: false` and witness only that single returned note.
-    let single_proj_auth = human
-        .auth()
-        .for_agent_run(
-            AgentRunId::from_bytes([0xAF; 16]),
-            personal_space.history.space_id.clone(),
-            ChatAudience::Personal,
-            human.auth().spaces().clone(),
-        )
-        .unwrap();
-    let single_proj_res = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(single_proj_auth, budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: local.resource.id.clone(),
-                    model: local.model.clone(),
-                    primary_project: None,
-                },
-                request_key: CommandKey::from_bytes([
-                    0xAE, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "recent_activity",
-            json!({ "project": sec_handle, "since": "2020-01-01T00:00:00Z", "limit": 1 }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        single_proj_res.structured_content["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        single_proj_res.structured_content["truncated"],
-        json!(false),
-        "pg={pg}: project-confined recent_activity with no overflowing visible note must report truncated: false"
-    );
-    assert_eq!(
-        single_proj_res.egress.notes.len(),
-        1,
-        "pg={pg}: project-confined recent_activity must witness only the single returned note: {:?}",
-        single_proj_res.egress.notes
     );
 
     // 6. Muted-role replay on `use_role` and `start_session` MUST enforce personal mute
@@ -9442,35 +9220,6 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
     assert!(proj_ids.contains(p1_id.as_str()));
     assert!(!proj_ids.contains(p2_id.as_str()));
     assert!(!proj_ids.contains(p3_id.as_str()));
-
-    let recent_p1 = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: p1_run_acc.clone(),
-                target: EgressTarget::InAppProvider {
-                    provider: local.resource.id.clone(),
-                    model: local.model.clone(),
-                    primary_project: Some(p1.clone()),
-                },
-                request_key: CommandKey::from_bytes([
-                    0xDF, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "recent_activity",
-            json!({ "limit": 50 }),
-        )
-        .await
-        .unwrap();
-    let recent_note_ids: BTreeSet<String> = recent_p1.structured_content["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|n| n["noteId"].as_str().unwrap().to_owned())
-        .collect();
-    assert!(recent_note_ids.contains(sub_notes[0].1.as_str()));
-    assert!(!recent_note_ids.contains(sub_notes[1].1.as_str()));
-    assert!(!recent_note_ids.contains(sub_notes[2].1.as_str()));
 
     let shared_head_seq = fixture
         .canonical
@@ -14555,76 +14304,6 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         create_plan_before + 1,
         "pg={pg}: unpinned create_ability must journal exactly 1 CreateAbilityPlan row"
     );
-    let unpinned_recent = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: human.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xEC, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "recent_activity",
-            json!({}),
-        )
-        .await
-        .unwrap();
-    let valid_ra1_cursor = unpinned_recent.structured_content["cursor"]
-        .as_str()
-        .expect("unpinned ExternalMcp recent_activity returns ra1 cursor")
-        .to_owned();
-    let pinned_recent = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: pinned_ext_acc.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xEC, 26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "recent_activity",
-            json!({}),
-        )
-        .await
-        .unwrap();
-    assert!(
-        pinned_recent.structured_content.get("cursor").is_none(),
-        "pg={pg}: project-pinned ExternalMcp recent_activity must omit Space-wide cursor, got {}",
-        pinned_recent.structured_content
-    );
-    assert!(
-        pinned_recent
-            .structured_content
-            .get("resyncRequired")
-            .is_none(),
-        "pg={pg}: project-pinned ExternalMcp recent_activity must omit Space-wide resyncRequired, got {}",
-        pinned_recent.structured_content
-    );
-    let pinned_cursor_err = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: pinned_ext_acc.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xEC, 27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "recent_activity",
-            json!({ "since": valid_ra1_cursor }),
-        )
-        .await;
-    assert!(
-        matches!(
-            pinned_cursor_err,
-            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                if diagnostic.reason == ValidationReason::InvalidQuery
-        ),
-        "pg={pg}: project-pinned ExternalMcp recent_activity must reject ra1 cursor with InvalidQuery, got {:?}",
-        pinned_cursor_err.err()
-    );
 
     // Project-pinned `start_session` must omit Space-wide `project.index.cut`,
     // whereas unpinned `start_session` includes it.
@@ -16802,6 +16481,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                     thread: prop_thread.clone(),
                     leaf: link_tool_entry.value.seq,
                     before: None,
+                    after: None,
                     max_entries: PageLimit::new(1).unwrap(),
                 },
             )
@@ -17023,33 +16703,6 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 sess_err.err()
             );
         }
-
-        // 1d. `recent_activity` emitting Space-wide cursor must reject mid-call `project_root`.
-        let recent_rev = make_revoking_registry(vec![
-            human.auth().clone(),
-            shared_pinned_team.clone(),
-        ]);
-        let recent_err = recent_rev
-            .call_tool(
-                McpInvocationContext {
-                    account: human.clone(),
-                    target: EgressTarget::ExternalMcp,
-                    request_key: CommandKey::from_bytes([
-                        0xEC, 41, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                    ]),
-                },
-                "recent_activity",
-                json!({ "limit": 5 }),
-            )
-            .await;
-        assert!(
-            matches!(
-                recent_err,
-                Err(PortError::Domain(DomainError::ResourceNotFound))
-            ),
-            "pg={pg}: recent_activity Space-wide cursor must fail ResourceNotFound on mid-call project_root, got {:?}",
-            recent_err.err()
-        );
 
         // 1e. `use_role` replay with `project_hint` must reject mid-call `project_root` to other project.
         let use_role_ep = local
@@ -17953,6 +17606,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                     thread: prop_thread.clone(),
                     leaf: link_tool_entry.value.seq,
                     before: None,
+                    after: None,
                     max_entries: PageLimit::new(1).unwrap(),
                 },
             )
@@ -19685,127 +19339,6 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         ),
     }
 
-    // 6. `recent_activity(since: T)` returns ALL 201 newly created notes across pages without
-    //    dropping the first note, AND project-scoped in-app `recent_activity` without `since`
-    //    emits `truncated: true` when more notes exist.
-    let since_before = "2000-01-01T00:00:00Z";
-    let mut created_ids = BTreeSet::new();
-    for i in 0..201u16 {
-        let mut id_bytes = [0u8; 16];
-        id_bytes[0] = 0xFA;
-        id_bytes[1..3].copy_from_slice(&i.to_be_bytes());
-        let nid = NoteId::from_bytes(id_bytes);
-        let mut key_bytes = [0u8; 16];
-        key_bytes[0] = 0xFB;
-        key_bytes[1..3].copy_from_slice(&i.to_be_bytes());
-        fixture
-            .canonical
-            .create_note(
-                personal_scope.clone(),
-                Mutation {
-                    identity: CommandIdentity {
-                        scope: personal_scope.scope().clone(),
-                        actor: owner_id.clone(),
-                        key: CommandKey::from_bytes(key_bytes),
-                        hash: ContentDigest::from_bytes([0xFB; 32]),
-                    },
-                    preconditions: Preconditions::default(),
-                    input: CreateNote {
-                        note: nid.clone(),
-                        parent: Some(proj_id.clone()),
-                        slug: format!("ra-note-{i:03}"),
-                        class: DocClass::UserDoc,
-                        carrier: format!("# Recent {i:03}\n"),
-                        folder_page: false,
-                    },
-                },
-            )
-            .await
-            .unwrap();
-        created_ids.insert(nid.as_str().to_owned());
-    }
-    let head_seq_3 = fixture
-        .canonical
-        .read_space(&personal_scope.scope().space_id)
-        .await
-        .unwrap()
-        .last_seq;
-    projection
-        .wait_for_projected(personal_scope.scope(), head_seq_3, &budget())
-        .await
-        .unwrap();
-
-    let mut seen_ids = BTreeSet::new();
-    let mut since_token = since_before.to_owned();
-    for step in 0..15u8 {
-        let page = local
-            .registry
-            .call_tool(
-                ext_call(60 + step),
-                "recent_activity",
-                json!({
-                    "project": proj_handle,
-                    "since": since_token,
-                    "limit": 50,
-                }),
-            )
-            .await
-            .unwrap();
-        for item in page.structured_content["items"].as_array().unwrap() {
-            if let Some(id) = item["noteId"].as_str() {
-                seen_ids.insert(id.to_owned());
-            }
-        }
-        if page.structured_content["truncated"] == json!(false) {
-            break;
-        }
-        since_token = page.structured_content["cursor"]
-            .as_str()
-            .expect("truncated recent_activity page must include cursor")
-            .to_owned();
-    }
-    for expected in &created_ids {
-        assert!(
-            seen_ids.contains(expected),
-            "pg={pg}: recent_activity(since: T) pagination dropped note {expected} (saw {}/{})",
-            seen_ids.len(),
-            created_ids.len()
-        );
-    }
-
-    let proj_in_app_page = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(iap_run, budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: local.resource.id.clone(),
-                    model: local.model.clone(),
-                    primary_project: Some(proj_ref),
-                },
-                request_key: CommandKey::from_bytes([0xFC; 16]),
-            },
-            "recent_activity",
-            json!({ "project": proj_handle, "limit": 1 }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        proj_in_app_page.structured_content["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        proj_in_app_page.structured_content["truncated"],
-        json!(true),
-        "pg={pg}: project-scoped in-app recent_activity without since must emit truncated=true when more notes exist: {:?}",
-        proj_in_app_page.structured_content
-    );
-
-    // 7. Project-confined `recent_activity` (without `since`) must find visible Project A
-    //    activity and report `truncated: false` even after >200 changes in sibling Project B.
     let active_epoch = fixture
         .canonical
         .read_space(&personal_scope.scope().space_id)
@@ -19875,74 +19408,11 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         )
         .await
         .unwrap();
-    // Push 205 changes in sibling Project B (> SPACE_WINDOW=200).
-    for i in 0u16..205 {
-        let mut id_b = [0u8; 16];
-        id_b[0] = 0xFE;
-        id_b[1..3].copy_from_slice(&i.to_be_bytes());
-        let mut key_b = [0u8; 16];
-        key_b[0] = 0xFF;
-        key_b[1..3].copy_from_slice(&i.to_be_bytes());
-        fixture
-            .canonical
-            .create_note(
-                personal_scope.clone(),
-                Mutation {
-                    identity: CommandIdentity {
-                        scope: personal_scope.scope().clone(),
-                        actor: owner_id.clone(),
-                        key: CommandKey::from_bytes(key_b),
-                        hash: ContentDigest::from_bytes([0xFF; 32]),
-                    },
-                    preconditions: Preconditions::default(),
-                    input: CreateNote {
-                        note: NoteId::from_bytes(id_b),
-                        parent: Some(proj_b_id.clone()),
-                        slug: format!("proj-b-noise-{i:03}"),
-                        class: DocClass::UserDoc,
-                        carrier: format!("# Noise {i:03}\n"),
-                        folder_page: false,
-                    },
-                },
-            )
-            .await
-            .unwrap();
-    }
     let proj_a_ref = FolderRef {
         space_id: personal_scope.scope().space_id.clone(),
         folder_id: proj_a_id.clone(),
     };
-    let proj_a_pinned_auth = human.auth().restrict_to_project(&proj_a_ref).unwrap();
-    let proj_a_recent = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(proj_a_pinned_auth, budget()),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xFD, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "recent_activity",
-            json!({ "limit": 20 }),
-        )
-        .await
-        .unwrap();
-    let proj_a_items = proj_a_recent.structured_content["items"]
-        .as_array()
-        .unwrap();
-    assert_eq!(
-        proj_a_items.len(),
-        1,
-        "pg={pg}: Project A confined recent_activity must return Project A's note despite >200 changes in Project B: {:?}",
-        proj_a_recent.structured_content
-    );
-    assert_eq!(proj_a_items[0]["noteId"], json!(note_a_id));
-    assert_eq!(
-        proj_a_recent.structured_content["truncated"],
-        json!(false),
-        "pg={pg}: Project A confined recent_activity must report truncated=false independently of sibling Project B volume"
-    );
+    let _ = (&proj_id, &proj_handle, &proj_ref, &iap_run);
 
     // 8. Canonical `NoteWritePort::link` rejects raw NoteId / path-traversal `AuthoredName`
     //    via SSOT `notarium-syntax` validation (`InvalidPathComponent`).
@@ -20773,6 +20243,169 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         ),
         "pg={pg}: get_note must fail closed with AuthenticationFailed when PAT is revoked during finish_agent_call telemetry, got {:?}",
         revoked_read_err
+    );
+
+    // 25. S4 (IMPL-706): post-telemetry ExternalMcp release gate must also run
+    //     on state-disclosing DomainError (e.g. `RevisionConflict` on `edit_note`).
+    let write_pat = fixture.pat(BearerScope::Write, false).await;
+    let write_pat_id = match write_pat.auth().credential() {
+        Some(notarium_core::auth::AuthenticatedCredential::Pat(id)) => id.clone(),
+        other => panic!("expected PAT credential, got {other:?}"),
+    };
+    let revoke_write_identity = identity(&fixture, &human, 0xCB).await;
+    let revoking_write_telemetry = Arc::new(RevokeDuringTelemetryFinish {
+        inner: fixture.control.clone(),
+        control: fixture.control.clone(),
+        owner: human.clone(),
+        pat_id: write_pat_id,
+        identity: revoke_write_identity,
+        revoked: std::sync::atomic::AtomicBool::new(false),
+    });
+    let revoking_write_registry = notarium_agents::mcp::ToolRegistry::new(
+        fixture.control_plane.clone(),
+        Arc::new(SystemAbilityCatalog::new(Arc::new(
+            fixture.canonical.clone(),
+        ))),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        revoking_write_telemetry,
+    );
+    let stale_rev = RevisionId::from_bytes([0x99; 16]);
+    let revoked_conflict = revoking_write_registry
+        .call_tool(
+            McpInvocationContext {
+                account: write_pat,
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([0xE1; 16]),
+            },
+            "edit_note",
+            json!({
+                "ref": note_a_id,
+                "versionToken": stale_rev.as_str(),
+                "operation": "append",
+                "content": "\nconflicting append",
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            revoked_conflict,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "pg={pg}: revoked PAT must receive AuthenticationFailed instead of state-disclosing RevisionConflict, got {:?}",
+        revoked_conflict.err()
+    );
+
+    // 26. S4 (IMPL-700, IMPL-711): `start_session` with >50 abilities returns
+    //     `abilitiesTruncated: true` and an opaque `ab_` `abilitiesNextCursor`
+    //     that continues cleanly via `list_abilities`.
+    let ability_owner = human.clone();
+    for i in 0u16..52 {
+        let mut key_bytes = [0xD4u8; 16];
+        key_bytes[14..16].copy_from_slice(&i.to_be_bytes());
+        let created = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: ability_owner.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes(key_bytes),
+                },
+                "create_ability",
+                json!({
+                    "kind": "skill",
+                    "name": format!("s4-paged-skill-{i:02}"),
+                    "description": format!("Paged skill {i}"),
+                    "instructions": format!("Instructions {i}"),
+                    "scope": { "kind": "space" },
+                }),
+            )
+            .await
+            .expect("create_ability for >50 paging test");
+        assert!(created.structured_content["ref"].as_str().is_some());
+    }
+    let boot = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: ability_owner.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([0xD5; 16]),
+            },
+            "start_session",
+            json!({ "task": "check ability bootstrap paging" }),
+        )
+        .await
+        .expect("start_session with >50 abilities")
+        .structured_content;
+    assert_eq!(
+        boot["abilities"].as_array().map(Vec::len),
+        Some(50),
+        "pg={pg}: start_session must cap bootstrap abilities at 50"
+    );
+    assert_eq!(
+        boot["abilitiesTruncated"].as_bool(),
+        Some(true),
+        "pg={pg}: start_session must flag abilitiesTruncated=true when >50 abilities exist"
+    );
+    let next_cursor = boot["abilitiesNextCursor"]
+        .as_str()
+        .expect("start_session must emit abilitiesNextCursor when truncated");
+    assert!(
+        next_cursor.starts_with("ab_"),
+        "pg={pg}: abilitiesNextCursor must use opaque server-side ab_ token, got {next_cursor}"
+    );
+    let page2 = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: ability_owner.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([0xD6; 16]),
+            },
+            "list_abilities",
+            json!({ "cursor": next_cursor }),
+        )
+        .await
+        .expect("list_abilities must accept start_session abilitiesNextCursor")
+        .structured_content;
+    assert!(
+        page2["items"]
+            .as_array()
+            .is_some_and(|items| items.len() >= 2),
+        "pg={pg}: page 2 via abilitiesNextCursor must return remaining abilities, got {page2}"
+    );
+
+    // 27. S4 (IMPL-712): `edit_ability(muted: false)` (`missing_unmute`) on an
+    //     inaccessible/archived Space must fail closed instead of bypassing `NoteSpaceAnchor`.
+    let archived_note = NoteRef {
+        space_id: SpaceId::from_bytes([0xD7; 16]),
+        note_id: NoteId::from_bytes([0xD8; 16]),
+    };
+    let archived_unmute = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: ability_owner,
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([0xD9; 16]),
+            },
+            "edit_ability",
+            json!({
+                "ref": format!("note:{}:{}", archived_note.space_id, archived_note.note_id),
+                "muted": false,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            archived_unmute,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: missing_unmute on inaccessible/archived Space must fail closed ResourceNotFound, got {:?}",
+        archived_unmute.err()
     );
 
     search.shutdown().await;

@@ -109,6 +109,7 @@ async fn fast_pg_chat_read_releases_slots_on_cancel_drop_and_shutdown() {
         thread,
         leaf,
         before: None,
+        after: None,
         max_entries: PageLimit::new(1).unwrap(),
     };
     let mut blocker = fixtures.open_raw_pg().await;

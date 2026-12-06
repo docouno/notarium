@@ -256,12 +256,23 @@ pub fn compute_rank_placement(
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct OverlayRow {
+    pub group: GroupKey,
+    pub sort_rank_lexo: String,
+    pub rank_rev_id: RevisionId,
+    pub placement_revision: RevisionId,
+    pub placement_actor_id: PrincipalId,
+    pub placement_run_id: Option<AgentRunId>,
+    #[cfg(feature = "test-support")]
+    pub updated_seq: SpaceSeq,
+}
+
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 #[derive(Clone, Debug)]
-pub struct OverlayRow {
-    pub target_note_id: NoteId,
+pub struct TestOverlayRow {
     pub group: GroupKey,
-    pub group_key_hex: String,
     pub sort_rank_lexo: String,
     pub rank_rev_id: RevisionId,
     pub placement_revision: RevisionId,
@@ -276,11 +287,29 @@ impl CanonicalStore {
         &self,
         space_id: &SpaceId,
         view: &ViewRef,
-    ) -> Result<HashMap<NoteId, OverlayRow>, PortError> {
+    ) -> Result<HashMap<NoteId, TestOverlayRow>, PortError> {
         let sid = space_id.clone();
         let vw = view.clone();
-        self.with_read_tx(|tx| Box::pin(async move { load_view_overlays_tx(tx, &sid, &vw).await }))
-            .await
+        let rows = self
+            .with_read_tx(|tx| Box::pin(async move { load_view_overlays_tx(tx, &sid, &vw).await }))
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(note, row)| {
+                (
+                    note,
+                    TestOverlayRow {
+                        group: row.group,
+                        sort_rank_lexo: row.sort_rank_lexo,
+                        rank_rev_id: row.rank_rev_id,
+                        placement_revision: row.placement_revision,
+                        placement_actor_id: row.placement_actor_id,
+                        placement_run_id: row.placement_run_id,
+                        updated_seq: row.updated_seq,
+                    },
+                )
+            })
+            .collect())
     }
 }
 
@@ -386,9 +415,9 @@ pub(crate) async fn load_view_overlays_tx(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_overlay_tuple(
-    target_note_id: NoteId,
+    _target_note_id: NoteId,
     gk_bytes: Vec<u8>,
-    group_key_hex: String,
+    _group_key_hex: String,
     sort_rank_lexo: String,
     rrev: String,
     prev: String,
@@ -411,17 +440,16 @@ fn decode_overlay_tuple(
         ),
         None => None,
     };
-    let updated_seq = crate::codec::i64_to_space_seq(useq)?;
+    let _updated_seq = crate::codec::i64_to_space_seq(useq)?;
     Ok(OverlayRow {
-        target_note_id,
         group,
-        group_key_hex,
         sort_rank_lexo,
         rank_rev_id,
         placement_revision,
         placement_actor_id,
         placement_run_id,
-        updated_seq,
+        #[cfg(feature = "test-support")]
+        updated_seq: _updated_seq,
     })
 }
 
@@ -728,7 +756,9 @@ pub(crate) async fn move_board_card_impl(
                     )
                     .await?;
                     ctx_read.auth().authorize_direct_write(&rfacts, &rfacts)?;
-                    authorized_view_head(tx, &srec.space, ctx_read.auth(), &view_id).await?;
+                    let (_, preflight_view_taint) =
+                        authorized_view_head(tx, &srec.space, ctx_read.auth(), &view_id).await?;
+                    preflight_view_taint.discard();
                     if prec_read
                         .revision
                         .as_ref()
@@ -1112,8 +1142,10 @@ impl CanonicalStore {
                     )
                     .await?;
                     auth.authorize_direct_write(&rfacts, &rfacts)?;
-                    let view_head =
+                    let mut commit_taint = notarium_core::auth::PendingTaint::CLEAN;
+                    let (view_head, view_taint) =
                         authorized_view_head(tx, &item_ctx.space, &auth, &input.view.note).await?;
+                    commit_taint.merge(view_taint);
                     let eval_group_rows = destination_group_rows(&facts_cl, &input)?;
                     check_collab_preconditions_tx(tx, &scope_cl.space_id, &input.note, &req_prec)
                         .await?;
@@ -1190,7 +1222,7 @@ impl CanonicalStore {
                     let mut verified_neighbors = HashMap::with_capacity(eval_group_rows.len());
                     let mut folder_cache = super::common::FolderAncestryCache::default();
                     for row in eval_group_rows {
-                        let rhead = verified_board_row_tx(
+                        let (rhead, row_taint) = verified_board_row_tx(
                             tx,
                             &item_ctx.space,
                             &auth,
@@ -1198,6 +1230,7 @@ impl CanonicalStore {
                             row,
                         )
                         .await?;
+                        commit_taint.merge(row_taint);
                         verified_neighbors.insert(&row.note, (&row.expected_note, rhead.doc_class));
                         verify_rank_expectation(
                             &row.expected_rank,
@@ -1707,6 +1740,7 @@ impl CanonicalStore {
                         Some(resp_bytes.clone())
                     };
 
+                    commit_taint.commit(&auth);
                     Ok(ItemCommitArtifacts {
                         command_id,
                         command_kind: "move_board_card".to_owned(),
@@ -1729,7 +1763,13 @@ pub(crate) async fn verified_board_row_tx(
     auth: &notarium_core::auth::EngineAuthContext,
     folders: &mut super::common::FolderAncestryCache,
     row: &EvaluatedBoardRow,
-) -> Result<super::common::NoteHeadRow, PortError> {
+) -> Result<
+    (
+        super::common::NoteHeadRow,
+        notarium_core::auth::PendingTaint,
+    ),
+    PortError,
+> {
     let head = load_note_head_row_tx(tx, &space.id, &row.note).await?;
     if head.lifecycle != Lifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
@@ -1744,15 +1784,16 @@ pub(crate) async fn verified_board_row_tx(
             true,
         )
         .await?;
-    auth.authorize_read(&facts)?;
+    let taint = auth.check_read(&facts)?;
     if head.head_rev_id != row.expected_note {
+        taint.discard();
         return Err(DomainError::RevisionConflict {
             current: head.head_rev_id,
             lineage: None,
         }
         .into());
     }
-    Ok(head)
+    Ok((head, taint))
 }
 
 pub(crate) async fn authorized_view_head(
@@ -1760,7 +1801,13 @@ pub(crate) async fn authorized_view_head(
     space: &notarium_core::auth::Space,
     auth: &notarium_core::auth::EngineAuthContext,
     view: &NoteId,
-) -> Result<super::common::NoteHeadRow, PortError> {
+) -> Result<
+    (
+        super::common::NoteHeadRow,
+        notarium_core::auth::PendingTaint,
+    ),
+    PortError,
+> {
     let head = load_note_head_row_tx(tx, &space.id, view).await?;
     if head.lifecycle != Lifecycle::Active
         || is_note_purge_fenced_tx(tx, &space.id, view.as_str()).await?
@@ -1776,8 +1823,8 @@ pub(crate) async fn authorized_view_head(
         true,
     )
     .await?;
-    auth.authorize_read(&facts)?;
-    Ok(head)
+    let taint = auth.check_read(&facts)?;
+    Ok((head, taint))
 }
 
 fn build_move_board_card_identity_spec(

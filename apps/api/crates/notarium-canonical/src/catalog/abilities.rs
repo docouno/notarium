@@ -22,9 +22,12 @@ use crate::{
     },
     domain::common::{
         FolderAncestryCache, load_active_abilities_folders_batch_tx, load_folder_heads_batch_tx,
-        load_note_head_row_tx,
+        load_note_head_row_tx, load_note_heads_batch_tx,
     },
-    runtime::{load_folder_head_row, load_space_record, pg_read_error, read_immutable_revision_tx},
+    runtime::{
+        load_folder_head_row, load_space_record, pg_read_error, purge_fenced_note_ids_tx,
+        read_immutable_revision_tx,
+    },
     sql_exec::BackendConn,
 };
 
@@ -814,6 +817,104 @@ pub(super) async fn ability_summary(
                 )
                 .await?;
                 summary.ok_or_else(|| DomainError::ResourceNotFound.into())
+            })
+        })
+        .await
+}
+
+pub(super) async fn ability_summaries(
+    store: &CanonicalStore,
+    ctx: AccountContext,
+    identities: Vec<AbilityIdentity>,
+) -> Result<Vec<AbilitySummary>, PortError> {
+    if identities.is_empty() {
+        return Ok(Vec::new());
+    }
+    if identities.len() == 1 {
+        return Ok(vec![
+            ability_summary(store, ctx, identities.into_iter().next().expect("one")).await?,
+        ]);
+    }
+    let mut notes = Vec::with_capacity(identities.len());
+    let mut by_space: BTreeMap<SpaceId, Vec<NoteId>> = BTreeMap::new();
+    for identity in identities {
+        let AbilityIdentity::Note { note } = identity else {
+            return Err(DomainError::ResourceNotFound.into());
+        };
+        by_space
+            .entry(note.space_id.clone())
+            .or_default()
+            .push(note.note_id.clone());
+        notes.push(note);
+    }
+    let auth = ctx.auth().clone();
+    store
+        .with_read_tx_budget(Some(&ctx.budget), |tx| {
+            Box::pin(async move {
+                let mut spaces = BTreeMap::new();
+                let mut heads = BTreeMap::new();
+                let mut cache = FolderAncestryCache::default();
+                for (space_id, mut note_ids) in by_space {
+                    if auth
+                        .spaces()
+                        .get(&space_id)
+                        .is_none_or(|g| g.read_classes.is_empty())
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let space = load_space_record(tx, &space_id).await?;
+                    if space.space.lifecycle != SpaceLifecycle::Active {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    note_ids.sort();
+                    note_ids.dedup();
+                    let fenced = purge_fenced_note_ids_tx(tx, &space_id, &note_ids).await?;
+                    if !fenced.is_empty() {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let loaded = load_note_heads_batch_tx(tx, &space_id, &note_ids).await?;
+                    if loaded.len() != note_ids.len() {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let parents: Vec<FolderId> = loaded
+                        .values()
+                        .map(|h| h.parent_folder_id.clone())
+                        .collect();
+                    cache.preload_batch_tx(tx, &space_id, &parents).await?;
+                    for (note_id, head) in loaded {
+                        heads.insert((space_id.clone(), note_id), head);
+                    }
+                    spaces.insert(space_id, space);
+                }
+                let mut out = Vec::with_capacity(notes.len());
+                for note in &notes {
+                    let space = spaces
+                        .get(&note.space_id)
+                        .ok_or(DomainError::ResourceNotFound)?;
+                    let head = heads
+                        .get(&(note.space_id.clone(), note.note_id.clone()))
+                        .ok_or(DomainError::ResourceNotFound)?;
+                    let summary = summary_from_note_tx(
+                        tx,
+                        &auth,
+                        space,
+                        &note.note_id,
+                        &head.parent_folder_id,
+                        &head.slug,
+                        &head.head_rev_id,
+                        head.doc_class,
+                        head.lifecycle,
+                        head.content_digest,
+                        head.updated_seq,
+                        None,
+                        None,
+                        &mut cache,
+                        false,
+                    )
+                    .await?;
+                    out.push(summary.ok_or(DomainError::ResourceNotFound)?);
+                }
+                Ok(out)
             })
         })
         .await

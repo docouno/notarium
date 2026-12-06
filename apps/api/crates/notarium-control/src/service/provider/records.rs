@@ -39,9 +39,6 @@ pub(super) fn parse_closed<T: DeserializeOwned + Serialize>(value: &str) -> Resu
 #[serde(deny_unknown_fields)]
 struct EmptyObject {}
 
-pub(super) fn parse<T: DeserializeOwned>(value: &str) -> Result<T, PortError> {
-    serde_json::from_str(value).map_err(|_| invalid(ValidationReason::InvalidState))
-}
 pub(super) fn name(value: &str) -> Result<(), PortError> {
     if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
         return Err(invalid(ValidationReason::InvalidQuery));

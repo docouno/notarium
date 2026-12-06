@@ -201,7 +201,9 @@ pub fn compile_inputs<'a>(
 }
 
 /// Validate a single ready view configuration against the Space field schema.
-pub fn validate_view_config(
+/// External crates must validate through `compile_views` so sibling duplicate
+/// and pending-fence invariants cannot be bypassed.
+pub(crate) fn validate_view_config(
     config: &YamlValue,
     id: &ViewKey,
     schema: &BTreeMap<String, FieldSchema>,
@@ -438,7 +440,15 @@ fn parse_source_folder(value: &str) -> DomainResult<SourceFolder> {
     if value == "/" {
         return Ok(SourceFolder::Path(value.to_owned()));
     }
-    for part in value.strip_prefix('/').unwrap_or(value).split('/') {
+    let parts: Vec<_> = value
+        .strip_prefix('/')
+        .unwrap_or(value)
+        .split('/')
+        .collect();
+    if parts.len() > notarium_core::model::MAX_FOLDER_DEPTH {
+        return Err(invalid_view());
+    }
+    for part in parts {
         crate::unicode::validate_component(part).map_err(|_| invalid_view())?;
     }
     Ok(SourceFolder::Path(value.to_owned()))

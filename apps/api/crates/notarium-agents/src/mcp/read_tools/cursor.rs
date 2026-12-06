@@ -1,33 +1,27 @@
-use super::super::invalid;
+use super::super::pagination::ContinuationStore;
 use notarium_core::{
-    error::{PortError, ValidationReason},
+    error::PortError,
     ids::{ContentDigest, FolderId, PrincipalId, SpaceSeq},
     model::{FolderRef, HistoryScope},
     query::KeysetCursor,
 };
-use std::{
-    collections::VecDeque,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
 
 const CURSOR_PREFIX: &str = "notes_";
-const CURSOR_TTL: Duration = Duration::from_secs(15 * 60);
+#[cfg(test)]
 const MAX_CURSORS: usize = 512;
-const MAX_CURSORS_PER_PRINCIPAL: usize = 64;
 
 /// A continuation can point past a row that was omitted by an egress fence.
 /// Keep both storage cursor positions server-side so their contents stay private.
-#[derive(Default)]
 pub(in super::super) struct NoteCursors {
-    entries: Mutex<VecDeque<CursorEntry>>,
+    store: ContinuationStore<NoteContinuation>,
 }
 
-struct CursorEntry {
-    id: u128,
-    principal: PrincipalId,
-    opened: Instant,
-    cursor: NoteContinuation,
+impl Default for NoteCursors {
+    fn default() -> Self {
+        Self {
+            store: ContinuationStore::new(CURSOR_PREFIX),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -47,39 +41,7 @@ impl NoteCursors {
         principal: PrincipalId,
         cursor: NoteContinuation,
     ) -> Result<String, PortError> {
-        let mut bytes = [0_u8; 16];
-        getrandom::fill(&mut bytes).map_err(|_| invalid(ValidationReason::InvalidState))?;
-        let id = u128::from_be_bytes(bytes);
-        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-        entries.retain(|entry| entry.opened.elapsed() < CURSOR_TTL);
-        if entries.iter().any(|entry| entry.id == id) {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        let mut owned = entries
-            .iter()
-            .filter(|entry| entry.principal == principal)
-            .count();
-        while owned >= MAX_CURSORS_PER_PRINCIPAL {
-            if let Some(pos) = entries
-                .iter()
-                .position(|entry| entry.principal == principal)
-            {
-                entries.remove(pos);
-                owned -= 1;
-            } else {
-                break;
-            }
-        }
-        if entries.len() == MAX_CURSORS {
-            entries.pop_front();
-        }
-        entries.push_back(CursorEntry {
-            id,
-            principal,
-            opened: Instant::now(),
-            cursor,
-        });
-        Ok(format!("{CURSOR_PREFIX}{id:032x}"))
+        self.store.insert(principal, cursor)
     }
 
     pub(super) fn open(
@@ -87,29 +49,17 @@ impl NoteCursors {
         principal: &PrincipalId,
         token: &str,
     ) -> Result<NoteContinuation, PortError> {
-        let stale = || invalid(ValidationReason::CursorStale);
-        let key = token.strip_prefix(CURSOR_PREFIX).ok_or_else(stale)?;
-        if key.len() != 32 {
-            return Err(stale());
-        }
-        let id = u128::from_str_radix(key, 16).map_err(|_| stale())?;
-        let entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-        entries
-            .iter()
-            .find(|entry| {
-                entry.id == id
-                    && &entry.principal == principal
-                    && entry.opened.elapsed() < CURSOR_TTL
-            })
-            .map(|entry| entry.cursor.clone())
-            .ok_or_else(stale)
+        self.store.open(principal, token)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notarium_core::ids::{HistoryIncarnation, SpaceId};
+    use notarium_core::{
+        error::ValidationReason,
+        ids::{HistoryIncarnation, SpaceId},
+    };
 
     #[test]
     fn continuation_replays_only_against_the_registering_instance() {

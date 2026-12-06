@@ -813,8 +813,12 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
         let mut output = json!({
             "session": session,
             "profile": { "alwaysLoad": selection, "favorites": favorites, "truncated": context.continuation.is_some() },
-            "abilities": abilities["items"],
+            "abilities": abilities.items,
+            "abilitiesTruncated": abilities.truncated,
         });
+        if let Some(next_cursor) = abilities.next_cursor {
+            output["abilitiesNextCursor"] = json!(next_cursor);
+        }
         if let Some(role) = role {
             output["activeRole"] = role;
         }

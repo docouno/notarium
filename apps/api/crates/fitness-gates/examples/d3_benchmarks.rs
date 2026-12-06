@@ -1907,6 +1907,7 @@ async fn run_chat_read_benchmarks_for_store(
                         thread: tid.clone(),
                         leaf: *window.back().unwrap(),
                         before: None,
+                        after: None,
                         max_entries: limit_50,
                     },
                 )
@@ -1930,6 +1931,7 @@ async fn run_chat_read_benchmarks_for_store(
                 thread: tid.clone(),
                 leaf,
                 before: None,
+                after: None,
                 max_entries: limit_50,
             };
             let t0 = Instant::now();
@@ -3538,6 +3540,7 @@ mod rollback_budget_tests {
                         thread: thread.clone(),
                         leaf,
                         before: None,
+                        after: None,
                         max_entries: full_limit,
                     },
                 )

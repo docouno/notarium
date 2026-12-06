@@ -23,9 +23,10 @@ write engine or a 64-shard local CAS lock table.
 ## Observed smoke baseline (Medium VPS reference)
 
 The table below records observed single-`sqlx` measurements from
-`benchmark --smoke` on a Medium 8-vCPU / 16-GiB cgroup ext4 volume (SQLite WAL
-with `synchronous=FULL` + local `LocalZstdV1` CAS, PostgreSQL 16 with `fsync=on`
-and `synchronous_commit=on` + local UDS MinIO `S3ChunkedV1`):
+`sh docker/storage-fixtures/with-storage-fixtures.sh benchmark --smoke` on a
+Medium 8-vCPU / 16-GiB cgroup ext4 volume (SQLite WAL with `synchronous=FULL` +
+local `LocalZstdV1` CAS, PostgreSQL 16 with `fsync=on` and
+`synchronous_commit=on` + local UDS MinIO `S3ChunkedV1`):
 
 | Workload (smoke fixture) | Observed result |
 | --- | ---: |

@@ -1021,8 +1021,8 @@ pub(crate) async fn jump_to_ancestors_at_depth_batch_tx(
                          SELECT r.thread_id, r.start_seq, r.target_depth,
                                 e.entry_seq, e.branch_depth, e.parent_seq, e.anc_16_seq, e.anc_256_seq, 0
                          FROM reqs r
-                         JOIN chat_entries e
-                           ON e.space_id = ",
+                         CROSS JOIN chat_entries e
+                         WHERE e.space_id = ",
                 );
                 qb.push_bind(space_id.as_str());
                 qb.push(
@@ -1031,8 +1031,8 @@ pub(crate) async fn jump_to_ancestors_at_depth_batch_tx(
                          SELECT j.thread_id, j.start_seq, j.target_depth,
                                 e.entry_seq, e.branch_depth, e.parent_seq, e.anc_16_seq, e.anc_256_seq, j.hops + 1
                          FROM jump j
-                         JOIN chat_entries e
-                           ON e.space_id = ",
+                         CROSS JOIN chat_entries e
+                         WHERE e.space_id = ",
                 );
                 qb.push_bind(space_id.as_str());
                 qb.push(
@@ -1042,7 +1042,7 @@ pub(crate) async fn jump_to_ancestors_at_depth_batch_tx(
                               WHEN j.branch_depth - j.target_depth >= 16 AND j.anc_16_seq IS NOT NULL THEN j.anc_16_seq
                               ELSE j.parent_seq
                           END
-                         WHERE j.branch_depth > j.target_depth AND j.hops < 100000
+                          AND j.branch_depth > j.target_depth AND j.hops < 100000
                      )
                      SELECT thread_id, start_seq, target_depth, entry_seq
                      FROM jump
@@ -1075,14 +1075,18 @@ pub(crate) async fn jump_to_ancestors_at_depth_batch_tx(
                      SELECT j.thread_id, j.start_seq, j.target_depth,
                             e.entry_seq, e.branch_depth::BIGINT, e.parent_seq, e.anc_16_seq, e.anc_256_seq, j.hops + 1
                      FROM jump j
-                     JOIN chat_entries e
-                       ON e.space_id = $1
-                      AND e.thread_id = j.thread_id
-                      AND e.entry_seq = CASE
-                          WHEN j.branch_depth - j.target_depth >= 256 AND j.anc_256_seq IS NOT NULL THEN j.anc_256_seq
-                          WHEN j.branch_depth - j.target_depth >= 16 AND j.anc_16_seq IS NOT NULL THEN j.anc_16_seq
-                          ELSE j.parent_seq
-                      END
+                     CROSS JOIN LATERAL (
+                         SELECT entry_seq, branch_depth, parent_seq, anc_16_seq, anc_256_seq
+                         FROM chat_entries ce
+                         WHERE ce.space_id = $1
+                           AND ce.thread_id = j.thread_id
+                           AND ce.entry_seq = CASE
+                               WHEN j.branch_depth - j.target_depth >= 256 AND j.anc_256_seq IS NOT NULL THEN j.anc_256_seq
+                               WHEN j.branch_depth - j.target_depth >= 16 AND j.anc_16_seq IS NOT NULL THEN j.anc_16_seq
+                               ELSE j.parent_seq
+                           END
+                         LIMIT 1
+                     ) e
                      WHERE j.branch_depth > j.target_depth AND j.hops < 100000
                  )
                  SELECT thread_id, start_seq, target_depth, entry_seq

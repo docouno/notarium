@@ -984,6 +984,16 @@ async fn live_search_batch(
         .collect();
     let heads = load_note_heads_batch_tx(tx, &space.scope.space_id, &unfenced).await?;
     let mut folders = FolderAncestryCache::default();
+    let parent_folders: Vec<FolderId> = heads
+        .values()
+        .filter(|head| {
+            head.lifecycle == Lifecycle::Active && head.doc_class != DocClass::EncryptedNote
+        })
+        .map(|head| head.parent_folder_id.clone())
+        .collect();
+    folders
+        .preload_batch_tx(tx, &space.scope.space_id, &parent_folders)
+        .await?;
     let mut live = BTreeMap::new();
     for (id, head) in heads {
         if head.lifecycle != Lifecycle::Active || head.doc_class == DocClass::EncryptedNote {

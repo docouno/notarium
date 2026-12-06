@@ -647,7 +647,7 @@ async fn keeper_turn_reconsent(fixture: &mut RuntimeFixture) {
     );
 
     // Space-scoped Keeper (`project: None`) must succeed on project-filtered corpus reads
-    // (`list_notes`, `search`, `recall`, `recent_activity`) without `AuthenticationFailed`,
+    // (`list_notes`, `search`, `recall`) without `AuthenticationFailed`,
     // returning exact matches inside the project while excluding matches outside it.
     let outside_note = NoteId::from_bytes([232; 16]);
     let outside_text = "Outside project Inbox observation that must be excluded.";
@@ -787,7 +787,6 @@ async fn keeper_turn_reconsent(fixture: &mut RuntimeFixture) {
         json!({"function":{"index":0,"name":"list_notes","arguments":{"project":project_name}}}),
         json!({"function":{"index":1,"name":"search","arguments":{"query":"Inbox","project":project_name}}}),
         json!({"function":{"index":2,"name":"recall","arguments":{"query":"observation","project":project_name}}}),
-        json!({"function":{"index":3,"name":"recent_activity","arguments":{"project":project_name,"limit":50}}}),
     ];
     send_ollama(
         &mut wire,
@@ -808,8 +807,8 @@ async fn keeper_turn_reconsent(fixture: &mut RuntimeFixture) {
         .collect();
     assert_eq!(
         tool_outputs.len(),
-        4,
-        "expected 4 tool responses from Space-scoped Keeper, got {tool_outputs:?}"
+        3,
+        "expected 3 tool responses from Space-scoped Keeper, got {tool_outputs:?}"
     );
     for (idx, payload) in tool_outputs.iter().enumerate() {
         assert!(
@@ -841,12 +840,6 @@ async fn keeper_turn_reconsent(fixture: &mut RuntimeFixture) {
         "recall(\"observation\", project) must return in-project match and exclude out-of-project match, got {}",
         tool_outputs[2]
     );
-    assert!(
-        tool_outputs[3].contains(inbox.as_str())
-            && !tool_outputs[3].contains(outside_note.as_str()),
-        "recent_activity(project) must return in-project activity and exclude out-of-project activity, got {}",
-        tool_outputs[3]
-    );
     send_ollama(
         &mut wire,
         json!({"role":"assistant","content":"Space-scoped keeper completed."}),
@@ -877,6 +870,7 @@ async fn log_branch(
                 thread: log.clone(),
                 leaf,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(24).unwrap(),
             },
         )

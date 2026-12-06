@@ -379,12 +379,16 @@ sh .devkit/runtime/devkit.sh cli exec --component apps/api --network none -- \
   cargo run --locked --offline -p notarium-canonical --example live_s3_acceptance
 ```
 
-To execute live disposable-bucket certification (with `--network bridge` and
-dedicated non-production `NOTARIUM_LIVE_S3_PROVIDER`, `NOTARIUM_LIVE_S3_ENDPOINT`,
-`NOTARIUM_LIVE_S3_REGION`, `NOTARIUM_LIVE_S3_BUCKET`, `NOTARIUM_LIVE_S3_BUCKET_MODE`,
-`NOTARIUM_LIVE_S3_ACCESS_KEY_ID`, `NOTARIUM_LIVE_S3_SECRET_ACCESS_KEY`, and
-optional `NOTARIUM_LIVE_S3_PREFIX` / `NOTARIUM_LIVE_S3_SESSION_TOKEN`), run the
-same example against an isolated prefix.
+To execute live disposable-bucket certification against the real Cloud
+PostgreSQL + S3 profile (with `--network bridge` and dedicated non-production
+`NOTARIUM_LIVE_S3_PROVIDER`, `NOTARIUM_LIVE_S3_ENDPOINT`,
+`NOTARIUM_LIVE_S3_REGION`, `NOTARIUM_LIVE_S3_BUCKET`,
+`NOTARIUM_LIVE_S3_BUCKET_MODE`, `NOTARIUM_LIVE_S3_ACCESS_KEY_ID`,
+`NOTARIUM_LIVE_S3_SECRET_ACCESS_KEY`, `NOTARIUM_LIVE_S3_PG_URL`, and optional
+`NOTARIUM_LIVE_S3_PREFIX` / `NOTARIUM_LIVE_S3_SESSION_TOKEN` /
+`NOTARIUM_LIVE_S3_ADDRESSING` / `NOTARIUM_LIVE_S3_UNIX_SOCKET`), run the same
+example against an isolated bucket prefix; it creates and drops a disposable
+`test_live_s3_*` PostgreSQL schema around the run.
 
 ## Batch writer, WAL coordinator, domain invariants and backup
 

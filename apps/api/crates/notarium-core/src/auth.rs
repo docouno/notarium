@@ -243,6 +243,83 @@ impl VerifiedBearer {
     }
 }
 
+/// Linear token produced by pure read-authorization checks. Callers must
+/// explicitly commit it on successful delivery (`commit` / `TaintScope::finish`)
+/// or discard it when a candidate is dropped, making premature ambient taint
+/// mutation inside multi-item loops impossible.
+#[must_use = "commit pending taint on Ok delivery via TaintScope::finish or PendingTaint::commit"]
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct PendingTaint {
+    external_read: bool,
+}
+
+impl PendingTaint {
+    pub const CLEAN: Self = Self {
+        external_read: false,
+    };
+
+    pub const fn external() -> Self {
+        Self {
+            external_read: true,
+        }
+    }
+
+    pub const fn from_external(external_read: bool) -> Self {
+        Self { external_read }
+    }
+
+    pub const fn will_taint(&self) -> bool {
+        self.external_read
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.external_read |= other.external_read;
+    }
+
+    pub fn commit(self, auth: &EngineAuthContext) {
+        if self.external_read {
+            auth.taint.mark_external_read();
+        }
+    }
+
+    /// Explicitly discards staged taint for a verified preflight or dropped candidate.
+    pub fn discard(self) {}
+}
+
+/// Scoped accumulator that stages `PendingTaint` across multi-step reads and
+/// commits to `EngineAuthContext::taint` strictly on `Ok` delivery.
+pub struct TaintScope<'a> {
+    auth: &'a EngineAuthContext,
+    pending: PendingTaint,
+}
+
+impl<'a> TaintScope<'a> {
+    pub fn new(auth: &'a EngineAuthContext) -> Self {
+        Self {
+            auth,
+            pending: PendingTaint::CLEAN,
+        }
+    }
+
+    pub fn stage(&mut self, token: PendingTaint) {
+        self.pending.merge(token);
+    }
+
+    pub fn into_pending(self) -> PendingTaint {
+        self.pending
+    }
+
+    /// Commits staged taint strictly on `Ok`; discards it on `Err`.
+    pub fn finish<T, E>(self, result: Result<T, E>) -> Result<T, E> {
+        if result.is_ok() {
+            self.pending.commit(self.auth);
+        } else {
+            self.pending.discard();
+        }
+        result
+    }
+}
+
 /// Clones and forks share a monotonic fence; no handle can restore write access.
 #[derive(Clone, Debug, Default)]
 pub struct BranchTaint(Arc<AtomicBool>);
@@ -2370,33 +2447,30 @@ impl EngineAuthContext {
         true
     }
     /// Folder metadata has no document class. It still requires a nonempty read
-    /// grant and current ancestry, and participates in the same branch taint.
+    /// grant and current ancestry, and returns a linear `PendingTaint` so callers
+    /// commit cross-space branch taint only upon actual delivery.
     /// `SpaceKind::Instance` reads are exempt from cross-space branch taint.
-    pub fn authorize_folder_read(
+    pub fn check_folder_read(
         &self,
         space: &Space,
         folder: &FolderId,
         ancestors: &[FolderId],
-    ) -> DomainResult<()> {
+    ) -> DomainResult<PendingTaint> {
         self.can_view_folder(space, folder, ancestors)?;
-        if space.kind != SpaceKind::Instance
-            && self.write_space.as_ref().is_some_and(|id| id != &space.id)
-        {
-            self.taint.mark_external_read();
-        }
-        Ok(())
+        let external = space.kind != SpaceKind::Instance
+            && self.write_space.as_ref().is_some_and(|id| id != &space.id);
+        Ok(PendingTaint::from_external(external))
     }
-    pub fn authorize_read(&self, resource: &ResourceFacts) -> DomainResult<()> {
+    /// Pure read authorization check returning a linear `PendingTaint` that must
+    /// be committed only once the checked resource is delivered.
+    pub fn check_read(&self, resource: &ResourceFacts) -> DomainResult<PendingTaint> {
         self.can_view_resource(resource)?;
-        if resource.space.kind != SpaceKind::Instance
+        let external = resource.space.kind != SpaceKind::Instance
             && self
                 .write_space
                 .as_ref()
-                .is_some_and(|space| space != &resource.space.id)
-        {
-            self.taint.mark_external_read();
-        }
-        Ok(())
+                .is_some_and(|space| space != &resource.space.id);
+        Ok(PendingTaint::from_external(external))
     }
     /// Candidate filter for the current principal's personal threads, before a
     /// search result supplies a specific thread identity.
@@ -2455,9 +2529,10 @@ impl EngineAuthContext {
             self.taint.mark_external_read();
         }
     }
-    /// Full chat thread read authorization, enforcing Space membership, Personal
-    /// thread ownership, ChatAudience::Shared isolation, project pin and taint.
-    pub fn authorize_chat_thread_read(
+    /// Pure chat thread read authorization, enforcing Space membership, Personal
+    /// thread ownership, ChatAudience::Shared isolation, project pin and taint,
+    /// returning a linear `PendingTaint` to commit upon delivery.
+    pub fn check_chat_thread_read(
         &self,
         space: &Space,
         thread: &ChatThreadId,
@@ -2465,24 +2540,22 @@ impl EngineAuthContext {
         owner: &PrincipalId,
         project: Option<&FolderId>,
         tainted: bool,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<PendingTaint> {
         self.can_view_chat_thread(space, thread, kind, owner, project, tainted)?;
-        self.mark_chat_read_taint(space, tainted);
-        Ok(())
+        let external = tainted || self.write_space.as_ref().is_some_and(|id| id != &space.id);
+        Ok(PendingTaint::from_external(external))
     }
-    /// Chat provenance is separate from document classes. Project-scoped grants
-    /// may read only chat transcripts explicitly pinned to their exact project.
-    pub fn authorize_chat_read(
+    /// Pure chat provenance read check. Project-scoped grants may read only chat
+    /// transcripts explicitly pinned to their exact project.
+    pub fn check_chat_read(
         &self,
         space: &Space,
         project: Option<&FolderId>,
         tainted: bool,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<PendingTaint> {
         self.can_view_chat(space, project, tainted)?;
-        if tainted || self.write_space.as_ref().is_some_and(|id| id != &space.id) {
-            self.taint.mark_external_read();
-        }
-        Ok(())
+        let external = tainted || self.write_space.as_ref().is_some_and(|id| id != &space.id);
+        Ok(PendingTaint::from_external(external))
     }
 
     /// Chat visibility check for candidate filtering without recording a read.
@@ -2545,10 +2618,18 @@ impl EngineAuthContext {
     /// Untainted visibility check for a Space-level content job.
     ///
     /// Enforces whole-Space membership (never project-pinned), active Space lifecycle,
-    /// non-search-indexing/non-Instance access, and blocks `Export { encrypted: true, .. }`
-    /// unless the caller holds `DocClass::EncryptedNote` read access and is not operating
-    /// through an `InAppProvider`.
+    /// non-search-indexing/non-Instance access, excludes autonomous `Keeper` and
+    /// `AgentRun`/`InAppProvider` callers, and blocks `Export { encrypted: true, .. }`
+    /// unless the caller holds `DocClass::EncryptedNote` read access.
     pub fn can_view_job_kind(&self, space: &Space, kind: &ContentJobKind) -> DomainResult<()> {
+        if matches!(
+            self.kind,
+            PrincipalKind::Keeper(_) | PrincipalKind::AgentRun(_)
+        ) || self.in_app_provider.is_some()
+            || self.keeper_log().is_some()
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
         let grant = self
             .spaces
             .get(&space.id)
@@ -2563,22 +2644,29 @@ impl EngineAuthContext {
                 encrypted: true,
                 ..
             }
-        ) && (!grant.read_classes.contains(&DocClass::EncryptedNote)
-            || self.in_app_provider.is_some())
+        ) && !grant.read_classes.contains(&DocClass::EncryptedNote)
         {
             return Err(DomainError::ResourceNotFound);
         }
         Ok(())
     }
 
-    /// Authorizes reading Space-level job metadata (recording cross-space taint once admitted).
-    /// When `kind` is `Some`, validates `can_view_job_kind` before recording taint so
-    /// unauthorized encrypted-export jobs fail closed without tainting.
-    pub fn authorize_job_read(
+    /// Pure read authorization for Space-level job metadata returning `PendingTaint`.
+    /// Rejects autonomous `Keeper`, `AgentRun`, and `InAppProvider` callers, and when
+    /// `kind` is `Some`, validates `can_view_job_kind` before producing taint.
+    pub fn check_job_read(
         &self,
         space: &Space,
         kind: Option<&ContentJobKind>,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<PendingTaint> {
+        if matches!(
+            self.kind,
+            PrincipalKind::Keeper(_) | PrincipalKind::AgentRun(_)
+        ) || self.in_app_provider.is_some()
+            || self.keeper_log().is_some()
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
         if let Some(kind) = kind {
             self.can_view_job_kind(space, kind)?;
         } else {
@@ -2590,14 +2678,19 @@ impl EngineAuthContext {
                 return Err(DomainError::ResourceNotFound);
             }
         }
-        self.authorize_chat_read(space, None, false)
+        self.check_chat_read(space, None, false)
     }
 
-    /// Authorizes creating or mutating a Space-level content job.
-    ///
-    /// When `encrypted_export` is `true`, rejects callers that lack
-    /// `DocClass::EncryptedNote` read access or operate under an `InAppProvider`.
-    pub fn authorize_job_write(&self, space: &Space, encrypted_export: bool) -> DomainResult<()> {
+    /// Authorizes creating or cancelling a Space-level content job using an
+    /// exhaustive positive allowlist: only an interactive `DirectHuman` with
+    /// whole-Space corpus write authority (`DocClass::UserDoc`, unpinned) may
+    /// mutate Space jobs; `Backup`/`Restore` require `SpaceRole::Owner`;
+    /// encrypted `Export` requires `DocClass::EncryptedNote` read access.
+    pub fn authorize_job_write(
+        &self,
+        space: &Space,
+        kind: Option<&ContentJobKind>,
+    ) -> DomainResult<()> {
         self.authorize_space_write(space)?;
         if space.kind == SpaceKind::Instance {
             return Err(DomainError::AccessDenied);
@@ -2609,11 +2702,44 @@ impl EngineAuthContext {
         if grant.project_root.is_some() {
             return Err(DomainError::SpaceReadOnly);
         }
-        if encrypted_export
-            && (!grant.read_classes.contains(&DocClass::EncryptedNote)
-                || self.in_app_provider.is_some())
-        {
+        match self.kind {
+            PrincipalKind::DirectHuman
+                if self.in_app_provider.is_none()
+                    && !self.proposal_read
+                    && self.inactive_management_space.is_none() => {}
+            PrincipalKind::DirectHuman
+            | PrincipalKind::Pat
+            | PrincipalKind::OAuth { .. }
+            | PrincipalKind::Keeper(_)
+            | PrincipalKind::AgentRun(_)
+            | PrincipalKind::SearchIndexing => {
+                return Err(DomainError::AccessDenied);
+            }
+        }
+        if !grant.write_classes.contains(&DocClass::UserDoc) {
             return Err(DomainError::AccessDenied);
+        }
+        if let Some(job_kind) = kind {
+            match job_kind {
+                ContentJobKind::Backup | ContentJobKind::Restore { .. } => {
+                    if grant.role != SpaceRole::Owner {
+                        return Err(DomainError::AccessDenied);
+                    }
+                }
+                ContentJobKind::Export {
+                    encrypted: true, ..
+                } => {
+                    if !grant.read_classes.contains(&DocClass::EncryptedNote) {
+                        return Err(DomainError::AccessDenied);
+                    }
+                }
+                ContentJobKind::Export {
+                    encrypted: false, ..
+                }
+                | ContentJobKind::Import { .. }
+                | ContentJobKind::Reindex
+                | ContentJobKind::Reembed { .. } => {}
+            }
         }
         Ok(())
     }

@@ -355,17 +355,12 @@ fn target<'a>(raw: &'a str, source: &FolderId, folders: &FolderTopology) -> Targ
     } else {
         TARGET_NAME
     };
-    let leaf = lookup_key(raw.rsplit('/').next().unwrap_or_default());
-    let leaf = leaf.strip_suffix(".md").unwrap_or(&leaf);
-    let valid = !matches!(leaf, "" | "." | "..");
+    let leaf_opt = notarium_syntax::extract::normalize_wikilink_leaf(raw);
+    let valid = leaf_opt.is_some();
     Target {
         raw,
         kind,
-        leaf: if valid {
-            leaf.to_owned()
-        } else {
-            String::new()
-        },
+        leaf: leaf_opt.unwrap_or_default(),
         directory: valid.then(|| folders.directory(source, raw)).flatten(),
         uses_relative_prefix: valid && raw.contains('/') && !raw.starts_with('/'),
     }

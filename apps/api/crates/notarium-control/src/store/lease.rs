@@ -87,6 +87,20 @@ impl OperationBudget {
         }
         self.run(tx.commit(), CommitEffect::Unknown).await
     }
+    /// Rolls back `tx` within a bounded window so healthy pooled PostgreSQL
+    /// connections are reused on domain errors and any attached `HoldForShare`
+    /// pin closes strictly after DB rollback completes.
+    pub async fn rollback_tx(&self, tx: WriteTransaction) {
+        let wait = self
+            .remaining_now()
+            .clamp(Duration::from_millis(25), Duration::from_millis(500));
+        if tx.has_attached_leases() {
+            let handle = tx.spawn_rollback();
+            let _ = tokio::time::timeout(wait, handle).await;
+        } else {
+            let _ = tokio::time::timeout(wait, tx.rollback()).await;
+        }
+    }
     pub async fn await_spawned<T>(
         &self,
         handle: tokio::task::JoinHandle<Result<T, PortError>>,
@@ -179,16 +193,24 @@ impl InFlightLease {
     }
 }
 
+struct LeaseSlot {
+    tx: Option<LeasedTransaction>,
+    slot: Option<OwnedSemaphorePermit>,
+    closed_reason: Option<PortError>,
+}
+
 /// Single-owner transaction lease for multi-page export/import cuts. Taking the
 /// transaction and slot together for an in-flight operation guarantees that
 /// dropping that future immediately rolls back the database transaction,
 /// releases any export slot, and poisons the handle so subsequent calls cannot
-/// continue or commit a partial cut.
+/// continue or commit a partial cut. A lightweight background watchdog also
+/// reaps idle handles when cancelled, expired, or past retention limits so
+/// export slots and SQLite write locks are never stranded between pages.
 pub(super) struct TransactionLease {
-    tx: Option<LeasedTransaction>,
+    state: Arc<std::sync::Mutex<LeaseSlot>>,
     pub budget: OperationBudget,
     retention: RetentionCheck,
-    slot: Option<OwnedSemaphorePermit>,
+    watchdog: Option<tokio::task::JoinHandle<()>>,
 }
 impl TransactionLease {
     pub fn new(
@@ -197,13 +219,58 @@ impl TransactionLease {
         retention: RetentionCheck,
         slot: Option<OwnedSemaphorePermit>,
     ) -> Self {
-        Self {
+        let state = Arc::new(std::sync::Mutex::new(LeaseSlot {
             tx: Some(value),
+            slot,
+            closed_reason: None,
+        }));
+        let watchdog = Self::spawn_watchdog(&state, budget.clone(), retention.clone());
+        Self {
+            state,
             budget,
             retention,
-            slot,
+            watchdog,
         }
     }
+
+    fn spawn_watchdog(
+        state: &Arc<std::sync::Mutex<LeaseSlot>>,
+        budget: OperationBudget,
+        retention: RetentionCheck,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return None;
+        };
+        let state = Arc::clone(state);
+        Some(handle.spawn(async move {
+            const RETENTION_POLL: Duration = Duration::from_millis(100);
+            loop {
+                let err = budget
+                    .check(CommitEffect::NotCommitted)
+                    .and_then(|()| (retention)())
+                    .err();
+                if let Some(reason) = err {
+                    let taken = {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.closed_reason.get_or_insert(reason);
+                        (guard.tx.take(), guard.slot.take())
+                    };
+                    if let Some(tx) = taken.0 {
+                        let _ = tx.rollback().await;
+                    }
+                    drop(taken.1);
+                    return;
+                }
+                let step = budget.remaining_now().min(RETENTION_POLL);
+                tokio::select! {
+                    biased;
+                    () = budget.cancellation().cancelled() => {}
+                    () = tokio::time::sleep(step) => {}
+                }
+            }
+        }))
+    }
+
     pub fn checker(&self) -> LeaseCheck {
         LeaseCheck {
             budget: self.budget.clone(),
@@ -219,24 +286,51 @@ impl TransactionLease {
             let _ = self.close().await;
             return Err(err);
         }
-        match self.tx.take() {
-            Some(tx) => Ok(InFlightLease {
-                tx,
-                slot: self.slot.take(),
-            }),
+        let (tx, slot, closed_reason) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.tx.take(),
+                guard.slot.take(),
+                guard.closed_reason.clone(),
+            )
+        };
+        match tx {
+            Some(tx) => Ok(InFlightLease { tx, slot }),
             None => {
-                self.slot = None;
-                Err(invalid(ValidationReason::InvalidState))
+                drop(slot);
+                Err(closed_reason.unwrap_or_else(|| invalid(ValidationReason::InvalidState)))
             }
         }
     }
     pub fn restore(&mut self, active: InFlightLease) {
-        self.tx = Some(active.tx);
-        self.slot = active.slot;
+        let expired = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed_reason.is_some() {
+                true
+            } else {
+                guard.tx = Some(active.tx);
+                guard.slot = active.slot;
+                return;
+            }
+        };
+        if expired {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = active.rollback().await;
+                });
+            } else {
+                drop(active);
+            }
+        }
     }
     pub async fn close(&mut self) -> Result<(), PortError> {
-        let slot = self.slot.take();
-        let tx = self.tx.take();
+        if let Some(handle) = self.watchdog.take() {
+            handle.abort();
+        }
+        let (tx, slot) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.tx.take(), guard.slot.take())
+        };
         let result = if let Some(tx) = tx {
             tx.rollback().await
         } else {
@@ -244,5 +338,18 @@ impl TransactionLease {
         };
         drop(slot);
         result
+    }
+}
+impl Drop for TransactionLease {
+    fn drop(&mut self) {
+        if let Some(handle) = self.watchdog.take() {
+            handle.abort();
+        }
+        let (tx, slot) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.tx.take(), guard.slot.take())
+        };
+        drop(tx);
+        drop(slot);
     }
 }

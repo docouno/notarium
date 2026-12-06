@@ -267,7 +267,7 @@ fn search_indexing_authority_cannot_delegate_or_view_chats_or_cross_intersect() 
             Err(DomainError::ResourceNotFound)
         );
         assert_eq!(
-            auth.authorize_chat_thread_read(
+            auth.check_chat_thread_read(
                 space,
                 &thread,
                 ChatThreadKind::Personal,
@@ -282,7 +282,7 @@ fn search_indexing_authority_cannot_delegate_or_view_chats_or_cross_intersect() 
             Err(DomainError::ResourceNotFound)
         );
         assert_eq!(
-            auth.authorize_chat_read(space, None, false),
+            auth.check_chat_read(space, None, false),
             Err(DomainError::ResourceNotFound)
         );
     }

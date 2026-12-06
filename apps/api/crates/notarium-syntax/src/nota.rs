@@ -260,8 +260,6 @@ pub fn analyze(
                     match fields.get("id") {
                         Some(YamlValue::String(value)) => match ViewKey::parse(value) {
                             Ok(id) => {
-                                *counts.entry(id.clone()).or_insert(0usize) += 1;
-                                reserved.insert(id.clone());
                                 block.id = Some(id);
                                 block.state = ViewState::Ready;
                             }
@@ -286,11 +284,17 @@ pub fn analyze(
                 }
             }
         }
+        if let Some(id) = effective_view_id(&block) {
+            *counts.entry(id.clone()).or_insert(0usize) += 1;
+            reserved.insert(id);
+        }
         blocks.push(block);
     }
     for block in &mut blocks {
-        if block.id.as_ref().is_some_and(|id| counts[id] > 1) {
-            block.state = ViewState::Invalid;
+        if effective_view_id(block).is_some_and(|id| counts[&id] > 1) {
+            if block.state == ViewState::Ready {
+                block.state = ViewState::Invalid;
+            }
             block
                 .diagnostics
                 .push(diagnostic(ValidationReason::DuplicateViewId));

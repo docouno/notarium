@@ -9,9 +9,9 @@ composition layers.
 ## Tool registry
 
 `ToolRegistry` uses one set of input schemas for discovery, validation and
-provider tools. An external read PAT or OAuth token discovers 12 of the 28
+provider tools. An external read PAT or OAuth token discovers 11 of the 27
 names, including full inspection of visible abilities. A write token
-discovers all 28. Invocation by name uses the same scope check. Authoring,
+discovers all 27. Invocation by name uses the same scope check. Authoring,
 editing and deleting ability notes (`.abilities/*.md`, `DocClass::Skill`) also
 require live `Cap::AbilityWrite`.
 That capability requires a separate interactive attestation or a durable
@@ -55,34 +55,27 @@ Confirmed creation proposals persist the title links shown during review.
 `start_session` resumes an existing flat session by `session.id`, finds or
 creates a session by unique `(owner, session.name)`, or opens a fresh unnamed
 session when no selector (or only `task`) is supplied, and returns profile,
-project/context pointers and visible abilities without server-side delta cursors
-or bootstrap continuations. Pass the returned `session.id` on subsequent calls
-to reuse the session's bound project and role. Folder listing, moves and renames
-resolve relative paths using the explicit project, then the project bound to the
-session.
-`list_notes` cursors bind the caller, folder, filter criteria and cut
-(`cursor_scope_mismatch` on same-Space scope mismatch, `ResourceNotFound` when
-the target resolves in a different Space, `cursor_stale` on expiry or failover)
-and live in bounded per-instance memory with per-principal quotas inside the
-global cap. Multi-instance MCP deployments should use sticky session routing
-for `list_notes` paging; when a `list_notes` cursor misses after failover or
-expiry, callers receive `cursor_stale` and restart from the page start.
-`recent_activity` is stateless and accepts an optional `since` parameter: either
-an RFC-3339 timestamp or, when the caller has unpinned Space-wide visibility
-(no `project_root` on any grant and not a project-scoped in-app provider call),
-an opaque multi-Space `ra1:` watermark cursor returned by an earlier
-`recent_activity` call. Wide unpinned calls cap the scanned Space set at 256
-active Spaces (`BudgetExceeded` above 256; pass an explicit `project` to scope
-to one Space). When `since` is omitted, Space-wide `recent_activity` inspects the newest 200 change-log positions per target Space (filtering to visible note revisions) and returns entries in descending modification-time order; if older changes precede that 200-entry window, `truncated: true` is reported and the returned `ra1:` cursor advances to the observed Space head for incremental tail polling (pass an explicit RFC-3339 `since` timestamp to scan historical activity beyond the 200-entry tail window). When `since` is supplied (either an RFC-3339 timestamp or an `ra1:` cursor), `recent_activity` scans forward in bounded change-log pages per Space, returns entries in ascending `(space_id, seq)` order without silently dropping older matching entries, advances the `ra1:` cursor across scanned prefixes even when a scan-page cap is hit before matching entries appear, emits `truncated` for Space-wide callers, and sets `resyncRequired: true` if an `ra1:` cursor observes a Space history incarnation shift, sequence rewind, or resync condition. Project-confined
-callers omit `cursor` and `resyncRequired`, report visible/scan-bound `truncated`
-(both with and without `since`), and receive `InvalidQuery` if they pass an
-`ra1:` cursor. Read-scoped
+project/context pointers, up to 50 visible abilities, `abilitiesTruncated`, and
+an optional opaque server-side `abilitiesNextCursor` when additional abilities
+can be paged through `list_abilities`. Pass the returned `session.id` on
+subsequent calls to reuse the session's bound project and role. Folder listing,
+moves and renames resolve relative paths using the explicit project, then the
+project bound to the session.
+`list_notes` and `list_abilities` share bounded per-instance server-side opaque
+continuation stores with per-principal quotas inside the global cap: cursors
+bind the caller, target scope, filter criteria and cut (`cursor_scope_mismatch`
+on same-Space scope mismatch, `ResourceNotFound` when a target resolves in a
+different Space, `cursor_stale` on expiry or failover). Multi-instance MCP
+deployments should use sticky session routing for paged `list_notes` and
+`list_abilities` calls; when a cursor misses after failover or expiry, callers
+receive `cursor_stale` and restart from the page start.
+Read-scoped
 bearer tokens (`BearerScope::Read`) passing `role` to `start_session` render
 the role inline without persisting a session role binding, and `use_role` with
 `session` returns `AccessDenied`.
 Tools return `versionToken` for optimistic-concurrency preconditions on
 subsequent mutations (`edit_note`, `edit_ability`, `remember_*`), while
-read-only provenance records (`start_session` profile, `recent_activity`)
+read-only provenance records (`start_session` profile)
 report the observed `revision`.
 `edit_note.view` accepts nested YAML mappings (such as `nota` `filter:` trees)
 and validates the resulting `nota` view specification against the Space schema

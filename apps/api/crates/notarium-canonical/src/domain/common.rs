@@ -123,6 +123,19 @@ impl CommandDeadline {
             .await
     }
 
+    pub(crate) async fn submit_with_replay<
+        T: Serialize + serde::de::DeserializeOwned + Send + 'static,
+    >(
+        &self,
+        store: &crate::CanonicalStore,
+        budget: &notarium_core::ports::CallBudget,
+        intent: crate::writer::PreparedWriteIntent,
+    ) -> Result<(T, bool), PortError> {
+        store
+            .submit_write_command_until_with_replay(budget, self.at, intent, None)
+            .await
+    }
+
     pub(crate) async fn submit_with_effect<
         T: Serialize + serde::de::DeserializeOwned + Send + 'static,
     >(
@@ -2307,6 +2320,184 @@ impl FolderAncestryCache {
     ) {
         self.rows
             .insert((space_id, row.folder_id.clone()), row.into());
+    }
+
+    pub(crate) fn any_updated_after(
+        &self,
+        space_id: &SpaceId,
+        folders: &[FolderId],
+        cut: SpaceSeq,
+    ) -> bool {
+        folders.iter().any(|folder_id| {
+            self.rows
+                .get(&(space_id.clone(), folder_id.clone()))
+                .is_none_or(|row| row.updated_seq.is_none_or(|seq| seq > cut))
+        })
+    }
+
+    /// Preload all live `folder_heads` rows along the ancestor chains of
+    /// `folder_ids` in one deduplicating recursive CTE per chunk so batched
+    /// multi-note/multi-folder loops never perform `O(items * depth)` SQL
+    /// roundtrips.
+    pub(crate) async fn preload_batch_tx(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        space_id: &SpaceId,
+        folder_ids: &[FolderId],
+    ) -> Result<(), PortError> {
+        if self.snapshot.is_some() || folder_ids.is_empty() {
+            return Ok(());
+        }
+        let mut missing: Vec<String> = Vec::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for fid in folder_ids {
+            if seen.insert(fid.as_str())
+                && !self.rows.contains_key(&(space_id.clone(), fid.clone()))
+            {
+                missing.push(fid.as_str().to_owned());
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        #[allow(clippy::type_complexity)]
+        type RawAncRow = (
+            String,
+            Option<String>,
+            i32,
+            i32,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+            i64,
+        );
+        for chunk in missing.chunks(200) {
+            let rows: Vec<RawAncRow> = match tx {
+                BackendConn::Sqlite(conn) => {
+                    let seed_json = serde_json::to_string(chunk)
+                        .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?;
+                    sqlx::query_as(
+                        "WITH RECURSIVE anc(
+                             folder_id, parent_folder_id, is_root, is_project, slug,
+                             write_lock_json, lifecycle_state, cover_note_id, head_rev_id, updated_seq
+                         ) AS (
+                             SELECT f.folder_id, f.parent_folder_id, CAST(f.is_root AS INTEGER),
+                                    CAST(f.is_project AS INTEGER), f.slug, f.write_lock_json,
+                                    f.lifecycle_state, f.cover_note_id, f.head_rev_id, f.updated_seq
+                             FROM json_each(?2) s
+                             CROSS JOIN folder_heads f
+                             WHERE f.space_id = ?1 AND f.folder_id = s.value
+                             UNION
+                             SELECT p.folder_id, p.parent_folder_id, CAST(p.is_root AS INTEGER),
+                                    CAST(p.is_project AS INTEGER), p.slug, p.write_lock_json,
+                                    p.lifecycle_state, p.cover_note_id, p.head_rev_id, p.updated_seq
+                             FROM anc a
+                             CROSS JOIN folder_heads p
+                             WHERE p.space_id = ?1 AND p.folder_id = a.parent_folder_id
+                               AND a.parent_folder_id IS NOT NULL AND a.is_root = 0
+                         )
+                         SELECT folder_id, parent_folder_id, is_root, is_project, slug,
+                                write_lock_json, lifecycle_state, cover_note_id, head_rev_id, updated_seq
+                         FROM anc",
+                    )
+                    .bind(space_id.as_str())
+                    .bind(&seed_json)
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_preload_folder_ancestry", err.to_string())
+                    })?
+                }
+                BackendConn::Postgres(conn) => sqlx::query_as(
+                    "WITH RECURSIVE anc(
+                         folder_id, parent_folder_id, is_root, is_project, slug,
+                         write_lock_json, lifecycle_state, cover_note_id, head_rev_id, updated_seq
+                     ) AS (
+                         SELECT f.folder_id, f.parent_folder_id, CAST(f.is_root AS INTEGER),
+                                CAST(f.is_project AS INTEGER), f.slug, f.write_lock_json,
+                                f.lifecycle_state, f.cover_note_id, f.head_rev_id, f.updated_seq
+                         FROM folder_heads f
+                         WHERE f.space_id = $1 AND f.folder_id = ANY($2::text[])
+                         UNION
+                         SELECT p.folder_id, p.parent_folder_id, CAST(p.is_root AS INTEGER),
+                                CAST(p.is_project AS INTEGER), p.slug, p.write_lock_json,
+                                p.lifecycle_state, p.cover_note_id, p.head_rev_id, p.updated_seq
+                         FROM anc a
+                         JOIN folder_heads p
+                           ON p.space_id = $1 AND p.folder_id = a.parent_folder_id
+                         WHERE a.parent_folder_id IS NOT NULL AND a.is_root = 0
+                     )
+                     SELECT folder_id, parent_folder_id, is_root, is_project, slug,
+                            write_lock_json, lifecycle_state, cover_note_id, head_rev_id, updated_seq
+                     FROM anc",
+                )
+                .bind(space_id.as_str())
+                .bind(chunk)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_preload_folder_ancestry", err))?,
+            };
+            for (
+                fid_raw,
+                parent_raw,
+                is_root_raw,
+                is_project_raw,
+                slug,
+                write_lock_json,
+                lc_raw,
+                cover_raw,
+                head_rev_raw,
+                updated_seq_raw,
+            ) in rows
+            {
+                let folder_id = FolderId::parse(&fid_raw).map_err(|_| {
+                    internal_not_committed("corrupt_folder_id", "invalid preloaded folder_id")
+                })?;
+                let parent_folder_id = parent_raw
+                    .as_deref()
+                    .map(FolderId::parse)
+                    .transpose()
+                    .map_err(|_| {
+                        internal_not_committed(
+                            "corrupt_parent_folder_id",
+                            "invalid preloaded parent_folder_id",
+                        )
+                    })?;
+                let cover_note = cover_raw
+                    .as_deref()
+                    .map(NoteId::parse)
+                    .transpose()
+                    .map_err(|_| {
+                        internal_not_committed(
+                            "corrupt_cover_note_id",
+                            "invalid preloaded cover_note_id",
+                        )
+                    })?;
+                let head_rev_id = RevisionId::parse(&head_rev_raw).map_err(|_| {
+                    internal_not_committed("corrupt_folder_rev_id", "invalid preloaded head_rev_id")
+                })?;
+                let lifecycle = crate::codec::lifecycle_from_db(&lc_raw)?;
+                let updated_seq = Some(crate::codec::i64_to_space_seq(updated_seq_raw)?);
+                self.rows.insert(
+                    (space_id.clone(), folder_id.clone()),
+                    AncestryRow {
+                        folder_id,
+                        parent_folder_id,
+                        is_root: is_root_raw != 0,
+                        is_project: is_project_raw != 0,
+                        slug,
+                        write_locked: write_lock_json.is_some(),
+                        lifecycle,
+                        cover_note,
+                        head_rev_id,
+                        updated_seq,
+                    },
+                );
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn cached_is_active_root_project(

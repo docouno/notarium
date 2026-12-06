@@ -666,6 +666,7 @@ async fn catch_up_long_group(
                             thread: thread.clone(),
                             leaf: ThreadEntrySeq::ZERO,
                             before: None,
+                            after: None,
                             max_entries: PageLimit::new(10).unwrap(),
                         },
                     )
@@ -723,6 +724,7 @@ async fn catch_up_long_group(
                         thread: thread.clone(),
                         leaf: ThreadEntrySeq::ZERO,
                         before: None,
+                        after: None,
                         max_entries: PageLimit::new(10).unwrap(),
                     },
                 )
@@ -738,6 +740,7 @@ async fn catch_up_long_group(
                             thread: thread.clone(),
                             leaf: page.thread.head,
                             before: None,
+                            after: None,
                             max_entries: PageLimit::new(10).unwrap(),
                         },
                     )

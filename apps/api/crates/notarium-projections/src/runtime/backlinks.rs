@@ -306,7 +306,12 @@ impl ProjectionEngine {
             }
         }
         let required = {
-            let permit = self.live_handle(target)?.try_read()?;
+            let permit = self
+                .canonical
+                .live_visibility_fence()
+                .read_verified_for_projection(target, &ctx.budget)
+                .await?;
+            super::read::can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
             let required = watermarks.remove(target).unwrap_or(SpaceSeq::ZERO);
             check_causal_head(&permit, required)?;
             required.max(permit.required_erasure_seq())

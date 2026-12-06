@@ -483,7 +483,7 @@ pub(crate) fn is_authorized(context: &SpaceContext, role: PeerRole, facts: &Reso
     facts.space.id == context.scope().space_id
         && facts.class == DocClass::UserDoc
         && context.auth().is_external_principal()
-        && context.auth().authorize_read(facts).is_ok()
+        && context.auth().can_view_resource(facts).is_ok()
         && (role == PeerRole::Viewer || context.auth().authorize_direct_write(facts, facts).is_ok())
 }
 

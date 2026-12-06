@@ -132,7 +132,7 @@ impl ControlService {
             if let Some(pin) = schedule_pin.take() {
                 tx.hold_schedule_pin(pin);
             }
-            let (revision, committed_value, events, enqueued) = budget.run(async {
+            let body_res = budget.run(async {
             let (owner,_) = self.scoped_manager(tx.inner_mut(),ctx.auth(),ctx.auth().principal()).await?;
             let auth = self.revalidate(tx.inner_mut(),ctx.auth()).await?;
             let active_instance = Self::active_instance_space(tx.inner_mut(), false)
@@ -434,7 +434,14 @@ impl ControlService {
             command.save(tx.inner_mut(),revision,&saved,now).await?;
             let enqueued = events.clone();
             Ok((revision,committed_schedule,events,enqueued))
-        },CommitEffect::NotCommitted).await?;
+        },CommitEffect::NotCommitted).await;
+            let (revision, committed_value, events, enqueued) = match body_res {
+                Ok(values) => values,
+                Err(err) => {
+                    budget.rollback_tx(tx).await;
+                    return Err(err);
+                }
+            };
             self.commit_revocations(tx, &budget, &enqueued).await?;
             self.flush_pending_events(&budget, &events, &enqueued)
                 .await?;

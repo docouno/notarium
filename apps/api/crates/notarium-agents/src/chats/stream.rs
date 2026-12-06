@@ -137,10 +137,40 @@ struct WatchSignal {
     ephemeral_seq: u64,
 }
 
-struct StreamState {
-    committed_leaf: ThreadEntrySeq,
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HeadCursor {
+    seq: SpaceSeq,
+    leaf: ThreadEntrySeq,
     revision: RevisionId,
-    head_seq: SpaceSeq,
+}
+
+impl HeadCursor {
+    fn advance(
+        &mut self,
+        seq: SpaceSeq,
+        leaf: Option<ThreadEntrySeq>,
+        revision: Option<&RevisionId>,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(leaf) = leaf
+            && leaf > self.leaf
+        {
+            self.leaf = leaf;
+            changed = true;
+        }
+        if seq > self.seq {
+            self.seq = seq;
+            if let Some(rev) = revision {
+                self.revision = rev.clone();
+            }
+            changed = true;
+        }
+        changed
+    }
+}
+
+struct StreamState {
+    head: HeadCursor,
     base_redaction_gen: u64,
     observed_redaction_gen: u64,
     redacted: bool,
@@ -160,21 +190,7 @@ impl StreamState {
         leaf: Option<ThreadEntrySeq>,
         revision: Option<&RevisionId>,
     ) -> bool {
-        let mut changed = false;
-        if let Some(leaf) = leaf
-            && leaf > self.committed_leaf
-        {
-            self.committed_leaf = leaf;
-            changed = true;
-        }
-        if seq > self.head_seq {
-            self.head_seq = seq;
-            if let Some(rev) = revision {
-                self.revision = rev.clone();
-            }
-            changed = true;
-        }
-        changed
+        self.head.advance(seq, leaf, revision)
     }
 
     fn incomplete_step(&self) -> Option<u32> {
@@ -188,8 +204,8 @@ impl StreamState {
     fn snapshot(&self, run: &AgentRunId) -> StreamSnapshot {
         StreamSnapshot {
             run: run.clone(),
-            committed_leaf: self.committed_leaf,
-            revision: self.revision.clone(),
+            committed_leaf: self.head.leaf,
+            revision: self.head.revision.clone(),
             redacted: self.redacted,
             incomplete_step: self.incomplete_step(),
             terminal: self.terminal,
@@ -210,22 +226,30 @@ impl StreamState {
         Ok(())
     }
 
-    fn apply_redaction(&mut self, generation: u64) -> bool {
-        if generation <= self.observed_redaction_gen {
-            return false;
+    fn apply_redaction(&mut self, redaction: &ThreadRedactionState) -> bool {
+        let mut changed = false;
+        if self.terminal.is_none()
+            && let Some(wm) = &redaction.watermark
+            && self.head.advance(wm.seq, wm.leaf, Some(&wm.revision))
+        {
+            changed = true;
         }
-        self.observed_redaction_gen = generation;
-        if generation > self.base_redaction_gen {
-            if let Some(step) = self.ephemeral.take()
-                && step.has_output()
-            {
-                self.aborted_step = Some((step.step, step.base_leaf));
+        if redaction.generation > self.observed_redaction_gen {
+            self.observed_redaction_gen = redaction.generation;
+            if redaction.generation > self.base_redaction_gen {
+                if let Some(step) = self.ephemeral.take()
+                    && step.has_output()
+                {
+                    self.aborted_step = Some((step.step, step.base_leaf));
+                }
+                self.redacted = true;
+                changed = true;
             }
-            self.redacted = true;
-            self.sync_seq = self.sync_seq.saturating_add(1);
-            return true;
         }
-        false
+        if changed {
+            self.sync_seq = self.sync_seq.saturating_add(1);
+        }
+        changed
     }
 }
 
@@ -250,9 +274,11 @@ impl RunStream {
     ) -> Self {
         let base_redaction_gen = redaction.borrow().generation;
         let state = StreamState {
-            committed_leaf: initial_leaf,
-            revision: initial_revision,
-            head_seq: initial_seq,
+            head: HeadCursor {
+                seq: initial_seq,
+                leaf: initial_leaf,
+                revision: initial_revision,
+            },
             base_redaction_gen,
             observed_redaction_gen: base_redaction_gen,
             redacted: false,
@@ -280,8 +306,8 @@ impl RunStream {
     }
 
     fn sync_redaction(&self, state: &mut StreamState) {
-        let generation = self.redaction.borrow().generation;
-        if state.apply_redaction(generation) {
+        let redaction = self.redaction.borrow().clone();
+        if state.apply_redaction(&redaction) {
             self.changed.send_replace(state.signal());
         }
     }
@@ -302,7 +328,7 @@ impl RunStream {
         if state.ephemeral.is_some() || state.last_step.is_some_and(|previous| step <= previous) {
             return Err(invalid_state());
         }
-        let base_leaf = state.committed_leaf;
+        let base_leaf = state.head.leaf;
         state.ephemeral = Some(EphemeralStep::new(step, base_leaf));
         state.last_step = Some(step);
         Ok(())
@@ -406,7 +432,7 @@ impl RunStream {
                 .ephemeral
                 .as_ref()
                 .is_some_and(|current| current.step == step);
-            if seq <= state.head_seq && entry.seq <= state.committed_leaf && !matches_ephemeral {
+            if seq <= state.head.seq && entry.seq <= state.head.leaf && !matches_ephemeral {
                 let taint_changed = entry.tainted && !state.entry_tainted;
                 state.entry_tainted |= entry.tainted;
                 if taint_changed {
@@ -529,8 +555,8 @@ impl RunStream {
         self.sync_redaction(&mut state);
         let matches_cursor = cursor.is_some_and(|cursor| {
             cursor.run == self.run
-                && cursor.committed_leaf == state.committed_leaf
-                && cursor.revision == state.revision
+                && cursor.committed_leaf == state.head.leaf
+                && cursor.revision == state.head.revision
                 && !state.redacted
                 && state.terminal.is_none()
                 && state.incomplete_step().is_none()
@@ -612,13 +638,11 @@ impl StepSubscription {
                         lock(&self.state)
                     }
                 };
-                let redaction = *self.redaction_rx.borrow_and_update();
+                let redaction = self.redaction_rx.borrow_and_update().clone();
                 if redaction.pending > 0 {
                     paused = true;
                 } else {
-                    if redaction.generation > state.observed_redaction_gen {
-                        state.apply_redaction(redaction.generation);
-                    }
+                    state.apply_redaction(&redaction);
                     if self.seen_sync != Some(state.sync_seq) {
                         self.seen_sync = Some(state.sync_seq);
                         self.ephemeral_step = None;
@@ -690,13 +714,11 @@ impl StepSubscription {
                 changed = self.watch_rx.changed() => {
                     if changed.is_err() {
                         let mut state = lock(&self.state);
-                        let redaction = *self.redaction_rx.borrow_and_update();
+                        let redaction = self.redaction_rx.borrow_and_update().clone();
                         if redaction.pending > 0 {
                             continue;
                         }
-                        if redaction.generation > state.observed_redaction_gen {
-                            state.apply_redaction(redaction.generation);
-                        }
+                        state.apply_redaction(&redaction);
                         if self.seen_sync != Some(state.sync_seq) {
                             self.seen_sync = Some(state.sync_seq);
                             let snapshot = state.snapshot(&self.run);

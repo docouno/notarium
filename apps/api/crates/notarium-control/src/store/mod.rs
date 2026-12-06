@@ -828,6 +828,10 @@ impl WriteTransaction {
         let resources = self.resources.take().expect("live write transaction");
         Box::pin(resources.rollback()).await
     }
+    pub(crate) fn spawn_rollback(mut self) -> tokio::task::JoinHandle<Result<(), PortError>> {
+        let resources = self.resources.take().expect("live write transaction");
+        tokio::spawn(resources.rollback())
+    }
     pub(crate) fn spawn_commit(mut self) -> tokio::task::JoinHandle<Result<(), PortError>> {
         let resources = self.resources.take().expect("live write transaction");
         tokio::spawn(resources.commit())

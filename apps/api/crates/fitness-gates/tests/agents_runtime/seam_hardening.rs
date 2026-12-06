@@ -311,7 +311,7 @@ async fn exercise_seams(pg: bool) {
         .await;
     box_step(|| in_app_delete_note_replay_succeeds_with_same_key(&fixture, &personal)).await;
     box_step(|| keeper_one_shot_tick_handles_multi_boundary_clock_skew(&fixture)).await;
-    box_step(|| recent_activity_stateless_pagination_survives_multi_page_resync(&fixture)).await;
+    box_step(|| start_session_rejects_empty_locator_upfront(&fixture)).await;
     box_step(|| folder_heads_space_updated_index_present(&fixture, pg)).await;
     box_step(|| tainted_personal_chat_in_shared_space_releases_claim_cleanly(&fixture, &personal))
         .await;
@@ -928,6 +928,7 @@ async fn project_scoped_chat_starts_ai_and_blocks_foreign_project(
                 thread: keeper_log_id.clone(),
                 leaf: ThreadEntrySeq::ZERO,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(10).unwrap(),
             },
         )
@@ -2787,20 +2788,6 @@ async fn unconsented_space_taint_isolation_probes(
     assert!(
         !probe_agent_account.auth().taint().is_tainted(),
         "get_note on unconsented Shared Space must not flip BranchTaint"
-    );
-    let recent_probe = emb_registry
-        .call_tool(make_probe_ctx(4), "recent_activity", json!({}))
-        .await
-        .unwrap();
-    assert!(
-        !serde_json::to_string(&recent_probe.structured_content)
-            .unwrap()
-            .contains(secret_shared_note.as_str()),
-        "recent_activity must not include notes from unconsented Shared Space"
-    );
-    assert!(
-        !probe_agent_account.auth().taint().is_tainted(),
-        "recent_activity must not flip BranchTaint from unconsented Shared Space"
     );
 }
 
@@ -6277,7 +6264,7 @@ async fn keeper_one_shot_tick_handles_multi_boundary_clock_skew(fixture: &Runtim
     }
 }
 
-/// Verify `idx_folder_heads_space_updated` (canonical) and `call_run` (control)
+/// Verify `idx_folder_heads_parent_updated` (canonical) and `call_run` (control)
 /// are installed on both SQLite and PG.
 async fn folder_heads_space_updated_index_present(fixture: &RuntimeFixture, pg: bool) {
     let (folder_idx, call_run_idx): (i64, i64) = match &fixture.canonical_config.sql {
@@ -6292,7 +6279,7 @@ async fn folder_heads_space_updated_index_present(fixture: &RuntimeFixture, pg: 
                 "SELECT COUNT(*) FROM pg_indexes
                  WHERE schemaname = $1
                    AND tablename = 'folder_heads'
-                   AND indexname = 'idx_folder_heads_space_updated'",
+                   AND indexname = 'idx_folder_heads_parent_updated'",
             )
             .bind(schema)
             .fetch_one(&mut conn)
@@ -6304,6 +6291,7 @@ async fn folder_heads_space_updated_index_present(fixture: &RuntimeFixture, pg: 
                    AND tablename = 'provider_call_log'
                    AND indexname = 'call_run'",
             )
+            .bind(schema)
             .fetch_one(&mut conn)
             .await
             .unwrap();
@@ -6318,7 +6306,7 @@ async fn folder_heads_space_updated_index_present(fixture: &RuntimeFixture, pg: 
                 "SELECT COUNT(*) FROM sqlite_master
                  WHERE type = 'index'
                    AND tbl_name = 'folder_heads'
-                   AND name = 'idx_folder_heads_space_updated'",
+                   AND name = 'idx_folder_heads_parent_updated'",
             )
             .fetch_one(&mut conn)
             .await
@@ -6339,88 +6327,15 @@ async fn folder_heads_space_updated_index_present(fixture: &RuntimeFixture, pg: 
             (folder_count, call_run_count)
         }
     };
-    assert_eq!(folder_idx, 1, "idx_folder_heads_space_updated must exist");
+    assert_eq!(folder_idx, 1, "idx_folder_heads_parent_updated must exist");
     assert_eq!(
         call_run_idx, 1,
         "provider_call_log call_run index must exist in control schema"
     );
 }
 
-/// Multi-page stateless `recent_activity(since)` drains 45 new notes across
-/// small pages without server-side continuation state, and `start_session`
-/// rejects invalid locators upfront without mutating sessions.
-async fn recent_activity_stateless_pagination_survives_multi_page_resync(fixture: &RuntimeFixture) {
-    let owner = fresh_owner(fixture).await;
-    let actor = owner.auth().principal().clone();
-    let shared = fixture
-        .control
-        .create_space(
-            owner.clone(),
-            AccountMutation {
-                identity: identity(fixture, &owner, 0x41).await,
-                input: CreateSpace {
-                    id: SpaceId::from_bytes([0x41; 16]),
-                    kind: SpaceKind::Shared,
-                    name: "Stateless Recent Pagination".into(),
-                },
-            },
-        )
-        .await
-        .unwrap()
-        .value;
-    let owner = fresh_owner(fixture).await;
-    let baseline = call_mcp(
-        &fixture.registry,
-        &owner,
-        [0x43, 0xBA, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-        "recent_activity",
-        json!({ "limit": 5 }),
-    )
-    .await
-    .unwrap();
-    let mut cursor = baseline.structured_content["cursor"]
-        .as_str()
-        .expect("baseline recent_activity must emit ra1 cursor")
-        .to_owned();
-    let shared_ctx =
-        SpaceContext::new(owner.auth().clone(), shared.history.clone(), budget()).unwrap();
-    let root_folder = fixture
-        .canonical
-        .read_space(&shared.history.space_id)
-        .await
-        .unwrap()
-        .root_folder_id;
-    let mut expected_ids = BTreeSet::new();
-    for i in 0..45_u8 {
-        let note_id = NoteId::from_bytes([0x42, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, i]);
-        expected_ids.insert(note_id.to_string());
-        fixture
-            .canonical
-            .create_note(
-                shared_ctx.clone(),
-                Mutation {
-                    identity: CommandIdentity {
-                        scope: shared.history.clone(),
-                        actor: actor.clone(),
-                        key: CommandKey::from_bytes([
-                            0x42, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, i,
-                        ]),
-                        hash: ContentDigest::from_bytes([0x42; 32]),
-                    },
-                    preconditions: Preconditions::default(),
-                    input: CreateNote {
-                        note: note_id,
-                        parent: Some(root_folder.clone()),
-                        slug: format!("ttl-note-{i:02}"),
-                        class: DocClass::UserDoc,
-                        carrier: format!("# TTL Note {i}\n"),
-                        folder_page: false,
-                    },
-                },
-            )
-            .await
-            .unwrap();
-    }
+/// `start_session` rejects invalid empty locators upfront without mutating sessions.
+async fn start_session_rejects_empty_locator_upfront(fixture: &RuntimeFixture) {
     let bad_session = call_mcp(
         &fixture.registry,
         &fresh_owner(fixture).await,
@@ -6438,35 +6353,6 @@ async fn recent_activity_stateless_pagination_survives_multi_page_resync(fixture
         "start_session with empty session locator must fail with InvalidQuery, got {:?}",
         bad_session.err()
     );
-    let mut seen = BTreeSet::new();
-    for page_idx in 0..10_u8 {
-        let page = call_mcp(
-            &fixture.registry,
-            &fresh_owner(fixture).await,
-            [0x44, page_idx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            "recent_activity",
-            json!({ "since": cursor, "limit": 20 }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(page.structured_content["resyncRequired"], json!(false));
-        for item in page.structured_content["items"].as_array().unwrap() {
-            if let Some(id) = item["noteId"].as_str() {
-                assert!(
-                    seen.insert(id.to_owned()),
-                    "stateless cursor must not duplicate note {id}"
-                );
-            }
-        }
-        cursor = page.structured_content["cursor"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        if page.structured_content["truncated"] == json!(false) {
-            break;
-        }
-    }
-    assert_eq!(seen, expected_ids);
 }
 
 #[inline(never)]
@@ -6919,6 +6805,7 @@ async fn tainted_personal_chat_in_shared_space_releases_claim_cleanly(
                 thread: tid.clone(),
                 leaf: settled_leaf,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(20).unwrap(),
             },
         )
@@ -6976,6 +6863,7 @@ async fn tainted_personal_chat_in_shared_space_releases_claim_cleanly(
                 thread: tid,
                 leaf: final_leaf,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(20).unwrap(),
             },
         )
@@ -7892,47 +7780,6 @@ async fn cross_space_recent_and_ability_filter_taint_probes(
             0x89, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, tag,
         ]),
     };
-
-    // (3) recent_activity(limit: 1) filled exclusively by personal Space must
-    //     NOT flip BranchTaint even though consented `space_write` had changes!
-    let (recent_auth, recent_acc) = make_run(4);
-    let recent_res = local
-        .registry
-        .call_tool(
-            make_ctx(&recent_acc, 20),
-            "recent_activity",
-            json!({ "limit": 1 }),
-        )
-        .await
-        .unwrap();
-    let recent_items = recent_res.structured_content["items"].as_array().unwrap();
-    assert_eq!(recent_items.len(), 1);
-    assert_eq!(recent_items[0]["spaceId"], json!(pscope.space_id));
-    assert!(
-        !recent_auth.taint().is_tainted(),
-        "recent_activity returning 0 cross-Space items must not flip BranchTaint"
-    );
-    // Positive control for Probe 3: widening limit returns `space_write` item AND flips taint!
-    let recent_wide = local
-        .registry
-        .call_tool(
-            make_ctx(&recent_acc, 22),
-            "recent_activity",
-            json!({ "limit": 20 }),
-        )
-        .await
-        .unwrap();
-    let recent_wide_items = recent_wide.structured_content["items"].as_array().unwrap();
-    assert!(
-        recent_wide_items
-            .iter()
-            .any(|item| item["spaceId"] == json!(space_write_id)),
-        "recent_activity positive control must include space_write item: {recent_wide_items:?}"
-    );
-    assert!(
-        recent_auth.taint().is_tainted(),
-        "recent_activity delivering a cross-Space item MUST flip BranchTaint"
-    );
 
     // (4) list_abilities(source: "system", q: ...) reads no foreign Space ability
     //     bodies and stays untainted, while an unscoped cross-Space `q` miss that
@@ -13949,24 +13796,9 @@ async fn delta_log_and_seed_with_tainted_chat_assertions(
         .await
         .unwrap()
         .structured_content;
-    let _ = fixture
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: clean_log_caller.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xD5, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
-                ]),
-            },
-            "recent_activity",
-            json!({ "limit": 20 }),
-        )
-        .await
-        .unwrap();
     assert!(
         !clean_log_caller.auth().taint().is_tainted(),
-        "start_session and recent_activity must not taint a clean human caller via discarded chat threads"
+        "start_session must not taint a clean human caller via discarded chat threads"
     );
 
     // Second: after a note purge, verify BOTH `ChangeRead::Log` returning `PurgeResync`
@@ -14128,25 +13960,10 @@ async fn delta_log_and_seed_with_tainted_chat_assertions(
         .await
         .unwrap()
         .structured_content;
-    let _ = fixture
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: clean_caller.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xD5, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
-                ]),
-            },
-            "recent_activity",
-            json!({ "limit": 20 }),
-        )
-        .await
-        .unwrap();
     let _ = resp;
     assert!(
         !clean_caller.auth().taint().is_tainted(),
-        "start_session and recent_activity after purge must not taint a clean human caller via discarded chat threads"
+        "start_session after purge must not taint a clean human caller via discarded chat threads"
     );
 }
 
@@ -16735,68 +16552,6 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
         notarium_core::model::Lifecycle::Trashed,
         "get_note must fold Trashed ancestor folder lifecycle"
     );
-    let recent_ext = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: owner.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xE9, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "recent_activity",
-            json!({ "project": format!("{}/h-s2-p1", s2.slug), "limit": 50 }),
-        )
-        .await
-        .unwrap()
-        .structured_content;
-    assert!(
-        recent_ext["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|item| item["noteId"] != json!(child_note.to_string())),
-        "ExternalMcp recent_activity must not leak notes under trashed ancestor folder: {recent_ext}"
-    );
-    let run_recent = AgentRunId::from_bytes([0xE9, 6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-    let run_recent_auth = owner
-        .auth()
-        .for_agent_run(
-            run_recent,
-            pscope.space_id.clone(),
-            ChatAudience::Personal,
-            owner.auth().spaces().clone(),
-        )
-        .unwrap();
-    let recent_in_app = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(run_recent_auth, budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: local.resource.id.clone(),
-                    model: local.model.clone(),
-                    primary_project: None,
-                },
-                request_key: CommandKey::from_bytes([
-                    0xE9, 6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
-                ]),
-            },
-            "recent_activity",
-            json!({ "project": format!("{}/h-s2-p1", s2.slug), "limit": 50 }),
-        )
-        .await
-        .unwrap();
-    assert!(
-        recent_in_app
-            .egress
-            .notes
-            .iter()
-            .all(|witness| witness.reference.note_id != child_note),
-        "InAppProvider recent_activity must not record trashed-folder descendant in egress scope: {:?}",
-        recent_in_app.egress
-    );
 
     box_step(|| {
         authority_and_cursor_edge_seams(
@@ -17851,51 +17606,6 @@ async fn oracle_and_link_many_seams(
             "list_notes invalid path must fail before project resolution, got {:?}",
             path_err.err()
         );
-        let recent_err = local
-            .registry
-            .call_tool(
-                McpInvocationContext {
-                    account: AccountContext::new(run_syn_auth.clone(), budget()),
-                    target: EgressTarget::InAppProvider {
-                        provider: local.resource.id.clone(),
-                        model: local.model.clone(),
-                        primary_project: None,
-                    },
-                    request_key: CommandKey::from_bytes([
-                        0xEA,
-                        1,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        30 + idx as u8,
-                    ]),
-                },
-                "recent_activity",
-                json!({ "project": proj, "limit": 0 }),
-            )
-            .await;
-        assert!(
-            matches!(
-                recent_err,
-                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                    if matches!(
-                        diagnostic.reason,
-                        ValidationReason::InvalidLimit | ValidationReason::InvalidQuery
-                    )
-            ),
-            "recent_activity limit=0 must fail validation before project resolution, got {:?}",
-            recent_err.err()
-        );
     }
     assert!(
         !run_syn_auth.taint().is_tainted(),
@@ -17918,10 +17628,6 @@ async fn oracle_and_link_many_seams(
         (
             "search",
             json!({ "project": s2_p1_handle, "query": "zzz_unmatched_query_999" }),
-        ),
-        (
-            "recent_activity",
-            json!({ "project": s2_p1_handle, "limit": 5 }),
         ),
         (
             "list_abilities",
@@ -18038,10 +17744,6 @@ async fn oracle_and_link_many_seams(
         (
             "recall",
             json!({ "query": "zzz_unmatched_hint_999", "session": foreign_ep }),
-        ),
-        (
-            "recent_activity",
-            json!({ "session": foreign_ep, "limit": 5 }),
         ),
     ]
     .into_iter()
@@ -18593,9 +18295,9 @@ async fn foreign_oracle_and_management_seams(
             matches!(
                 &err_list,
                 Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                    if diagnostic.reason == ValidationReason::InvalidQuery
+                    if diagnostic.reason == ValidationReason::CursorStale
             ),
-            "unknown list_abilities cursor must fail InvalidQuery before project lookup, got {:?}",
+            "unknown list_abilities cursor must fail CursorStale before project lookup, got {:?}",
             err_list.err()
         );
         let err_role = local
@@ -20815,11 +20517,11 @@ async fn hardened_retrieval_error_and_taint_oracle_seams(
 #[allow(clippy::too_many_arguments)]
 async fn hardened_retry_legacy_and_recent_eviction_seams(
     fixture: &mut RuntimeFixture,
-    local: &LoopbackProvider,
+    _local: &LoopbackProvider,
     pscope: &HistoryScope,
     s2_sc: &SpaceContext,
     s2: &AccessibleSpace,
-    s2_p1: &FolderRef,
+    _s2_p1: &FolderRef,
     s2_epoch: notarium_core::ids::LeaseEpoch,
     actor: &PrincipalId,
 ) {
@@ -21036,282 +20738,6 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
             .unwrap()
             .is_none(),
         "Legacy(true) replay after project rename must not create duplicated leg-ex-orig/existing-sub folder"
-    );
-
-    // Part G: Cross-space `MAX_CANDIDATES` eviction protection in `recent_activity`:
-    // 200 trashed-note revisions in consented foreign `s2` newer than an active note in
-    // pinned `pscope` must neither evict the local active note nor flip taint.
-    let p_sc = SpaceContext::new(owner.auth().clone(), pscope.clone(), budget()).unwrap();
-    let local_note = fixture
-        .canonical
-        .create_note(
-            p_sc,
-            Mutation {
-                identity: CommandIdentity {
-                    scope: pscope.clone(),
-                    actor: actor.clone(),
-                    key: CommandKey::from_bytes([
-                        0xF0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                    ]),
-                    hash: ContentDigest::from_bytes([0xF6; 32]),
-                },
-                preconditions: Preconditions::default(),
-                input: CreateNote {
-                    folder_page: false,
-                    note: NoteId::from_bytes([0xF0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
-                    parent: None,
-                    slug: "pinned-space-recent-survivor".into(),
-                    class: DocClass::UserDoc,
-                    carrier:
-                        "# Pinned Space Recent Survivor\nMust survive foreign trashed flood.\n"
-                            .into(),
-                },
-            },
-        )
-        .await
-        .unwrap()
-        .value;
-    let local_note_id = local_note.note.to_string();
-    // Ensure wall-clock timestamps for all 200 foreign trashed revisions are strictly newer.
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    let flood_note = fixture
-        .canonical
-        .create_note(
-            s2_sc.clone(),
-            Mutation {
-                identity: CommandIdentity {
-                    scope: s2.history.clone(),
-                    actor: actor.clone(),
-                    key: CommandKey::from_bytes([
-                        0xF0, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                    ]),
-                    hash: ContentDigest::from_bytes([0xF7; 32]),
-                },
-                preconditions: Preconditions::default(),
-                input: CreateNote {
-                    folder_page: false,
-                    note: NoteId::from_bytes([0xF0, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
-                    parent: Some(s2_p1.folder_id.clone()),
-                    slug: "recent-trashed-flood".into(),
-                    class: DocClass::UserDoc,
-                    carrier: "flood-0".into(),
-                },
-            },
-        )
-        .await
-        .unwrap()
-        .value;
-    let mut prev_text = "flood-0".to_owned();
-    let mut prev_rev = flood_note.revision;
-    for i in 1u16..=200 {
-        let next_text = format!("flood-{i}");
-        let span = notarium_syntax::frontmatter::analyze(&prev_text, DocClass::UserDoc)
-            .unwrap()
-            .carrier
-            .body;
-        let plan = notarium_syntax::patch::plan(
-            &prev_text,
-            span,
-            vec![(
-                notarium_core::patch::CarrierEditOrigin::Body,
-                span,
-                next_text.clone(),
-            )],
-        )
-        .unwrap();
-        let mut key_bytes = [0xF0, 7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        key_bytes[14..16].copy_from_slice(&i.to_be_bytes());
-        let edited = fixture
-            .canonical
-            .edit_note(
-                s2_sc.clone(),
-                Mutation {
-                    identity: CommandIdentity {
-                        scope: s2.history.clone(),
-                        actor: actor.clone(),
-                        key: CommandKey::from_bytes(key_bytes),
-                        hash: ContentDigest::from_bytes([0xF8; 32]),
-                    },
-                    preconditions: Preconditions {
-                        revision: Some(prev_rev),
-                        ..Preconditions::default()
-                    },
-                    input: EditNote {
-                        note: flood_note.note.clone(),
-                        plan,
-                    },
-                },
-            )
-            .await
-            .unwrap()
-            .value;
-        prev_text = next_text;
-        prev_rev = edited.revision;
-    }
-    fixture
-        .canonical
-        .delete_note(
-            s2_sc.clone(),
-            Mutation {
-                identity: CommandIdentity {
-                    scope: s2.history.clone(),
-                    actor: actor.clone(),
-                    key: CommandKey::from_bytes([
-                        0xF0, 7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                    ]),
-                    hash: ContentDigest::from_bytes([0xF9; 32]),
-                },
-                preconditions: Preconditions::default(),
-                input: DeleteNote {
-                    note: flood_note.note,
-                    disposition: DeleteDisposition::Trash,
-                },
-            },
-        )
-        .await
-        .unwrap();
-    // Switch `local` on the project-only secondary Space (`s1`) to Space-wide so it serves
-    // as an admitted second foreign Space F2 alongside F1 (`s2`) under flat SpaceGrant semantics.
-    let mut s1_space_id = None;
-    for (idx, att) in local
-        .provider
-        .list_attachments(
-            owner.clone(),
-            local.resource.id.clone(),
-            ControlPageRequest::new(50, None).unwrap(),
-        )
-        .await
-        .unwrap()
-        .items
-        .into_iter()
-        .filter(|att| {
-            matches!(
-                &att.target,
-                ProviderAttachmentTarget::Project(f)
-                    if f.space_id != pscope.space_id && f.space_id != s2.history.space_id
-            )
-        })
-        .enumerate()
-    {
-        if let ProviderAttachmentTarget::Project(f) = &att.target {
-            s1_space_id = Some(f.space_id.clone());
-        }
-        local
-            .provider
-            .revoke_attachment(
-                owner.clone(),
-                AccountMutation {
-                    identity: identity(fixture, &owner, 0x90 + idx as u8).await,
-                    input: RevokeProviderAttachment {
-                        id: att.id,
-                        expected: att.revision,
-                    },
-                },
-            )
-            .await
-            .unwrap();
-    }
-    if let Some(s1_id) = s1_space_id {
-        approve_disclosure(
-            fixture,
-            &owner,
-            local,
-            0x94,
-            ProviderAttachmentTarget::Space(s1_id),
-            [DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill].into(),
-        )
-        .await;
-    }
-    let recent_auth = owner
-        .auth()
-        .for_agent_run(
-            AgentRunId::from_bytes([0xF0, 7, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
-            pscope.space_id.clone(),
-            ChatAudience::Personal,
-            owner.auth().spaces().clone(),
-        )
-        .unwrap();
-    let recent_res = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(recent_auth.clone(), budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: local.resource.id.clone(),
-                    model: local.model.clone(),
-                    primary_project: None,
-                },
-                request_key: CommandKey::from_bytes([
-                    0xF0, 7, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
-                ]),
-            },
-            "recent_activity",
-            json!({ "limit": 1 }),
-        )
-        .await
-        .unwrap()
-        .structured_content;
-    let recent_items = recent_res["items"].as_array().unwrap();
-    assert_eq!(
-        recent_items.len(),
-        1,
-        "limit=1 must return the newest active local note after skipping 200 newer foreign trashed revisions: {recent_res}"
-    );
-    assert_eq!(
-        recent_items[0]["noteId"].as_str(),
-        Some(local_note_id.as_str()),
-        "200 trashed foreign revisions must not evict pinned-Space active note from recent_activity: {recent_res}"
-    );
-    assert!(
-        !recent_auth.taint().is_tainted(),
-        "skipped foreign trashed revisions must not falsely taint untainted local recent_activity"
-    );
-    // Wider limit must also reach older active foreign notes past the 200 trashed revisions
-    // without cross-target eviction, properly marking BranchTaint when foreign active items return.
-    let recent_auth_wide = owner
-        .auth()
-        .for_agent_run(
-            AgentRunId::from_bytes([0xF0, 7, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]),
-            pscope.space_id.clone(),
-            ChatAudience::Personal,
-            owner.auth().spaces().clone(),
-        )
-        .unwrap();
-    let recent_wide = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(recent_auth_wide.clone(), budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: local.resource.id.clone(),
-                    model: local.model.clone(),
-                    primary_project: None,
-                },
-                request_key: CommandKey::from_bytes([
-                    0xF0, 7, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,
-                ]),
-            },
-            "recent_activity",
-            json!({ "limit": 20 }),
-        )
-        .await
-        .unwrap()
-        .structured_content;
-    let wide_items = recent_wide["items"].as_array().unwrap();
-    assert!(
-        wide_items
-            .iter()
-            .any(|item| item["noteId"].as_str() == Some(local_note_id.as_str()))
-            && wide_items.iter().any(|item| {
-                item["spaceId"].as_str().is_some_and(|sid| {
-                    sid != pscope.space_id.as_str() && sid != s2.history.space_id.as_str()
-                })
-            }),
-        "200 trashed revisions in foreign Space F1 (s2) must not evict either local_note (P) or active notes in a second foreign Space F2: {recent_wide}"
-    );
-    assert!(
-        recent_auth_wide.taint().is_tainted(),
-        "returning active notes from second foreign Space F2 past F1's 200 trashed revisions must mark cross-space BranchTaint"
     );
 
     // Part H: `list_abilities(view: "authoring")` under `InAppProvider` with `project: None`
@@ -23036,6 +22462,7 @@ async fn verify_part_i_contract_and_chat_hardening(
                 thread: chat_tid,
                 leaf: appended.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(10).unwrap(),
             },
         )
@@ -23454,6 +22881,7 @@ async fn verify_part_j_cross_space_role_and_validation_hardening(
                 thread: cross_tid.clone(),
                 leaf: appended_cross.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(10).unwrap(),
             },
         )
@@ -23501,6 +22929,7 @@ async fn verify_part_j_cross_space_role_and_validation_hardening(
                 thread: cross_tid.clone(),
                 leaf: appended_cross.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(10).unwrap(),
             },
         )
@@ -24529,6 +23958,7 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
                 thread: err_tid.clone(),
                 leaf: head_after_turn2,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(4).unwrap(),
             },
         )

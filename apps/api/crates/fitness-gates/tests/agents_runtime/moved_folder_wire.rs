@@ -236,6 +236,7 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
                 thread: thread.clone(),
                 leaf: head,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(16).unwrap(),
             },
         )
@@ -450,6 +451,7 @@ async fn wait_idle(
                         thread: thread.clone(),
                         leaf: ThreadEntrySeq::ZERO,
                         before: None,
+                        after: None,
                         max_entries: PageLimit::new(1).unwrap(),
                     },
                 )

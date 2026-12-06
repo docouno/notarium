@@ -55,7 +55,7 @@ impl ReadFixture {
                     cursor.cutoff.check(&scope(1))?;
                     (cursor.cutoff, Some(cursor.after), cursor.limit)
                 }
-                ChangeRead::Log { .. } | ChangeRead::ProjectRecent { .. } => {
+                ChangeRead::Log { .. } => {
                     return Err(DomainError::ResourceNotFound.into());
                 }
             };
@@ -772,7 +772,7 @@ fn completion_accepts_authorized_chat_provenance_without_inventing_a_note() {
 }
 
 #[test]
-fn mcp_coverage_has_28_named_operations_and_typed_method_witnesses() {
+fn mcp_coverage_has_27_named_operations_and_typed_method_witnesses() {
     // Registry orchestration belongs to the agent adapter. These references fail
     // to compile if its required domain operation disappears or becomes generic.
     let tools = [
@@ -783,7 +783,6 @@ fn mcp_coverage_has_28_named_operations_and_typed_method_witnesses() {
         "whoami",
         "get_my_projects",
         "list_notes",
-        "recent_activity",
         "search",
         "get_note",
         "recall",
@@ -810,7 +809,7 @@ fn mcp_coverage_has_28_named_operations_and_typed_method_witnesses() {
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>()
             .len(),
-        28
+        27
     );
     let _ = (
         <dyn ControlPort>::start_or_resume_episode,
@@ -1337,23 +1336,6 @@ impl ChangeBroadcast for BroadcastFixture {
                         next: ChangeCursor {
                             after: through,
                             ..after
-                        },
-                        safe_ack_end: through,
-                        cutoff: through,
-                        complete: true,
-                    }))
-                }
-                ChangeRead::ProjectRecent {
-                    scope: expected,
-                    through,
-                    ..
-                } => {
-                    scope(1).check(&expected)?;
-                    Ok(ChangeReadResult::Log(ChangePage {
-                        changes: vec![],
-                        next: ChangeCursor {
-                            scope: expected,
-                            after: through,
                         },
                         safe_ack_end: through,
                         cutoff: through,

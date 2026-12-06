@@ -1,5 +1,39 @@
 use super::*;
+use crate::revocation::PendingRegistration;
 use notarium_core::auth::{SpaceLifecycle, SpaceRole};
+
+#[must_use = "disarm or finish PendingSlotGuard once publish outcome is known"]
+struct PendingSlotGuard<'a> {
+    revocations: &'a RevocationHub,
+    token: Option<PendingRegistration>,
+}
+
+impl<'a> PendingSlotGuard<'a> {
+    fn new(revocations: &'a RevocationHub, token: PendingRegistration) -> Self {
+        Self {
+            revocations,
+            token: Some(token),
+        }
+    }
+
+    fn disarm(mut self) {
+        self.token = None;
+    }
+
+    fn finish(mut self) {
+        if let Some(token) = self.token.take() {
+            self.revocations.finish_registered_pending(token);
+        }
+    }
+}
+
+impl Drop for PendingSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.revocations.rollback_pending(token);
+        }
+    }
+}
 
 pub(super) struct ConsumeAttempt {
     item: QueuedChatInput,
@@ -138,13 +172,16 @@ impl AgentRunSupervisor {
                 }
                 refresh_account(&mut account, op_deadline)?;
                 ctx.budget = refresh_budget(&ctx.budget, op_deadline)?;
-                let pending = self.inner.revocations.register_pending(
-                    maintenance(account.budget.clone()),
-                    key.clone(),
-                    owner,
-                    &input.identity,
-                    options,
-                )?;
+                let pending_guard = PendingSlotGuard::new(
+                    &self.inner.revocations,
+                    self.inner.revocations.register_pending(
+                        maintenance(account.budget.clone()),
+                        key.clone(),
+                        owner,
+                        &input.identity,
+                        options,
+                    )?,
+                );
                 ctx.budget = refresh_budget(&ctx.budget, op_deadline)?;
                 let mut submitted = self
                     .publish_input(ctx.clone(), input.clone(), &mut route)
@@ -165,8 +202,8 @@ impl AgentRunSupervisor {
                 let outcome = match submitted {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        if !unknown_commit(&error) {
-                            self.inner.revocations.rollback_pending(pending);
+                        if unknown_commit(&error) {
+                            pending_guard.disarm();
                         }
                         return Err(error);
                     }
@@ -175,7 +212,9 @@ impl AgentRunSupervisor {
                     outcome,
                     SubmitUserChatOutcome::Full { .. } | SubmitUserChatOutcome::Changed
                 ) {
-                    self.inner.revocations.finish_registered_pending(pending);
+                    pending_guard.finish();
+                } else {
+                    pending_guard.disarm();
                 }
                 (
                     outcome,
@@ -588,14 +627,14 @@ impl AgentRunSupervisor {
         {
             return Ok(None);
         }
-        let account = AccountContext::new(
-            credential.auth().clone(),
-            CallBudget {
-                cancellation: credential.cancellation().clone(),
-                ..cleanup_budget(&run.request)
-            },
-        );
-        let account = match self.live_account(account).await {
+        let dl = DeadlineContext::from_budget(&CallBudget {
+            cancellation: credential.cancellation().clone(),
+            ..cleanup_budget(&run.request)
+        });
+        let account = match self
+            .live_account(dl.account(credential.auth().clone())?)
+            .await
+        {
             Ok(account) => account,
             Err(error) if no_authority(&error) => return Ok(None),
             Err(error) => return Err(error),
@@ -610,17 +649,18 @@ impl AgentRunSupervisor {
             .inner
             .registry
             .catalog()
-            .space(account.budget.clone(), run.scope.space_id.clone())
+            .space(dl.budget()?, run.scope.space_id.clone())
             .await
         {
             Ok(space) => space,
             Err(error) if no_authority(&error) => return Ok(None),
             Err(error) => return Err(error),
         };
+        let fresh_account = dl.account(account.auth().clone())?;
         Ok((space.history == run.scope
             && space.space.lifecycle == SpaceLifecycle::Active
             && !credential.cancellation().is_cancelled())
-        .then_some((account, credential)))
+        .then_some((fresh_account, credential)))
     }
 }
 

@@ -345,6 +345,8 @@ fn l9_missing_storage_fixtures_fail_closed_and_live_s3_reports_unverified() {
         "NOTARIUM_LIVE_S3_SESSION_TOKEN",
         "NOTARIUM_LIVE_S3_BUCKET_MODE",
         "NOTARIUM_LIVE_S3_ADDRESSING",
+        "NOTARIUM_LIVE_S3_PG_URL",
+        "NOTARIUM_LIVE_S3_UNIX_SOCKET",
     ] {
         cmd.env_remove(var);
     }
@@ -365,10 +367,107 @@ fn l9_missing_storage_fixtures_fail_closed_and_live_s3_reports_unverified() {
             .is_empty(),
         "UNVERIFIED run must not claim executed cloud checks"
     );
+    let missing_env = report["missing_env"].as_array().expect("missing_env array");
     assert!(
-        !report["missing_env"]
-            .as_array()
-            .expect("missing_env array")
-            .is_empty()
+        missing_env
+            .iter()
+            .any(|v| v.as_str() == Some("NOTARIUM_LIVE_S3_PG_URL")),
+        "missing_env must require NOTARIUM_LIVE_S3_PG_URL: {missing_env:?}"
+    );
+}
+
+#[tokio::test]
+async fn l9_live_s3_acceptance_passes_against_offline_pg_and_minio_fixtures() {
+    let live_fixtures = support::StorageTestFixtures::load_required();
+    let bucket = live_fixtures.fresh_s3_bucket("live-acc");
+    let s3_cfg = live_fixtures.s3_config(
+        &bucket,
+        notarium_canonical::S3BucketModePolicy::RequireEnabled,
+    );
+    notarium_canonical::blobs::s3::admin_ensure_bucket(&s3_cfg, Some("Enabled"))
+        .await
+        .expect("ensure disposable versioned MinIO bucket for live_s3_acceptance");
+
+    let encoded_socket_dir = percent_encoding::utf8_percent_encode(
+        live_fixtures
+            .pg_socket_dir
+            .to_str()
+            .expect("utf8 pg_socket_dir"),
+        percent_encoding::NON_ALPHANUMERIC,
+    );
+    let pg_url = format!(
+        "postgres://{}:{}@localhost:{}/{}?host={}",
+        live_fixtures.pg_user,
+        live_fixtures.pg_password,
+        live_fixtures.pg_port,
+        live_fixtures.pg_database,
+        encoded_socket_dir,
+    );
+
+    let runner = example_binary("live_s3_acceptance");
+    let out = Command::new(&runner)
+        .env("NOTARIUM_LIVE_S3_PROVIDER", "minio-ce-fixture")
+        .env("NOTARIUM_LIVE_S3_ENDPOINT", &live_fixtures.s3_endpoint)
+        .env("NOTARIUM_LIVE_S3_REGION", &live_fixtures.s3_region)
+        .env("NOTARIUM_LIVE_S3_BUCKET", &bucket)
+        .env(
+            "NOTARIUM_LIVE_S3_ACCESS_KEY_ID",
+            &live_fixtures.s3_access_key,
+        )
+        .env(
+            "NOTARIUM_LIVE_S3_SECRET_ACCESS_KEY",
+            &live_fixtures.s3_secret_key,
+        )
+        .env("NOTARIUM_LIVE_S3_BUCKET_MODE", "versioning_enabled")
+        .env("NOTARIUM_LIVE_S3_ADDRESSING", "path")
+        .env("NOTARIUM_LIVE_S3_UNIX_SOCKET", &live_fixtures.s3_socket)
+        .env("NOTARIUM_LIVE_S3_PG_URL", &pg_url)
+        .output()
+        .expect("execute live_s3_acceptance PASS run");
+
+    assert!(
+        out.status.success(),
+        "live_s3_acceptance PASS run failed (code={:?})\nstdout={}\nstderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse PASS JSON report");
+    assert_eq!(report["status"].as_str(), Some("PASS"));
+    let checks: Vec<&str> = report["checks_executed"]
+        .as_array()
+        .expect("checks_executed array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        checks,
+        vec![
+            "bucket_versioning_policy_probe",
+            "s3_chunked_v1_multipart_conditional_put",
+            "s3_chunked_v1_verified_readback",
+            "three_step_purge_terminal_markers_and_version_cleanup",
+        ]
+    );
+    let schema = report["pg_schema"]
+        .as_str()
+        .expect("pg_schema reported in PASS JSON");
+    assert!(
+        schema.starts_with("test_live_s3_"),
+        "expected disposable test_live_s3_* schema, got {schema}"
+    );
+
+    // Verify the runner dropped its disposable PostgreSQL schema before exiting.
+    let mut conn = live_fixtures.open_raw_pg().await;
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_namespace WHERE nspname = $1")
+        .bind(schema)
+        .fetch_one(&mut conn)
+        .await
+        .expect("check pg_namespace cleanup");
+    let _ = sqlx::Connection::close(conn).await;
+    assert_eq!(
+        remaining, 0,
+        "live_s3_acceptance must drop its disposable PG schema '{schema}'"
     );
 }

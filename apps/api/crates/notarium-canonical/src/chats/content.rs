@@ -449,19 +449,20 @@ pub(crate) async fn load_current_chats_for_egress_batch_tx(
     let anchors =
         load_egress_scopes_for_rows_tx(tx, &space.scope.space_id, thread_id, &rows).await?;
     let empty_scope = Arc::new(BranchEgressScope::default());
+    let mut taint = notarium_core::auth::TaintScope::new(auth);
     let mut out = HashMap::with_capacity(rows.len());
     for row in rows {
         if row.is_redacted() {
             return Err(DomainError::ResourceNotFound.into());
         }
-        auth.authorize_chat_thread_read(
+        taint.stage(auth.check_chat_thread_read(
             &space.space,
             thread_id,
             thread.kind,
             &thread.owner,
             thread.project_folder.as_ref(),
             row.ext_space_tainted != 0,
-        )?;
+        )?);
         let seq = row.seq()?;
         let egress_scope = row.resolve_egress_scope(&anchors, &empty_scope)?;
         let derived = (row.kind != "human").then(|| DerivedChatEntryMeta {
@@ -489,7 +490,7 @@ pub(crate) async fn load_current_chats_for_egress_batch_tx(
             return Err(DomainError::ResourceNotFound.into());
         }
     }
-    Ok(out)
+    taint.finish(Ok(out))
 }
 
 const MAX_CHAT_READ_HYDRATE_BYTES: usize = 16 * 1024 * 1024;
@@ -602,7 +603,7 @@ pub(super) async fn read_chat_contents(
                 )?;
                 let tainted =
                     read_leaf_taint(tx, &scope.space_id, &request.thread, request.leaf).await?;
-                auth.authorize_chat_thread_read(
+                let read_taint = auth.check_chat_thread_read(
                     &space.space,
                     &request.thread,
                     thread.kind,
@@ -622,6 +623,7 @@ pub(super) async fn read_chat_contents(
                     uses_s3,
                 )
                 .await?;
+                read_taint.commit(&auth);
                 Ok((space, thread, payloads, egress_scopes, blob_reads))
             })
         })
@@ -1250,7 +1252,7 @@ pub(super) async fn read_chat_proposal(
                 {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                writer_auth.authorize_chat_thread_read(
+                let proposal_taint = writer_auth.check_chat_thread_read(
                     &space.space,
                     &request.thread,
                     thread.kind,
@@ -1270,6 +1272,7 @@ pub(super) async fn read_chat_proposal(
                     proposal.meta.model_entry_seq,
                 )
                 .await?;
+                proposal_taint.commit(&writer_auth);
                 if tool.kind != "tool"
                     || tool.body_format != BodyFormat::Plain.db()
                     || tool.tool_call_id.as_deref() != Some(proposal.meta.call_id.as_str())

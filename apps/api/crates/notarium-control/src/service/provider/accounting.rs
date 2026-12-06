@@ -342,7 +342,7 @@ pub(super) async fn settle(
     if not_sent && total.is_some() {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    let mut keys: Vec<BucketKey> = parse(&row.bucket_keys)?;
+    let mut keys: Vec<BucketKey> = parse_closed(&row.bucket_keys)?;
     if keys.is_empty() || keys.len() > 66 {
         return Err(invalid(ValidationReason::InvalidState));
     }
@@ -416,7 +416,7 @@ pub(super) async fn settle(
 fn expected_buckets(
     row: &ProviderCallLogRow,
 ) -> Result<std::collections::BTreeSet<(String, String)>, PortError> {
-    let spaces: Vec<SpaceId> = parse(&row.participating_spaces)?;
+    let spaces: Vec<SpaceId> = parse_closed(&row.participating_spaces)?;
     let mut expected =
         std::collections::BTreeSet::from([("resource".to_owned(), row.resource_id.clone())]);
     if let Some(credential) = &row.credential_id {

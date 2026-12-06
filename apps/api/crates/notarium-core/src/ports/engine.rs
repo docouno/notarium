@@ -327,6 +327,13 @@ pub trait SearchRecipient: Send + Sync {
     fn title_only_framing_tokens(&self, note: &NoteId) -> u32 {
         self.framing_tokens(note, true)
     }
+    /// Maximum total tokens (chunk + framing) that a single note may consume in
+    /// the caller's final recall budget. Used by multi-Space recall so local
+    /// per-Space packing never admits notes whose chunks plus framing cannot
+    /// fit into the caller's `budgetTokens`.
+    fn max_note_tokens(&self) -> Option<u32> {
+        None
+    }
     /// Non-encrypted document classes the calling model may have observed when
     /// authoring this query. Remote query embedding must cover every class here.
     fn query_source_classes(&self) -> Option<std::collections::BTreeSet<crate::classes::DocClass>> {

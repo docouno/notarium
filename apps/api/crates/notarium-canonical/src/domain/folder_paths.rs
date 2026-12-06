@@ -111,32 +111,74 @@ async fn resolve_with_components(
                 let Some(ancestry) = ancestry else {
                     return Ok(None);
                 };
-                if auth
-                    .authorize_folder_read(&space.space, &base, &ancestry.ancestors)
-                    .is_err()
-                {
+                let Ok(base_taint) =
+                    auth.check_folder_read(&space.space, &base, &ancestry.ancestors)
+                else {
                     return Ok(None);
-                }
+                };
+                let mut taint = notarium_core::auth::TaintScope::new(&auth);
+                taint.stage(base_taint);
                 let mut parent = base.clone();
-                for (_, folded) in components {
+                let mut idx = 0usize;
+                while idx < components.len() {
+                    if components.len() - idx > 1 {
+                        let tail: Vec<&str> = components[idx..]
+                            .iter()
+                            .map(|(_, folded)| folded.as_str())
+                            .collect();
+                        let matched = resolve_active_prefix_tx(
+                            tx,
+                            &space.scope.space_id,
+                            &parent,
+                            &tail,
+                            &mut folders,
+                        )
+                        .await?;
+                        for fid in &matched {
+                            let Some(step_anc) = super::common::optional_read(
+                                folders
+                                    .load_ancestry_tx(tx, &space.scope.space_id, fid, true)
+                                    .await,
+                            )?
+                            else {
+                                return taint.finish(Ok(None));
+                            };
+                            if auth
+                                .can_view_folder(&space.space, fid, &step_anc.ancestors)
+                                .is_err()
+                            {
+                                return taint.finish(Ok(None));
+                            }
+                            parent = fid.clone();
+                        }
+                        idx += matched.len();
+                        if idx == components.len() {
+                            break;
+                        }
+                        if !aliases {
+                            return taint.finish(Ok(None));
+                        }
+                    }
                     let Some(found) = resolve_folder_component_tx(
                         tx,
                         &space,
                         &auth,
                         &parent,
-                        &folded,
+                        &components[idx].1,
                         aliases,
                         &mut folders,
                     )
                     .await?
                     else {
-                        return Ok(None);
+                        return taint.finish(Ok(None));
                     };
                     parent = found.folder_id;
+                    idx += 1;
                 }
-                if_visible(
+                let result = if_visible(
                     snapshot(tx, &space, &auth, &mut folders, &parent, Some(&base), true).await,
-                )
+                );
+                taint.finish(result)
             })
         })
         .await
@@ -159,59 +201,54 @@ pub(super) async fn list_children(
                 space.scope.check(&scope)?;
                 let base = base.unwrap_or_else(|| space.root_folder_id.clone());
                 let mut folders = FolderAncestryCache::default();
+                let mut taint = notarium_core::auth::TaintScope::new(&auth);
                 let ancestry = folders.load_ancestry_tx(tx, &scope.space_id, &base, true).await?;
-                auth.authorize_folder_read(&space.space, &base, &ancestry.ancestors)?;
+                taint.stage(auth.check_folder_read(&space.space, &base, &ancestry.ancestors)?);
 
                 let cut_seq = if let Some(cut) = at_seq {
                     if space.last_seq < cut {
                         return Err(DomainError::validation(ValidationReason::CursorStale).into());
                     }
                     if space.last_seq > cut {
+                        // Every ancestor (including `base`) is already cached with its
+                        // `updated_seq` from `load_ancestry_tx` above; verify them in
+                        // memory in 0 SQL so the DB check stays a pure indexed range seek
+                        // on `idx_folder_heads_parent_updated` + `idx_folder_aliases_parent_seq`.
+                        if folders.any_updated_after(&scope.space_id, &ancestry.ancestors, cut) {
+                            return Err(
+                                DomainError::validation(ValidationReason::CursorStale).into(),
+                            );
+                        }
                         let cut_i64 = i64::try_from(cut.get())
                             .map_err(|_| DomainError::validation(ValidationReason::InvalidLimit))?;
-                        let mut watched_ids: Vec<String> = ancestry
-                            .ancestors
-                            .iter()
-                            .map(|id| id.as_str().to_owned())
-                            .collect();
-                        if !watched_ids.iter().any(|id| id == base.as_str()) {
-                            watched_ids.push(base.as_str().to_owned());
-                        }
                         let changed: Option<i32> = match tx {
                             BackendConn::Sqlite(conn) => {
-                                let watched_json = serde_json::to_string(&watched_ids).map_err(
-                                    |_| DomainError::validation(ValidationReason::InvalidState),
-                                )?;
                                 sqlx::query_scalar(
                                     "SELECT 1 FROM folder_heads \
-                                     WHERE space_id=$1 AND updated_seq>$2 \
-                                       AND (parent_folder_id=$3 OR folder_id IN (SELECT value FROM json_each($4))) \
+                                     WHERE space_id=$1 AND parent_folder_id=$2 AND updated_seq>$3 \
                                      UNION ALL \
                                      SELECT 1 FROM folder_aliases \
-                                     WHERE space_id=$1 AND old_parent_folder_id=$3 AND created_seq>$2 \
+                                     WHERE space_id=$1 AND old_parent_folder_id=$2 AND created_seq>$3 \
                                      LIMIT 1",
                                 )
                                 .bind(scope.space_id.as_str())
-                                .bind(cut_i64)
                                 .bind(base.as_str())
-                                .bind(&watched_json)
+                                .bind(cut_i64)
                                 .fetch_optional(&mut **conn)
                                 .await
                             }
                             BackendConn::Postgres(conn) => {
                                 sqlx::query_scalar(
                                     "SELECT 1 FROM folder_heads \
-                                     WHERE space_id=$1 AND updated_seq>$2 \
-                                       AND (parent_folder_id=$3 OR folder_id = ANY($4)) \
+                                     WHERE space_id=$1 AND parent_folder_id=$2 AND updated_seq>$3 \
                                      UNION ALL \
                                      SELECT 1 FROM folder_aliases \
-                                     WHERE space_id=$1 AND old_parent_folder_id=$3 AND created_seq>$2 \
+                                     WHERE space_id=$1 AND old_parent_folder_id=$2 AND created_seq>$3 \
                                      LIMIT 1",
                                 )
                                 .bind(scope.space_id.as_str())
-                                .bind(cut_i64)
                                 .bind(base.as_str())
-                                .bind(&watched_ids)
+                                .bind(cut_i64)
                                 .fetch_optional(&mut **conn)
                                 .await
                             }
@@ -343,11 +380,11 @@ pub(super) async fn list_children(
                     if !child_ancestry.ancestors.contains(&base) {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    auth.authorize_folder_read(
+                    taint.stage(auth.check_folder_read(
                         &space.space,
                         &row.folder_id,
                         &child_ancestry.ancestors,
-                    )?;
+                    )?);
                     resolved_children.push((row, child_ancestry));
                 }
 
@@ -357,6 +394,7 @@ pub(super) async fn list_children(
                     &auth,
                     &mut folders,
                     &cover_ids,
+                    &mut taint,
                 )
                 .await?;
 
@@ -386,7 +424,7 @@ pub(super) async fn list_children(
                 } else {
                     None
                 };
-                Ok(ChildFolders { items, next, cut_seq })
+                taint.finish(Ok(ChildFolders { items, next, cut_seq }))
             })
         })
         .await
@@ -398,6 +436,7 @@ async fn batch_readable_cover_notes_tx(
     auth: &EngineAuthContext,
     folders: &mut FolderAncestryCache,
     cover_ids: &[NoteId],
+    taint: &mut notarium_core::auth::TaintScope<'_>,
 ) -> Result<BTreeSet<NoteId>, PortError> {
     if cover_ids.is_empty() {
         return Ok(BTreeSet::new());
@@ -448,7 +487,8 @@ async fn batch_readable_cover_notes_tx(
     }
     .map_err(|err| crate::runtime::pg_read_error("list_child_folders_covers", err))?;
 
-    let mut readable = BTreeSet::new();
+    let mut parsed = Vec::with_capacity(rows.len());
+    let mut parent_ids = Vec::with_capacity(rows.len());
     for (note_raw, parent_raw, class_raw) in rows {
         let note_id = NoteId::parse(&note_raw)
             .map_err(|_| internal_not_committed("corrupt_cover_note", "invalid cover note_id"))?;
@@ -456,6 +496,13 @@ async fn batch_readable_cover_notes_tx(
             internal_not_committed("corrupt_cover_parent", "invalid cover parent_folder_id")
         })?;
         let doc_class = doc_class_from_db(&class_raw)?;
+        parent_ids.push(parent_folder_id.clone());
+        parsed.push((note_id, parent_folder_id, doc_class));
+    }
+    folders.preload_batch_tx(tx, &space.id, &parent_ids).await?;
+
+    let mut readable = BTreeSet::new();
+    for (note_id, parent_folder_id, doc_class) in parsed {
         let Some((facts, _)) = super::common::optional_read(
             folders
                 .build_resource_facts_tx(
@@ -471,11 +518,208 @@ async fn batch_readable_cover_notes_tx(
         else {
             continue;
         };
-        if auth.authorize_read(&facts).is_ok() {
+        if let Ok(cover_taint) = auth.check_read(&facts) {
+            taint.stage(cover_taint);
             readable.insert(note_id);
         }
     }
     Ok(readable)
+}
+
+/// Resolve the longest matching active folder chain starting at `base` along
+/// `folded_slugs` in 1 recursive CTE, populating `folders` with every matched
+/// `FolderHeadRow` so subsequent readability and ancestry checks hit memory.
+async fn resolve_active_prefix_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &notarium_core::ids::SpaceId,
+    base: &FolderId,
+    folded_slugs: &[&str],
+    folders: &mut FolderAncestryCache,
+) -> Result<Vec<FolderId>, PortError> {
+    if folded_slugs.is_empty() {
+        return Ok(Vec::new());
+    }
+    #[allow(clippy::type_complexity)]
+    type PrefixRow = (
+        i64,
+        String,
+        Option<String>,
+        i32,
+        String,
+        String,
+        String,
+        i32,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        i64,
+    );
+    let slug_count = folded_slugs.len() as i64;
+    let raw: Vec<PrefixRow> = match tx {
+        BackendConn::Sqlite(conn) => {
+            let slugs_json = serde_json::to_string(folded_slugs)
+                .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?;
+            sqlx::query_as(
+                "WITH RECURSIVE walk(
+                     idx, folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
+                     is_project, project_slug, project_slug_fold, description, cover_note_id,
+                     write_lock_json, lifecycle_state, head_rev_id, updated_seq
+                 ) AS (
+                     SELECT 0, f.folder_id, f.parent_folder_id, CAST(f.is_root AS INTEGER),
+                            f.slug, f.slug_fold, f.display_name, CAST(f.is_project AS INTEGER),
+                            f.project_slug, f.project_slug_fold, f.description, f.cover_note_id,
+                            f.write_lock_json, f.lifecycle_state, f.head_rev_id, f.updated_seq
+                     FROM folder_heads f
+                     WHERE f.space_id = ?1
+                       AND f.parent_folder_id = ?2
+                       AND f.slug_fold = json_extract(?3, '$[0]')
+                       AND f.lifecycle_state = 'active'
+                       AND f.is_root = 0
+                     UNION ALL
+                     SELECT w.idx + 1, f.folder_id, f.parent_folder_id, CAST(f.is_root AS INTEGER),
+                            f.slug, f.slug_fold, f.display_name, CAST(f.is_project AS INTEGER),
+                            f.project_slug, f.project_slug_fold, f.description, f.cover_note_id,
+                            f.write_lock_json, f.lifecycle_state, f.head_rev_id, f.updated_seq
+                     FROM walk w
+                     CROSS JOIN folder_heads f
+                     WHERE w.idx + 1 < ?4
+                       AND f.space_id = ?1
+                       AND f.parent_folder_id = w.folder_id
+                       AND f.slug_fold = json_extract(?3, '$[' || (w.idx + 1) || ']')
+                       AND f.lifecycle_state = 'active'
+                       AND f.is_root = 0
+                 )
+                 SELECT idx, folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
+                        is_project, project_slug, project_slug_fold, description, cover_note_id,
+                        write_lock_json, lifecycle_state, head_rev_id, updated_seq
+                 FROM walk
+                 ORDER BY idx ASC",
+            )
+            .bind(space_id.as_str())
+            .bind(base.as_str())
+            .bind(&slugs_json)
+            .bind(slug_count)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| {
+                internal_not_committed("sqlite_resolve_active_prefix", err.to_string())
+            })?
+        }
+        BackendConn::Postgres(conn) => sqlx::query_as(
+            "WITH RECURSIVE walk(
+                 idx, folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
+                 is_project, project_slug, project_slug_fold, description, cover_note_id,
+                 write_lock_json, lifecycle_state, head_rev_id, updated_seq
+             ) AS (
+                 SELECT 0::BIGINT, f.folder_id, f.parent_folder_id, CAST(f.is_root AS INTEGER),
+                        f.slug, f.slug_fold, f.display_name, CAST(f.is_project AS INTEGER),
+                        f.project_slug, f.project_slug_fold, f.description, f.cover_note_id,
+                        f.write_lock_json, f.lifecycle_state, f.head_rev_id, f.updated_seq
+                 FROM folder_heads f
+                 WHERE f.space_id = $1
+                   AND f.parent_folder_id = $2
+                   AND f.slug_fold = ($3::text[])[1]
+                   AND f.lifecycle_state = 'active'
+                   AND f.is_root = 0
+                 UNION ALL
+                 SELECT w.idx + 1, f.folder_id, f.parent_folder_id, CAST(f.is_root AS INTEGER),
+                        f.slug, f.slug_fold, f.display_name, CAST(f.is_project AS INTEGER),
+                        f.project_slug, f.project_slug_fold, f.description, f.cover_note_id,
+                        f.write_lock_json, f.lifecycle_state, f.head_rev_id, f.updated_seq
+                 FROM walk w
+                 JOIN folder_heads f
+                   ON f.space_id = $1
+                  AND f.parent_folder_id = w.folder_id
+                  AND f.slug_fold = ($3::text[])[w.idx + 2]
+                  AND f.lifecycle_state = 'active'
+                  AND f.is_root = 0
+                 WHERE w.idx + 1 < $4
+             )
+             SELECT idx, folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
+                    is_project, project_slug, project_slug_fold, description, cover_note_id,
+                    write_lock_json, lifecycle_state, head_rev_id, updated_seq
+             FROM walk
+             ORDER BY idx ASC",
+        )
+        .bind(space_id.as_str())
+        .bind(base.as_str())
+        .bind(folded_slugs)
+        .bind(slug_count)
+        .fetch_all(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("pg_resolve_active_prefix", err))?,
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    for (
+        expected_idx,
+        (
+            step_idx,
+            fid_raw,
+            parent_raw,
+            is_root_raw,
+            slug,
+            slug_fold,
+            display_name,
+            is_project_raw,
+            project_slug,
+            project_slug_fold,
+            description,
+            cover_raw,
+            write_lock_json,
+            lc_raw,
+            head_rev_raw,
+            updated_seq_raw,
+        ),
+    ) in raw.into_iter().enumerate()
+    {
+        if step_idx != expected_idx as i64 {
+            break;
+        }
+        let folder_id = FolderId::parse(&fid_raw)
+            .map_err(|_| internal_not_committed("corrupt_folder_id", "invalid prefix folder_id"))?;
+        let parent_folder_id = parent_raw
+            .as_deref()
+            .map(FolderId::parse)
+            .transpose()
+            .map_err(|_| {
+                internal_not_committed("corrupt_parent_folder_id", "invalid prefix parent")
+            })?;
+        let cover_note_id = cover_raw
+            .as_deref()
+            .map(NoteId::parse)
+            .transpose()
+            .map_err(|_| {
+                internal_not_committed("corrupt_cover_note_id", "invalid prefix cover_note_id")
+            })?;
+        let head_rev_id = RevisionId::parse(&head_rev_raw)
+            .map_err(|_| internal_not_committed("corrupt_folder_rev_id", "invalid prefix rev"))?;
+        let lifecycle = lifecycle_from_db(&lc_raw)?;
+        let updated_seq = Some(crate::codec::i64_to_space_seq(updated_seq_raw)?);
+        let row = FolderHeadRow {
+            folder_id: folder_id.clone(),
+            parent_folder_id,
+            is_root: is_root_raw != 0,
+            slug,
+            slug_fold,
+            display_name,
+            is_project: is_project_raw != 0,
+            project_slug,
+            project_slug_fold,
+            description,
+            cover_note_id,
+            write_locked: write_lock_json.is_some(),
+            lifecycle,
+            head_rev_id,
+            updated_seq,
+        };
+        folders.insert_preloaded_row(space_id.clone(), row);
+        out.push(folder_id);
+    }
+    Ok(out)
 }
 
 async fn snapshot(
@@ -496,12 +740,26 @@ async fn snapshot(
     if base.is_some_and(|base| !ancestry.ancestors.contains(base)) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    auth.authorize_folder_read(&space.space, id, &ancestry.ancestors)?;
-    let row = load_folder_head_row(tx, &space.scope.space_id, id).await?;
+    let folder_taint = auth.check_folder_read(&space.space, id, &ancestry.ancestors)?;
+    let row = match load_folder_head_row(tx, &space.scope.space_id, id).await {
+        Ok(row) => row,
+        Err(err) => {
+            folder_taint.discard();
+            return Err(err);
+        }
+    };
     let cover_note = match row.cover_note_id {
-        Some(note) if is_note_live_readable_tx(tx, &space.space, auth, &note).await? => Some(note),
+        Some(note) => match is_note_live_readable_tx(tx, &space.space, auth, &note).await {
+            Ok(true) => Some(note),
+            Ok(false) => None,
+            Err(err) => {
+                folder_taint.discard();
+                return Err(err);
+            }
+        },
         _ => None,
     };
+    folder_taint.commit(auth);
     Ok(FolderSnapshot {
         reference: FolderRef {
             space_id: space.scope.space_id.clone(),
@@ -587,7 +845,8 @@ pub(super) async fn space_schema_snapshot(
                 if !require_all_active && facts.folder_lifecycle == Lifecycle::Purged {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                auth.authorize_folder_read(&space.space, base, &facts.ancestors)?;
+                let mut taint = notarium_core::auth::TaintScope::new(&auth);
+                taint.stage(auth.check_folder_read(&space.space, base, &facts.ancestors)?);
                 let loaded = match revision {
                     Some(rev) => {
                         super::common::load_space_schema_revision_tx(tx, &scope.space_id, &rev)
@@ -596,13 +855,16 @@ pub(super) async fn space_schema_snapshot(
                     }
                     None => match load_current_space_schema_tx(tx, &scope.space_id).await? {
                         Some(schema) => schema,
-                        None => return Ok(notarium_core::ports::SpaceSchemaSnapshot::default()),
+                        None => {
+                            return taint
+                                .finish(Ok(notarium_core::ports::SpaceSchemaSnapshot::default()));
+                        }
                     },
                 };
-                Ok(notarium_core::ports::SpaceSchemaSnapshot {
+                taint.finish(Ok(notarium_core::ports::SpaceSchemaSnapshot {
                     revision: Some(loaded.schema_revision),
                     fields: loaded.fields,
-                })
+                }))
             })
         })
         .await
@@ -953,13 +1215,14 @@ async fn existing_prefix_tx(
     let base_ancestry = folders
         .load_ancestry_tx(tx, &space.scope.space_id, &parent, true)
         .await?;
-    auth.authorize_folder_read(&space.space, &parent, &base_ancestry.ancestors)?;
+    let mut taint = notarium_core::auth::TaintScope::new(auth);
+    taint.stage(auth.check_folder_read(&space.space, &parent, &base_ancestry.ancestors)?);
     for (index, (_, folded)) in parts.iter().enumerate() {
         let Some(found) =
             resolve_folder_component_tx(tx, space, auth, &parent, folded, false, &mut folders)
                 .await?
         else {
-            return Ok((parent, index));
+            return taint.finish(Ok((parent, index)));
         };
         if let Some(confirmation) = confirmation {
             let head = load_folder_head_row(tx, &space.scope.space_id, &found.folder_id).await?;
@@ -976,16 +1239,16 @@ async fn existing_prefix_tx(
                     && matches!(revision.metadata.payload, RevisionMetadataPayload::Folder(folder)
                         if folder.confirmation == Some(confirmation))
             }) {
-                return Err(DomainError::RevisionConflict {
+                return taint.finish(Err(DomainError::RevisionConflict {
                     current: head.head_rev_id,
                     lineage: None,
                 }
-                .into());
+                .into()));
             }
         }
         parent = found.folder_id;
     }
-    Ok((parent, parts.len()))
+    taint.finish(Ok((parent, parts.len())))
 }
 
 async fn confirmed_prefix_tx(
@@ -1000,19 +1263,20 @@ async fn confirmed_prefix_tx(
     let ancestry = FolderAncestryCache::default()
         .load_ancestry_tx(tx, &space.scope.space_id, id, true)
         .await?;
-    auth.authorize_folder_read(&space.space, id, &ancestry.ancestors)?;
+    let mut taint = notarium_core::auth::TaintScope::new(auth);
+    taint.stage(auth.check_folder_read(&space.space, id, &ancestry.ancestors)?);
     let anchor = load_folder_head_row(tx, &space.scope.space_id, id).await?;
     if anchor.head_rev_id != approved.anchor_revision
         || ancestry.folder_path != approved.anchor_path
         || ancestry.ancestors != approved.anchor_ancestors
     {
-        return Err(DomainError::RevisionConflict {
+        return taint.finish(Err(DomainError::RevisionConflict {
             current: anchor.head_rev_id,
             lineage: None,
         }
-        .into());
+        .into()));
     }
-    existing_prefix_tx(
+    let result = existing_prefix_tx(
         tx,
         space,
         auth,
@@ -1020,7 +1284,8 @@ async fn confirmed_prefix_tx(
         parts,
         Some(confirmation_marker(step)),
     )
-    .await
+    .await;
+    taint.finish(result)
 }
 
 async fn confirmed_existing(

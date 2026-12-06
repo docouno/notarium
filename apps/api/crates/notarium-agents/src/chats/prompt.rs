@@ -349,6 +349,7 @@ pub(crate) async fn load_history_after(
         thread: thread.clone(),
         leaf,
         before: None,
+        after: floor,
         max_entries: PageLimit::new(HISTORY_WINDOW)?,
     };
     let mut branch = engine

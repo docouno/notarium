@@ -322,6 +322,19 @@ fn encoded_requests_keep_base_paths_roles_tools_and_conservative_limits() {
         )
         .is_err()
     );
+    assert!(
+        endpoint(
+            "http://example.test/v1",
+            ProviderWireKind::OpenaiCompatible,
+            "completion"
+        )
+        .is_err(),
+        "OpenAI-compatible endpoints must require https via shared URL policy"
+    );
+    assert_eq!(
+        endpoint("http://127.0.0.1:11434", ProviderWireKind::Ollama, "check").unwrap(),
+        "http://127.0.0.1:11434/api/tags"
+    );
     let model = model(ProviderModelKind::Completion);
     let mut request = CompletionRequest {
         intent: CommandKey::from_bytes([1; 16]),
@@ -344,7 +357,6 @@ fn encoded_requests_keep_base_paths_roles_tools_and_conservative_limits() {
                     ProviderToolSchema::String { choices: vec![] },
                 )]),
                 required: BTreeSet::from(["city".into()]),
-                rules: vec![],
             },
         }],
         budget: CompletionBudget {
@@ -360,10 +372,14 @@ fn encoded_requests_keep_base_paths_roles_tools_and_conservative_limits() {
     assert_eq!(openai["max_completion_tokens"], 16);
     assert!(openai.get("store").is_none());
     assert_eq!(openai["stream_options"]["include_usage"], true);
-    assert_eq!(
-        openai["tools"][0]["function"]["parameters"]["additionalProperties"],
-        false
-    );
+    let params = &openai["tools"][0]["function"]["parameters"];
+    assert_eq!(params["additionalProperties"], false);
+    for forbidden in ["oneOf", "anyOf", "allOf", "not", "if", "dependentRequired"] {
+        assert!(
+            params.get(forbidden).is_none(),
+            "provider wire object schema must not emit Draft 2020-12 combinator {forbidden}"
+        );
+    }
     let ollama: Value =
         serde_json::from_slice(&completion(ProviderWireKind::Ollama, &model, &request).unwrap())
             .unwrap();
@@ -506,9 +522,16 @@ fn provider_tool_schema_encodes_integer_bounds_and_const_bool() {
                         },
                     ),
                     ("folderPage".into(), ProviderToolSchema::ConstBool(true)),
+                    (
+                        "fields".into(),
+                        ProviderToolSchema::Map {
+                            values: Box::new(ProviderToolSchema::JsonValue),
+                            min_properties: Some(1),
+                            max_properties: Some(128),
+                        },
+                    ),
                 ]),
                 required: BTreeSet::new(),
-                rules: vec![],
             },
         }],
         budget: CompletionBudget {
@@ -530,6 +553,8 @@ fn provider_tool_schema_encodes_integer_bounds_and_const_bool() {
         props["folderPage"],
         json!({"type": "boolean", "const": true})
     );
+    assert_eq!(props["fields"]["minProperties"], 1);
+    assert_eq!(props["fields"]["maxProperties"], 128);
 
     request.tools[0].parameters = ProviderToolSchema::Object {
         properties: BTreeMap::from([(
@@ -540,11 +565,25 @@ fn provider_tool_schema_encodes_integer_bounds_and_const_bool() {
             },
         )]),
         required: BTreeSet::new(),
-        rules: vec![],
     };
     assert!(
         completion(ProviderWireKind::OpenaiCompatible, &model, &request).is_err(),
         "inverted integer bounds must be rejected"
+    );
+    request.tools[0].parameters = ProviderToolSchema::Object {
+        properties: BTreeMap::from([(
+            "fields".into(),
+            ProviderToolSchema::Map {
+                values: Box::new(ProviderToolSchema::JsonValue),
+                min_properties: Some(10),
+                max_properties: Some(5),
+            },
+        )]),
+        required: BTreeSet::new(),
+    };
+    assert!(
+        completion(ProviderWireKind::OpenaiCompatible, &model, &request).is_err(),
+        "inverted map property bounds must be rejected"
     );
 }
 

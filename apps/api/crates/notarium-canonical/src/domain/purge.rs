@@ -45,28 +45,42 @@ use crate::{
     writer::{BatchEventDraft, CommandIdentitySpec, ItemCommitArtifacts, PreparedWriteIntent},
 };
 
-pub const PURGE_DEL_OVERLAYS_VIEW_SQLITE_SQL: &str =
-    "DELETE FROM view_rank_overlays WHERE space_id = ?1 AND view_note_id = ?2";
-pub const PURGE_DEL_OVERLAYS_TARGET_SQLITE_SQL: &str =
-    "DELETE FROM view_rank_overlays WHERE space_id = ?1 AND target_note_id = ?2";
-pub const PURGE_DEL_RANK_REVS_VIEW_SQLITE_SQL: &str = "DELETE FROM revisions
+macro_rules! sql_plan_const {
+    ($($name:ident = $sql:expr;)+) => {
+        $(
+            #[cfg(feature = "test-support")]
+            #[doc(hidden)]
+            pub const $name: &str = $sql;
+            #[cfg(not(feature = "test-support"))]
+            const $name: &str = $sql;
+        )+
+    };
+}
+
+sql_plan_const! {
+    PURGE_DEL_OVERLAYS_VIEW_SQLITE_SQL =
+        "DELETE FROM view_rank_overlays WHERE space_id = ?1 AND view_note_id = ?2";
+    PURGE_DEL_OVERLAYS_TARGET_SQLITE_SQL =
+        "DELETE FROM view_rank_overlays WHERE space_id = ?1 AND target_note_id = ?2";
+    PURGE_DEL_RANK_REVS_VIEW_SQLITE_SQL = "DELETE FROM revisions
  WHERE space_id = ?1 AND history_incarnation = ?2 AND entity_type = 'rank'
    AND replace(entity_key, ':', char(31)) >= ?3
    AND replace(entity_key, ':', char(31)) < ?4";
-pub const PURGE_DEL_RANK_REVS_TARGET_SQLITE_SQL: &str = "DELETE FROM revisions
+    PURGE_DEL_RANK_REVS_TARGET_SQLITE_SQL = "DELETE FROM revisions
  WHERE space_id = ?1 AND history_incarnation = ?2 AND entity_type = 'rank'
    AND substr(entity_key, instr(entity_key, ':') + instr(substr(entity_key, instr(entity_key, ':') + 1), ':') + 1) = ?3";
-pub const PURGE_DEL_OVERLAYS_VIEW_PG_SQL: &str =
-    "DELETE FROM view_rank_overlays WHERE space_id = $1 AND view_note_id = $2";
-pub const PURGE_DEL_OVERLAYS_TARGET_PG_SQL: &str =
-    "DELETE FROM view_rank_overlays WHERE space_id = $1 AND target_note_id = $2";
-pub const PURGE_DEL_RANK_REVS_VIEW_PG_SQL: &str = "DELETE FROM revisions
+    PURGE_DEL_OVERLAYS_VIEW_PG_SQL =
+        "DELETE FROM view_rank_overlays WHERE space_id = $1 AND view_note_id = $2";
+    PURGE_DEL_OVERLAYS_TARGET_PG_SQL =
+        "DELETE FROM view_rank_overlays WHERE space_id = $1 AND target_note_id = $2";
+    PURGE_DEL_RANK_REVS_VIEW_PG_SQL = "DELETE FROM revisions
  WHERE space_id = $1 AND history_incarnation = $2 AND entity_type = 'rank'
    AND replace(entity_key, ':', chr(31)) COLLATE \"C\" >= $3 COLLATE \"C\"
    AND replace(entity_key, ':', chr(31)) COLLATE \"C\" < $4 COLLATE \"C\"";
-pub const PURGE_DEL_RANK_REVS_TARGET_PG_SQL: &str = "DELETE FROM revisions
+    PURGE_DEL_RANK_REVS_TARGET_PG_SQL = "DELETE FROM revisions
  WHERE space_id = $1 AND history_incarnation = $2 AND entity_type = 'rank'
    AND split_part(entity_key, ':', 3) COLLATE \"C\" = $3 COLLATE \"C\"";
+}
 
 #[derive(Clone, Debug)]
 struct PendingPurgeExecution {

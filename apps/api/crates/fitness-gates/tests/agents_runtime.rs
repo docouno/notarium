@@ -560,7 +560,7 @@ async fn verify_external_tools_and_memory(fixture: &RuntimeFixture) -> SpaceCont
         .list_tools(read.clone(), &EgressTarget::ExternalMcp)
         .await
         .unwrap();
-    assert_eq!(read_tools.len(), 12);
+    assert_eq!(read_tools.len(), 11);
     assert_eq!(
         fixture
             .registry
@@ -568,7 +568,7 @@ async fn verify_external_tools_and_memory(fixture: &RuntimeFixture) -> SpaceCont
             .await
             .unwrap()
             .len(),
-        28
+        27
     );
     assert!(
         read_tools
@@ -701,10 +701,7 @@ async fn verify_external_tools_and_memory(fixture: &RuntimeFixture) -> SpaceCont
 async fn external_registry_and_memory(pg: bool) {
     let mut fixture = RuntimeFixture::open(pg).await;
     let scoped = Box::pin(verify_external_tools_and_memory(&fixture)).await;
-    Box::pin(recent_activity_since_drains_multi_space_losslessly(
-        &fixture, &scoped,
-    ))
-    .await;
+    Box::pin(unnamed_start_session_calls_do_not_collide(&fixture)).await;
     Box::pin(keeper_calendar_cases::calendar_scope_and_orphan(
         &mut fixture,
         &scoped,
@@ -733,55 +730,8 @@ async fn external_registry_and_memory(pg: bool) {
     fixture.close().await;
 }
 
-async fn recent_activity_since_drains_multi_space_losslessly(
-    fixture: &RuntimeFixture,
-    scope: &SpaceContext,
-) {
-    fn encode_b64url(input: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-        for chunk in input.chunks(3) {
-            let b0 = chunk[0] as u32;
-            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-            let triple = (b0 << 16) | (b1 << 8) | b2;
-            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-            if chunk.len() > 1 {
-                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-            }
-            if chunk.len() > 2 {
-                out.push(TABLE[(triple & 0x3f) as usize] as char);
-            }
-        }
-        out
-    }
-
-    let second = fixture
-        .control
-        .create_space(
-            fixture.human.clone(),
-            AccountMutation {
-                identity: runtime_ability_cases::identity(fixture, &fixture.human, 44).await,
-                input: CreateSpace {
-                    id: SpaceId::from_bytes([44; 16]),
-                    kind: notarium_core::auth::SpaceKind::Shared,
-                    name: "Second activity Space".into(),
-                },
-            },
-        )
-        .await
-        .unwrap()
-        .value;
-    let authority = fixture
-        .control
-        .trusted_none(PerimeterAttestation::attest_checked(), budget())
-        .await
-        .unwrap();
-    let second = SpaceContext::new(authority, second.history, budget()).unwrap();
+async fn unnamed_start_session_calls_do_not_collide(fixture: &RuntimeFixture) {
     let reader = &fixture.pat(BearerScope::Read, false).await;
-    let writer = &fixture.pat(BearerScope::Write, false).await;
 
     // Repeated unnamed start_session calls with identical `task` produce distinct sessions
     // without colliding on UNIQUE(owner_id, name) and never return legacy delta/parentId keys.
@@ -815,228 +765,6 @@ async fn recent_activity_since_drains_multi_space_losslessly(
             .get("parentId")
             .is_none()
     );
-
-    // Capture a baseline cursor before appending notes across two Spaces.
-    let baseline = call(fixture, writer, 58, "recent_activity", json!({"limit": 10}))
-        .await
-        .unwrap();
-    assert_eq!(baseline.structured_content["resyncRequired"], false);
-    let mut cursor = baseline.structured_content["cursor"]
-        .as_str()
-        .expect("recent_activity returns opaque ra1 cursor")
-        .to_owned();
-    assert!(cursor.starts_with("ra1:"));
-
-    let mut expected = BTreeSet::new();
-    for tag in 20..=42 {
-        expected.insert(append_note(fixture, scope, tag).await.to_string());
-    }
-    expected.insert(append_note(fixture, &second, 44).await.to_string());
-    expected.insert(append_note(fixture, &second, 45).await.to_string());
-
-    // Drain all 25 new notes across both Spaces using small pages (`limit: 7`) with stateless `since`.
-    let mut seen = BTreeSet::new();
-    let mut key = 60u8;
-    loop {
-        let page = call(
-            fixture,
-            reader,
-            key,
-            "recent_activity",
-            json!({"since": cursor, "limit": 7}),
-        )
-        .await
-        .unwrap();
-        key += 1;
-        assert!(key <= 75, "stateless cursor drain must terminate");
-        assert_eq!(page.structured_content["resyncRequired"], false);
-        let items = page.structured_content["items"].as_array().unwrap();
-        assert!(items.len() <= 7);
-        for note in items.iter().filter_map(|item| item["noteId"].as_str()) {
-            if expected.contains(note) {
-                assert!(
-                    seen.insert(note.to_owned()),
-                    "repeated revision across stateless since cursor pages: {note}"
-                );
-            }
-        }
-        cursor = page.structured_content["cursor"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        if page.structured_content["truncated"] == json!(false) {
-            break;
-        }
-    }
-    assert_eq!(seen, expected);
-
-    // Polling again at the settled cursor returns zero items and truncated=false.
-    let empty_poll = call(
-        fixture,
-        reader,
-        76,
-        "recent_activity",
-        json!({"since": cursor, "limit": 20}),
-    )
-    .await
-    .unwrap();
-    assert!(
-        empty_poll.structured_content["items"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(empty_poll.structured_content["truncated"], false);
-    assert_eq!(empty_poll.structured_content["resyncRequired"], false);
-
-    // A late note written after the drain is returned cleanly on the next poll.
-    let late = append_note(fixture, scope, 43).await.to_string();
-    let tail = call(
-        fixture,
-        writer,
-        77,
-        "recent_activity",
-        json!({"since": cursor, "limit": 20}),
-    )
-    .await
-    .unwrap();
-    let tail_notes: Vec<&str> = tail.structured_content["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|item| item["noteId"].as_str())
-        .collect();
-    assert_eq!(tail_notes, vec![late.as_str()]);
-    assert_eq!(tail.structured_content["truncated"], false);
-    assert_eq!(tail.structured_content["resyncRequired"], false);
-
-    // RFC-3339 timestamp filter works and rejects invalid formats.
-    let future_ts = call(
-        fixture,
-        reader,
-        78,
-        "recent_activity",
-        json!({"since": "2099-01-01T00:00:00Z", "limit": 20}),
-    )
-    .await
-    .unwrap();
-    assert!(
-        future_ts.structured_content["items"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(future_ts.structured_content["resyncRequired"], false);
-    let past_ts = call(
-        fixture,
-        reader,
-        79,
-        "recent_activity",
-        json!({"since": "2000-01-01T00:00:00Z", "limit": 5}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        past_ts.structured_content["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        5
-    );
-    assert_eq!(past_ts.structured_content["truncated"], true);
-    // Draining from a timestamp seed via returned cursors must visit all expected notes without skips.
-    let mut ts_seen = BTreeSet::new();
-    for note in past_ts.structured_content["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|item| item["noteId"].as_str())
-    {
-        ts_seen.insert(note.to_owned());
-    }
-    let mut ts_cursor = past_ts.structured_content["cursor"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let mut ts_key = 82u8;
-    loop {
-        let next_page = call(
-            fixture,
-            reader,
-            ts_key,
-            "recent_activity",
-            json!({"since": ts_cursor, "limit": 7}),
-        )
-        .await
-        .unwrap();
-        ts_key += 1;
-        assert!(ts_key <= 110, "timestamp-seeded drain must terminate");
-        for note in next_page.structured_content["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|item| item["noteId"].as_str())
-        {
-            ts_seen.insert(note.to_owned());
-        }
-        ts_cursor = next_page.structured_content["cursor"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        if next_page.structured_content["truncated"] == json!(false) {
-            break;
-        }
-    }
-    assert!(
-        expected.is_subset(&ts_seen) && ts_seen.contains(&late),
-        "timestamp-seeded pagination must not skip items between page 1 and cursor continuation"
-    );
-    assert!(
-        call(
-            fixture,
-            reader,
-            80,
-            "recent_activity",
-            json!({"since": "ra1:bad-base64!!!"})
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        call(
-            fixture,
-            reader,
-            81,
-            "recent_activity",
-            json!({"since": "not-a-timestamp"})
-        )
-        .await
-        .is_err()
-    );
-
-    // Mismatched HistoryIncarnation in a stateless cursor flags resyncRequired: true
-    // and emits a fresh cursor with the live incarnation.
-    let wrong_inc_payload = serde_json::to_vec(&json!({
-        "v": 1,
-        "s": [[scope.scope().space_id.as_str(), "ff".repeat(16), 1]]
-    }))
-    .unwrap();
-    let stale_cursor = format!("ra1:{}", encode_b64url(&wrong_inc_payload));
-    let resynced = call(
-        fixture,
-        reader,
-        82,
-        "recent_activity",
-        json!({"since": stale_cursor, "limit": 10}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(resynced.structured_content["resyncRequired"], true);
-    let refreshed_cursor = resynced.structured_content["cursor"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_ne!(refreshed_cursor, stale_cursor);
 }
 
 async fn append_note(fixture: &RuntimeFixture, scope: &SpaceContext, tag: u8) -> NoteId {

@@ -33,9 +33,12 @@ pub mod preparation_test {
     }
 }
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub(crate) use content::{
@@ -70,6 +73,7 @@ use crate::{
         BlobOwnerKind, BlobReferenceClaim, PreparedBlobSource, PublicationDiscard,
         RetirementReason, StagedBlobTicket, activate_and_bind_blob_ref_tx,
         bind_existing_active_blob_ref_tx, release_owner_blob_refs_tx,
+        release_owners_blob_refs_batch_tx,
     },
     changes::{EffectBodyV1, StoredAwaitReasonV1, build_effect_payload_draft},
     codec::{
@@ -296,10 +300,14 @@ struct StoredCommittedChatEntryV1 {
 
 impl StoredCommittedChatEntryV1 {
     fn into_committed(self) -> Committed<ChatEntry> {
+        self.into_committed_with_replay(false)
+    }
+
+    fn into_committed_with_replay(self, replayed: bool) -> Committed<ChatEntry> {
         Committed {
             value: self.value.into(),
             receipt: self.receipt,
-            replayed: false,
+            replayed,
         }
     }
 
@@ -1451,7 +1459,7 @@ async fn create_chat_impl(
                 {
                     return Err(DomainError::SpaceReadOnly.into());
                 }
-                auth.authorize_chat_thread_read(
+                let create_taint = auth.check_chat_thread_read(
                     &live_space.space,
                     &input.thread,
                     input.kind,
@@ -1462,6 +1470,7 @@ async fn create_chat_impl(
                 if let Some(existing) =
                     load_thread_head_opt_tx(tx, &scope.space_id, &input.thread).await?
                 {
+                    create_taint.discard();
                     authorize_thread_mutation(&auth, &live_space.space, &existing, false)?;
                     return Err(DomainError::validation(ValidationReason::DuplicateKey).into());
                 }
@@ -1469,9 +1478,11 @@ async fn create_chat_impl(
                 if let Some(pf) = &input.project_folder {
                     let frow = load_folder_head_row(tx, &scope.space_id, pf).await?;
                     if frow.lifecycle != Lifecycle::Active || frow.is_root || !frow.is_project {
+                        create_taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
                     }
                 }
+                create_taint.commit(&auth);
 
                 let seq = item_ctx.alloc_next_seq()?;
                 let rev_id = new_revision_id()?;
@@ -2000,6 +2011,7 @@ async fn append_chat_impl(
                             thread: replayed.value.thread.clone(),
                             leaf: replayed.value.seq,
                             before: None,
+                            after: None,
                             max_entries: limit,
                         },
                     )
@@ -2014,7 +2026,7 @@ async fn append_chat_impl(
         if replayed.value.tainted {
             ctx.auth().taint().mark_external_read();
         }
-        return Ok(replayed.into_committed());
+        return Ok(replayed.into_committed_with_replay(true));
     }
 
     if request.input.kind == ChatEntryKind::Human {
@@ -2077,14 +2089,15 @@ async fn append_chat_impl(
         }),
     };
 
-    let result: Result<StoredCommittedChatEntryV1, PortError> =
-        deadline.submit(store, &ctx.budget, intent).await;
+    let result: Result<(StoredCommittedChatEntryV1, bool), PortError> = deadline
+        .submit_with_replay(store, &ctx.budget, intent)
+        .await;
     settle_queue_upload(deadline, &ctx.budget, discard, &result).await?;
-    let stored = result?;
+    let (stored, replayed) = result?;
     if stored.value.tainted {
         ctx.auth().taint().mark_external_read();
     }
-    Ok(stored.into_committed())
+    Ok(stored.into_committed_with_replay(replayed))
 }
 
 struct AppendChatWrite {
@@ -2472,6 +2485,7 @@ async fn append_chat_tx(
     let mut folder_cache = FolderAncestryCache::default();
     let mut owner_notes = Vec::new();
 
+    let mut ref_taint = notarium_core::auth::TaintScope::new(&auth);
     for nref in &input.referenced_notes {
         if nref.space_id == scope.space_id {
             if is_note_purge_fenced_tx(tx, &scope.space_id, nref.note_id.as_str()).await? {
@@ -2491,7 +2505,7 @@ async fn append_chat_tx(
                     false,
                 )
                 .await?;
-            auth.authorize_read(&facts)?;
+            ref_taint.stage(auth.check_read(&facts)?);
             owner_notes.push(nref.note_id.clone());
         } else {
             if auth
@@ -2522,22 +2536,25 @@ async fn append_chat_tx(
                     false,
                 )
                 .await?;
-            auth.authorize_read(&facts)?;
+            ref_taint.stage(auth.check_read(&facts)?);
             if target_space.space.kind != SpaceKind::Instance {
-                auth.taint().mark_external_read();
+                ref_taint.stage(notarium_core::auth::PendingTaint::external());
                 effective_tainted = true;
             }
         }
     }
-    if auth.taint().is_tainted() {
+    let pending_ref_taint = ref_taint.into_pending();
+    if pending_ref_taint.will_taint() || auth.taint().is_tainted() {
         effective_tainted = true;
     }
 
     if effective_tainted
         && (th.kind == ChatThreadKind::SpaceGroup || live_space.space.kind == SpaceKind::Shared)
     {
+        pending_ref_taint.discard();
         return Err(DomainError::CrossSpaceTainted.into());
     }
+    pending_ref_taint.commit(&auth);
 
     if let Some(expected_rev) = &preconditions.revision
         && *expected_rev != th.head_rev_id
@@ -3549,14 +3566,15 @@ async fn consume_chat_input_impl(
                     return Err(DomainError::CrossSpaceTainted.into());
                 }
 
-                auth.authorize_chat_thread_read(
+                auth.check_chat_thread_read(
                     &live_space.space,
                     &th.thread_id,
                     th.kind,
                     &th.owner,
                     th.project_folder.as_ref(),
                     effective_tainted,
-                )?;
+                )?
+                .commit(&auth);
                 let author = PrincipalId::parse(&author_raw).map_err(|_| {
                     internal_not_committed("corrupt_pending_author", "invalid PrincipalId")
                 })?;
@@ -4377,6 +4395,267 @@ async fn find_nearest_non_redacted_ancestor_tx(
     }
 }
 
+async fn sanitize_chat_entry_receipts_batch_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    created_space_seqs: &[i64],
+) -> Result<(), PortError> {
+    if created_space_seqs.is_empty() {
+        return Ok(());
+    }
+    if created_space_seqs.len() == 1 {
+        return sanitize_chat_entry_receipt_tx(tx, scope, created_space_seqs[0]).await;
+    }
+    let mut payload_ids = BTreeSet::new();
+    for chunk in created_space_seqs.chunks(200) {
+        let pids: Vec<String> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let encoded = serde_json::to_string(chunk).map_err(|_| {
+                    internal_not_committed("encode_chat_rcpt_batch", "json encode failed")
+                })?;
+                let pids: Vec<String> = sqlx::query_scalar(
+                    "SELECT response_payload_id FROM command_receipts
+                     WHERE space_id = ?1 AND history_incarnation = ?2
+                       AND canonical_seq IN (SELECT CAST(value AS INTEGER) FROM json_each(?3))
+                       AND response_payload_id IS NOT NULL",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(scope.incarnation.as_bytes().as_slice())
+                .bind(&encoded)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_find_chat_rcpt_batch", err.to_string())
+                })?;
+
+                sqlx::query(
+                    "UPDATE command_receipts SET response_payload_id = NULL
+                     WHERE space_id = ?1 AND history_incarnation = ?2
+                       AND canonical_seq IN (SELECT CAST(value AS INTEGER) FROM json_each(?3))",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(scope.incarnation.as_bytes().as_slice())
+                .bind(&encoded)
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_null_chat_rcpt_batch", err.to_string())
+                })?;
+                pids
+            }
+            BackendConn::Postgres(conn) => {
+                let pids: Vec<String> = sqlx::query_scalar(
+                    "SELECT response_payload_id FROM command_receipts
+                     WHERE space_id = $1 AND history_incarnation = $2
+                       AND canonical_seq = ANY($3::bigint[])
+                       AND response_payload_id IS NOT NULL",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(scope.incarnation.as_bytes().as_slice())
+                .bind(chunk)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("pg_find_chat_rcpt_batch", err.to_string())
+                })?;
+
+                sqlx::query(
+                    "UPDATE command_receipts SET response_payload_id = NULL
+                     WHERE space_id = $1 AND history_incarnation = $2
+                       AND canonical_seq = ANY($3::bigint[])",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(scope.incarnation.as_bytes().as_slice())
+                .bind(chunk)
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("pg_null_chat_rcpt_batch", err.to_string())
+                })?;
+                pids
+            }
+        };
+        payload_ids.extend(pids);
+    }
+
+    let pids_vec: Vec<String> = payload_ids.into_iter().collect();
+    for chunk in pids_vec.chunks(200) {
+        match tx {
+            BackendConn::Sqlite(conn) => {
+                let encoded = serde_json::to_string(chunk).map_err(|_| {
+                    internal_not_committed("encode_chat_payload_batch", "json encode failed")
+                })?;
+                sqlx::query(
+                    "UPDATE change_payloads SET erased_by_purge = 1, effect_msgpack = NULL
+                     WHERE space_id = ?1 AND payload_id IN (SELECT value FROM json_each(?2))",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(&encoded)
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_erase_chat_rcpt_batch", err.to_string())
+                })?;
+            }
+            BackendConn::Postgres(conn) => {
+                sqlx::query(
+                    "UPDATE change_payloads SET erased_by_purge = 1, effect_msgpack = NULL
+                     WHERE space_id = $1 AND payload_id = ANY($2::text[])",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(chunk)
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("pg_erase_chat_rcpt_batch", err.to_string())
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deduplicating upward walk over `anc_256_seq` pointers from `start_seqs` down
+/// to `spine_base`, visiting each shared mod-256 spine node at most once across
+/// all candidates.
+async fn walk_anc_256_spine_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    thread_id: &ChatThreadId,
+    start_seqs: &[i64],
+    spine_base: u32,
+) -> Result<std::collections::HashMap<i64, (u32, Option<i64>)>, PortError> {
+    if start_seqs.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<(i64, i32, Option<i64>)> = match tx {
+        BackendConn::Sqlite(conn) => {
+            let encoded = serde_json::to_string(start_seqs)
+                .map_err(|_| internal_not_committed("encode_spine_starts", "json encode failed"))?;
+            sqlx::query_as(
+                "WITH RECURSIVE spine(entry_seq, branch_depth, anc_256_seq) AS (
+                     SELECT e.entry_seq, CAST(e.branch_depth AS INTEGER), e.anc_256_seq
+                     FROM json_each(?3) s
+                     CROSS JOIN chat_entries e
+                     WHERE e.space_id = ?1 AND e.thread_id = ?2
+                       AND e.entry_seq = CAST(s.value AS INTEGER)
+                     UNION
+                     SELECT e.entry_seq, CAST(e.branch_depth AS INTEGER), e.anc_256_seq
+                     FROM spine sp
+                     CROSS JOIN chat_entries e
+                     WHERE e.space_id = ?1 AND e.thread_id = ?2
+                       AND e.entry_seq = sp.anc_256_seq
+                       AND sp.anc_256_seq IS NOT NULL
+                       AND sp.branch_depth > ?4
+                       AND e.branch_depth < sp.branch_depth
+                 )
+                 SELECT entry_seq, branch_depth, anc_256_seq FROM spine",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(&encoded)
+            .bind(i64::from(spine_base))
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_walk_anc256_spine", err.to_string()))?
+        }
+        BackendConn::Postgres(conn) => sqlx::query_as(
+            "WITH RECURSIVE spine(entry_seq, branch_depth, anc_256_seq) AS (
+                 SELECT e.entry_seq, CAST(e.branch_depth AS INTEGER), e.anc_256_seq
+                 FROM chat_entries e
+                 WHERE e.space_id = $1 AND e.thread_id = $2
+                   AND e.entry_seq = ANY($3::bigint[])
+                 UNION
+                 SELECT e.entry_seq, CAST(e.branch_depth AS INTEGER), e.anc_256_seq
+                 FROM spine sp
+                 CROSS JOIN LATERAL (
+                     SELECT entry_seq, branch_depth, anc_256_seq
+                     FROM chat_entries ce
+                     WHERE ce.space_id = $1 AND ce.thread_id = $2
+                       AND ce.entry_seq = sp.anc_256_seq
+                     LIMIT 1
+                 ) e
+                 WHERE sp.anc_256_seq IS NOT NULL
+                   AND sp.branch_depth > $4
+                   AND e.branch_depth < sp.branch_depth
+             )
+             SELECT entry_seq, branch_depth, anc_256_seq FROM spine",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(start_seqs)
+        .bind(i64::from(spine_base))
+        .fetch_all(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("pg_walk_anc256_spine", err.to_string()))?,
+    };
+    let mut map = std::collections::HashMap::with_capacity(rows.len());
+    for (seq, depth, anc_256) in rows {
+        let depth_u32 = u32::try_from(depth)
+            .map_err(|_| internal_not_committed("corrupt_spine_depth", "negative branch_depth"))?;
+        map.insert(seq, (depth_u32, anc_256));
+    }
+    Ok(map)
+}
+
+async fn descendant_compactions_downward_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    thread_id: &ChatThreadId,
+    target_entry_seq: i64,
+) -> Result<Vec<i64>, PortError> {
+    match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(
+            "WITH RECURSIVE desc_tree(entry_seq, kind, checkpoint_stale) AS (
+                 SELECT entry_seq, kind, checkpoint_stale
+                 FROM chat_entries
+                 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3
+                 UNION ALL
+                 SELECT e.entry_seq, e.kind, e.checkpoint_stale
+                 FROM desc_tree d
+                 CROSS JOIN chat_entries e
+                 WHERE e.space_id = ?1 AND e.thread_id = ?2
+                   AND e.parent_seq = d.entry_seq
+                   AND e.entry_seq > d.entry_seq
+             )
+             SELECT entry_seq
+             FROM desc_tree
+             WHERE entry_seq > ?3 AND kind = 'compaction' AND checkpoint_stale = 0
+             ORDER BY entry_seq ASC",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(target_entry_seq)
+        .fetch_all(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_desc_compactions_downward", err.to_string())),
+        BackendConn::Postgres(conn) => sqlx::query_scalar(
+            "WITH RECURSIVE desc_tree(entry_seq, kind, checkpoint_stale) AS (
+                 SELECT entry_seq, kind, checkpoint_stale
+                 FROM chat_entries
+                 WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3
+                 UNION ALL
+                 SELECT e.entry_seq, e.kind, e.checkpoint_stale
+                 FROM desc_tree d
+                 JOIN chat_entries e
+                   ON e.space_id = $1 AND e.thread_id = $2
+                  AND e.parent_seq = d.entry_seq
+                  AND e.entry_seq > d.entry_seq
+             )
+             SELECT entry_seq
+             FROM desc_tree
+             WHERE entry_seq > $3 AND kind = 'compaction' AND checkpoint_stale = 0
+             ORDER BY entry_seq ASC",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(target_entry_seq)
+        .fetch_all(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("pg_desc_compactions_downward", err.to_string())),
+    }
+}
+
 async fn mark_descendant_compactions_stale_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
@@ -4386,123 +4665,252 @@ async fn mark_descendant_compactions_stale_tx(
     redaction_seq: i64,
     zero_refs: &mut Vec<ContentDigest>,
 ) -> Result<Vec<ThreadEntrySeq>, PortError> {
-    const PAGE_SIZE: usize = 256;
+    const FAST_COMPACTION_LIMIT: usize = 256;
     let space_id = &scope.space_id;
-    let mut cursor_seq = target_entry_seq.get() as i64;
-    let mut out = Vec::new();
+    let target_raw = target_entry_seq.get() as i64;
 
-    loop {
-        let candidates: Vec<(i64, i32)> = match tx {
-            BackendConn::Sqlite(conn) => sqlx::query_as(
-                "SELECT entry_seq, CAST(branch_depth AS INTEGER)
-                 FROM chat_entries INDEXED BY idx_chat_entries_compaction
-                 WHERE space_id = ? AND thread_id = ?
-                   AND kind = 'compaction' AND checkpoint_stale = 0
-                   AND entry_seq > ?
-                 ORDER BY entry_seq ASC
-                 LIMIT ?",
-            )
-            .bind(space_id.as_str())
-            .bind(thread_id.as_str())
-            .bind(cursor_seq)
-            .bind(PAGE_SIZE as i64)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_desc_compactions", err.to_string()))?,
-            BackendConn::Postgres(conn) => sqlx::query_as(
-                "SELECT entry_seq, CAST(branch_depth AS INTEGER)
-                 FROM chat_entries
-                 WHERE space_id = $1 AND thread_id = $2
-                   AND kind = 'compaction' AND checkpoint_stale = 0
-                   AND entry_seq > $3
-                 ORDER BY entry_seq ASC
-                 LIMIT $4",
-            )
-            .bind(space_id.as_str())
-            .bind(thread_id.as_str())
-            .bind(cursor_seq)
-            .bind(PAGE_SIZE as i64)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_desc_compactions", err.to_string()))?,
-        };
-        if candidates.is_empty() {
-            break;
-        }
-        let fetched = candidates.len();
-        cursor_seq = candidates
-            .last()
-            .expect("non-empty compaction candidate page")
-            .0;
+    // 1. Bounded probe via `idx_chat_entries_compaction`:
+    //    - 0 active compactions after `target_entry_seq` -> O(1) immediate return.
+    //    - 1..=256 active compactions -> Align-then-Spine with shared mod-256 spine
+    //      deduplication (visits each shared spine checkpoint at most once).
+    //    - >256 active compactions -> 1-query downward recursive CTE via
+    //      `idx_chat_entries_parent` (visits each subtree node at most once).
+    let probe_limit = (FAST_COMPACTION_LIMIT + 1) as i64;
+    let candidates: Vec<(i64, i32)> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(
+            "SELECT entry_seq, CAST(branch_depth AS INTEGER)
+             FROM chat_entries INDEXED BY idx_chat_entries_compaction
+             WHERE space_id = ?1 AND thread_id = ?2
+               AND kind = 'compaction' AND checkpoint_stale = 0
+               AND entry_seq > ?3
+             ORDER BY entry_seq ASC
+             LIMIT ?4",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(target_raw)
+        .bind(probe_limit)
+        .fetch_all(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_desc_compactions", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_as(
+            "SELECT entry_seq, CAST(branch_depth AS INTEGER)
+             FROM chat_entries
+             WHERE space_id = $1 AND thread_id = $2
+               AND kind = 'compaction' AND checkpoint_stale = 0
+               AND entry_seq > $3
+             ORDER BY entry_seq ASC
+             LIMIT $4",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(target_raw)
+        .bind(probe_limit)
+        .fetch_all(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("pg_desc_compactions", err.to_string()))?,
+    };
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
 
-        let mut eligible = Vec::new();
-        let mut jump_reqs = Vec::new();
-        for (cand_raw, cand_depth) in candidates {
-            if cand_depth < 0 || (cand_depth as u32) <= target_depth {
+    let mut raw_seqs: Vec<i64> = if candidates.len() > FAST_COMPACTION_LIMIT {
+        descendant_compactions_downward_tx(tx, space_id, thread_id, target_raw).await?
+    } else {
+        let mut matched = Vec::new();
+        let mut near_eligible: Vec<(i64, ThreadEntrySeq)> = Vec::new();
+        let mut near_reqs: Vec<(ChatThreadId, ThreadEntrySeq, u32)> = Vec::new();
+        let mut far_eligible: Vec<(i64, ThreadEntrySeq, u32)> = Vec::new();
+        let mut align_reqs: Vec<(ChatThreadId, ThreadEntrySeq, u32)> = Vec::new();
+
+        for (cand_raw, cand_depth_raw) in candidates {
+            if cand_depth_raw < 0 || (cand_depth_raw as u32) <= target_depth {
                 continue;
             }
+            let cand_depth = cand_depth_raw as u32;
             let cand_seq = queue::seq_from_db(cand_raw)?;
-            eligible.push((cand_raw, cand_seq));
-            jump_reqs.push((thread_id.clone(), cand_seq, target_depth));
-        }
-        let jumped = search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &jump_reqs).await?;
-        let mut raw_seqs = Vec::new();
-        for (cand_raw, cand_seq) in eligible {
-            if jumped.get(&(thread_id.clone(), cand_seq, target_depth)) == Some(&target_entry_seq) {
-                raw_seqs.push(cand_raw);
+            if cand_depth - target_depth < 256 {
+                near_eligible.push((cand_raw, cand_seq));
+                near_reqs.push((thread_id.clone(), cand_seq, target_depth));
+            } else {
+                let aligned_depth = (cand_depth / 256) * 256;
+                far_eligible.push((cand_raw, cand_seq, aligned_depth));
+                if aligned_depth < cand_depth {
+                    align_reqs.push((thread_id.clone(), cand_seq, aligned_depth));
+                }
             }
         }
 
-        for raw in raw_seqs {
-            let created_at: i64 = match tx {
-                BackendConn::Sqlite(conn) => {
-                    sqlx::query_scalar(
-                        "UPDATE chat_entries SET checkpoint_stale = 1, kind='redacted', inline_text=NULL,
-                                payload_blake3=NULL, referenced_notes_json='[]', compacts_through=NULL,
-                                body_format=0, redacted_at_seq=COALESCE(redacted_at_seq, ?4)
-                         WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3 RETURNING created_space_seq",
-                    )
-                    .bind(space_id.as_str())
-                    .bind(thread_id.as_str())
-                    .bind(raw)
-                    .bind(redaction_seq)
-                    .fetch_one(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("sqlite_mark_compaction_stale", err.to_string())
-                    })?
+        if !near_reqs.is_empty() {
+            let jumped =
+                search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &near_reqs).await?;
+            for (cand_raw, cand_seq) in near_eligible {
+                if jumped.get(&(thread_id.clone(), cand_seq, target_depth))
+                    == Some(&target_entry_seq)
+                {
+                    matched.push(cand_raw);
                 }
-                BackendConn::Postgres(conn) => {
-                    sqlx::query_scalar(
-                        "UPDATE chat_entries SET checkpoint_stale = 1, kind='redacted', inline_text=NULL,
-                                payload_blake3=NULL, referenced_notes_json='[]', compacts_through=NULL,
-                                body_format=0, redacted_at_seq=COALESCE(redacted_at_seq, $4)
-                         WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3 RETURNING created_space_seq",
-                    )
-                    .bind(space_id.as_str())
-                    .bind(thread_id.as_str())
-                    .bind(raw)
-                    .bind(redaction_seq)
-                    .fetch_one(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("pg_mark_compaction_stale", err.to_string())
-                    })?
-                }
+            }
+        }
+
+        if !far_eligible.is_empty() {
+            let spine_base = ((target_depth / 256) + 1) * 256;
+            let aligned_map = if align_reqs.is_empty() {
+                BTreeMap::new()
+            } else {
+                search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &align_reqs).await?
             };
-            crate::projection_chat::clear_chat_note_refs_tx(tx, space_id, thread_id, raw).await?;
-            let owner = format!("{}:{raw}", thread_id.as_str());
-            zero_refs.extend(
-                release_owner_blob_refs_tx(tx, space_id, BlobOwnerKind::ChatEntry, &owner).await?,
-            );
-            sanitize_chat_entry_receipt_tx(tx, scope, created_at).await?;
+            let mut cand_aligned: Vec<(i64, i64, u32)> = Vec::with_capacity(far_eligible.len());
+            let mut spine_starts_set = BTreeSet::new();
+            for (cand_raw, cand_seq, aligned_depth) in far_eligible {
+                let aligned_seq = if aligned_depth == 0 {
+                    continue;
+                } else if let Some(&landed) =
+                    aligned_map.get(&(thread_id.clone(), cand_seq, aligned_depth))
+                {
+                    landed.get() as i64
+                } else {
+                    cand_raw
+                };
+                if aligned_depth > spine_base {
+                    spine_starts_set.insert(aligned_seq);
+                }
+                cand_aligned.push((cand_raw, aligned_seq, aligned_depth));
+            }
+
+            let spine_starts: Vec<i64> = spine_starts_set.into_iter().collect();
+            let spine_edges =
+                walk_anc_256_spine_tx(tx, space_id, thread_id, &spine_starts, spine_base).await?;
+
+            // Resolve each unique aligned node down to its `spine_base` ancestor in memory.
+            let mut resolved_base: std::collections::HashMap<i64, Option<i64>> =
+                std::collections::HashMap::new();
+            let mut unique_base_nodes = BTreeSet::new();
+            for &(_, aligned_seq, aligned_depth) in &cand_aligned {
+                if resolved_base.contains_key(&aligned_seq) {
+                    continue;
+                }
+                let landed = if aligned_depth == spine_base {
+                    Some(aligned_seq)
+                } else {
+                    let mut cur = aligned_seq;
+                    let mut steps = 0usize;
+                    loop {
+                        if steps > 100_000 {
+                            break None;
+                        }
+                        steps += 1;
+                        let Some(&(depth, anc_256)) = spine_edges.get(&cur) else {
+                            break None;
+                        };
+                        if depth == spine_base {
+                            break Some(cur);
+                        }
+                        if depth < spine_base {
+                            break None;
+                        }
+                        let Some(next) = anc_256 else {
+                            break None;
+                        };
+                        cur = next;
+                    }
+                };
+                if let Some(base_seq) = landed {
+                    unique_base_nodes.insert(base_seq);
+                }
+                resolved_base.insert(aligned_seq, landed);
+            }
+
+            let mut final_reqs = Vec::with_capacity(unique_base_nodes.len());
+            for base_raw in &unique_base_nodes {
+                final_reqs.push((
+                    thread_id.clone(),
+                    queue::seq_from_db(*base_raw)?,
+                    target_depth,
+                ));
+            }
+            let final_jumped =
+                search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &final_reqs).await?;
+            for (cand_raw, aligned_seq, _) in cand_aligned {
+                if let Some(Some(base_raw)) = resolved_base.get(&aligned_seq) {
+                    let base_seq = queue::seq_from_db(*base_raw)?;
+                    if final_jumped.get(&(thread_id.clone(), base_seq, target_depth))
+                        == Some(&target_entry_seq)
+                    {
+                        matched.push(cand_raw);
+                    }
+                }
+            }
+        }
+
+        matched.sort_unstable();
+        matched.dedup();
+        matched
+    };
+
+    if raw_seqs.is_empty() {
+        return Ok(Vec::new());
+    }
+    raw_seqs.sort_unstable();
+    raw_seqs.dedup();
+
+    // 2. Batch stale updates, note-ref cleanup, blob-ref release, and receipt sanitization.
+    let mut out = Vec::with_capacity(raw_seqs.len());
+    for chunk in raw_seqs.chunks(200) {
+        let created_seqs: Vec<i64> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let encoded = serde_json::to_string(chunk).map_err(|_| {
+                    internal_not_committed("encode_mark_compaction_stale", "json encode failed")
+                })?;
+                sqlx::query_scalar(
+                    "UPDATE chat_entries SET checkpoint_stale = 1, kind='redacted', inline_text=NULL,
+                            payload_blake3=NULL, referenced_notes_json='[]', compacts_through=NULL,
+                            body_format=0, redacted_at_seq=COALESCE(redacted_at_seq, ?4)
+                     WHERE space_id = ?1 AND thread_id = ?2
+                       AND entry_seq IN (SELECT CAST(value AS INTEGER) FROM json_each(?3))
+                     RETURNING created_space_seq",
+                )
+                .bind(space_id.as_str())
+                .bind(thread_id.as_str())
+                .bind(&encoded)
+                .bind(redaction_seq)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_mark_compaction_stale", err.to_string())
+                })?
+            }
+            BackendConn::Postgres(conn) => sqlx::query_scalar(
+                "UPDATE chat_entries SET checkpoint_stale = 1, kind='redacted', inline_text=NULL,
+                        payload_blake3=NULL, referenced_notes_json='[]', compacts_through=NULL,
+                        body_format=0, redacted_at_seq=COALESCE(redacted_at_seq, $4)
+                 WHERE space_id = $1 AND thread_id = $2
+                   AND entry_seq = ANY($3::bigint[])
+                 RETURNING created_space_seq",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(chunk)
+            .bind(redaction_seq)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("pg_mark_compaction_stale", err.to_string()))?,
+        };
+        crate::projection_chat::clear_chat_note_refs_batch_tx(tx, space_id, thread_id, chunk)
+            .await?;
+        let owners: Vec<String> = chunk
+            .iter()
+            .map(|raw| format!("{}:{raw}", thread_id.as_str()))
+            .collect();
+        zero_refs.extend(
+            release_owners_blob_refs_batch_tx(tx, space_id, BlobOwnerKind::ChatEntry, &owners)
+                .await?,
+        );
+        sanitize_chat_entry_receipts_batch_tx(tx, scope, &created_seqs).await?;
+        for &raw in chunk {
             out.push(ThreadEntrySeq::new(u64::try_from(raw).map_err(|_| {
                 internal_not_committed("corrupt_compaction_seq", "negative entry_seq")
             })?)?);
-        }
-
-        if fetched < PAGE_SIZE {
-            break;
         }
     }
 

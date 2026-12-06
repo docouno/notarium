@@ -75,7 +75,7 @@ fn validate_folder_path(raw: &str, allow_empty: bool) -> Result<(), PortError> {
     let mut depth = 0usize;
     for segment in trimmed.split('/') {
         depth += 1;
-        if depth > 256 {
+        if depth > notarium_core::model::MAX_FOLDER_DEPTH {
             return Err(invalid(ValidationReason::InvalidPathComponent));
         }
         validate_component(segment)?;
@@ -455,7 +455,7 @@ async fn plan(
             authorize_folder_direct_write(call, &address.scope, &dest).await?;
             if dest.reference.folder_id == source.reference.folder_id
                 || dest.ancestor_folders.contains(&source.reference.folder_id)
-                || dest.ancestor_folders.len() > 256
+                || dest.ancestor_folders.len() > notarium_core::model::MAX_FOLDER_DEPTH
                 || (source.project.as_ref() == Some(&source.reference.folder_id)
                     && dest.parent.is_some())
             {

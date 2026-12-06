@@ -444,18 +444,6 @@ pub(super) async fn validate_confirmed_view_with_schema_journal(
     let changed_body = Carrier::scan(changed)?.body;
     let changed_md = markdown::analyze(changed, changed_body)?;
     let reparsed = notarium_syntax::nota::analyze(changed, changed_body, note, &changed_md, false)?;
-    let block = reparsed
-        .blocks
-        .iter()
-        .find(|block| block.id.as_ref() == Some(view_key))
-        .ok_or_else(|| invalid(ValidationReason::InvalidView))?;
-    if block.state != notarium_core::document::ViewState::Ready {
-        return Err(invalid(ValidationReason::InvalidView));
-    }
-    let config = block
-        .config
-        .as_ref()
-        .ok_or_else(|| invalid(ValidationReason::InvalidView))?;
     let ((), schema_revision) = with_journaled_view_schema(
         call,
         scope,
@@ -463,7 +451,7 @@ pub(super) async fn validate_confirmed_view_with_schema_journal(
         Some("notarium.mcp.confirmed-edit-note.v1"),
         None,
         |fields| {
-            notarium_syntax::nota::spec::validate_view_config(config, view_key, fields)?;
+            notarium_syntax::nota::spec::compile_views(&reparsed.blocks, fields).get(view_key)?;
             Ok(())
         },
     )
@@ -675,7 +663,7 @@ mod tests {
         let route = note_route();
         let key = ViewKey::from_bytes([5; 16]);
         let other = ViewKey::from_bytes([6; 16]);
-        let original_fence = format!("```nota\nid: {other}\ntype: table\n```\n");
+        let original_fence = format!("```nota\nid: {other}\ntype: list\n```\n");
         let source = format!("Intro.\n\n```nota\nid: {key}\ntype: table\n```\n\n{original_fence}");
         let replace: EditInput = decode(json!({
             "ref": route.note, "operation": "findReplace",
@@ -683,11 +671,11 @@ mod tests {
         }))
         .unwrap();
         let schema = BTreeMap::new();
-        assert!(
-            replace
-                .plan(&source, DocClass::UserDoc, &route, &schema)
-                .is_err()
-        );
+        assert!(matches!(
+            replace.plan(&source, DocClass::UserDoc, &route, &schema),
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidView
+        ));
         let append: EditInput = decode(json!({
             "ref": route.note, "operation": "append", "content": "Another paragraph.",
         }))

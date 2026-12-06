@@ -103,6 +103,21 @@ impl DenseNodeId {
     }
 }
 
+/// Compact generation-bound set of dense projection node indices.
+///
+/// `PortableRoaring` carries standard portable roaring bitmap bytes across the
+/// `notarium-projections` -> `notarium-search` port boundary without
+/// materializing `O(N)` `Vec<DenseNodeId>` allocations or adding `croaring` to
+/// `notarium-core`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DenseNodeSet {
+    Ids(Vec<DenseNodeId>),
+    PortableRoaring {
+        generation: ProjectionGeneration,
+        bytes: Vec<u8>,
+    },
+}
+
 /// A borrowed generation-bound traversal over compact snapshot indices.
 /// CSR slices need no allocation. Compressed sets can expose a lazy iterator
 /// without expanding every member or exposing their storage implementation.

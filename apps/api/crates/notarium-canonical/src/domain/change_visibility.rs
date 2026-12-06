@@ -10,7 +10,7 @@ use crate::{
 };
 use notarium_core::{
     DomainError,
-    auth::{EngineAuthContext, PrincipalKind},
+    auth::{EngineAuthContext, PendingTaint, PrincipalKind},
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{JobId, NoteId, RevisionId, SpaceSeq},
@@ -46,8 +46,9 @@ pub(crate) struct ChangeVisibility<'a> {
     preloaded_heads: Option<BTreeMap<NoteId, NoteHeadRow>>,
     all_notes_visible: bool,
     live_notes: HashMap<NoteId, bool>,
-    jobs: HashMap<JobId, Option<Arc<[NoteId]>>>,
-    visible_versions: HashMap<NoteId, Option<RevisionId>>,
+    #[allow(clippy::type_complexity)]
+    jobs: HashMap<JobId, Option<(Arc<[NoteId]>, bool)>>,
+    visible_versions: HashMap<NoteId, Option<(RevisionId, bool)>>,
 }
 
 impl<'a> ChangeVisibility<'a> {
@@ -163,11 +164,18 @@ impl<'a> ChangeVisibility<'a> {
         note: &NoteId,
         preloaded_rev: Option<&StoredRevisionRecord>,
         want_provenance: bool,
-    ) -> Result<(Option<RevisionId>, Option<NoteProvenance>), PortError> {
+    ) -> Result<(Option<RevisionId>, Option<NoteProvenance>, PendingTaint), PortError> {
         if !want_provenance && let Some(known) = self.visible_versions.get(note) {
-            return Ok((known.clone(), None));
+            return Ok(match known {
+                Some((rev, external)) => (
+                    Some(rev.clone()),
+                    None,
+                    PendingTaint::from_external(*external),
+                ),
+                None => (None, None, PendingTaint::CLEAN),
+            });
         }
-        let result: Result<(RevisionId, Option<NoteProvenance>), PortError> = async {
+        let result: Result<(RevisionId, Option<NoteProvenance>, PendingTaint), PortError> = async {
             if !self.live_note_visible(tx, note).await? {
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -206,7 +214,7 @@ impl<'a> ChangeVisibility<'a> {
                     false,
                 )
                 .await?;
-            self.auth.authorize_read(&facts)?;
+            let taint = self.auth.check_read(&facts)?;
             let provenance = want_provenance.then(|| {
                 ancestry.note_provenance(
                     note,
@@ -216,18 +224,18 @@ impl<'a> ChangeVisibility<'a> {
                     meta.logical_updated_at.unwrap_or(revision.created_at),
                 )
             });
-            Ok((revision.revision_id.clone(), provenance))
+            Ok((revision.revision_id.clone(), provenance, taint))
         }
         .await;
         match admitted(result)? {
-            Some((rev_id, provenance)) => {
+            Some((rev_id, provenance, taint)) => {
                 self.visible_versions
-                    .insert(note.clone(), Some(rev_id.clone()));
-                Ok((Some(rev_id), provenance))
+                    .insert(note.clone(), Some((rev_id.clone(), taint.will_taint())));
+                Ok((Some(rev_id), provenance, taint))
             }
             None => {
                 self.visible_versions.insert(note.clone(), None);
-                Ok((None, None))
+                Ok((None, None, PendingTaint::CLEAN))
             }
         }
     }
@@ -236,38 +244,49 @@ impl<'a> ChangeVisibility<'a> {
         &mut self,
         tx: &mut BackendConn<'_>,
         note: &NoteId,
-    ) -> Result<Option<RevisionId>, PortError> {
-        Ok(self.note_version_inner(tx, note, None, false).await?.0)
+    ) -> Result<(Option<RevisionId>, PendingTaint), PortError> {
+        let (rev, _, taint) = self.note_version_inner(tx, note, None, false).await?;
+        Ok((rev, taint))
     }
 
     async fn authorize_job(
         &mut self,
         tx: &mut BackendConn<'_>,
         job: &JobId,
-    ) -> Result<(), PortError> {
-        let notes = match self.jobs.get(job) {
-            Some(cached) => cached.clone(),
+    ) -> Result<PendingTaint, PortError> {
+        let (notes, mut taint) = match self.jobs.get(job) {
+            Some(Some((notes, external))) => {
+                (notes.clone(), PendingTaint::from_external(*external))
+            }
+            Some(None) => return Err(DomainError::ResourceNotFound.into()),
             None => {
                 let found = admitted(
                     crate::peers::read_visible_job_tx(tx, &self.space.space, self.auth, job).await,
                 )?;
-                let notes = found.map(|job| match job.kind {
-                    ContentJobKind::Export { notes, .. } if !self.all_notes_visible => {
-                        Arc::from(notes)
-                    }
-                    _ => Arc::from([]),
+                let cached = found.map(|(job, taint)| {
+                    let notes: Arc<[NoteId]> = match job.kind {
+                        ContentJobKind::Export { notes, .. } if !self.all_notes_visible => {
+                            Arc::from(notes)
+                        }
+                        _ => Arc::from([]),
+                    };
+                    (notes, taint.will_taint())
                 });
-                self.jobs.insert(job.clone(), notes.clone());
-                notes
+                self.jobs.insert(job.clone(), cached.clone());
+                let (notes, external) = cached.ok_or(DomainError::ResourceNotFound)?;
+                (notes, PendingTaint::from_external(external))
             }
-        }
-        .ok_or(DomainError::ResourceNotFound)?;
+        };
         for note in notes.iter() {
-            self.note_version(tx, note)
-                .await?
-                .ok_or(DomainError::ResourceNotFound)?;
+            let (rev, note_taint) = self.note_version(tx, note).await?;
+            if rev.is_none() {
+                taint.discard();
+                note_taint.discard();
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            taint.merge(note_taint);
         }
-        Ok(())
+        Ok(taint)
     }
 
     pub(crate) async fn filter(
@@ -275,7 +294,13 @@ impl<'a> ChangeVisibility<'a> {
         tx: &mut BackendConn<'_>,
         change: &mut Change,
     ) -> Result<bool, PortError> {
-        self.filter_page_change(tx, change, None, false).await
+        match self.filter_page_change(tx, change, None, false).await? {
+            Some(taint) => {
+                taint.commit(self.auth);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     pub(crate) async fn filter_page_change(
@@ -284,7 +309,7 @@ impl<'a> ChangeVisibility<'a> {
         change: &mut Change,
         preloaded_rev: Option<&StoredRevisionRecord>,
         with_provenance: bool,
-    ) -> Result<bool, PortError> {
+    ) -> Result<Option<PendingTaint>, PortError> {
         let cut = change.command_range.last_seq;
         if self.cut != cut {
             self.cut = cut;
@@ -307,7 +332,7 @@ impl<'a> ChangeVisibility<'a> {
             && change.lifecycle != Lifecycle::Purged
             && change.class != Some(DocClass::EncryptedNote);
         let mut computed_provenance: Option<NoteProvenance> = None;
-        let allowed: Result<(), PortError> = async {
+        let allowed: Result<PendingTaint, PortError> = async {
             match &change.entity {
                 EntityId::Note(note) if self.all_notes_visible => {
                     if change.lifecycle != Lifecycle::Purged {
@@ -326,8 +351,9 @@ impl<'a> ChangeVisibility<'a> {
                             return Err(DomainError::ResourceNotFound.into());
                         }
                     }
-                    self.auth
-                        .authorize_folder_read(space, &record.root_folder_id, &[])?;
+                    Ok(self
+                        .auth
+                        .check_folder_read(space, &record.root_folder_id, &[])?)
                 }
                 EntityId::Note(_) if change.kind == ChangeKind::Purge => {
                     let grant = self
@@ -344,14 +370,18 @@ impl<'a> ChangeVisibility<'a> {
                     {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    self.auth
-                        .authorize_folder_read(space, &record.root_folder_id, &[])?;
+                    Ok(self
+                        .auth
+                        .check_folder_read(space, &record.root_folder_id, &[])?)
                 }
                 EntityId::Note(note) => {
-                    let (version, provenance) = self
+                    let (version, provenance, mut taint) = self
                         .note_version_inner(tx, note, preloaded_rev, want_note_provenance)
                         .await?;
-                    let version = version.ok_or(DomainError::ResourceNotFound)?;
+                    let Some(version) = version else {
+                        taint.discard();
+                        return Err(DomainError::ResourceNotFound.into());
+                    };
                     if version == change.revision {
                         computed_provenance = provenance;
                     } else if change.kind == ChangeKind::Move {
@@ -366,15 +396,23 @@ impl<'a> ChangeVisibility<'a> {
                         let RevisionMetadataPayload::Rank(rank) =
                             RevisionMetadataEnvelope::decode(&raw)?.payload
                         else {
+                            taint.discard();
                             return Err(DomainError::ResourceNotFound.into());
                         };
                         if rank.target_note_id != *note {
+                            taint.discard();
                             return Err(DomainError::ResourceNotFound.into());
                         }
-                        self.note_version(tx, &rank.view_note_id)
-                            .await?
-                            .ok_or(DomainError::ResourceNotFound)?;
+                        let (view_rev, view_taint) =
+                            self.note_version(tx, &rank.view_note_id).await?;
+                        if view_rev.is_none() {
+                            taint.discard();
+                            view_taint.discard();
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        taint.merge(view_taint);
                     }
+                    Ok(taint)
                 }
                 EntityId::Folder(folder)
                     if self
@@ -383,7 +421,7 @@ impl<'a> ChangeVisibility<'a> {
                         .get(&space.id)
                         .is_some_and(|g| g.project_root.is_none()) =>
                 {
-                    self.auth.authorize_folder_read(space, folder, &[])?;
+                    Ok(self.auth.check_folder_read(space, folder, &[])?)
                 }
                 EntityId::Folder(folder) => {
                     let live = self
@@ -395,8 +433,7 @@ impl<'a> ChangeVisibility<'a> {
                         .historical
                         .load_ancestry_tx(tx, &space.id, folder, false)
                         .await?;
-                    self.auth
-                        .authorize_folder_read(space, folder, &old.ancestors)?;
+                    Ok(self.auth.check_folder_read(space, folder, &old.ancestors)?)
                 }
                 EntityId::Thread(id) => {
                     let tainted =
@@ -413,27 +450,22 @@ impl<'a> ChangeVisibility<'a> {
                     let RevisionMetadataPayload::Thread(meta) = old.metadata.payload else {
                         return Err(DomainError::validation(ValidationReason::InvalidState).into());
                     };
-                    self.auth.can_view_chat_thread(
+                    Ok(self.auth.check_chat_thread_read(
                         space,
                         id,
                         meta.kind,
                         &meta.owner_id,
                         meta.project_folder_id.as_ref(),
-                        meta.tainted,
-                    )?;
-                    self.auth
-                        .mark_chat_read_taint(space, tainted || meta.tainted);
+                        tainted || meta.tainted,
+                    )?)
                 }
-                EntityId::Job(id) => {
-                    self.authorize_job(tx, id).await?;
-                }
+                EntityId::Job(id) => self.authorize_job(tx, id).await,
             }
-            Ok(())
         }
         .await;
-        if admitted(allowed)?.is_none() {
-            return Ok(false);
-        }
+        let Some(mut taint) = admitted(allowed)? else {
+            return Ok(None);
+        };
         if want_note_provenance && let EntityId::Note(note) = &change.entity {
             if let Some(provenance) = computed_provenance {
                 change.provenance = Some(provenance);
@@ -446,7 +478,8 @@ impl<'a> ChangeVisibility<'a> {
                 {
                     Some(hit)
                 } else if self.is_preloaded_fenced(note) == Some(true) {
-                    return Ok(false);
+                    taint.discard();
+                    return Ok(None);
                 } else {
                     match read_immutable_revision_tx(
                         tx,
@@ -457,7 +490,10 @@ impl<'a> ChangeVisibility<'a> {
                     )
                     .await
                     {
-                        Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(false),
+                        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                            taint.discard();
+                            return Ok(None);
+                        }
                         result => {
                             owned_rev = result?;
                             owned_rev.as_ref()
@@ -498,7 +534,9 @@ impl<'a> ChangeVisibility<'a> {
                         && row.rank_version
                             == super::common::note_rank_version_digest(&row.revision, None) =>
                 {
-                    self.note_version(tx, id).await?.as_ref() == Some(&row.revision)
+                    let (rev, check_taint) = self.note_version(tx, id).await?;
+                    taint.merge(check_taint);
+                    rev.as_ref() == Some(&row.revision)
                 }
                 _ => false,
             };
@@ -508,7 +546,7 @@ impl<'a> ChangeVisibility<'a> {
                 };
             }
         }
-        Ok(true)
+        Ok(Some(taint))
     }
 }
 

@@ -265,8 +265,10 @@ async fn append_batch_tx(
             let auth = entry.auth.as_ref().ok_or_else(|| {
                 internal_not_committed("missing_room_writer", "new room WAL row lacks an author")
             })?;
-            auth.authorize_read(&facts)?;
+            let mut taint = notarium_core::auth::TaintScope::new(auth);
+            taint.stage(auth.check_read(&facts)?);
             auth.authorize_direct_write(&facts, &facts)?;
+            taint.finish(Ok::<(), DomainError>(()))?;
         }
     }
 

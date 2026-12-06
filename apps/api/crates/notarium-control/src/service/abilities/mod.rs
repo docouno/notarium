@@ -99,6 +99,52 @@ pub(super) async fn is_ability_muted_db(
     Ok(row.is_some())
 }
 
+pub(super) async fn any_ability_muted_db(
+    tx: &mut Transaction,
+    owner: &PrincipalId,
+    identities: &[AbilityIdentity],
+) -> Result<bool, PortError> {
+    if identities.is_empty() {
+        return Ok(false);
+    }
+    if identities.len() == 1 {
+        return is_ability_muted_db(tx, owner, &identities[0]).await;
+    }
+    let mut keys: Vec<String> = identities.iter().map(AbilityIdentity::mute_key).collect();
+    keys.sort();
+    keys.dedup();
+    let found: Option<i64> = match tx {
+        Transaction::Sqlite(conn) => {
+            let encoded = serde_json::to_string(&keys)
+                .map_err(|_| invalid(ValidationReason::InvalidState))?;
+            sqlx::query_scalar(
+                "SELECT CAST(1 AS BIGINT) \
+                 FROM json_each(?2) j \
+                 CROSS JOIN ability_mutes m \
+                 WHERE m.owner_id = ?1 AND m.ability_id = j.value \
+                 LIMIT 1",
+            )
+            .bind(owner.as_str())
+            .bind(&encoded)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(crate::error::database_not_committed)?
+        }
+        Transaction::Postgres(conn) => sqlx::query_scalar(
+            "SELECT CAST(1 AS BIGINT) \
+             FROM v1_control.ability_mutes \
+             WHERE owner_id = $1 AND ability_id = ANY($2::text[]) \
+             LIMIT 1",
+        )
+        .bind(owner.as_str())
+        .bind(&keys)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(crate::error::database_not_committed)?,
+    };
+    Ok(found.is_some())
+}
+
 pub(super) async fn list_ability_mutes_db(
     tx: &mut Transaction,
     owner: &PrincipalId,
@@ -314,7 +360,7 @@ impl ControlService {
         if let Some(pin) = ability_pin {
             tx.hold_schedule_pin(pin);
         }
-        let (revision, saved) = budget
+        let mute_res = budget
             .run(
                 async {
                     let auth = self.revalidate(tx.inner_mut(), ctx.auth()).await?;
@@ -394,7 +440,14 @@ impl ControlService {
                 },
                 CommitEffect::NotCommitted,
             )
-            .await?;
+            .await;
+        let (revision, saved) = match mute_res {
+            Ok(values) => values,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
         budget.commit_tx(tx).await?;
         Ok(ControlCommit {
             revision,

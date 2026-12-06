@@ -442,7 +442,8 @@ async fn oldest_prefix(
     ctx: SpaceContext,
     request: ChatRead,
 ) -> Result<PrefixWindow, PortError> {
-    if request.before.is_some() || request.leaf == ThreadEntrySeq::ZERO {
+    let floor = request.after.unwrap_or(ThreadEntrySeq::ZERO);
+    if request.before.is_some() || request.leaf == ThreadEntrySeq::ZERO || floor > request.leaf {
         return Err(DomainError::validation(ValidationReason::InvalidRange).into());
     }
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "chat_prompt_prefix");
@@ -476,14 +477,15 @@ async fn oldest_prefix(
                     )?;
                     let thread_tainted =
                         read_leaf_taint(tx, &scope.space_id, &request.thread, request.leaf).await?;
-                    auth.authorize_chat_thread_read(
+                    let mut taint = notarium_core::auth::TaintScope::new(&auth);
+                    taint.stage(auth.check_chat_thread_read(
                         &space.space,
                         &request.thread,
                         th.kind,
                         &th.owner,
                         th.project_folder.as_ref(),
                         thread_tainted,
-                    )?;
+                    )?);
 
                     deadline.remaining(&budget)?;
                     let mut any_tainted = thread_tainted;
@@ -530,6 +532,9 @@ async fn oldest_prefix(
                             for (cand_seq, cand_depth) in candidates {
                                 deadline.remaining(&budget)?;
                                 last_seq = cand_seq;
+                                if cand_seq <= floor.get() as i64 {
+                                    break;
+                                }
                                 if cand_depth > leaf_depth || cand_depth < 0 {
                                     continue;
                                 }
@@ -569,6 +574,7 @@ async fn oldest_prefix(
                                 || matched_cp.is_some()
                                 || page_len < CANDIDATE_PAGE as usize
                                 || last_seq <= 1
+                                || last_seq <= floor.get() as i64
                             {
                                 break;
                             }
@@ -608,7 +614,21 @@ async fn oldest_prefix(
                                         .unwrap_or(-1)
                                 };
                                 checkpoint = Some((cp_entry, cp_payload));
-                                (through, through_depth)
+                                if floor > through {
+                                    let floor_depth =
+                                        entry_depth_tx(tx, &scope.space_id, &request.thread, floor)
+                                            .await?
+                                            .unwrap_or(through_depth);
+                                    (floor, through_depth.max(floor_depth))
+                                } else {
+                                    (through, through_depth)
+                                }
+                            } else if floor > ThreadEntrySeq::ZERO {
+                                let floor_depth =
+                                    entry_depth_tx(tx, &scope.space_id, &request.thread, floor)
+                                        .await?
+                                        .unwrap_or(-1);
+                                (floor, floor_depth)
                             } else {
                                 (ThreadEntrySeq::ZERO, -1)
                             };
@@ -671,7 +691,7 @@ async fn oldest_prefix(
                                 space_id: &scope.space_id,
                                 thread_id: &request.thread,
                                 leaf: request.leaf,
-                                min_exclusive: ThreadEntrySeq::ZERO,
+                                min_exclusive: floor,
                                 keeper: keeper.as_ref(),
                                 stop_at_compaction: true,
                                 limit,
@@ -712,7 +732,7 @@ async fn oldest_prefix(
                                         space_id: &scope.space_id,
                                         thread_id: &request.thread,
                                         leaf: request.leaf,
-                                        min_exclusive: through,
+                                        min_exclusive: through.max(floor),
                                         keeper: keeper.as_ref(),
                                         stop_at_compaction: false,
                                         limit,
@@ -732,14 +752,14 @@ async fn oldest_prefix(
                     };
 
                     if any_tainted {
-                        auth.authorize_chat_thread_read(
+                        taint.stage(auth.check_chat_thread_read(
                             &space.space,
                             &request.thread,
                             th.kind,
                             &th.owner,
                             th.project_folder.as_ref(),
                             true,
-                        )?;
+                        )?);
                     }
 
                     deadline.remaining(&budget)?;
@@ -750,6 +770,7 @@ async fn oldest_prefix(
                         &selected_seqs,
                     )
                     .await?;
+                    taint.finish(Ok::<(), PortError>(()))?;
                     let mut retained: Vec<(ChatEntry, content::PayloadRow)> =
                         Vec::with_capacity(selected_seqs.len() + usize::from(checkpoint.is_some()));
                     if let Some(cp) = checkpoint {

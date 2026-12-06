@@ -824,16 +824,19 @@ fn job_state_from_db(raw: &str) -> Result<JobState, PortError> {
     }
 }
 
-fn authorize_job_read_on_space(auth: &EngineAuthContext, space: &Space) -> Result<(), DomainError> {
-    auth.authorize_job_read(space, None)
+fn check_job_read_on_space(
+    auth: &EngineAuthContext,
+    space: &Space,
+) -> Result<notarium_core::auth::PendingTaint, DomainError> {
+    auth.check_job_read(space, None)
 }
 
 fn authorize_job_write_on_space(
     auth: &EngineAuthContext,
     space: &Space,
-    encrypted_export: bool,
+    kind: Option<&ContentJobKind>,
 ) -> Result<(), DomainError> {
-    auth.authorize_job_write(space, encrypted_export)
+    auth.authorize_job_write(space, kind)
 }
 
 fn new_job_id() -> Result<JobId, PortError> {
@@ -1074,10 +1077,11 @@ async fn authorize_export_notes_tx(
         auth.can_view_resource(&facts)?;
         verified_facts.push(facts);
     }
+    let mut taint = notarium_core::auth::TaintScope::new(auth);
     for facts in &verified_facts {
-        auth.authorize_read(facts)?;
+        taint.stage(auth.check_read(facts)?);
     }
-    Ok(())
+    taint.finish(Ok(()))
 }
 
 async fn authorize_job_payload_tx(
@@ -1099,14 +1103,15 @@ pub(crate) async fn authorize_job_replay_tx(
     auth: &EngineAuthContext,
     job: Option<&JobId>,
     notes: &[NoteId],
-    encrypted_export: bool,
+    kind: Option<&ContentJobKind>,
 ) -> Result<(), PortError> {
-    authorize_job_write_on_space(auth, space, encrypted_export)?;
+    authorize_job_write_on_space(auth, space, kind)?;
     if let Some(id) = job {
         let (current, ..) = load_job_row_opt_tx(tx, &space.id, id)
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
         authorize_job_payload_tx(tx, space, auth, &current).await?;
+        authorize_job_write_on_space(auth, space, Some(&current.kind))?;
     }
     authorize_export_notes_tx(tx, space, auth, notes).await
 }
@@ -1128,12 +1133,12 @@ async fn create_job_impl(
 
     let payload_wire = StoredJobPayloadV1::from(&request.input);
     let payload_bytes = encode_msgpack(&payload_wire)?;
-    let (export_notes, export_encrypted) = match &request.input {
-        ContentJobKind::Export { notes, encrypted } => (notes.as_slice(), *encrypted),
-        _ => (&[][..], false),
+    let export_notes = match &request.input {
+        ContentJobKind::Export { notes, .. } => notes.as_slice(),
+        _ => &[][..],
     };
     let idemp = derive_command_identity_spec(&ctx, &request.identity, "create_job", &payload_bytes)
-        .for_job(ctx.auth(), None, export_notes, export_encrypted);
+        .for_job(ctx.auth(), None, export_notes, Some(request.input.clone()));
 
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
@@ -1150,7 +1155,7 @@ async fn create_job_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
-                authorize_job_write_on_space(&auth, &live_space.space, export_encrypted)?;
+                authorize_job_write_on_space(&auth, &live_space.space, Some(&input))?;
 
                 let mut owner_notes: Vec<NoteId> = Vec::new();
                 let mut total_units: Option<u64> = None;
@@ -1330,7 +1335,7 @@ pub(crate) async fn read_visible_job_tx(
     space: &Space,
     auth: &EngineAuthContext,
     job: &JobId,
-) -> Result<ContentJob, PortError> {
+) -> Result<(ContentJob, notarium_core::auth::PendingTaint), PortError> {
     auth.can_view_job_kind(space, &ContentJobKind::Backup)?;
 
     let Some((found, ..)) = load_job_row_opt_tx(tx, &space.id, job).await? else {
@@ -1338,8 +1343,8 @@ pub(crate) async fn read_visible_job_tx(
     };
     auth.can_view_job_kind(space, &found.kind)?;
     authorize_job_payload_tx(tx, space, auth, &found).await?;
-    auth.authorize_job_read(space, Some(&found.kind))?;
-    Ok(found)
+    let taint = auth.check_job_read(space, Some(&found.kind))?;
+    Ok((found, taint))
 }
 
 async fn get_job_impl(
@@ -1355,7 +1360,9 @@ async fn get_job_impl(
             Box::pin(async move {
                 let srec = load_space_record(tx, &scope.space_id).await?;
                 srec.scope.check(&scope)?;
-                read_visible_job_tx(tx, &srec.space, &auth, &job).await
+                let (found, taint) = read_visible_job_tx(tx, &srec.space, &auth, &job).await?;
+                taint.commit(&auth);
+                Ok(found)
             })
         })
         .await
@@ -1406,7 +1413,7 @@ async fn list_jobs_impl(
                 let job_reads = &inner.job_reads;
                 let srec = load_space_record(tx, &scope_in.space_id).await?;
                 srec.scope.check(&scope_in)?;
-                authorize_job_read_on_space(&auth, &srec.space)?;
+                let list_taint = check_job_read_on_space(&auth, &srec.space)?;
 
                 let (effective_read_id, base_cut, fingerprint, states, limit, after_key_opt) =
                     match request {
@@ -1584,6 +1591,7 @@ async fn list_jobs_impl(
                     None
                 };
 
+                list_taint.commit(&auth);
                 Ok(CursorPage {
                     items,
                     next,
@@ -1846,7 +1854,7 @@ async fn cancel_job_impl(
         request.input.expected_lease.get()
     );
     let idemp = derive_command_identity_spec(&ctx, &request.identity, "cancel_job", fp.as_bytes())
-        .for_job(ctx.auth(), Some(&request.input.job), &[], false);
+        .for_job(ctx.auth(), Some(&request.input.job), &[], None);
 
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
@@ -1863,7 +1871,7 @@ async fn cancel_job_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
-                authorize_job_write_on_space(&auth, &live_space.space, false)?;
+                authorize_job_write_on_space(&auth, &live_space.space, None)?;
 
                 let Some((mut cur_job, ..)) =
                     load_job_row_opt_tx(tx, &scope.space_id, &input.job).await?
@@ -1872,6 +1880,7 @@ async fn cancel_job_impl(
                 };
 
                 authorize_job_payload_tx(tx, &live_space.space, &auth, &cur_job).await?;
+                authorize_job_write_on_space(&auth, &live_space.space, Some(&cur_job.kind))?;
 
                 if cur_job.lease != input.expected_lease {
                     return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());

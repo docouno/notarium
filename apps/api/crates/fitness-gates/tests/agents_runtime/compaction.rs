@@ -154,6 +154,7 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
                 thread: thread.clone(),
                 leaf: ThreadEntrySeq::new(TOTAL).unwrap(),
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(200).unwrap(),
             },
         )
@@ -191,6 +192,7 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
                 thread: thread.clone(),
                 leaf: ThreadEntrySeq::new(TOTAL).unwrap(),
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(200).unwrap(),
             },
         )
@@ -246,6 +248,7 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
                 thread: thread.clone(),
                 leaf: ThreadEntrySeq::new(TOTAL).unwrap(),
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(200).unwrap(),
             },
         )
@@ -380,6 +383,7 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
                 thread: thread.clone(),
                 leaf: ThreadEntrySeq::new(25_666).unwrap(),
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(200).unwrap(),
             },
         )
@@ -458,6 +462,7 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
                 thread,
                 leaf: blob_seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(200).unwrap(),
             },
         )
@@ -620,6 +625,7 @@ async fn compact_prefix_preserving_recent_context(
                 thread: thread.clone(),
                 leaf,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(5).unwrap(),
             },
         )
@@ -710,6 +716,7 @@ async fn compact_prefix_preserving_recent_context(
         thread: thread.clone(),
         leaf: final_thread.head,
         before: None,
+        after: None,
         max_entries: PageLimit::new(20).unwrap(),
     };
     let audit = fixture
@@ -933,6 +940,7 @@ async fn wait_for_idle(
                         thread: thread.clone(),
                         leaf: ThreadEntrySeq::ZERO,
                         before: None,
+                        after: None,
                         max_entries: PageLimit::new(1).unwrap(),
                     },
                 )

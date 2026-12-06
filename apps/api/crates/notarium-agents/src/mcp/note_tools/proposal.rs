@@ -225,69 +225,8 @@ fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
-fn ends_with_line_break(text: &str) -> bool {
-    matches!(text.as_bytes().last(), Some(b'\n' | b'\r'))
-}
-
-fn trim_line_break(text: &str) -> &str {
-    if let Some(stripped) = text.strip_suffix("\r\n") {
-        stripped
-    } else if let Some(stripped) = text.strip_suffix('\n') {
-        stripped
-    } else if let Some(stripped) = text.strip_suffix('\r') {
-        stripped
-    } else {
-        text
-    }
-}
-
-struct LineSpans<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> LineSpans<'a> {
-    fn new(text: &'a str) -> Self {
-        Self {
-            bytes: text.as_bytes(),
-            pos: 0,
-        }
-    }
-}
-
-impl Iterator for LineSpans<'_> {
-    type Item = (usize, usize);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let start = self.pos;
-        if start >= self.bytes.len() {
-            return None;
-        }
-        let mut i = start;
-        while i < self.bytes.len() {
-            match self.bytes[i] {
-                b'\n' => {
-                    self.pos = i + 1;
-                    return Some((start, self.pos));
-                }
-                b'\r' => {
-                    self.pos = if self.bytes.get(i + 1) == Some(&b'\n') {
-                        i + 2
-                    } else {
-                        i + 1
-                    };
-                    return Some((start, self.pos));
-                }
-                _ => i += 1,
-            }
-        }
-        self.pos = self.bytes.len();
-        Some((start, self.pos))
-    }
-}
-
 fn count_lines(text: &str) -> usize {
-    LineSpans::new(text).count()
+    notarium_syntax::lines::with_endings_spans(text).count()
 }
 
 /// Render a multi-hunk unified diff directly from `ByteSpan` edits without
@@ -343,7 +282,7 @@ fn unified_preview_from_plan(
     let mut collect_until = 0usize;
     let mut total_lines = 0usize;
 
-    for (line_idx, (ls, le)) in LineSpans::new(before).enumerate() {
+    for (line_idx, (ls, le)) in notarium_syntax::lines::with_endings_spans(before).enumerate() {
         total_lines = line_idx + 1;
         while edit_cursor < active_edits.len() {
             let (start, end, replacement) = active_edits[edit_cursor];
@@ -375,12 +314,14 @@ fn unified_preview_from_plan(
                 // line, the following line's leading `\n` coalesces into CRLF.
                 let right_coalesces =
                     start == ls && replacement.ends_with('\r') && before[start..].starts_with('\n');
-                let last_line_excl =
-                    if start == ls && ends_with_line_break(replacement) && !right_coalesces {
-                        line_idx
-                    } else {
-                        line_idx + 1
-                    };
+                let last_line_excl = if start == ls
+                    && notarium_syntax::lines::ends_with_eol(replacement)
+                    && !right_coalesces
+                {
+                    line_idx
+                } else {
+                    line_idx + 1
+                };
                 mapped_opt[edit_cursor] = Some(EditSpan {
                     start,
                     end,
@@ -402,8 +343,8 @@ fn unified_preview_from_plan(
                 let first_ls = saved_lines[&first_line].0;
                 let line_break_removed = le == end
                     && end < before.len()
-                    && ends_with_line_break(&before[..end])
-                    && !ends_with_line_break(replacement)
+                    && notarium_syntax::lines::ends_with_eol(&before[..end])
+                    && !notarium_syntax::lines::ends_with_eol(replacement)
                     && (!replacement.is_empty() || start > first_ls);
                 // Right-boundary CRLF coalescing: if `end` sits right before a `\n`-starting
                 // line and the post-edit byte immediately before `end` is `\r`, the next
@@ -452,7 +393,7 @@ fn unified_preview_from_plan(
             (0, 0)
         } else if eof_left_coalesces {
             (total_lines - 1, total_lines)
-        } else if ends_with_line_break(before) {
+        } else if notarium_syntax::lines::ends_with_eol(before) {
             (total_lines, total_lines)
         } else {
             (total_lines - 1, total_lines)
@@ -482,6 +423,29 @@ fn unified_preview_from_plan(
         edit_end: usize,
         ctx_end: usize,
         edits: Vec<usize>,
+    }
+
+    impl HunkGroup {
+        /// Only the pre-context (`<= 3`), boundary (`edit_start`, `edit_end - 1`),
+        /// and post-context (`<= 3`) line spans are needed; never index interior lines
+        /// of a huge edited region.
+        fn needs_line(&self, idx: usize, total_lines: usize) -> bool {
+            (self.ctx_start..self.edit_start).contains(&idx)
+                || (self.edit_start < total_lines && idx == self.edit_start)
+                || (self.edit_end > self.edit_start && idx + 1 == self.edit_end)
+                || (self.edit_end..self.ctx_end).contains(&idx)
+        }
+
+        fn has_missing_line(
+            &self,
+            saved: &BTreeMap<usize, (usize, usize)>,
+            total_lines: usize,
+        ) -> bool {
+            (self.ctx_start..self.edit_start).any(|i| !saved.contains_key(&i))
+                || (self.edit_start < total_lines && !saved.contains_key(&self.edit_start))
+                || (self.edit_end > self.edit_start && !saved.contains_key(&(self.edit_end - 1)))
+                || (self.edit_end..self.ctx_end).any(|i| !saved.contains_key(&i))
+        }
     }
 
     let mut hunks: Vec<HunkGroup> = Vec::new();
@@ -595,13 +559,10 @@ fn unified_preview_from_plan(
         if missing_lines
             || hunks
                 .iter()
-                .any(|hunk| (hunk.ctx_start..hunk.ctx_end).any(|i| !saved_lines.contains_key(&i)))
+                .any(|hunk| hunk.has_missing_line(&saved_lines, total_lines))
         {
-            for (idx, span) in LineSpans::new(before).enumerate() {
-                if hunks
-                    .iter()
-                    .any(|hunk| (hunk.ctx_start..hunk.ctx_end).contains(&idx))
-                {
+            for (idx, span) in notarium_syntax::lines::with_endings_spans(before).enumerate() {
+                if hunks.iter().any(|hunk| hunk.needs_line(idx, total_lines)) {
                     saved_lines.insert(idx, span);
                 }
             }
@@ -647,7 +608,7 @@ fn unified_preview_from_plan(
         {
             was_capped = true;
             *truncated = true;
-            let trimmed = trim_line_break(line);
+            let trimmed = notarium_syntax::lines::strip_ending(line);
             let end = floor_char_boundary(trimmed, limit.saturating_sub(4));
             &trimmed[..end]
         } else {
@@ -673,7 +634,7 @@ fn unified_preview_from_plan(
         if !push_raw(out, display, truncated) {
             return false;
         }
-        if !ends_with_line_break(display) {
+        if !notarium_syntax::lines::ends_with_eol(display) {
             if out.len().saturating_add(NO_NEWLINE_MARKER.len()) <= PREVIEW_CAP_BYTES {
                 out.push_str(NO_NEWLINE_MARKER);
             } else {
@@ -750,12 +711,12 @@ fn unified_preview_from_plan(
                     break 'hunks;
                 }
             }
-            for (ls, le) in LineSpans::new(old_region) {
+            for (ls, le) in notarium_syntax::lines::with_endings_spans(old_region) {
                 if !push_diff_line(&mut output, '-', &old_region[ls..le], None, &mut truncated) {
                     break 'hunks;
                 }
             }
-            for (ls, le) in LineSpans::new(&new_region) {
+            for (ls, le) in notarium_syntax::lines::with_endings_spans(&new_region) {
                 if !push_diff_line(&mut output, '+', &new_region[ls..le], None, &mut truncated) {
                     break 'hunks;
                 }
@@ -876,10 +837,10 @@ fn unified_preview_from_plan(
                     old_snippet.push_str("...");
                 }
                 if !old_snippet.is_empty() {
-                    if !ends_with_line_break(&old_snippet) {
+                    if !notarium_syntax::lines::ends_with_eol(&old_snippet) {
                         old_snippet.push('\n');
                     }
-                    for (ls, le) in LineSpans::new(&old_snippet) {
+                    for (ls, le) in notarium_syntax::lines::with_endings_spans(&old_snippet) {
                         if !push_diff_line(
                             &mut output,
                             '-',
@@ -905,10 +866,10 @@ fn unified_preview_from_plan(
                     new_snippet.push_str("...");
                 }
                 if !new_snippet.is_empty() {
-                    if !ends_with_line_break(&new_snippet) {
+                    if !notarium_syntax::lines::ends_with_eol(&new_snippet) {
                         new_snippet.push('\n');
                     }
-                    for (ls, le) in LineSpans::new(&new_snippet) {
+                    for (ls, le) in notarium_syntax::lines::with_endings_spans(&new_snippet) {
                         if !push_diff_line(
                             &mut output,
                             '+',
@@ -1070,11 +1031,11 @@ fn preview_keeps_changed_lines_and_final_newline_semantics() {
             let preview = unified_preview_from_plan(before, &plan)
                 .unwrap_or_else(|| panic!("{label}: expected non-empty unified preview"));
             assert!(!preview.truncated, "{label}: unexpected truncation");
-            let before_lines: Vec<&str> = LineSpans::new(before)
-                .map(|(s, e)| trim_line_break(&before[s..e]))
+            let before_lines: Vec<&str> = notarium_syntax::lines::with_endings_spans(before)
+                .map(|(s, e)| notarium_syntax::lines::strip_ending(&before[s..e]))
                 .collect();
-            let after_lines: Vec<&str> = LineSpans::new(&after)
-                .map(|(s, e)| trim_line_break(&after[s..e]))
+            let after_lines: Vec<&str> = notarium_syntax::lines::with_endings_spans(&after)
+                .map(|(s, e)| notarium_syntax::lines::strip_ending(&after[s..e]))
                 .collect();
             // Reconstruct `after_lines` by applying every hunk from `preview.diff` to `before_lines`,
             // strictly verifying both `-old_start,old_count` and `+new_start,new_count` headers.

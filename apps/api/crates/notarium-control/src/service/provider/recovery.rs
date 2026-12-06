@@ -1,6 +1,6 @@
 use super::{
     ProviderService, accounting,
-    records::{json, parse},
+    records::{json, parse_closed},
 };
 use crate::{
     error::invalid,
@@ -37,7 +37,7 @@ impl ProviderService {
         let now = self.control.clock.now_ms()?;
         let before = now.saturating_sub(300_000);
         let mut cursor = if let Some(value) = page.continuation() {
-            let cursor: Cursor = parse(value)?;
+            let cursor: Cursor = parse_closed(value)?;
             if cursor.version != 1
                 || cursor.installation != self.control.installation
                 || cursor.before > before

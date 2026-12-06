@@ -278,7 +278,11 @@ impl EventBusPort for SpaceEventBus {
             // Register on the verified Space channel before reading the live
             // permit so any concurrent event published during admission is queued.
             let recv = engine.subscribe_space_events(&scope.space_id);
-            let permit = engine.live_handle(scope)?.try_read()?;
+            let permit = engine
+                .canonical
+                .live_visibility_fence()
+                .read_verified_for_projection(scope, &ctx.budget)
+                .await?;
             authorize_subscription(&ctx, &permit, seq)?;
             let initial = admitted_seq(&engine, scope);
             let pending = match initial {

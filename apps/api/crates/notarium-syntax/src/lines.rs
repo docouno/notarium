@@ -16,25 +16,46 @@ pub fn strip_ending(line: &str) -> &str {
     ending(line).map_or(line, |eol| &line[..line.len() - eol.len()])
 }
 
+pub fn ends_with_eol(source: &str) -> bool {
+    ending(source).is_some()
+}
+
 pub fn detect_eol(source: &str) -> &'static str {
     with_endings(source).next().and_then(ending).unwrap_or("\n")
 }
 
-pub fn with_endings(source: &str) -> impl Iterator<Item = &str> {
-    let mut rest = source;
+/// Convert LF (`\n`) line breaks in a generated template to `eol` (`"\n"`,
+/// `"\r\n"`, or `"\r"`).
+pub fn convert_lf(text: &str, eol: &str) -> String {
+    if eol == "\n" {
+        text.to_owned()
+    } else {
+        text.replace('\n', eol)
+    }
+}
+
+pub fn with_endings_spans(source: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let bytes = source.as_bytes();
+    let mut pos = 0usize;
     std::iter::from_fn(move || {
-        if rest.is_empty() {
+        if pos >= bytes.len() {
             return None;
         }
-        let end = rest.find(['\r', '\n']).map_or(rest.len(), |i| {
-            i + if rest.as_bytes()[i] == b'\r' && rest.as_bytes().get(i + 1) == Some(&b'\n') {
+        let start = pos;
+        let tail = &source[start..];
+        let end = tail.find(['\r', '\n']).map_or(source.len(), |i| {
+            let at = start + i;
+            at + if bytes[at] == b'\r' && bytes.get(at + 1) == Some(&b'\n') {
                 2
             } else {
                 1
             }
         });
-        let (line, tail) = rest.split_at(end);
-        rest = tail;
-        Some(line)
+        pos = end;
+        Some((start, end))
     })
+}
+
+pub fn with_endings(source: &str) -> impl Iterator<Item = &str> {
+    with_endings_spans(source).map(|(start, end)| &source[start..end])
 }

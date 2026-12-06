@@ -48,6 +48,7 @@ struct Recipient<'a, 'registry> {
     project: Option<&'a FolderRef>,
     source_classes: Option<BTreeSet<DocClass>>,
     source_project: Option<Option<FolderRef>>,
+    max_note_tokens: Option<u32>,
 }
 
 impl SearchRecipient for Recipient<'_, '_> {
@@ -74,6 +75,10 @@ impl SearchRecipient for Recipient<'_, '_> {
 
     fn title_only_framing_tokens(&self, note: &NoteId) -> u32 {
         title_only_framing_tokens(note)
+    }
+
+    fn max_note_tokens(&self) -> Option<u32> {
+        self.max_note_tokens
     }
 
     fn query_source_classes(&self) -> Option<BTreeSet<DocClass>> {
@@ -304,6 +309,7 @@ pub(super) async fn retrieve(
                 project: effective_project.as_ref(),
                 source_classes,
                 source_project,
+                max_note_tokens: recall.then_some(budget),
             };
             let multi_target = targets.len() > 1;
             let result = if recall {

@@ -91,14 +91,15 @@ fn authorize_chat_thread_header(
     thread: ThreadHeadRow,
     leaf_tainted: bool,
 ) -> Result<ChatThread, PortError> {
-    auth.authorize_chat_thread_read(
+    auth.check_chat_thread_read(
         space,
         &thread.thread_id,
         thread.kind,
         &thread.owner,
         thread.project_folder.as_ref(),
         leaf_tainted,
-    )?;
+    )?
+    .commit(auth);
     Ok(ChatThread {
         id: thread.thread_id,
         space: space.id.clone(),
@@ -118,6 +119,14 @@ fn handle_zero_leaf(
     request: &ChatRead,
     thread: ChatThread,
 ) -> Result<Option<ChatBranch>, PortError> {
+    if request.after.is_some_and(|after| after > request.leaf) {
+        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+    }
+    if let (Some(before), Some(after)) = (request.before, request.after)
+        && before <= after
+    {
+        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+    }
     if request.leaf != ThreadEntrySeq::ZERO {
         return Ok(None);
     }
@@ -204,26 +213,34 @@ fn decode_and_authorize_branch_entries(
     if rows.is_empty() {
         return Err(DomainError::ResourceNotFound.into());
     }
+    let mut taint = notarium_core::auth::TaintScope::new(auth);
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         let entry = decode_chat_entry(&thread.id, row)?;
         if entry.tainted {
-            auth.authorize_chat_thread_read(
+            taint.stage(auth.check_chat_thread_read(
                 space,
                 &thread.id,
                 thread.kind,
                 &thread.owner,
                 thread.project_folder.as_ref(),
                 true,
-            )?;
+            )?);
         }
         entries.push(entry);
     }
-    Ok(entries)
+    taint.finish(Ok(entries))
 }
 
-fn finalize_branch(thread: ChatThread, entries: Vec<ChatEntry>) -> ChatBranch {
-    let next_ancestor = entries.first().and_then(|oldest| oldest.parent);
+fn finalize_branch(
+    thread: ChatThread,
+    entries: Vec<ChatEntry>,
+    after: Option<ThreadEntrySeq>,
+) -> ChatBranch {
+    let next_ancestor = entries
+        .first()
+        .and_then(|oldest| oldest.parent)
+        .filter(|parent| after.is_none_or(|floor| *parent > floor));
     ChatBranch {
         thread,
         entries,
@@ -357,12 +374,21 @@ pub(super) async fn filter_branch_referenced_notes_tx(
                     .collect()
                 }
             };
+            let mut parsed = Vec::with_capacity(rows.len());
+            let mut parent_ids = Vec::with_capacity(rows.len());
             for (nid_raw, parent_raw, class_raw) in rows {
                 let note_id = NoteId::parse(&nid_raw)
                     .map_err(|_| internal_not_committed("corrupt_ref_nid", "invalid note_id"))?;
                 let parent_id = FolderId::parse(&parent_raw)
                     .map_err(|_| internal_not_committed("corrupt_ref_fid", "invalid folder_id"))?;
                 let doc_class = crate::codec::doc_class_from_db(&class_raw)?;
+                parent_ids.push(parent_id.clone());
+                parsed.push((note_id, parent_id, doc_class));
+            }
+            folder_cache
+                .preload_batch_tx(tx, &target_space.id, &parent_ids)
+                .await?;
+            for (note_id, parent_id, doc_class) in parsed {
                 if let Some((facts, _)) = crate::domain::common::optional_read(
                     folder_cache
                         .build_resource_facts_tx(
@@ -575,6 +601,9 @@ pub(super) async fn read_chat_impl(
                     if let Some(empty) = handle_zero_leaf(&request, thread_out.clone())? {
                         return Ok(empty);
                     }
+                    if request.before.is_none() && request.after == Some(request.leaf) {
+                        return Ok(finalize_branch(thread_out, Vec::new(), request.after));
+                    }
 
                     let window_tip = match request.before {
                         None => request.leaf,
@@ -663,7 +692,7 @@ pub(super) async fn read_chat_impl(
                                  WHERE ce.space_id = $1 AND ce.thread_id = $2 AND ce.entry_seq = w.parent_seq
                                  LIMIT 1
                              ) e
-                             WHERE w.parent_seq IS NOT NULL AND w.n < $4
+                             WHERE w.parent_seq IS NOT NULL AND w.parent_seq > $5 AND w.n < $4
                          )
                          SELECT entry_seq, parent_seq, kind, tool_call_id, author_id,
                                 agent_run_id, inline_text, payload_blake3, referenced_notes_json,
@@ -676,6 +705,7 @@ pub(super) async fn read_chat_impl(
                     .bind(request.thread.as_str())
                     .bind(window_tip.get() as i64)
                     .bind(i64::from(request.max_entries.get()))
+                    .bind(request.after.map_or(0i64, |seq| seq.get() as i64))
                     .fetch_all(&mut **conn)
                     .await
                     .map_err(|err| crate::runtime::pg_read_error("pg_read_chat_win", err))?;
@@ -708,7 +738,7 @@ pub(super) async fn read_chat_impl(
                         raw_rows,
                     )?;
                     filter_branch_referenced_notes_tx(tx, &srec.space, &auth, &mut entries).await?;
-                    Ok(finalize_branch(thread_out, entries))
+                    Ok(finalize_branch(thread_out, entries, request.after))
                 })
             },
         )
@@ -721,7 +751,11 @@ async fn read_chat_pg_single_query(
     auth: &EngineAuthContext,
     request: &ChatRead,
 ) -> Result<ChatBranch, PortError> {
+    if request.after.is_some_and(|after| after > request.leaf) {
+        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+    }
     let tip_i64 = request.leaf.get() as i64;
+    let after_i64 = request.after.map_or(0i64, |seq| seq.get() as i64);
     let rows = sqlx::query(
         "SELECT
             CASE WHEN COALESCE(w.n, 1) = 1 THEN s.history_incarnation ELSE NULL END,
@@ -780,7 +814,7 @@ async fn read_chat_pg_single_query(
                      WHERE e.space_id = ct.space_id AND e.thread_id = ct.thread_id AND e.entry_seq = w.parent_seq
                      LIMIT 1
                  ) parent
-                 WHERE w.n < $4 AND w.parent_seq IS NOT NULL
+                 WHERE w.n < $4 AND w.parent_seq IS NOT NULL AND w.parent_seq > $5
              )
              SELECT * FROM win
          ) w ON ct.thread_id IS NOT NULL
@@ -791,6 +825,7 @@ async fn read_chat_pg_single_query(
     .bind(request.thread.as_str())
     .bind(tip_i64)
     .bind(i64::from(request.max_entries.get()))
+    .bind(after_i64)
     .fetch_all(&mut *conn)
     .await
     .map_err(|err| crate::runtime::pg_read_error("pg_read_chat_single", err))?;
@@ -852,6 +887,9 @@ async fn read_chat_pg_single_query(
     }
     let thread_tainted = hdr.get::<i32, usize>(19) != 0;
     let thread_out = authorize_chat_thread_header(auth, &space, th, thread_tainted)?;
+    if request.after == Some(request.leaf) {
+        return Ok(finalize_branch(thread_out, Vec::new(), request.after));
+    }
 
     let raw_rows = rows
         .iter()
@@ -877,7 +915,7 @@ async fn read_chat_pg_single_query(
     let mut entries = decode_and_authorize_branch_entries(auth, &space, &thread_out, raw_rows)?;
     let mut backend = BackendConn::Postgres(conn);
     filter_branch_referenced_notes_tx(&mut backend, &space, auth, &mut entries).await?;
-    Ok(finalize_branch(thread_out, entries))
+    Ok(finalize_branch(thread_out, entries, request.after))
 }
 
 fn read_chat_rusqlite(
@@ -963,6 +1001,9 @@ fn read_chat_rusqlite(
 
     if let Some(empty) = handle_zero_leaf(request, thread_out.clone())? {
         return Ok(empty);
+    }
+    if request.before.is_none() && request.after == Some(request.leaf) {
+        return Ok(finalize_branch(thread_out, Vec::new(), request.after));
     }
 
     let load_depth_rusqlite = |seq: ThreadEntrySeq| -> Result<Option<u32>, PortError> {
@@ -1076,7 +1117,7 @@ fn read_chat_rusqlite(
                  FROM win w
                  CROSS JOIN chat_entries e
                  WHERE e.space_id = ?1 AND e.thread_id = ?2 AND e.entry_seq = w.parent_seq
-                   AND w.parent_seq IS NOT NULL AND w.n < ?4
+                   AND w.parent_seq IS NOT NULL AND w.parent_seq > ?5 AND w.n < ?4
              )
              SELECT entry_seq, parent_seq, kind, tool_call_id, author_id,
                     agent_run_id, inline_text, payload_blake3, referenced_notes_json,
@@ -1094,6 +1135,7 @@ fn read_chat_rusqlite(
                 request.thread.as_str(),
                 window_tip.get() as i64,
                 i64::from(request.max_entries.get()),
+                request.after.map_or(0i64, |seq| seq.get() as i64),
             ],
             |r| {
                 Ok(RawChatEntryRow {
@@ -1129,5 +1171,5 @@ fn read_chat_rusqlite(
     let mut entries =
         decode_and_authorize_branch_entries(auth, &srec.space, &thread_out, raw_rows)?;
     filter_branch_referenced_notes_rusqlite(conn, &srec.space, auth, &mut entries)?;
-    Ok(finalize_branch(thread_out, entries))
+    Ok(finalize_branch(thread_out, entries, request.after))
 }

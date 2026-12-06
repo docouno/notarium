@@ -14,13 +14,13 @@ use crate::{
     ports::{EmbeddingBackendTarget, ResolvedEmbeddingTarget},
     vector::{ProjectedVectorFilter, SearchBudget, VectorHit, search_candidate_limit},
 };
-use croaring::Bitmap;
+use croaring::{Bitmap, Portable};
 use notarium_core::{
     DomainError, DomainResult,
     classes::{ClassEgressFence, DocClass},
     error::{PortError, ValidationReason},
-    ids::{FolderId, NoteId, PrincipalId},
-    model::{DenseNodeId, FolderRef, SnapshotCut},
+    ids::{FolderId, NoteId, PrincipalId, ProjectionGeneration},
+    model::{DenseNodeId, DenseNodeSet, FolderRef, SnapshotCut},
     ports::{
         PageLimit, PortFuture, RecallQuery, SearchDegradation, SearchPort, SearchQuery,
         SearchRecipient, SearchResult, SpaceContext, StructuralSnapshot,
@@ -264,7 +264,7 @@ impl SearchEngine {
         let weak_overflow = !strict_overflow && notes.hits.len() > initial_cap;
         notes.hits.truncate(initial_cap);
         notes.strict_len = notes.strict_len.min(initial_cap);
-        let vector_overflow =
+        let pass1_vector_overflow =
             initial_k > initial_cap && ranking::trim_vector_window(&mut vectors.hits, initial_cap);
         let floor_filled = if admission.recipient.is_some()
             && (notes.hits.len() > notes.strict_len || weak_overflow)
@@ -273,7 +273,8 @@ impl SearchEngine {
         } else {
             false
         };
-        let pass1_overflow = strict_overflow || vector_overflow || (weak_overflow && !floor_filled);
+        let pass1_overflow =
+            strict_overflow || pass1_vector_overflow || (weak_overflow && !floor_filled);
         let graph_depth = recall.map_or(0, |recall| recall.graph_depth);
         let hydrate_limit = if recall.is_some() {
             top_k
@@ -354,6 +355,7 @@ impl SearchEngine {
                         hits: Vec::new(),
                         embedder: embedder.clone(),
                         degraded,
+                        search_failed: false,
                         prepared: None,
                     })
                 }
@@ -363,29 +365,29 @@ impl SearchEngine {
             let weak_overflow = !strict_overflow && notes.hits.len() > RECIPIENT_LIMIT;
             notes.hits.truncate(RECIPIENT_LIMIT);
             notes.strict_len = notes.strict_len.min(RECIPIENT_LIMIT);
-            let vector_overflow = max_probe_k > RECIPIENT_LIMIT
+            let wide_vector_overflow = max_probe_k > RECIPIENT_LIMIT
                 && ranking::trim_vector_window(&mut wide_vec.hits, RECIPIENT_LIMIT);
             let floor_filled = if notes.hits.len() > notes.strict_len || weak_overflow {
                 admission.fill_fallback(self, &mut notes, floor).await?
             } else {
                 false
             };
-            window_truncated =
-                strict_overflow || vector_overflow || (weak_overflow && !floor_filled);
             if wide_vec.embedder.is_some() {
                 embedder = wide_vec.embedder;
             }
             if wide_vec.degraded.is_some() {
                 degraded = wide_vec.degraded;
             }
-            // Never discard already-accepted pass-1 vector hits when widening degrades
-            // (for example, vector budget exhaustion during pass-1 recipient checks).
-            let effective_vectors =
-                if wide_vec.degraded.is_some() && wide_vec.hits.len() < pass1_vectors.len() {
-                    pass1_vectors
-                } else {
-                    wide_vec.hits
-                };
+            // Fall back to pass-1 vector hits ONLY when widened vector search
+            // actually failed (never merely because `EmbeddingsPending` is set),
+            // and preserve `pass1_vector_overflow` on `window_truncated`.
+            let (effective_vectors, effective_vector_overflow) = if wide_vec.search_failed {
+                (pass1_vectors, pass1_vector_overflow)
+            } else {
+                (wide_vec.hits, wide_vector_overflow)
+            };
+            window_truncated =
+                strict_overflow || effective_vector_overflow || (weak_overflow && !floor_filled);
             candidates = ranking::fuse(notes.hits, effective_vectors, browse);
             selected = None;
         }
@@ -829,6 +831,7 @@ impl SearchEngine {
                 hits: vectors.hits,
                 embedder: Some(prepared.embedder.clone()),
                 degraded: prepared.pending,
+                search_failed: false,
                 prepared: None,
             }),
             Err(crate::vector::VectorError::Cancelled) => {
@@ -928,6 +931,7 @@ struct VectorCandidates {
     hits: Vec<VectorHit>,
     embedder: Option<Arc<Embedder>>,
     degraded: Option<SearchDegradation>,
+    search_failed: bool,
     prepared: Option<PreparedVector>,
 }
 
@@ -935,7 +939,32 @@ impl VectorCandidates {
     fn degraded(reason: SearchDegradation) -> Self {
         Self {
             degraded: Some(reason),
+            search_failed: true,
             ..Self::default()
+        }
+    }
+}
+
+fn dense_node_set_to_bitmap(
+    set: DenseNodeSet,
+    expected: ProjectionGeneration,
+) -> Result<Bitmap, PortError> {
+    match set {
+        DenseNodeSet::Ids(nodes) => nodes
+            .into_iter()
+            .map(|node| node.index(expected))
+            .collect::<Result<Bitmap, _>>()
+            .map_err(Into::into),
+        DenseNodeSet::PortableRoaring { generation, bytes } => {
+            if generation != expected {
+                return Err(DomainError::validation(ValidationReason::GenerationMismatch).into());
+            }
+            let bitmap = Bitmap::try_deserialize::<Portable>(&bytes)
+                .ok_or_else(|| internal("corrupt_portable_roaring"))?;
+            if bitmap.get_serialized_size_in_bytes::<Portable>() != bytes.len() {
+                return Err(internal("corrupt_portable_roaring_trailing"));
+            }
+            Ok(bitmap)
         }
     }
 }
@@ -1033,22 +1062,15 @@ impl Eligible {
             None => ordinals.clone(),
         };
         let mut nodes = snapshot
-            .filter_note_nodes(&query.filter)
+            .filter_note_set(&query.filter)
             .await?
-            .map(|nodes| {
-                nodes
-                    .into_iter()
-                    .map(|node| node.index(cut.generation))
-                    .collect::<Result<Bitmap, _>>()
-            })
+            .map(|set| dense_node_set_to_bitmap(set, cut.generation))
             .transpose()?;
         for folder in scope_folders.into_iter().flatten() {
-            let mask = snapshot
-                .folder_subtree_nodes(folder)
-                .await?
-                .into_iter()
-                .map(|node| node.index(cut.generation))
-                .collect::<Result<Bitmap, _>>()?;
+            let mask = dense_node_set_to_bitmap(
+                snapshot.folder_subtree_set(folder).await?,
+                cut.generation,
+            )?;
             if let Some(nodes) = &mut nodes {
                 nodes.and_inplace(&mask);
             } else {

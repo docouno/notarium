@@ -6,17 +6,17 @@
 //! Without explicit disposable credentials and bucket coordinates, this runner
 //! NEVER reports `PASS`; it emits `"status": "UNVERIFIED"` and exits with code `2`.
 
-use std::{collections::BTreeMap, env, process::ExitCode, time::Duration};
+use std::{collections::BTreeMap, env, path::PathBuf, process::ExitCode, time::Duration};
 
 use notarium_canonical::{
-    BlobBackendConfig, CanonicalConfig, CanonicalRuntime, CreateSpaceSpec, S3AddressingStyle,
-    S3BucketModePolicy, S3Config, S3Credentials, SqlBackendConfig, WriterConfig,
-    default_backup_budget,
+    BlobBackendConfig, CanonicalConfig, CanonicalRuntime, CreateSpaceSpec, PgConnectConfig,
+    PgTransport, S3AddressingStyle, S3BucketModePolicy, S3Config, S3Credentials, SqlBackendConfig,
+    WriterConfig, build_pg_connect_options, config::default_postgres_backup_budget,
+    validate_pg_schema_name,
 };
 use notarium_core::{
     auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
     classes::DocClass,
-    epoch::DataRoot,
     ids::{
         CommandKey, ContentDigest, FolderId, GrantId, HistoryIncarnation, InstallationId,
         LeaseEpoch, NoteId, PrincipalId, RequestId, SpaceId, SpaceSeq,
@@ -28,7 +28,10 @@ use notarium_core::{
     },
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
 };
+use percent_encoding::percent_decode_str;
 use serde::Serialize;
+use sqlx::{Connection, PgConnection};
+use url::Url;
 
 const REQUIRED_ENV_VARS: &[&str] = &[
     "NOTARIUM_LIVE_S3_PROVIDER",
@@ -38,6 +41,7 @@ const REQUIRED_ENV_VARS: &[&str] = &[
     "NOTARIUM_LIVE_S3_ACCESS_KEY_ID",
     "NOTARIUM_LIVE_S3_SECRET_ACCESS_KEY",
     "NOTARIUM_LIVE_S3_BUCKET_MODE",
+    "NOTARIUM_LIVE_S3_PG_URL",
 ];
 
 #[derive(Serialize)]
@@ -50,9 +54,86 @@ struct LiveS3AcceptanceReport {
     bucket: Option<String>,
     application_prefix: Option<String>,
     bucket_mode_policy: Option<String>,
+    pg_schema: Option<String>,
     missing_env: Vec<&'static str>,
     checks_executed: Vec<&'static str>,
     detail: String,
+}
+
+fn parse_pg_connect_url(raw: &str) -> Result<PgConnectConfig, String> {
+    let url = Url::parse(raw).map_err(|err| format!("invalid NOTARIUM_LIVE_S3_PG_URL: {err}"))?;
+    if !matches!(url.scheme(), "postgres" | "postgresql") {
+        return Err(format!(
+            "unsupported NOTARIUM_LIVE_S3_PG_URL scheme '{}' (expected postgres/postgresql)",
+            url.scheme()
+        ));
+    }
+    let database = percent_decode_str(url.path().trim_start_matches('/'))
+        .decode_utf8()
+        .map_err(|err| format!("invalid UTF-8 database name in NOTARIUM_LIVE_S3_PG_URL: {err}"))?
+        .into_owned();
+    if database.is_empty() {
+        return Err("NOTARIUM_LIVE_S3_PG_URL must specify a database name".to_owned());
+    }
+    let username_raw = percent_decode_str(url.username())
+        .decode_utf8()
+        .map_err(|err| format!("invalid UTF-8 username in NOTARIUM_LIVE_S3_PG_URL: {err}"))?
+        .into_owned();
+    let username = if username_raw.is_empty() {
+        "postgres".to_owned()
+    } else {
+        username_raw
+    };
+    let password = match url.password() {
+        Some(pw) => percent_decode_str(pw)
+            .decode_utf8()
+            .map_err(|err| format!("invalid UTF-8 password in NOTARIUM_LIVE_S3_PG_URL: {err}"))?
+            .into_owned(),
+        None => String::new(),
+    };
+    let port = url.port().unwrap_or(5432);
+    let mut query_host: Option<String> = None;
+    let mut root_cert: Option<PathBuf> = None;
+    for (k, v) in url.query_pairs() {
+        match k.as_ref() {
+            "host" if !v.is_empty() => query_host = Some(v.into_owned()),
+            "sslrootcert" if !v.is_empty() => root_cert = Some(PathBuf::from(v.into_owned())),
+            _ => {}
+        }
+    }
+    let transport = if let Some(host_param) = query_host {
+        if host_param.starts_with('/') {
+            PgTransport::UnixSocket {
+                socket_dir: PathBuf::from(host_param),
+                port,
+            }
+        } else {
+            PgTransport::Tcp {
+                host: host_param,
+                port,
+                root_cert,
+            }
+        }
+    } else {
+        let host = url
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| {
+                "NOTARIUM_LIVE_S3_PG_URL must specify a host or ?host=<uds_dir>".to_owned()
+            })?
+            .to_owned();
+        PgTransport::Tcp {
+            host,
+            port,
+            root_cert,
+        }
+    };
+    Ok(PgConnectConfig {
+        transport,
+        username,
+        password,
+        database,
+    })
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -78,9 +159,10 @@ async fn main() -> ExitCode {
             bucket: env::var("NOTARIUM_LIVE_S3_BUCKET").ok(),
             application_prefix: env::var("NOTARIUM_LIVE_S3_PREFIX").ok(),
             bucket_mode_policy: env::var("NOTARIUM_LIVE_S3_BUCKET_MODE").ok(),
+            pg_schema: None,
             missing_env: missing,
             checks_executed: Vec::new(),
-            detail: "disposable live S3 credentials/target not supplied; refusing to claim PASS"
+            detail: "disposable live S3/PostgreSQL credentials or target not supplied; refusing to claim PASS"
                 .to_owned(),
         };
         println!(
@@ -100,6 +182,33 @@ async fn main() -> ExitCode {
         .ok()
         .filter(|s| !s.is_empty());
     let mode_raw = env::var("NOTARIUM_LIVE_S3_BUCKET_MODE").unwrap();
+    let pg_url_raw = env::var("NOTARIUM_LIVE_S3_PG_URL").unwrap();
+    let unix_socket = env::var("NOTARIUM_LIVE_S3_UNIX_SOCKET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+
+    let pg_connect = match parse_pg_connect_url(&pg_url_raw) {
+        Ok(cfg) => cfg,
+        Err(detail) => {
+            let report = LiveS3AcceptanceReport {
+                status: "FAIL",
+                adapter_version: env!("CARGO_PKG_VERSION"),
+                provider: Some(provider),
+                endpoint: Some(endpoint),
+                region: Some(region),
+                bucket: Some(bucket),
+                application_prefix: None,
+                bucket_mode_policy: Some(mode_raw),
+                pg_schema: None,
+                missing_env: Vec::new(),
+                checks_executed: Vec::new(),
+                detail,
+            };
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            return ExitCode::from(1);
+        }
+    };
 
     let bucket_mode_policy = match mode_raw.as_str() {
         "never_versioned" => S3BucketModePolicy::ExplicitNeverVersioned,
@@ -115,6 +224,7 @@ async fn main() -> ExitCode {
                 bucket: Some(bucket),
                 application_prefix: None,
                 bucket_mode_policy: Some(other.to_owned()),
+                pg_schema: None,
                 missing_env: Vec::new(),
                 checks_executed: Vec::new(),
                 detail: format!(
@@ -136,13 +246,11 @@ async fn main() -> ExitCode {
 
     let mut run_nonce = [0u8; 8];
     getrandom::fill(&mut run_nonce).expect("CSPRNG");
+    let nonce_hex = hex::encode(run_nonce);
+    let pg_schema = format!("test_live_s3_{nonce_hex}");
     let prefix_base = env::var("NOTARIUM_LIVE_S3_PREFIX")
         .unwrap_or_else(|_| "notarium-live-acceptance".to_owned());
-    let prefix = format!(
-        "{}/run-{}",
-        prefix_base.trim_matches('/'),
-        hex::encode(run_nonce)
-    );
+    let prefix = format!("{}/run-{nonce_hex}", prefix_base.trim_matches('/'));
 
     let s3_cfg = S3Config {
         endpoint: endpoint.clone(),
@@ -156,12 +264,12 @@ async fn main() -> ExitCode {
             session_token,
         },
         custom_ca_pem: None,
-        unix_socket: None,
+        unix_socket,
         bucket_mode_policy,
         request_timeout: Duration::from_secs(30),
     };
 
-    match execute_live_suite(s3_cfg).await {
+    match execute_live_suite(pg_connect, &pg_schema, s3_cfg).await {
         Ok(checks) => {
             let report = LiveS3AcceptanceReport {
                 status: "PASS",
@@ -172,9 +280,10 @@ async fn main() -> ExitCode {
                 bucket: Some(bucket),
                 application_prefix: Some(prefix),
                 bucket_mode_policy: Some(mode_raw),
+                pg_schema: Some(pg_schema),
                 missing_env: Vec::new(),
                 checks_executed: checks,
-                detail: "live disposable S3ChunkedV1 conditional PUT, readback, and 3-step purge verified".to_owned(),
+                detail: "live disposable CloudPostgresS3 S3ChunkedV1 conditional PUT, readback, and 3-step purge verified".to_owned(),
             };
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
             ExitCode::SUCCESS
@@ -189,9 +298,10 @@ async fn main() -> ExitCode {
                 bucket: Some(bucket),
                 application_prefix: Some(prefix),
                 bucket_mode_policy: Some(mode_raw),
+                pg_schema: Some(pg_schema),
                 missing_env: Vec::new(),
                 checks_executed: Vec::new(),
-                detail: format!("{err:?}"),
+                detail: err,
             };
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
             ExitCode::from(1)
@@ -199,22 +309,55 @@ async fn main() -> ExitCode {
     }
 }
 
+async fn drop_disposable_schema(pg_connect: &PgConnectConfig, schema: &str) {
+    let opts = build_pg_connect_options(pg_connect);
+    if let Ok(mut conn) = PgConnection::connect_with(&opts).await {
+        let drop_sql = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
+        let _ = sqlx::query(sqlx::AssertSqlSafe(drop_sql))
+            .execute(&mut conn)
+            .await;
+        let _ = conn.close().await;
+    }
+}
+
 async fn execute_live_suite(
+    pg_connect: PgConnectConfig,
+    schema: &str,
+    s3_cfg: S3Config,
+) -> Result<Vec<&'static str>, String> {
+    validate_pg_schema_name(schema).map_err(|err| format!("invalid disposable schema: {err:?}"))?;
+
+    let opts = build_pg_connect_options(&pg_connect);
+    let mut admin = PgConnection::connect_with(&opts)
+        .await
+        .map_err(|err| format!("connect PostgreSQL for live S3 acceptance: {err}"))?;
+    let create_sql = format!("CREATE SCHEMA \"{schema}\"");
+    sqlx::query(sqlx::AssertSqlSafe(create_sql))
+        .execute(&mut admin)
+        .await
+        .map_err(|err| format!("create disposable schema '{schema}': {err}"))?;
+    let _ = admin.close().await;
+
+    let result = run_cloud_postgres_s3_checks(&pg_connect, schema, s3_cfg).await;
+    drop_disposable_schema(&pg_connect, schema).await;
+    result.map_err(|err| format!("{err:?}"))
+}
+
+async fn run_cloud_postgres_s3_checks(
+    pg_connect: &PgConnectConfig,
+    schema: &str,
     s3_cfg: S3Config,
 ) -> Result<Vec<&'static str>, notarium_core::error::PortError> {
     let mut rand16 = [0u8; 16];
     getrandom::fill(&mut rand16).expect("CSPRNG");
-    let temp_dir = env::temp_dir().join(format!("notarium-live-s3-{}", hex::encode(rand16)));
-    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
-    let data_root = DataRoot::new(&temp_dir);
 
     let cfg = CanonicalConfig {
         installation_id: InstallationId::from_bytes(rand16),
-        sql: SqlBackendConfig::sqlite_default(data_root),
+        sql: SqlBackendConfig::postgres_default(pg_connect.clone(), schema),
         blobs: BlobBackendConfig::S3(Box::new(s3_cfg)),
         writer: WriterConfig::default(),
         snapshot_retention: Duration::from_secs(300),
-        default_backup_budget: default_backup_budget(),
+        default_backup_budget: default_postgres_backup_budget(),
     };
 
     let (store, runtime) = CanonicalRuntime::open(cfg).await?;
@@ -260,52 +403,57 @@ async fn execute_live_suite(
     let carrier = format!("---\ntitle: Live S3 MultiPart\n---\n# Live S3\n\n{body_chunk}");
     let note_id = NoteId::from_bytes([0x57; 16]);
 
-    let created = store
-        .create_note(
-            ctx.clone(),
-            Mutation {
-                identity: fresh_identity(&space.scope, &actor),
-                preconditions: Preconditions::default(),
-                input: CreateNote {
-                    folder_page: false,
+    let suite_res: Result<(), notarium_core::error::PortError> = async {
+        let created = store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: fresh_identity(&space.scope, &actor),
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        folder_page: false,
+                        note: note_id.clone(),
+                        parent: None,
+                        slug: "live-s3-multipart".to_owned(),
+                        class: DocClass::UserDoc,
+                        carrier: carrier.clone(),
+                    },
+                },
+            )
+            .await?;
+
+        let snap = store
+            .get_note(
+                ctx.clone(),
+                GetNote {
                     note: note_id.clone(),
-                    parent: None,
-                    slug: "live-s3-multipart".to_owned(),
-                    class: DocClass::UserDoc,
-                    carrier: carrier.clone(),
+                    revision: None,
+                    causal: CausalBasis::Exact(ReceiptSet::new(vec![created.receipt])?),
                 },
-            },
-        )
-        .await?;
+            )
+            .await?;
+        assert_eq!(snap.document.explicit_read(ctx.auth())?, carrier);
 
-    let snap = store
-        .get_note(
-            ctx.clone(),
-            GetNote {
-                note: note_id.clone(),
-                revision: None,
-                causal: CausalBasis::Exact(ReceiptSet::new(vec![created.receipt])?),
-            },
-        )
-        .await?;
-    assert_eq!(snap.document.explicit_read(ctx.auth())?, carrier);
-
-    let _purged = store
-        .delete_note(
-            ctx.clone(),
-            Mutation {
-                identity: fresh_identity(&space.scope, &actor),
-                preconditions: Preconditions::default(),
-                input: DeleteNote {
-                    note: note_id,
-                    disposition: DeleteDisposition::Purge,
+        let _purged = store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: fresh_identity(&space.scope, &actor),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: note_id,
+                        disposition: DeleteDisposition::Purge,
+                    },
                 },
-            },
-        )
-        .await?;
+            )
+            .await?;
+        Ok(())
+    }
+    .await;
 
-    runtime.shutdown().await?;
-    let _ = std::fs::remove_dir_all(&temp_dir);
+    let shutdown_res = runtime.shutdown().await;
+    suite_res?;
+    shutdown_res?;
 
     Ok(vec![
         "bucket_versioning_policy_probe",

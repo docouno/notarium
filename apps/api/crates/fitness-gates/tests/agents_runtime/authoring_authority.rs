@@ -319,6 +319,7 @@ async fn revoked_chat_receipt(fixture: &mut RuntimeFixture, personal: &HistorySc
                 thread: thread.clone(),
                 leaf: ThreadEntrySeq::ZERO,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(4).unwrap(),
             },
         )

@@ -499,6 +499,7 @@ async fn keeper_log_visibility(store: &CanonicalStore, owner: &SpaceContext) {
                     thread: log.clone(),
                     leaf: ThreadEntrySeq::ZERO,
                     before: None,
+                    after: None,
                     max_entries: limit,
                 },
             )

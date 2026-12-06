@@ -49,7 +49,7 @@ pub(super) async fn note_in_space(
     id: &NoteId,
 ) -> Result<CatalogNote, PortError> {
     let note = note_in_space_preflight(call, scope, id).await?;
-    scope.auth().authorize_read(&note.facts)?;
+    scope.auth().check_read(&note.facts)?.commit(scope.auth());
     Ok(note)
 }
 
@@ -68,7 +68,7 @@ pub(super) async fn locate_note(
     id: &NoteId,
 ) -> Result<(SpaceContext, CatalogNote), PortError> {
     let (scope, note) = locate_note_preflight(call, id).await?;
-    scope.auth().authorize_read(&note.facts)?;
+    scope.auth().check_read(&note.facts)?.commit(scope.auth());
     Ok((scope, note))
 }
 

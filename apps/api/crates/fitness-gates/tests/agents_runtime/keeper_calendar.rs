@@ -240,6 +240,7 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
                     thread: id,
                     leaf: ThreadEntrySeq::ZERO,
                     before: None,
+                    after: None,
                     max_entries: PageLimit::new(1).unwrap(),
                 },
             )
@@ -330,6 +331,7 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
         thread: log.clone(),
         leaf,
         before: None,
+        after: None,
         max_entries: PageLimit::new(1).unwrap(),
     };
     let head = fixture

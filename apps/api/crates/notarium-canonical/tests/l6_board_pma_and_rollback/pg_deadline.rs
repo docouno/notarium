@@ -107,7 +107,7 @@ async fn postgres_read_admission_statements_and_snapshot_have_distinct_deadlines
     let mut config = fixtures
         .open_pg_s3_config(sample_installation_id(77), &schema)
         .await;
-    let statement = Duration::from_millis(115);
+    let statement = Duration::from_millis(95);
     if let notarium_canonical::SqlBackendConfig::Postgres {
         pool_size,
         statement_timeout,
@@ -169,10 +169,10 @@ async fn postgres_read_admission_statements_and_snapshot_have_distinct_deadlines
         causal: CausalBasis::Exact(ReceiptSet::new([renamed.receipt]).unwrap()),
     };
 
-    // Three distinct point lookups wait up to 46 ms each (138 ms total): each
-    // stays well below the 115 ms statement limit even under noisy CI scheduling,
-    // while their combined snapshot duration exceeds `statement` and stays well
-    // below the 240 ms `PG_READ_SNAPSHOT_LIMIT`.
+    // Three distinct point lookups wait 36 ms each (108 ms total): each stays
+    // well below the 95 ms statement limit even under noisy CI scheduling,
+    // while their combined snapshot duration exceeds `statement` and leaves
+    // >130 ms of headroom below the 240 ms `PG_READ_SNAPSHOT_LIMIT`.
     let mut spaces = fixtures.open_raw_pg().await;
     let mut fences = fixtures.open_raw_pg().await;
     let mut notes = fixtures.open_raw_pg().await;
@@ -193,20 +193,20 @@ async fn postgres_read_admission_statements_and_snapshot_have_distinct_deadlines
     let release = async {
         wait_for_blocked_session(&mut spaces).await;
         locked.send(()).unwrap();
-        // Start the first 50 ms hold only AFTER `wait_for_pool` has started its
+        // Start the first 36 ms hold only AFTER `wait_for_pool` has started its
         // diagnostic pool-acquire future so preemption between `locked.send` and
-        // `started = Instant::now()` cannot cut into the 3x50 ms = 150 ms budget.
+        // `started = Instant::now()` cannot cut into the 3x36 ms = 108 ms budget.
         wait_for_diag_queued.await.unwrap();
         let step1 = tokio::time::Instant::now();
-        tokio::time::sleep_until(step1 + Duration::from_millis(50)).await;
+        tokio::time::sleep_until(step1 + Duration::from_millis(36)).await;
         sqlx::raw_sql("COMMIT").execute(&mut spaces).await.unwrap();
         wait_for_blocked_session(&mut fences).await;
         let step2 = tokio::time::Instant::now();
-        tokio::time::sleep_until(step2 + Duration::from_millis(50)).await;
+        tokio::time::sleep_until(step2 + Duration::from_millis(36)).await;
         sqlx::raw_sql("COMMIT").execute(&mut fences).await.unwrap();
         wait_for_blocked_session(&mut notes).await;
         let step3 = tokio::time::Instant::now();
-        tokio::time::sleep_until(step3 + Duration::from_millis(50)).await;
+        tokio::time::sleep_until(step3 + Duration::from_millis(36)).await;
         sqlx::raw_sql("COMMIT").execute(&mut notes).await.unwrap();
     };
     let wait_for_pool = async {
@@ -354,6 +354,7 @@ async fn postgres_read_admission_statements_and_snapshot_have_distinct_deadlines
         thread: ChatThreadId::from_bytes([77; 16]),
         leaf: ThreadEntrySeq::new(1).unwrap(),
         before: None,
+        after: None,
         max_entries: PageLimit::new(4).unwrap(),
     };
     let (result, ()) = tokio::join!(store.read_chat(other, request), release);

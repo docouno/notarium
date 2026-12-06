@@ -1632,7 +1632,7 @@ async fn is_folder_readable_tx(
         return Ok(false);
     };
     Ok(auth
-        .authorize_folder_read(space, folder_id, &anc.ancestors)
+        .can_view_folder(space, folder_id, &anc.ancestors)
         .is_ok())
 }
 
@@ -1665,7 +1665,7 @@ pub(crate) async fn is_note_live_readable_tx(
     else {
         return Ok(false);
     };
-    Ok(auth.authorize_read(&facts).is_ok())
+    Ok(auth.can_view_resource(&facts).is_ok())
 }
 
 const FOLDER_SUBTREE_AUTH_SQLITE_WITH_ROOT: &str = "WITH RECURSIVE subtree(folder_id, locked) AS (

@@ -984,6 +984,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                     thread: thread.clone(),
                     leaf: cur_a,
                     before: None,
+                    after: None,
                     max_entries: PageLimit::new(limit).unwrap(),
                 },
             )
@@ -1015,6 +1016,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                     thread: thread.clone(),
                     leaf: cur_a,
                     before: cursor_before,
+                    after: None,
                     max_entries: PageLimit::new(40).unwrap(),
                 },
             )
@@ -1037,6 +1039,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                 thread: thread.clone(),
                 leaf: branch_b_tip,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(50).unwrap(),
             },
         )
@@ -1062,6 +1065,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
             thread: thread.clone(),
             leaf: branch_b_tip,
             before,
+            after: None,
             max_entries: PageLimit::new(4).unwrap(),
         };
         let branch = store
@@ -1085,6 +1089,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                 thread: thread.clone(),
                 leaf: cur_a,
                 before: Some(branch_b_tip),
+                after: None,
                 max_entries: PageLimit::new(10).unwrap(),
             },
         )
@@ -1944,6 +1949,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                 thread: thread.clone(),
                 leaf: branch_b_tip,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(5).unwrap(),
             },
         )
@@ -2044,6 +2050,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                 thread: thread.clone(),
                 leaf: cur_a,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(2).unwrap(),
             },
         )
@@ -2096,6 +2103,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                 thread: thread.clone(),
                 leaf: e2.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(5).unwrap(),
             },
         )
@@ -2220,6 +2228,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                 thread: thread.clone(),
                 leaf: untainted_followup.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(2).unwrap(),
             },
         )
@@ -2412,6 +2421,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
             thread: redact_thread.clone(),
             leaf: entry.seq,
             before: None,
+            after: None,
             max_entries: PageLimit::new(1).unwrap(),
         };
         let before = store.read_chat(clean.clone(), read.clone()).await.unwrap();
@@ -2475,6 +2485,7 @@ impl StaleCompactionCase {
             thread: self.request.input.thread.clone(),
             leaf,
             before,
+            after: None,
             max_entries: PageLimit::new(limit).unwrap(),
         };
         for window in [
@@ -2689,6 +2700,7 @@ async fn run_ten_thousand_entry_chat_dag_read_suite(store: &CanonicalStore) {
                 thread,
                 leaf: tip,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(50).unwrap(),
             },
         )
@@ -4806,6 +4818,7 @@ async fn batched_chat_search_hydration_handles_multi_thread_deep_chains_and_bran
                     thread: t2.clone(),
                     leaf: t2_parent,
                     before: None,
+                    after: None,
                     max_entries: PageLimit::new(2).unwrap(),
                 },
             )
@@ -5218,6 +5231,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 thread: comp_thread.clone(),
                 leaf: t1.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )
@@ -5437,6 +5451,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 thread: comp_neg_thread.clone(),
                 leaf: nt1.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )
@@ -6534,6 +6549,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 thread: repeat_thread.clone(),
                 leaf: r_e2.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )
@@ -6658,6 +6674,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 thread: repeat_thread.clone(),
                 leaf: r_e5.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )
@@ -6690,6 +6707,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 thread: repeat_thread.clone(),
                 leaf: r_e5.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(10).unwrap(),
             },
         )
@@ -6898,6 +6916,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                     thread: multi_thread.clone(),
                     leaf: target,
                     before: None,
+                    after: None,
                     max_entries: PageLimit::new(1).unwrap(),
                 },
             )
@@ -7383,6 +7402,414 @@ async fn postgres_title_aliases_recorded_on_collab_observation_and_schema() {
         },
     )
     .await;
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+/// Verify S4 chat guarantees on both SQLite and PostgreSQL:
+/// - `AppendChat` idempotent replay returns `replayed == true` (IMPL-727).
+/// - `ChatRead.after` pushes `entry_seq > after` into SQL on `read_chat`,
+///   `read_chat_context`, and `read_chat_compaction_prefix` (IMPL-726).
+/// - Adaptive redaction checkpoint invalidation marks descendant compactions
+///   stale across both Align-then-Spine (`<= 256` compactions) and downward CTE
+///   (`> 256` compactions) paths (IMPL-725).
+async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
+    let scope = HistoryScope {
+        space_id: sample_space_id(0x9A),
+        incarnation: sample_incarnation(0x9A),
+    };
+    let owner = sample_principal_id(0x9A);
+    let root_folder = sample_folder_id(0x9A);
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: scope.space_id.clone(),
+            incarnation: scope.incarnation,
+            root_folder_id: root_folder,
+            slug: "s4-chat-suite".to_owned(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let ctx = owner_ctx(&scope, owner.clone());
+    let thread = ChatThreadId::from_bytes([0x9B; 16]);
+    store
+        .create_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateChat {
+                    thread: thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner.clone(),
+                    project_folder: None,
+                    title: "S4 Chat Suite".to_owned(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 1. AppendChat idempotent replay must report `replayed == true` (IMPL-727).
+    let append_cmd = next_mutation(
+        &scope,
+        &owner,
+        AppendChat {
+            thread: thread.clone(),
+            parent: ThreadEntrySeq::ZERO,
+            kind: ChatEntryKind::Human,
+            body: ChatInputBody::Text("first-turn".to_owned()),
+            tainted: false,
+            referenced_notes: Vec::new(),
+            compacts_through: None,
+            tool_calls: Vec::new(),
+            egress_delta: None,
+            interruption: None,
+            proposed_diff: None,
+            proposed_effect: None,
+        },
+    );
+    let first = store
+        .append_chat(ctx.clone(), append_cmd.clone())
+        .await
+        .unwrap();
+    assert!(
+        !first.replayed,
+        "fresh AppendChat must report replayed=false"
+    );
+    let replayed = store.append_chat(ctx.clone(), append_cmd).await.unwrap();
+    assert!(
+        replayed.replayed,
+        "idempotent AppendChat replay must report replayed=true"
+    );
+    assert_eq!(replayed.value.seq, first.value.seq);
+
+    // 2. Build a 270-entry linear chain with 2 compactions (depths 10 and 265)
+    //    to exercise `ChatRead.after` AND Align-then-Spine redaction (>256 depth gap).
+    let mut tip = first.value.seq;
+    let mut seqs = vec![tip];
+    for step in 2..=270usize {
+        let is_cp = step == 10 || step == 265;
+        let req = next_mutation(
+            &scope,
+            &owner,
+            AppendChat {
+                thread: thread.clone(),
+                parent: tip,
+                kind: if is_cp {
+                    ChatEntryKind::Compaction
+                } else {
+                    ChatEntryKind::Human
+                },
+                body: ChatInputBody::Text(format!("turn-{step}")),
+                tainted: false,
+                referenced_notes: Vec::new(),
+                compacts_through: is_cp.then_some(tip),
+                tool_calls: Vec::new(),
+                egress_delta: None,
+                interruption: None,
+                proposed_diff: None,
+                proposed_effect: None,
+            },
+        );
+        let appended = if is_cp {
+            append_as_run(store, ctx.clone(), ChatAudience::Personal, req)
+                .await
+                .0
+        } else {
+            store.append_chat(ctx.clone(), req).await.unwrap()
+        };
+        tip = appended.value.seq;
+        seqs.push(tip);
+    }
+
+    // `ChatRead.after` pushdown tests (IMPL-726).
+    let floor = seqs[265]; // index 265 -> 266th entry, leaving 4 entries after it (267..=270)
+    let after_branch = store
+        .read_chat(
+            ctx.clone(),
+            ChatRead {
+                thread: thread.clone(),
+                leaf: tip,
+                before: None,
+                after: Some(floor),
+                max_entries: PageLimit::new(200).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_branch.entries.len(), 4);
+    assert!(after_branch.entries.iter().all(|e| e.seq > floor));
+    assert_eq!(
+        after_branch.next_ancestor, None,
+        "next_ancestor must be None when oldest entry's parent <= after"
+    );
+
+    let after_leaf = store
+        .read_chat(
+            ctx.clone(),
+            ChatRead {
+                thread: thread.clone(),
+                leaf: tip,
+                before: None,
+                after: Some(tip),
+                max_entries: PageLimit::new(200).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(after_leaf.entries.is_empty());
+    assert_eq!(after_leaf.next_ancestor, None);
+
+    let bad_after = store
+        .read_chat(
+            ctx.clone(),
+            ChatRead {
+                thread: thread.clone(),
+                leaf: floor,
+                before: None,
+                after: Some(tip),
+                max_entries: PageLimit::new(10).unwrap(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        bad_after,
+        Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidRange
+    ));
+
+    let prefix_after = store
+        .read_chat_compaction_prefix(
+            ctx.clone(),
+            ChatRead {
+                thread: thread.clone(),
+                leaf: tip,
+                before: None,
+                after: Some(floor),
+                max_entries: PageLimit::new(2).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(prefix_after.branch.entries.len(), 2);
+    assert!(prefix_after.branch.entries.iter().all(|e| e.seq > floor));
+    assert!(prefix_after.has_tail);
+
+    // 3. Redact entry #1 -> must stale BOTH compactions (near depth 10 + far depth 265 via Align-then-Spine).
+    let latest_thread = after_branch.thread.clone();
+    let redacted_spine = store
+        .redact_chat_entry(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                RedactChatEntry {
+                    thread: thread.clone(),
+                    entry: seqs[0],
+                    expected_thread_revision: latest_thread.revision,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(
+        redacted_spine.value.invalidated_contexts.contains(&seqs[9])
+            && redacted_spine
+                .value
+                .invalidated_contexts
+                .contains(&seqs[264]),
+        "Align-then-Spine redaction must stale both near and far descendant compactions: {:?}",
+        redacted_spine.value.invalidated_contexts
+    );
+
+    // 4. Create a second thread with 260 active compactions after entry #1 to
+    //    exercise the >256 downward recursive CTE path (IMPL-725).
+    let thread2 = ChatThreadId::from_bytes([0x9C; 16]);
+    store
+        .create_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateChat {
+                    thread: thread2.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner.clone(),
+                    project_folder: None,
+                    title: "S4 Downward CTE Suite".to_owned(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let root_msg = store
+        .append_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread2.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("root".to_owned()),
+                    tainted: false,
+                    referenced_notes: Vec::new(),
+                    compacts_through: None,
+                    tool_calls: Vec::new(),
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value
+        .seq;
+    let run2 = AgentRunId::from_bytes(random_bytes_16());
+    let agent2 = claim_run(
+        store,
+        ctx.clone(),
+        ChatAudience::Personal,
+        &thread2,
+        &run2,
+        root_msg,
+    )
+    .await;
+    let mut cur = root_msg;
+    for i in 0..260usize {
+        let msg = store
+            .append_chat(
+                agent2.clone(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    AppendChat {
+                        thread: thread2.clone(),
+                        parent: cur,
+                        kind: ChatEntryKind::Model,
+                        body: ChatInputBody::Text(format!("msg-{i}")),
+                        tainted: false,
+                        referenced_notes: Vec::new(),
+                        compacts_through: None,
+                        tool_calls: Vec::new(),
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value
+            .seq;
+        let cp = store
+            .append_chat(
+                agent2.clone(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    AppendChat {
+                        thread: thread2.clone(),
+                        parent: msg,
+                        kind: ChatEntryKind::Compaction,
+                        body: ChatInputBody::Text(format!("cp-{i}")),
+                        tainted: false,
+                        referenced_notes: Vec::new(),
+                        compacts_through: Some(msg),
+                        tool_calls: Vec::new(),
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+        cur = cp.seq;
+    }
+    assert_eq!(
+        store
+            .finish_run_if_queue_empty(
+                agent2,
+                ChatRunRequest {
+                    thread: thread2.clone(),
+                    expected_run: run2,
+                },
+            )
+            .await
+            .unwrap(),
+        FinishChatRunOutcome::Cleared
+    );
+    let expected_rev = store
+        .read_chat(
+            ctx.clone(),
+            ChatRead {
+                thread: thread2.clone(),
+                leaf: cur,
+                before: None,
+                after: Some(cur),
+                max_entries: PageLimit::new(1).unwrap(),
+            },
+        )
+        .await
+        .unwrap()
+        .thread
+        .revision;
+    let redacted_downward = store
+        .redact_chat_entry(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                RedactChatEntry {
+                    thread: thread2,
+                    entry: root_msg,
+                    expected_thread_revision: expected_rev,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        redacted_downward.value.invalidated_contexts.len(),
+        260,
+        "downward CTE path (>256 compactions) must stale all 260 descendant compactions"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_s4_chat_replay_after_pushdown_and_adaptive_redaction() {
+    let root = TempDataRoot::new("l7_s4_chat_sqlite");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(0x9A),
+        root.data_root(),
+    ))
+    .await
+    .unwrap();
+    run_s4_chat_replay_after_and_redaction_suite(&store).await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_s4_chat_replay_after_pushdown_and_adaptive_redaction() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(0x9B), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    run_s4_chat_replay_after_and_redaction_suite(&store).await;
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }

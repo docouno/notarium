@@ -1584,6 +1584,53 @@ pub(crate) async fn clear_chat_note_refs_tx(
     .map_err(|err| internal_not_committed("clear_chat_note_refs", err.to_string()))
 }
 
+pub(crate) async fn clear_chat_note_refs_batch_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    thread_id: &ChatThreadId,
+    entry_seqs: &[i64],
+) -> Result<(), PortError> {
+    if entry_seqs.is_empty() {
+        return Ok(());
+    }
+    if entry_seqs.len() == 1 {
+        return clear_chat_note_refs_tx(tx, space_id, thread_id, entry_seqs[0]).await;
+    }
+    for chunk in entry_seqs.chunks(200) {
+        match tx {
+            BackendConn::Sqlite(conn) => {
+                let encoded = serde_json::to_string(chunk).map_err(|_| {
+                    internal_not_committed("encode_chat_note_refs_batch", "json encode failed")
+                })?;
+                sqlx::query(
+                    "DELETE FROM chat_entry_note_refs
+                     WHERE space_id = ?1 AND thread_id = ?2
+                       AND entry_seq IN (SELECT CAST(value AS INTEGER) FROM json_each(?3))",
+                )
+                .bind(space_id.as_str())
+                .bind(thread_id.as_str())
+                .bind(&encoded)
+                .execute(&mut **conn)
+                .await
+                .map(|_| ())
+            }
+            BackendConn::Postgres(conn) => sqlx::query(
+                "DELETE FROM chat_entry_note_refs
+                 WHERE space_id = $1 AND thread_id = $2
+                   AND entry_seq = ANY($3::bigint[])",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(chunk)
+            .execute(&mut **conn)
+            .await
+            .map(|_| ()),
+        }
+        .map_err(|err| internal_not_committed("clear_chat_note_refs_batch", err.to_string()))?;
+    }
+    Ok(())
+}
+
 fn stored_sequence(value: i64) -> Result<u64, PortError> {
     u64::try_from(value).map_err(|_| corrupt("negative sequence in chat projection"))
 }

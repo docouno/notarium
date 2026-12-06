@@ -258,9 +258,7 @@ impl BackupParticipantPort for ControlBackup {
                     return Err(invalid(ValidationReason::DuplicateKey));
                 }
             }
-            // Control no longer stores per-Space delta acknowledgement cursors;
-            // clients hold stateless watermarks and detect incarnation shifts via
-            // `recent_activity(since)` -> `resyncRequired: true`.
+            // Control no longer stores per-Space delta acknowledgement cursors.
             Ok(())
         })
     }

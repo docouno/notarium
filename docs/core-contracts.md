@@ -436,16 +436,16 @@ canonical revisions for immediate search. Wait watermarks require an indexed cut
 Results carry a `SnapshotCut`, a truncation flag, and any embedding degradation.
 See [search and recall](search.md).
 
-The [agent tool registry](agents.md#tool-registry) maps these 28 names to core
+The [agent tool registry](agents.md#tool-registry) maps these 27 names to core
 ports.
 
 | Consumer tools | Typed operations |
 | --- | --- |
-| `start_session` | Start/resume flat session, bootstrap context and visible abilities |
-| `list_abilities` | Discover `.abilities/*.md` and system abilities (filtered by `ability_mutes`) |
+| `start_session` | Start/resume flat session, bootstrap context, visible abilities and optional `abilitiesNextCursor` |
+| `list_abilities` | Discover `.abilities/*.md` and system abilities (filtered by `ability_mutes`) with server-side opaque pagination cursors |
 | `use_role`, `use_skill` | Resolve exact ability; only role selection updates the session |
 | `whoami`, `get_my_projects` | Principal read, accessible project listing |
-| `list_notes`, `recent_activity` | Note listing, stateless scoped activity/change page (newest-first when `since` is omitted; ascending `(space_id, seq)` forward scan with `since` RFC-3339 timestamp or Space-wide `ra1:` watermark cursor) |
+| `list_notes` | Folder and note listing with server-side opaque pagination cursors |
 | `search`, `recall` | Search/recall and structural snapshots |
 | `get_note`, `get_ability` | Note snapshot/view query, ability Markdown note/system read |
 | `create_ability`, `edit_ability`, `delete_ability` | Create, edit, mute or delete `.abilities/*.md` (`DocClass::Skill`) ability notes |

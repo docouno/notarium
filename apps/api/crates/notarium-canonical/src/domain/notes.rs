@@ -3875,7 +3875,9 @@ fn apply_title_surgery_to_carrier(
     } else if title.is_none() && heading.is_none() {
         let at = body.start();
         let eol = hdr.carrier.eol;
-        let padding = if hdr.carrier.header.is_some() && !carrier[..at].ends_with('\n') {
+        let padding = if hdr.carrier.header.is_some()
+            && !notarium_syntax::lines::ends_with_eol(&carrier[..at])
+        {
             eol
         } else {
             ""
@@ -4947,17 +4949,20 @@ async fn authorize_link_target_tx(
                 true,
             )
             .await?;
-            auth.authorize_read(&tfacts)?;
+            let target_taint = auth.check_read(&tfacts)?;
             if has_target_title {
                 if target_head.doc_class != source_class {
+                    target_taint.discard();
                     return Err(
                         DomainError::validation(ValidationReason::ClassEgressForbidden).into(),
                     );
                 }
                 if tfacts.project.as_ref() != source_project {
+                    target_taint.discard();
                     return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
                 }
             }
+            target_taint.commit(auth);
         }
         LinkTarget::Folder(target_fid) => {
             let fanc = load_folder_ancestry_tx(tx, &space.scope.space_id, target_fid, true).await?;
@@ -4969,7 +4974,7 @@ async fn authorize_link_target_tx(
                 folder_write_locked: fanc.write_locked,
                 note: None,
             };
-            auth.authorize_read(&tfacts)?;
+            auth.check_read(&tfacts)?.commit(auth);
         }
         LinkTarget::AuthoredName(_) => {}
     }
@@ -7356,6 +7361,7 @@ pub(super) async fn get_note_impl(
         diagnostics,
         provenance,
         fast_local_read,
+        initial_taint,
     ) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
@@ -7502,9 +7508,9 @@ pub(super) async fn get_note_impl(
                     }
                     lc
                 };
-                auth.authorize_read(&live_facts)?;
+                let mut read_taint = auth.check_read(&live_facts)?;
                 if historical {
-                    auth.authorize_read(&facts)?;
+                    read_taint.merge(auth.check_read(&facts)?);
                 }
 
                 // Re-evaluate against live Space schema if reading live head!
@@ -7537,6 +7543,7 @@ pub(super) async fn get_note_impl(
                     nm.diagnostics,
                     provenance,
                     fast_local_read,
+                    read_taint,
                 ))
             })
         })
@@ -7560,20 +7567,28 @@ pub(super) async fn get_note_impl(
                 Err(err) => Err(err),
             }
         }
-        None => store.read_verified_blob(ctx.scope(), digest).await,
+        None => {
+            store
+                .read_verified_blob_with_budget(ctx.scope(), digest, Some(&ctx.budget))
+                .await
+        }
     }
     .map_err(|err| record_failure("blob", err))?;
     let content = String::from_utf8(raw_bytes)
         .map_err(|_| internal_not_committed("get_note_utf8", "note carrier is not valid UTF-8"))?;
 
     ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-    let (current, live_lifecycle) = recheck_note_read(store, &ctx, &request.note, false)
-        .await
-        .map_err(|err| record_failure("current_authorization", err))?;
+    let (current, live_lifecycle, recheck_taint) =
+        recheck_note_read(store, &ctx, &request.note, false)
+            .await
+            .map_err(|err| record_failure("current_authorization", err))?;
+    let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
+    taint.stage(initial_taint);
+    taint.stage(recheck_taint);
     if request.revision.is_none()
         && (current.class != live_facts.class || current.project != live_facts.project)
     {
-        return Err(DomainError::ResourceNotFound.into());
+        return taint.finish(Err(DomainError::ResourceNotFound.into()));
     }
 
     let mut document = ClassifiedDocument::from_canonical(
@@ -7590,14 +7605,14 @@ pub(super) async fn get_note_impl(
     document.bind_current(current, live_lifecycle)?;
 
     deadline.remaining(&ctx.budget)?;
-    Ok(NoteSnapshot {
+    taint.finish(Ok(NoteSnapshot {
         document,
         parent: parent_opt,
         byte_size,
         fields,
         diagnostics,
         provenance: Some(provenance),
-    })
+    }))
 }
 
 pub(super) async fn get_note_metadata_impl(
@@ -7623,6 +7638,7 @@ pub(super) async fn get_note_metadata_impl(
         byte_size,
         parent_opt,
         provenance,
+        read_taint,
     ) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
@@ -7771,9 +7787,9 @@ pub(super) async fn get_note_metadata_impl(
                     }
                     lc
                 };
-                auth.authorize_read(&live_facts)?;
+                let mut read_taint = auth.check_read(&live_facts)?;
                 if historical {
-                    auth.authorize_read(&recorded_facts)?;
+                    read_taint.merge(auth.check_read(&recorded_facts)?);
                 }
 
                 Ok((
@@ -7786,10 +7802,14 @@ pub(super) async fn get_note_metadata_impl(
                     nm.byte_size,
                     parent_opt,
                     provenance,
+                    read_taint,
                 ))
             })
         })
         .await?;
+
+    let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
+    taint.stage(read_taint);
 
     let mut metadata = ClassifiedMetadata::from_canonical(
         NoteRef {
@@ -7804,12 +7824,12 @@ pub(super) async fn get_note_metadata_impl(
     metadata.bind_current(live_facts, live_lifecycle)?;
 
     deadline.remaining(&ctx.budget)?;
-    Ok(notarium_core::ports::NoteMetadataSnapshot {
+    taint.finish(Ok(notarium_core::ports::NoteMetadataSnapshot {
         metadata,
         parent: parent_opt,
         byte_size,
         provenance: Some(provenance),
-    })
+    }))
 }
 
 pub(super) async fn get_note_metadata_batch_impl(
@@ -7837,6 +7857,7 @@ pub(super) async fn get_note_metadata_batch_impl(
             u64,
             Option<notarium_core::ids::FolderId>,
             notarium_core::ports::NoteProvenance,
+            notarium_core::auth::PendingTaint,
         )>,
     > = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
@@ -8019,6 +8040,12 @@ pub(super) async fn get_note_metadata_batch_impl(
                                 out.push(None);
                                 continue;
                             }
+                            Err(PortError::Domain(DomainError::ValidationFailed {
+                                ref diagnostic,
+                            })) if diagnostic.reason == ValidationReason::CursorStale => {
+                                out.push(None);
+                                continue;
+                            }
                             Err(err) => return Err(err),
                         };
                         if auth.can_view_resource(&facts).is_err() {
@@ -8042,11 +8069,19 @@ pub(super) async fn get_note_metadata_batch_impl(
                         }
                         lc
                     };
-                    if auth.authorize_read(&live_facts).is_err()
-                        || (historical && auth.authorize_read(&recorded_facts).is_err())
-                    {
+                    let Ok(mut item_taint) = auth.check_read(&live_facts) else {
                         out.push(None);
                         continue;
+                    };
+                    if historical {
+                        match auth.check_read(&recorded_facts) {
+                            Ok(hist_taint) => item_taint.merge(hist_taint),
+                            Err(_) => {
+                                item_taint.discard();
+                                out.push(None);
+                                continue;
+                            }
+                        }
                     }
                     let provenance = ancestry.note_provenance(
                         &req.note,
@@ -8072,6 +8107,7 @@ pub(super) async fn get_note_metadata_batch_impl(
                         nm.byte_size,
                         parent_opt,
                         provenance,
+                        item_taint,
                     )));
                 }
                 Ok(out)
@@ -8079,6 +8115,7 @@ pub(super) async fn get_note_metadata_batch_impl(
         })
         .await?;
 
+    let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
     let mut snapshots = Vec::with_capacity(planned.len());
     for entry in planned {
         let Some((
@@ -8092,6 +8129,7 @@ pub(super) async fn get_note_metadata_batch_impl(
             byte_size,
             parent_opt,
             provenance,
+            item_taint,
         )) = entry
         else {
             snapshots.push(None);
@@ -8108,6 +8146,7 @@ pub(super) async fn get_note_metadata_batch_impl(
             digest,
         )?;
         metadata.bind_current(live_facts, live_lifecycle)?;
+        taint.stage(item_taint);
         snapshots.push(Some(notarium_core::ports::NoteMetadataSnapshot {
             metadata,
             parent: parent_opt,
@@ -8116,7 +8155,7 @@ pub(super) async fn get_note_metadata_batch_impl(
         }));
     }
     deadline.remaining(&ctx.budget)?;
-    Ok(snapshots)
+    taint.finish(Ok(snapshots))
 }
 
 /// Authorize the current owner and location after immutable CAS bytes have arrived.
@@ -8125,7 +8164,14 @@ pub(crate) async fn recheck_note_read(
     ctx: &SpaceContext,
     note: &NoteId,
     active_only: bool,
-) -> Result<(notarium_core::auth::ResourceFacts, Lifecycle), PortError> {
+) -> Result<
+    (
+        notarium_core::auth::ResourceFacts,
+        Lifecycle,
+        notarium_core::auth::PendingTaint,
+    ),
+    PortError,
+> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
     let note = note.clone();
@@ -8142,8 +8188,8 @@ pub(crate) async fn recheck_note_read(
                     .live_note_facts(tx, &space.space, &note, active_only)
                     .await?
                     .ok_or(DomainError::ResourceNotFound)?;
-                auth.authorize_read(&facts)?;
-                Ok((facts, lifecycle))
+                let read_taint = auth.check_read(&facts)?;
+                Ok((facts, lifecycle, read_taint))
             })
         })
         .await
@@ -8307,7 +8353,7 @@ pub(crate) async fn hydrate_cards_impl(
                         }
                         Err(err) => return Err(err),
                     };
-                    if auth.authorize_read(&snap_facts).is_err() {
+                    if auth.can_view_resource(&snap_facts).is_err() {
                         out.push(None);
                         continue;
                     }
@@ -8453,7 +8499,7 @@ pub(crate) async fn hydrate_cards_impl(
                                 Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
                                 Err(err) => return Err(err),
                             };
-                            if auth.authorize_read(&facts).is_ok() {
+                            if auth.can_view_resource(&facts).is_ok() {
                                 ok_map.insert(nid, (facts, head.lifecycle));
                             }
                         }
@@ -8463,6 +8509,7 @@ pub(crate) async fn hydrate_cards_impl(
                 .await?
         };
 
+    let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
     let mut hydrated = Vec::with_capacity(loaded_slots.len());
     for slot in loaded_slots {
         let Some((nid, mut plan, preview)) = slot else {
@@ -8474,10 +8521,13 @@ pub(crate) async fn hydrate_cards_impl(
             continue;
         };
         plan.metadata.bind_current(live, lifecycle)?;
-        let Ok(document) = ClassEgressFence::search_metadata(plan.metadata, ctx.auth()) else {
+        let Ok((document, item_taint)) =
+            ClassEgressFence::search_metadata_staged(plan.metadata, ctx.auth())
+        else {
             hydrated.push(None);
             continue;
         };
+        taint.stage(item_taint);
         hydrated.push(Some(NoteCard {
             document,
             title: plan.title,
@@ -8490,7 +8540,7 @@ pub(crate) async fn hydrate_cards_impl(
         space_id: ctx.scope().space_id.clone(),
         folder_id: notarium_core::ids::FolderId::from_bytes([0u8; 16]),
     };
-    Ok(hydrated)
+    taint.finish(Ok(hydrated))
 }
 
 struct SearchMetadataPlan {

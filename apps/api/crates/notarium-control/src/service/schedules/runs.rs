@@ -143,7 +143,7 @@ impl ControlService {
             if let Some(pin) = schedule_pin.take() {
                 tx.hold_schedule_pin(pin);
             }
-            let (mut result, events, enqueued, claimed_at) = budget.run(async {
+            let claim_res = budget.run(async {
                 let owner = user(tx.inner_mut(), &observed.owner_id).await?;
                 let run = AgentRunId::from_bytes(crate::auth::token::random()?);
                 let lease = LeaseEpoch::new(1)?;
@@ -305,7 +305,14 @@ impl ControlService {
                 Ok((ScheduleClaim::Claimed {
                     run, lease, schedule: Box::new(info), context: Box::new(context),
                 }, Vec::new(), Vec::new(), Some(claimed_at)))
-            }, CommitEffect::NotCommitted).await?;
+            }, CommitEffect::NotCommitted).await;
+            let (mut result, events, enqueued, claimed_at) = match claim_res {
+                Ok(values) => values,
+                Err(err) => {
+                    budget.rollback_tx(tx).await;
+                    return Err(err);
+                }
+            };
             self.commit_revocations(tx, &budget, &enqueued).await?;
             self.flush_pending_events(&budget, &events, &enqueued)
                 .await?;
@@ -330,7 +337,7 @@ impl ControlService {
         let budget = OperationBudget::new(ctx.budget);
         let observed = self.observe_schedule(&budget, &result.schedule).await?;
         let mut tx = self.store.write(budget.clone()).await?;
-        let (receipt,events,enqueued)=budget.run(async {
+        let record_res = budget.run(async {
             // Terminal audit is independent of the old credential's expiration
             // or deletion, but uses the same owner -> schedule -> run lock order.
             user(tx.inner_mut(),&observed.owner_id).await?;
@@ -348,7 +355,14 @@ impl ControlService {
             row.status=status;row.finished_at=Some(now);
             let event=super::super::outbox::enqueue(tx.inner_mut(),RevocationSelector::ScheduledRun(result.run.clone()),RevocationReason::Expired,row.lease_epoch.max(1),now).await?;
             Ok((receipt(&row)?,vec![event.clone()],vec![event]))
-        },CommitEffect::NotCommitted).await?;
+        },CommitEffect::NotCommitted).await;
+        let (receipt, events, enqueued) = match record_res {
+            Ok(values) => values,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
         self.commit_revocations(tx, &budget, &enqueued).await?;
         self.flush_pending_events(&budget, &events, &enqueued)
             .await?;

@@ -382,6 +382,21 @@ pub trait ControlCatalogPort: Send + Sync {
         ctx: AccountContext,
         identity: AbilityIdentity,
     ) -> PortFuture<'_, AbilitySummary>;
+    /// Inspect the live tips of a batch of note-backed or system abilities in
+    /// input order. Fails with the first missing/unreadable ability error.
+    fn ability_summaries(
+        &self,
+        ctx: AccountContext,
+        identities: Vec<AbilityIdentity>,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(identities.len());
+            for identity in identities {
+                out.push(self.ability_summary(ctx.clone(), identity).await?);
+            }
+            Ok(out)
+        })
+    }
     /// Pin current exact ability note tips together with the target Space (and
     /// Instance Space when referenced) and optional project. A missing project or
     /// changed/unreadable ability makes acquisition fail. Empty references still

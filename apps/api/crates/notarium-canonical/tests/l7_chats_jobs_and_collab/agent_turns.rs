@@ -161,6 +161,7 @@ async fn original_human_classifier(store: &CanonicalStore) {
         thread: thread.clone(),
         leaf,
         before: None,
+        after: None,
         max_entries: PageLimit::new(5).unwrap(),
     };
     let revision = store
@@ -575,6 +576,7 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
                 thread,
                 leaf: entry.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )
@@ -661,6 +663,7 @@ async fn clean_leaf_retains_audit_taint(store: &CanonicalStore) {
                 thread,
                 leaf: old.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )
@@ -820,6 +823,7 @@ async fn submitted_input_replays_across_route_changes(store: &CanonicalStore) {
                 thread: thread.clone(),
                 leaf: appended.value.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )
@@ -1055,6 +1059,7 @@ async fn confirmed_source_fence(store: &CanonicalStore) {
                 thread: thread.clone(),
                 leaf: tool.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )
@@ -1160,6 +1165,7 @@ async fn race_prepared_append(
                 thread: request.input.thread.clone(),
                 leaf,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )
@@ -1349,6 +1355,7 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
                 thread: thread.clone(),
                 leaf: compaction.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(4).unwrap(),
             },
         )

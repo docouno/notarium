@@ -1034,10 +1034,12 @@ impl HubInner {
             .store
             .read_room_resource_facts(Some(&ctx.budget), &current, note)
             .await?;
-        ctx.auth().authorize_read(&facts)?;
+        let taint = ctx.auth().check_read(&facts)?;
         if facts.class != DocClass::UserDoc {
+            taint.discard();
             return Err(DomainError::validation(ValidationReason::ClassMismatch).into());
         }
+        taint.commit(ctx.auth());
         Ok(())
     }
 
@@ -1272,7 +1274,7 @@ impl HubInner {
                 };
                 match active_res {
                     Ok(facts) => {
-                        ctx.auth().authorize_read(&facts.resource)?;
+                        let taint = ctx.auth().check_read(&facts.resource)?;
                         let role = if ctx
                             .auth()
                             .authorize_direct_write(&facts.resource, &facts.resource)
@@ -1282,6 +1284,7 @@ impl HubInner {
                         } else {
                             PeerRole::Viewer
                         };
+                        taint.commit(ctx.auth());
                         return Ok(Some((room.clone(), role)));
                     }
                     // A lease or lineage transition needs the durable admission/recovery path.

@@ -47,6 +47,19 @@ pub trait StructuralSnapshot: Send + Sync {
     ) -> PortFuture<'a, Vec<DenseNodeId>> {
         Box::pin(async move { Ok(self.folder_subtree(folder).await?.collect()) })
     }
+    /// Compact variant of `filter_note_nodes` that avoids `O(N)` node-vector
+    /// expansion across the projection -> search boundary.
+    fn filter_note_set<'a>(
+        &'a self,
+        filter: &'a FieldFilterAstV1,
+    ) -> PortFuture<'a, Option<DenseNodeSet>> {
+        Box::pin(async move { Ok(self.filter_note_nodes(filter).await?.map(DenseNodeSet::Ids)) })
+    }
+    /// Compact variant of `folder_subtree_nodes` that avoids `O(N)` node-vector
+    /// expansion across the projection -> search boundary.
+    fn folder_subtree_set<'a>(&'a self, folder: &'a FolderId) -> PortFuture<'a, DenseNodeSet> {
+        Box::pin(async move { Ok(DenseNodeSet::Ids(self.folder_subtree_nodes(folder).await?)) })
+    }
     /// Collect the first visible neighbors in each direction, outgoing first.
     /// A live projection waits out writer holds before returning the bounded page.
     fn neighbor_page(

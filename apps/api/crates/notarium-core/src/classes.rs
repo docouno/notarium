@@ -119,11 +119,12 @@ impl DocumentFacts {
         })
     }
 
-    fn authorize(&self, auth: &EngineAuthContext) -> DomainResult<()> {
+    fn check_taint(&self, auth: &EngineAuthContext) -> DomainResult<crate::auth::PendingTaint> {
+        let mut taint = auth.check_read(&self.recorded)?;
         if let Some((current, _)) = self.current.as_deref() {
-            auth.can_view_resource(current)?;
+            taint.merge(auth.check_read(current)?);
         }
-        auth.authorize_read(&self.recorded)
+        Ok(taint)
     }
 
     fn can_view(&self, auth: &EngineAuthContext) -> DomainResult<()> {
@@ -161,9 +162,19 @@ impl DocumentFacts {
         Ok(())
     }
 
-    fn allow_egress(&self, lifecycle: Lifecycle, auth: &EngineAuthContext) -> DomainResult<()> {
+    fn check_egress_taint(
+        &self,
+        lifecycle: Lifecycle,
+        auth: &EngineAuthContext,
+    ) -> DomainResult<crate::auth::PendingTaint> {
         self.check_egress(lifecycle)?;
-        self.authorize(auth)
+        self.check_taint(auth)
+    }
+
+    fn allow_egress(&self, lifecycle: Lifecycle, auth: &EngineAuthContext) -> DomainResult<()> {
+        let taint = self.check_egress_taint(lifecycle, auth)?;
+        taint.commit(auth);
+        Ok(())
     }
 
     fn allow_egress_preflight(
@@ -280,7 +291,7 @@ impl ClassifiedMetadata {
         if self.facts.is_purged(self.lifecycle) {
             return Err(DomainError::ResourceNotFound);
         }
-        self.facts.authorize(auth)?;
+        self.facts.check_taint(auth)?.commit(auth);
         Ok(ListedDocument(self.clone()))
     }
     pub fn authorize_current_write(&self, auth: &EngineAuthContext) -> DomainResult<()> {
@@ -393,7 +404,7 @@ impl ClassifiedDocument {
         if self.facts.is_purged(self.lifecycle) {
             return Err(DomainError::ResourceNotFound);
         }
-        self.facts.authorize(auth)?;
+        self.facts.check_taint(auth)?.commit(auth);
         Ok(&self.content)
     }
 }
@@ -1127,11 +1138,11 @@ impl ClassEgressFence {
         auth: &EngineAuthContext,
         policy: &ProviderPolicy,
     ) -> DomainResult<ProviderOrigin> {
-        metadata
+        let taint = metadata
             .facts
-            .allow_egress_preflight(metadata.lifecycle, auth)?;
+            .check_egress_taint(metadata.lifecycle, auth)?;
         metadata.facts.allow_provider(policy)?;
-        metadata.facts.allow_egress(metadata.lifecycle, auth)?;
+        taint.commit(auth);
         Ok(metadata.origin())
     }
 
@@ -1162,7 +1173,8 @@ impl ClassEgressFence {
         entry: &'a CanonicalChatContent,
         auth: &EngineAuthContext,
     ) -> DomainResult<&'a str> {
-        auth.authorize_chat_read(&entry.space, entry.project.as_ref(), entry.tainted)?;
+        let taint = auth.check_chat_read(&entry.space, entry.project.as_ref(), entry.tainted)?;
+        taint.commit(auth);
         Ok(&entry.text)
     }
 
@@ -1181,7 +1193,8 @@ impl ClassEgressFence {
         content: &'a CanonicalMetadataContent,
         auth: &EngineAuthContext,
     ) -> DomainResult<&'a str> {
-        Self::authorize_metadata(&content.current, auth)?;
+        let taint = Self::check_metadata_taint(&content.current, auth)?;
+        taint.commit(auth);
         Ok(&content.text)
     }
 
@@ -1206,10 +1219,10 @@ impl ClassEgressFence {
         Self::authorize_audience(None, &policy.audience)
     }
 
-    fn can_view_metadata(
+    fn check_metadata_taint(
         current: &ProviderCurrentContent,
         auth: &EngineAuthContext,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<crate::auth::PendingTaint> {
         match current {
             ProviderCurrentContent::Folder {
                 history,
@@ -1222,7 +1235,7 @@ impl ClassEgressFence {
                 && reference.space_id == space.id
                 && *lifecycle == Lifecycle::Active =>
             {
-                auth.can_view_folder(space, &reference.folder_id, ancestor_folders)
+                auth.check_folder_read(space, &reference.folder_id, ancestor_folders)
             }
             ProviderCurrentContent::Space {
                 history,
@@ -1235,41 +1248,7 @@ impl ClassEgressFence {
                 space,
                 root,
                 ..
-            } if history.space_id == space.id => auth.can_view_folder(space, root, &[]),
-            _ => Err(DomainError::ResourceNotFound),
-        }
-    }
-
-    fn authorize_metadata(
-        current: &ProviderCurrentContent,
-        auth: &EngineAuthContext,
-    ) -> DomainResult<()> {
-        match current {
-            ProviderCurrentContent::Folder {
-                history,
-                reference,
-                space,
-                lifecycle,
-                ancestor_folders,
-                ..
-            } if history.space_id == reference.space_id
-                && reference.space_id == space.id
-                && *lifecycle == Lifecycle::Active =>
-            {
-                auth.authorize_folder_read(space, &reference.folder_id, ancestor_folders)
-            }
-            ProviderCurrentContent::Space {
-                history,
-                space,
-                root,
-                ..
-            }
-            | ProviderCurrentContent::SpaceProjects {
-                history,
-                space,
-                root,
-                ..
-            } if history.space_id == space.id => auth.authorize_folder_read(space, root, &[]),
+            } if history.space_id == space.id => auth.check_folder_read(space, root, &[]),
             _ => Err(DomainError::ResourceNotFound),
         }
     }
@@ -1283,9 +1262,10 @@ impl ClassEgressFence {
     ) -> DomainResult<()> {
         match current {
             ProviderCurrentContent::Note(value) => {
-                value.facts.allow_egress_preflight(value.lifecycle, auth)?;
+                let taint = value.facts.check_egress_taint(value.lifecycle, auth)?;
                 value.facts.allow_provider(policy)?;
-                value.facts.allow_egress(value.lifecycle, auth)
+                taint.commit(auth);
+                Ok(())
             }
             ProviderCurrentContent::Chat {
                 space,
@@ -1308,13 +1288,14 @@ impl ClassEgressFence {
             ProviderCurrentContent::Folder { space, .. }
             | ProviderCurrentContent::Space { space, .. }
             | ProviderCurrentContent::SpaceProjects { space, .. } => {
-                Self::can_view_metadata(current, auth)?;
+                let taint = Self::check_metadata_taint(current, auth)?;
                 if space.kind == SpaceKind::Instance {
                     Self::check_system_policy(policy)?;
                 } else {
                     Self::authorize_audience(Some(space), &policy.audience)?;
                 }
-                Self::authorize_metadata(current, auth)
+                taint.commit(auth);
+                Ok(())
             }
         }
     }
@@ -1405,16 +1386,14 @@ impl ClassEgressFence {
         auth: &EngineAuthContext,
         policy: &ProviderPolicy,
     ) -> DomainResult<()> {
-        original
+        let mut taint = original
             .facts
-            .allow_egress_preflight(original.lifecycle, auth)?;
+            .check_egress_taint(original.lifecycle, auth)?;
         original.facts.allow_provider(policy)?;
-        current
-            .facts
-            .allow_egress_preflight(current.lifecycle, auth)?;
+        taint.merge(current.facts.check_egress_taint(current.lifecycle, auth)?);
         current.facts.allow_provider(policy)?;
-        Self::check(original, auth)?;
-        current.facts.allow_egress(current.lifecycle, auth)
+        taint.commit(auth);
+        Ok(())
     }
     fn revalidate_note_metadata(
         original: &ClassifiedMetadata,
@@ -1422,16 +1401,14 @@ impl ClassEgressFence {
         auth: &EngineAuthContext,
         policy: &ProviderPolicy,
     ) -> DomainResult<()> {
-        original
+        let mut taint = original
             .facts
-            .allow_egress_preflight(original.lifecycle, auth)?;
+            .check_egress_taint(original.lifecycle, auth)?;
         original.facts.allow_provider(policy)?;
-        current
-            .facts
-            .allow_egress_preflight(current.lifecycle, auth)?;
+        taint.merge(current.facts.check_egress_taint(current.lifecycle, auth)?);
         current.facts.allow_provider(policy)?;
-        original.facts.allow_egress(original.lifecycle, auth)?;
-        current.facts.allow_egress(current.lifecycle, auth)
+        taint.commit(auth);
+        Ok(())
     }
 
     pub fn search_part(part: ContentPart, auth: &EngineAuthContext) -> DomainResult<SearchPart> {
@@ -1445,13 +1422,12 @@ impl ClassEgressFence {
         auth: &EngineAuthContext,
         policy: &ProviderPolicy,
     ) -> DomainResult<ProviderPart> {
-        part.document
+        let taint = part
+            .document
             .facts
-            .allow_egress_preflight(part.document.lifecycle, auth)?;
+            .check_egress_taint(part.document.lifecycle, auth)?;
         part.document.facts.allow_provider(policy)?;
-        part.document
-            .facts
-            .allow_egress(part.document.lifecycle, auth)?;
+        taint.commit(auth);
         Ok(ProviderPart {
             part,
             provider: policy.provider.clone(),
@@ -1520,8 +1496,20 @@ impl ClassEgressFence {
         document: ClassifiedMetadata,
         auth: &EngineAuthContext,
     ) -> DomainResult<SearchMetadata> {
-        document.facts.allow_egress(document.lifecycle, auth)?;
-        Ok(SearchMetadata(document))
+        let (meta, taint) = Self::search_metadata_staged(document, auth)?;
+        taint.commit(auth);
+        Ok(meta)
+    }
+    /// Staged variant returning `PendingTaint` so multi-item pipelines commit
+    /// taint strictly once all checks pass and the item is actually delivered.
+    pub fn search_metadata_staged(
+        document: ClassifiedMetadata,
+        auth: &EngineAuthContext,
+    ) -> DomainResult<(SearchMetadata, crate::auth::PendingTaint)> {
+        let taint = document
+            .facts
+            .check_egress_taint(document.lifecycle, auth)?;
+        Ok((SearchMetadata(document), taint))
     }
     /// Untainted candidate metadata check used for search preflight before
     /// live-visibility filtering, hydration, and packing so rejected or
@@ -1568,11 +1556,11 @@ impl ClassEgressFence {
         auth: &EngineAuthContext,
         policy: &ProviderPolicy,
     ) -> DomainResult<ProviderContent> {
-        document
+        let taint = document
             .facts
-            .allow_egress_preflight(document.lifecycle, auth)?;
+            .check_egress_taint(document.lifecycle, auth)?;
         document.facts.allow_provider(policy)?;
-        Self::check(&document, auth)?;
+        taint.commit(auth);
         Ok(ProviderContent {
             document,
             provider: policy.provider.clone(),

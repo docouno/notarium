@@ -399,8 +399,8 @@ fn check_injection(
     if credential.disabled_at.is_some() {
         return Err(DomainError::AccessDenied.into());
     }
-    let headers: BTreeMap<String, String> = parse(&row.headers)?;
-    let injection: CredentialInjection = parse(&credential.injection)?;
+    let headers: BTreeMap<String, String> = parse_closed(&row.headers)?;
+    let injection: CredentialInjection = parse_closed(&credential.injection)?;
     if headers.contains_key(&injection.header) {
         return Err(invalid(ValidationReason::InvalidQuery));
     }

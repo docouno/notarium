@@ -720,9 +720,10 @@ impl BoardCut {
         if !ancestry.active {
             return Err(DomainError::ResourceNotFound.into());
         }
-        Ok(ctx
-            .auth()
-            .authorize_folder_read(&self.space, entry, &ancestry.ids)?)
+        ctx.auth()
+            .check_folder_read(&self.space, entry, &ancestry.ids)?
+            .commit(ctx.auth());
+        Ok(())
     }
 
     pub(super) fn authorize_board_source_static(
@@ -790,8 +791,9 @@ impl BoardCut {
         if !ancestry.active {
             return Err(DomainError::ResourceNotFound.into());
         }
-        ctx.auth()
-            .authorize_read(&ResourceFacts {
+        let read_taint = ctx
+            .auth()
+            .check_read(&ResourceFacts {
                 space: self.space.clone(),
                 class,
                 project: ancestry
@@ -807,7 +809,9 @@ impl BoardCut {
                 folder_write_locked: ancestry.locked,
                 note,
             })
-            .map_err(|_| DomainError::ResourceNotFound.into())
+            .map_err(|_| PortError::from(DomainError::ResourceNotFound))?;
+        read_taint.commit(ctx.auth());
+        Ok(())
     }
 
     pub(super) fn authorize_note(
@@ -863,35 +867,44 @@ impl BoardCut {
         }
 
         // Explicit exact past cuts may use historical facts, but never past access.
-        let check_note = |id: &NoteId| -> Result<(), PortError> {
+        let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
+        let check_note = |id: &NoteId,
+                          taint: &mut notarium_core::auth::TaintScope<'_>|
+         -> Result<(), PortError> {
             deadline.check()?;
             let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, id, true)? else {
                 return Err(DomainError::ResourceNotFound.into());
             };
-            Ok(ctx.auth().authorize_read(&facts)?)
+            taint.stage(ctx.auth().check_read(&facts)?);
+            Ok(())
         };
-        let check_folder = |folder: &FolderId| -> Result<(), PortError> {
+        let check_folder = |folder: &FolderId,
+                            taint: &mut notarium_core::auth::TaintScope<'_>|
+         -> Result<(), PortError> {
             deadline.check()?;
             let facts = permit
                 .active_folder_facts(folder, true)
                 .ok_or(DomainError::ResourceNotFound)?;
-            Ok(ctx
-                .auth()
-                .authorize_folder_read(&facts.space, folder, &facts.ancestor_folders)?)
+            taint.stage(ctx.auth().check_folder_read(
+                &facts.space,
+                folder,
+                &facts.ancestor_folders,
+            )?);
+            Ok(())
         };
         for folder in auth_folders {
-            check_folder(folder)?;
+            check_folder(folder, &mut taint)?;
         }
         for (view, groups) in views {
-            check_note(&view.note)?;
+            check_note(&view.note, &mut taint)?;
             for row in groups.iter().flat_map(|group| &group.rows) {
-                check_note(&row.note)?;
+                check_note(&row.note, &mut taint)?;
             }
         }
         for id in additional {
-            check_note(id)?;
+            check_note(id, &mut taint)?;
         }
-        Ok(permit)
+        taint.finish(Ok(permit))
     }
 }
 

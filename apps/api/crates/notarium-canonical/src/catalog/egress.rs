@@ -767,6 +767,7 @@ async fn snapshot(
         }
     }
 
+    let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
     let mut result = Vec::with_capacity(request.origins.len());
     let mut derived_entries: Vec<DerivedChatEntryMeta> = Vec::new();
     for origin in &request.origins {
@@ -790,6 +791,7 @@ async fn snapshot(
                     preloaded_note_revs.get(&reference.space_id),
                     &mut live_ancestry,
                     &mut historical_ancestry,
+                    &mut taint,
                 )
                 .await?
             }
@@ -817,7 +819,7 @@ async fn snapshot(
                 let row = preloaded_folder_heads
                     .get(&(reference.space_id.clone(), reference.folder_id.clone()))
                     .ok_or(DomainError::ResourceNotFound)?;
-                folder_content_with_row(
+                let (meta, item_taint) = folder_content_with_row(
                     tx,
                     ctx.auth(),
                     record,
@@ -825,15 +827,20 @@ async fn snapshot(
                     row,
                     &mut live_ancestry,
                 )
-                .await?
-                .current()
-                .clone()
+                .await?;
+                taint.stage(item_taint);
+                meta.into_current()
             }
-            ProviderOrigin::Space { .. } => space_content(ctx.auth(), record)?.current().clone(),
-            ProviderOrigin::SpaceProjects { .. } => space_projects_content(tx, ctx.auth(), record)
-                .await?
-                .current()
-                .clone(),
+            ProviderOrigin::Space { .. } => {
+                let (meta, item_taint) = space_content(ctx.auth(), record)?;
+                taint.stage(item_taint);
+                meta.into_current()
+            }
+            ProviderOrigin::SpaceProjects { .. } => {
+                let (meta, item_taint) = space_projects_content(tx, ctx.auth(), record).await?;
+                taint.stage(item_taint);
+                meta.into_current()
+            }
             ProviderOrigin::SystemAbility { .. } => {
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -844,12 +851,19 @@ async fn snapshot(
         result.push(current);
     }
 
-    verify_chat_branch_egress_scopes_tx(tx, ctx.auth(), &records, &result, &mut live_ancestry)
-        .await?;
+    verify_chat_branch_egress_scopes_tx(
+        tx,
+        ctx.auth(),
+        &records,
+        &result,
+        &mut live_ancestry,
+        &mut taint,
+    )
+    .await?;
     verify_derived_chat_redacted_ancestors_tx(tx, &derived_entries).await?;
 
     let verified_spaces = records.into_values().map(|record| record.space).collect();
-    Ok((result, verified_spaces))
+    taint.finish(Ok((result, verified_spaces)))
 }
 
 async fn verify_chat_branch_egress_scopes_tx(
@@ -858,6 +872,7 @@ async fn verify_chat_branch_egress_scopes_tx(
     records: &BTreeMap<SpaceId, SpaceRecord>,
     current: &[ProviderCurrentContent],
     live_ancestry: &mut FolderAncestryCache,
+    taint: &mut notarium_core::auth::TaintScope<'_>,
 ) -> Result<(), PortError> {
     use notarium_core::{
         auth::SpaceKind,
@@ -906,11 +921,10 @@ async fn verify_chat_branch_egress_scopes_tx(
 
     for space_id in space_wide {
         let record = records.get(space_id).ok_or_else(mismatch)?;
-        auth.authorize_folder_read(&record.space, &record.root_folder_id, &[])?;
+        taint.stage(auth.check_folder_read(&record.space, &record.root_folder_id, &[])?);
     }
     for space_id in skill_spaces {
         let record = records.get(space_id).ok_or_else(mismatch)?;
-        auth.authorize_folder_read(&record.space, &record.root_folder_id, &[])?;
         if matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
             || !auth
                 .readable_classes_for_project(space_id, None)
@@ -918,9 +932,11 @@ async fn verify_chat_branch_egress_scopes_tx(
         {
             return Err(DomainError::ResourceNotFound.into());
         }
+        taint.stage(auth.check_folder_read(&record.space, &record.root_folder_id, &[])?);
     }
 
-    verify_exact_witnesses_live_tx(tx, auth, records, &notes, &folders, live_ancestry).await?;
+    verify_exact_witnesses_live_tx(tx, auth, records, &notes, &folders, live_ancestry, taint)
+        .await?;
 
     if !note_buckets.is_empty() || !folder_buckets.is_empty() {
         // Conservative fail-closed watermark check: any incarnation change,
@@ -1011,8 +1027,7 @@ async fn verify_chat_branch_egress_scopes_tx(
             ancestor_folders: ancestry.ancestors,
             folder_write_locked: ancestry.write_locked,
         };
-        auth.can_view_resource(&facts)?;
-        auth.authorize_read(&facts)?;
+        taint.stage(auth.check_read(&facts)?);
     }
 
     for bucket in folder_buckets {
@@ -1021,10 +1036,10 @@ async fn verify_chat_branch_egress_scopes_tx(
         let ancestry = live_ancestry
             .load_ancestry_tx(tx, &bucket.space_id, anchor_folder, true)
             .await?;
-        auth.authorize_folder_read(&record.space, anchor_folder, &ancestry.ancestors)?;
         if ancestry.project != bucket.project {
             return Err(mismatch());
         }
+        taint.stage(auth.check_folder_read(&record.space, anchor_folder, &ancestry.ancestors)?);
     }
     Ok(())
 }
@@ -1090,6 +1105,7 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
     let note_refs: BTreeSet<&notarium_core::ports::NoteEgressWitness> = notes.iter().collect();
     let folder_refs: BTreeSet<&notarium_core::ports::FolderEgressWitness> =
         folders.iter().collect();
+    let mut taint = notarium_core::auth::TaintScope::new(auth);
     let mut live_ancestry = FolderAncestryCache::default();
     verify_exact_witnesses_live_tx(
         tx,
@@ -1098,9 +1114,10 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
         &note_refs,
         &folder_refs,
         &mut live_ancestry,
+        &mut taint,
     )
     .await?;
-    Ok(watermarks)
+    taint.finish(Ok(watermarks))
 }
 
 async fn verify_exact_witnesses_live_tx(
@@ -1110,6 +1127,7 @@ async fn verify_exact_witnesses_live_tx(
     notes: &BTreeSet<&notarium_core::ports::NoteEgressWitness>,
     folders: &BTreeSet<&notarium_core::ports::FolderEgressWitness>,
     live_ancestry: &mut FolderAncestryCache,
+    taint: &mut notarium_core::auth::TaintScope<'_>,
 ) -> Result<(), PortError> {
     use notarium_core::{auth::SpaceKind, classes::DocClass};
     let mismatch = || PortError::from(DomainError::validation(ValidationReason::SourceMismatch));
@@ -1192,8 +1210,12 @@ async fn verify_exact_witnesses_live_tx(
                     true,
                 )
                 .await?;
-            auth.can_view_resource(&facts)?;
-            auth.authorize_read(&facts)?;
+            let read_taint = auth.check_read(&facts)?;
+            if facts.class != witness.class || facts.project != witness.project {
+                read_taint.discard();
+                return Err(mismatch());
+            }
+            taint.stage(read_taint);
             note_facts_cache.insert(&witness.reference, facts);
             note_facts_cache
                 .get(&witness.reference)
@@ -1220,11 +1242,16 @@ async fn verify_exact_witnesses_live_tx(
                     true,
                 )
                 .await?;
-            auth.authorize_folder_read(
+            let folder_taint = auth.check_folder_read(
                 &record.space,
                 &witness.reference.folder_id,
                 &ancestry.ancestors,
             )?;
+            if ancestry.project != witness.project {
+                folder_taint.discard();
+                return Err(mismatch());
+            }
+            taint.stage(folder_taint);
             folder_cache.insert(&witness.reference, ancestry.project);
             folder_cache
                 .get(&witness.reference)
@@ -1659,6 +1686,7 @@ async fn note_current_batched(
     revs: Option<&BTreeMap<RevisionId, crate::domain::common::NoteRevisionMetaRow>>,
     live_ancestry: &mut FolderAncestryCache,
     historical_ancestry: &mut crate::domain::common::HistoricalFolderCache,
+    taint: &mut notarium_core::auth::TaintScope<'_>,
 ) -> Result<ProviderCurrentContent, PortError> {
     if !auth.spaces().contains_key(&reference.space_id) || reference.space_id != space.space.id {
         return Err(DomainError::ResourceNotFound.into());
@@ -1722,7 +1750,8 @@ async fn note_current_batched(
         digest,
     )?;
     metadata.bind_current(live_facts, live_row.lifecycle)?;
-    ClassEgressFence::search_metadata(metadata.clone(), auth)?;
+    let (_, note_taint) = ClassEgressFence::search_metadata_staged(metadata.clone(), auth)?;
+    taint.stage(note_taint);
     Ok(ProviderCurrentContent::Note(metadata))
 }
 
@@ -1735,11 +1764,12 @@ pub(super) async fn metadata(
     store
         .with_read_tx_budget(Some(&budget), move |tx| {
             Box::pin(async move {
-                match source {
+                let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
+                let (content, item_taint) = match source {
                     CatalogDisclosure::Folder(reference) => {
                         let space = load_space_record(tx, &reference.space_id).await?;
                         let mut ancestry = FolderAncestryCache::default();
-                        folder_content(tx, ctx.auth(), &space, reference, &mut ancestry).await
+                        folder_content(tx, ctx.auth(), &space, reference, &mut ancestry).await?
                     }
                     CatalogDisclosure::Space(scope) => {
                         if !ctx.auth().spaces().contains_key(&scope.space_id) {
@@ -1747,7 +1777,7 @@ pub(super) async fn metadata(
                         }
                         let space = load_space_record(tx, &scope.space_id).await?;
                         space.scope.check(&scope)?;
-                        space_content(ctx.auth(), &space)
+                        space_content(ctx.auth(), &space)?
                     }
                     CatalogDisclosure::SpaceProjects(scope) => {
                         if !ctx.auth().spaces().contains_key(&scope.space_id) {
@@ -1755,9 +1785,11 @@ pub(super) async fn metadata(
                         }
                         let space = load_space_record(tx, &scope.space_id).await?;
                         space.scope.check(&scope)?;
-                        space_projects_content(tx, ctx.auth(), &space).await
+                        space_projects_content(tx, ctx.auth(), &space).await?
                     }
-                }
+                };
+                taint.stage(item_taint);
+                taint.finish(Ok(content))
             })
         })
         .await
@@ -1808,6 +1840,7 @@ pub(super) async fn folder_disclosures(
                         }
                     }
                 }
+                let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
                 let mut out = Vec::with_capacity(folders.len());
                 for reference in folders {
                     let Some(space) = spaces.get(&reference.space_id) else {
@@ -1828,14 +1861,17 @@ pub(super) async fn folder_disclosures(
                     )
                     .await
                     {
-                        Ok(proof) => out.push(proof),
+                        Ok((proof, item_taint)) => {
+                            taint.stage(item_taint);
+                            out.push(proof);
+                        }
                         Err(PortError::Domain(
                             DomainError::ResourceNotFound | DomainError::AccessDenied,
                         )) => {}
-                        Err(error) => return Err(error),
+                        Err(error) => return taint.finish(Err(error)),
                     }
                 }
-                Ok(out)
+                taint.finish(Ok(out))
             })
         })
         .await
@@ -1847,7 +1883,7 @@ async fn folder_content(
     space: &SpaceRecord,
     reference: FolderRef,
     ancestry_cache: &mut FolderAncestryCache,
-) -> Result<CanonicalMetadataContent, PortError> {
+) -> Result<(CanonicalMetadataContent, notarium_core::auth::PendingTaint), PortError> {
     if reference.space_id != space.space.id {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -1863,14 +1899,15 @@ async fn folder_content_with_row(
     reference: FolderRef,
     row: &crate::runtime::FolderHeadRow,
     ancestry_cache: &mut FolderAncestryCache,
-) -> Result<CanonicalMetadataContent, PortError> {
+) -> Result<(CanonicalMetadataContent, notarium_core::auth::PendingTaint), PortError> {
     if reference.space_id != space.space.id {
         return Err(DomainError::ResourceNotFound.into());
     }
     let ancestry = ancestry_cache
         .load_ancestry_tx(tx, &reference.space_id, &reference.folder_id, true)
         .await?;
-    auth.authorize_folder_read(&space.space, &reference.folder_id, &ancestry.ancestors)?;
+    let folder_taint =
+        auth.check_folder_read(&space.space, &reference.folder_id, &ancestry.ancestors)?;
     let text = serde_json::json!({
         "id": reference.folder_id,
         "name": row.display_name,
@@ -1892,14 +1929,21 @@ async fn folder_content_with_row(
         ancestor_folders: ancestry.ancestors,
         ancestor_revisions: ancestry.ancestor_revisions,
     };
-    Ok(CanonicalMetadataContent::from_canonical(current, text)?)
+    let meta = match CanonicalMetadataContent::from_canonical(current, text) {
+        Ok(meta) => meta,
+        Err(err) => {
+            folder_taint.discard();
+            return Err(err.into());
+        }
+    };
+    Ok((meta, folder_taint))
 }
 
 fn space_content(
     auth: &EngineAuthContext,
     space: &SpaceRecord,
-) -> Result<CanonicalMetadataContent, PortError> {
-    auth.authorize_folder_read(&space.space, &space.root_folder_id, &[])?;
+) -> Result<(CanonicalMetadataContent, notarium_core::auth::PendingTaint), PortError> {
+    let space_taint = auth.check_folder_read(&space.space, &space.root_folder_id, &[])?;
     let text = serde_json::json!({
         "id": space.space.id,
         "slug": space.slug,
@@ -1912,7 +1956,14 @@ fn space_content(
         space: space.space.clone(),
         root: space.root_folder_id.clone(),
     };
-    Ok(CanonicalMetadataContent::from_canonical(current, text)?)
+    let meta = match CanonicalMetadataContent::from_canonical(current, text) {
+        Ok(meta) => meta,
+        Err(err) => {
+            space_taint.discard();
+            return Err(err.into());
+        }
+    };
+    Ok((meta, space_taint))
 }
 
 const MAX_SPACE_PROJECTS_DISCLOSURE: usize = 4096;
@@ -1921,8 +1972,8 @@ async fn space_projects_content(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
     space: &SpaceRecord,
-) -> Result<CanonicalMetadataContent, PortError> {
-    auth.authorize_folder_read(&space.space, &space.root_folder_id, &[])?;
+) -> Result<(CanonicalMetadataContent, notarium_core::auth::PendingTaint), PortError> {
+    let space_taint = auth.check_folder_read(&space.space, &space.root_folder_id, &[])?;
     let fetch_limit = (MAX_SPACE_PROJECTS_DISCLOSURE + 1) as i64;
     let rows: Vec<(String, String, String, Option<String>)> = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(
@@ -1951,6 +2002,7 @@ async fn space_projects_content(
         .map_err(|e| pg_read_error("pg_space_projects_digest", e))?,
     };
     if rows.len() > MAX_SPACE_PROJECTS_DISCLOSURE {
+        space_taint.discard();
         return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
     }
     let mut projects_json = Vec::with_capacity(rows.len());
@@ -1997,7 +2049,14 @@ async fn space_projects_content(
         space: space.space.clone(),
         root: space.root_folder_id.clone(),
     };
-    Ok(CanonicalMetadataContent::from_canonical(current, text)?)
+    let meta = match CanonicalMetadataContent::from_canonical(current, text) {
+        Ok(meta) => meta,
+        Err(err) => {
+            space_taint.discard();
+            return Err(err.into());
+        }
+    };
+    Ok((meta, space_taint))
 }
 
 #[cfg(test)]

@@ -483,6 +483,7 @@ async fn redaction_incomplete_cleanup_during_model_refresh_blocks_ack(
                 thread: thread.clone(),
                 leaf: appended.value.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )

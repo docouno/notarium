@@ -300,14 +300,10 @@ impl ProjectionEngine {
         after: Option<&NoteLinkCursor>,
         limit: PageLimit,
     ) -> Result<NoteLinkPage, PortError> {
-        if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        if let Ok(live) = self.canonical.live_visibility_fence().space(ctx.scope())
-            && let Ok(permit) = live.try_read()
-        {
-            super::read::can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
-        }
+        self.preauthorize_projection_read(ctx, |permit| {
+            super::read::can_view_space_entry(permit, ctx, permit.root_folder_id(), true)
+        })
+        .await?;
         let cut = self.published_cut(ctx.scope())?;
         let index = self.open_index_async(&cut).await?;
         // Authorize Space entry BEFORE looking up dense_id so cross-space
@@ -503,11 +499,14 @@ fn lens_scope(
         let facts = permit
             .active_folder_facts(project, true)
             .ok_or(DomainError::ResourceNotFound)?;
-        ctx.auth()
-            .authorize_folder_read(&facts.space, project, &facts.ancestor_folders)?;
-        let dense = index
-            .dense_folder_id(project)
-            .ok_or(DomainError::ResourceNotFound)?;
+        let folder_taint =
+            ctx.auth()
+                .check_folder_read(&facts.space, project, &facts.ancestor_folders)?;
+        let Some(dense) = index.dense_folder_id(project) else {
+            folder_taint.discard();
+            return Err(DomainError::ResourceNotFound.into());
+        };
+        folder_taint.commit(ctx.auth());
         scope.and_inplace(
             &index
                 .posting(&PostingKey::FolderSubtree(dense))
@@ -574,7 +573,8 @@ fn authorize_plain_note(
     let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, note, true)? else {
         return Err(DomainError::ResourceNotFound.into());
     };
-    Ok(ctx.auth().authorize_read(&facts)?)
+    ctx.auth().check_read(&facts)?.commit(ctx.auth());
+    Ok(())
 }
 
 fn visible_note_id(

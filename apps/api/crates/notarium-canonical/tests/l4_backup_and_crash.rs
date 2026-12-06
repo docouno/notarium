@@ -3429,3 +3429,166 @@ async fn shutdown_closes_retained_sqlite_backup_phases() {
 async fn shutdown_closes_retained_postgres_backup_phases() {
     shutdown_closes_retained_backup_phases(BackendCase::open_pg_s3_with_pool(1).await).await;
 }
+
+/// Verify manifest-driven `restore_cursors` rotates `space_schema_clears`
+/// `history_incarnation` alongside all other history-scoped tables (IMPL-696).
+async fn verify_restore_cursors_rotates_space_schema_clears(case: BackendCase) {
+    let actor = sample_principal_id(0xE4);
+    let old_inc = sample_incarnation(0xE5);
+    let new_inc = sample_incarnation(0xE6);
+    let space_id = sample_space_id(0xE7);
+    let root_folder_id = sample_folder_id(0xE8);
+    let scope = HistoryScope {
+        space_id: space_id.clone(),
+        incarnation: old_inc,
+    };
+    case.store
+        .create_space(CreateSpaceSpec {
+            space_id: space_id.clone(),
+            incarnation: old_inc,
+            root_folder_id,
+            slug: "schema-clear-restore".to_owned(),
+            kind: SpaceKind::Personal,
+            owner: actor.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let ctx = owner_ctx(&scope, actor.clone());
+
+    let schema_note = sample_note_id(0xE9);
+    let mut schema_map = BTreeMap::new();
+    schema_map.insert(
+        "status".to_owned(),
+        notarium_core::query::FieldSchema {
+            kind: notarium_core::query::FieldType::Scalar(notarium_core::query::ScalarType::String),
+            nullable: true,
+        },
+    );
+    let _published = case
+        .store
+        .update_space_schema(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &actor,
+                notarium_canonical::UpdateSpaceSchema {
+                    schema_note: schema_note.clone(),
+                    parent: None,
+                    slug: "schema-note".to_owned(),
+                    carrier: "---\ntitle: Schema Note\n---\n# Schema Note\n".to_owned(),
+                    schema: schema_map,
+                    expected_schema_revision: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    // Hard-purging the active schema note inserts a row into `space_schema_clears`.
+    let purged = case
+        .store
+        .delete_note(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &actor,
+                notarium_core::ports::DeleteNote {
+                    note: schema_note,
+                    disposition: notarium_core::ports::DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    let rotated_scope = HistoryScope {
+        space_id: space_id.clone(),
+        incarnation: new_inc,
+    };
+    case.store
+        .restore_cursors(
+            maintenance_ctx(ServicePurpose::Restore),
+            vec![ChangeCursor {
+                scope: rotated_scope.clone(),
+                after: purged.receipt.seq(),
+            }],
+        )
+        .await
+        .expect("restore_cursors must rotate space_schema_clears cleanly");
+
+    let rotated_ctx = owner_ctx(&rotated_scope, actor);
+    let snap = case
+        .store
+        .space_schema_snapshot(rotated_ctx, None)
+        .await
+        .expect("space_schema_snapshot must succeed after incarnation rotation");
+    assert!(snap.fields.is_empty());
+
+    // Confirm raw `space_schema_clears` row carries `new_inc` and zero rows remain on `old_inc`.
+    let (old_cnt, new_cnt): (i64, i64) = if case.is_sqlite {
+        let mut conn = case.temp_root.open_raw_sqlite().await;
+        let old_c: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM space_schema_clears WHERE space_id = ?1 AND history_incarnation = ?2",
+        )
+        .bind(space_id.as_str())
+        .bind(old_inc.as_bytes().as_slice())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let new_c: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM space_schema_clears WHERE space_id = ?1 AND history_incarnation = ?2",
+        )
+        .bind(space_id.as_str())
+        .bind(new_inc.as_bytes().as_slice())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let _ = sqlx::Connection::close(conn).await;
+        (old_c, new_c)
+    } else {
+        let (fixtures, schema) = case.pg_cleanup.as_ref().expect("pg cleanup info");
+        let mut conn = fixtures.open_raw_pg().await;
+        let old_sql = format!(
+            "SELECT COUNT(*) FROM \"{schema}\".space_schema_clears WHERE space_id = $1 AND history_incarnation = $2"
+        );
+        let old_c: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(old_sql))
+            .bind(space_id.as_str())
+            .bind(old_inc.as_bytes().as_slice())
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        let new_sql = format!(
+            "SELECT COUNT(*) FROM \"{schema}\".space_schema_clears WHERE space_id = $1 AND history_incarnation = $2"
+        );
+        let new_c: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(new_sql))
+            .bind(space_id.as_str())
+            .bind(new_inc.as_bytes().as_slice())
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        let _ = sqlx::Connection::close(conn).await;
+        (old_c, new_c)
+    };
+    assert_eq!(
+        old_cnt, 0,
+        "no stale old-incarnation rows may remain in space_schema_clears"
+    );
+    assert!(
+        new_cnt >= 1,
+        "space_schema_clears row must rotate to new incarnation"
+    );
+
+    case.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_restore_cursors_rotates_space_schema_clears_incarnation() {
+    verify_restore_cursors_rotates_space_schema_clears(BackendCase::open_sqlite().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_restore_cursors_rotates_space_schema_clears_incarnation() {
+    verify_restore_cursors_rotates_space_schema_clears(BackendCase::open_pg_s3().await).await;
+}

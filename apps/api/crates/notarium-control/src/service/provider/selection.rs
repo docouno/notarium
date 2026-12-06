@@ -166,7 +166,7 @@ async fn resolve_search_candidate(
         .filter(|row| active(row, &resource, credential_epoch, now)) else {
             return Ok(None);
         };
-        let disclosure: ProviderDisclosure = parse(&attachment.disclosure)?;
+        let disclosure: ProviderDisclosure = parse_closed(&attachment.disclosure)?;
         disclosure.classes
     } else {
         let (row, _) = match shared_attachment(
@@ -186,7 +186,7 @@ async fn resolve_search_candidate(
             })) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let disclosure: ProviderDisclosure = parse(&row.disclosure)?;
+        let disclosure: ProviderDisclosure = parse_closed(&row.disclosure)?;
         disclosure.classes
     };
     disclosure_classes.remove(&notarium_core::classes::DocClass::EncryptedNote);
@@ -465,7 +465,7 @@ pub(super) async fn policy(
     }
     .filter(|row| active(row, resource, credential_epoch, now))
     .ok_or_else(unavailable)?;
-    let mut personal_classes = parse::<ProviderDisclosure>(&personal.disclosure)?.classes;
+    let mut personal_classes = parse_closed::<ProviderDisclosure>(&personal.disclosure)?.classes;
     personal_classes.remove(&notarium_core::classes::DocClass::EncryptedNote);
     if space.kind == SpaceKind::Shared {
         personal_classes.remove(&notarium_core::classes::DocClass::Profile);
@@ -488,7 +488,7 @@ pub(super) async fn policy(
             lock,
         )
         .await?;
-        let allowed: ProviderDisclosure = parse(&row.disclosure)?;
+        let allowed: ProviderDisclosure = parse_closed(&row.disclosure)?;
         let classes: BTreeSet<DocClass> = personal_classes
             .intersection(&allowed.classes)
             .copied()
@@ -1315,7 +1315,7 @@ impl ProviderService {
                     let mut primary_project_classes: Option<BTreeSet<DocClass>> = None;
                     for row in attachment_rows {
                         let space_id = SpaceId::parse(&row.target_space)?;
-                        let mut classes = parse::<ProviderDisclosure>(&row.disclosure)?.classes;
+                        let mut classes = parse_closed::<ProviderDisclosure>(&row.disclosure)?.classes;
                         classes.remove(&DocClass::EncryptedNote);
                         if classes.is_empty() {
                             continue;

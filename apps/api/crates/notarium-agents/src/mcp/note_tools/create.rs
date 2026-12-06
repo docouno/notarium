@@ -562,17 +562,15 @@ fn carrier_with_links(
         .map_or(header.body.start(), |heading| heading.heading_span.end());
     let (before, after) = carrier.split_at(at);
     let eol = header.eol;
-    let separator =
-        if header.header.is_some() && at == header.body.start() && !before.ends_with('\n') {
-            eol
-        } else {
-            separator_after(&before[header.body.start()..], eol)
-        };
-    let lines = if eol == "\r\n" {
-        lines.replace('\n', eol)
+    let separator = if header.header.is_some()
+        && at == header.body.start()
+        && !notarium_syntax::lines::ends_with_eol(before)
+    {
+        eol
     } else {
-        lines
+        separator_after(&before[header.body.start()..], eol)
     };
+    let lines = notarium_syntax::lines::convert_lf(&lines, eol);
     let start = at + separator.len();
     let block = ByteSpan::new(start, start + lines.len())?;
     Ok((
@@ -1017,11 +1015,7 @@ async fn resolve_batch_links(
     let bindings_key = ToolCallContext::journal_key(&command.key, "create_link_bindings");
     let header = notarium_syntax::carrier::Carrier::scan(&draft.carrier)?;
     let resolved = link_lines(&draft.links, &bindings)?;
-    let resolved = if header.eol == "\r\n" {
-        resolved.replace('\n', header.eol)
-    } else {
-        resolved
-    };
+    let resolved = notarium_syntax::lines::convert_lf(&resolved, header.eol);
     if resolved == block.slice(&draft.carrier)? {
         call.mark_batch_item_committed(&bindings_key);
         return Ok(None);

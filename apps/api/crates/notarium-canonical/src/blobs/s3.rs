@@ -22,7 +22,10 @@ use crate::{
         decode_zstd_verified, ensure_no_backup_holds_tx, lock_and_check_space_tx,
         mark_retirement_target_completed_tx, persist_s3_target_version_ids_tx,
     },
-    codec::{internal_not_committed, new_prefixed_hex_id, unavailable_retryable},
+    codec::{
+        cancelled_not_committed, deadline_not_committed, internal_not_committed,
+        new_prefixed_hex_id, unavailable_retryable,
+    },
     config::{S3AddressingStyle, S3BucketMode, S3BucketModePolicy, S3Config, S3Credentials},
 };
 
@@ -631,6 +634,24 @@ impl S3BlobStore {
         expected_total_raw_size: u64,
         parts: &[S3ManifestPart],
     ) -> Result<S3BlobReadOutcome, PortError> {
+        self.read_verified_chunked_or_missing_with_budget(
+            expected_total_digest,
+            expected_total_raw_size,
+            parts,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn read_verified_chunked_or_missing_with_budget(
+        &self,
+        expected_total_digest: ContentDigest,
+        expected_total_raw_size: u64,
+        parts: &[S3ManifestPart],
+        budget: Option<&notarium_core::ports::CallBudget>,
+    ) -> Result<S3BlobReadOutcome, PortError> {
+        let deadline = budget
+            .map(|b| crate::runtime::deadline_after(tokio::time::Instant::now(), b.remaining));
         if parts.is_empty() {
             return Err(internal_not_committed(
                 "corrupt_s3_empty_manifest",
@@ -682,16 +703,18 @@ impl S3BlobStore {
         for part in parts {
             self.ensure_valid_cas_key(&part.physical_key)?;
 
-            let resp = self
-                .transport
-                .send(S3RawRequest {
+            let resp = crate::blobs::run_blob_io_with_deadline(
+                budget,
+                deadline,
+                self.transport.send(S3RawRequest {
                     method: Method::GET,
                     key: Some(part.physical_key.clone()),
                     query: Vec::new(),
                     headers: Vec::new(),
                     body: Bytes::new(),
-                })
-                .await?;
+                }),
+            )
+            .await?;
 
             if resp.status == 404 {
                 return Ok(S3BlobReadOutcome::MissingOrRetired {
@@ -722,12 +745,35 @@ impl S3BlobStore {
                 let expected_compressed = Some(part.compressed_size);
                 let expected_raw = part.raw_size;
                 let expected_digest = part.part_blake3;
-                tokio::task::spawn_blocking(move || {
-                    decode_zstd_verified(&body, expected_compressed, expected_raw, expected_digest)
-                })
-                .await
-                .map_err(|err| internal_not_committed("s3_decode_join", err.to_string()))??
+                let decode_fut = async move {
+                    tokio::task::spawn_blocking(move || {
+                        decode_zstd_verified(
+                            &body,
+                            expected_compressed,
+                            expected_raw,
+                            expected_digest,
+                        )
+                    })
+                    .await
+                    .map_err(|err| internal_not_committed("s3_decode_join", err.to_string()))?
+                };
+                crate::blobs::run_blob_io_with_deadline(budget, deadline, decode_fut).await?
             } else {
+                if let Some(b) = budget {
+                    let dl = deadline.expect("deadline present with budget");
+                    if b.cancellation.is_cancelled() {
+                        return Err(cancelled_not_committed(
+                            "s3_blob_decode_cancelled",
+                            "S3 blob decode cancelled",
+                        ));
+                    }
+                    if tokio::time::Instant::now() >= dl {
+                        return Err(deadline_not_committed(
+                            "s3_blob_decode_deadline",
+                            "S3 blob decode exceeded caller deadline",
+                        ));
+                    }
+                }
                 decode_zstd_verified(
                     &resp.body,
                     Some(part.compressed_size),

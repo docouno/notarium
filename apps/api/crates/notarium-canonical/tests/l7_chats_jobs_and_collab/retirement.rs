@@ -133,6 +133,7 @@ async fn held_redactions(
                     thread: thread.clone(),
                     leaf: leaves[2],
                     before: None,
+                    after: None,
                     max_entries: PageLimit::new(1).unwrap(),
                 },
             )
@@ -393,6 +394,7 @@ async fn committed_redaction_and_replay_return_while_republishing_same_digest() 
         thread: thread.clone(),
         leaf: appended.value.seq,
         before: None,
+        after: None,
         max_entries: PageLimit::new(1).unwrap(),
     };
     let before = store.read_chat(ctx.clone(), read.clone()).await.unwrap();

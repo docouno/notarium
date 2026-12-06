@@ -88,8 +88,9 @@ fn proposal_confirmation_separates_latches_and_keeps_the_live_scope_ceiling() {
     assert!(write.authorize_proposal_read().is_err());
     assert!(read.authorize_direct_write(&note, &note).is_err());
 
-    read.authorize_chat_read(&note.space, Some(&project.folder_id), true)
-        .unwrap();
+    read.check_chat_read(&note.space, Some(&project.folder_id), true)
+        .unwrap()
+        .commit(&read);
     assert!(read.taint().is_tainted());
     assert!(read.authorize_proposal_read().is_ok());
     assert!(!original.taint().is_tainted());
@@ -128,28 +129,28 @@ fn folder_metadata_obeys_project_scope_and_shared_branch_taint() {
             BTreeSet::new(),
         )
         .unwrap();
-    keeper.authorize_folder_read(&first, &root, &[]).unwrap();
     keeper
-        .authorize_folder_read(&first, &child, std::slice::from_ref(&root))
-        .unwrap();
-    assert!(keeper.authorize_folder_read(&first, &child, &[]).is_err());
+        .check_folder_read(&first, &root, &[])
+        .unwrap()
+        .commit(&keeper);
+    keeper
+        .check_folder_read(&first, &child, std::slice::from_ref(&root))
+        .unwrap()
+        .commit(&keeper);
+    assert!(keeper.check_folder_read(&first, &child, &[]).is_err());
     let mut closed = first.clone();
     closed.lifecycle = SpaceLifecycle::Archived;
-    assert!(keeper.authorize_folder_read(&closed, &root, &[]).is_err());
+    assert!(keeper.check_folder_read(&closed, &root, &[]).is_err());
     let mut wanted = grants(SpaceRole::Owner);
     wanted.get_mut(&first.id).unwrap().read_classes.clear();
     let unreadable = owner.for_pat(wanted).unwrap();
-    assert!(
-        unreadable
-            .authorize_folder_read(&first, &root, &[])
-            .is_err()
-    );
+    assert!(unreadable.check_folder_read(&first, &root, &[]).is_err());
     assert_eq!(
         unreadable.can_view_chat(&first, None, false),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        unreadable.authorize_chat_read(&first, None, false),
+        unreadable.check_chat_read(&first, None, false),
         Err(DomainError::ResourceNotFound)
     );
     let agent = owner
@@ -163,7 +164,12 @@ fn folder_metadata_obeys_project_scope_and_shared_branch_taint() {
     let sibling = agent.clone();
     let memory = facts(1, DocClass::AgentMemory);
     sibling.authorize_direct_write(&memory, &memory).unwrap();
-    agent.authorize_folder_read(&second, &child, &[]).unwrap();
+    let pending = agent.check_folder_read(&second, &child, &[]).unwrap();
+    assert!(
+        !sibling.taint().is_tainted(),
+        "pure check_folder_read must not mutate taint before commit"
+    );
+    pending.commit(&agent);
     assert!(sibling.taint().is_tainted());
     assert!(sibling.authorize_direct_write(&memory, &memory).is_err());
 }
@@ -560,7 +566,7 @@ fn scope_narrowing_cannot_widen_roles_classes_or_write_space() {
     let owner = human(SpaceRole::Owner, true);
     let mut locked = facts(1, DocClass::UserDoc);
     locked.folder_write_locked = true;
-    assert!(owner.authorize_read(&locked).is_ok());
+    assert!(owner.check_read(&locked).is_ok());
     assert_eq!(
         owner.authorize_direct_write(&locked, &locked),
         Err(DomainError::SpaceReadOnly)
@@ -573,11 +579,7 @@ fn scope_narrowing_cannot_widen_roles_classes_or_write_space() {
             BTreeSet::new(),
         )
         .unwrap();
-    assert!(
-        keeper
-            .authorize_read(&facts(2, DocClass::AgentMemory))
-            .is_ok()
-    );
+    assert!(keeper.check_read(&facts(2, DocClass::AgentMemory)).is_ok());
     assert!(
         keeper
             .authorize_direct_write(
@@ -586,11 +588,7 @@ fn scope_narrowing_cannot_widen_roles_classes_or_write_space() {
             )
             .is_ok()
     );
-    assert!(
-        keeper
-            .authorize_read(&facts(1, DocClass::AgentMemory))
-            .is_err()
-    );
+    assert!(keeper.check_read(&facts(1, DocClass::AgentMemory)).is_err());
     assert!(
         keeper
             .authorize_direct_write(&facts(2, DocClass::UserDoc), &facts(2, DocClass::UserDoc))
@@ -598,7 +596,7 @@ fn scope_narrowing_cannot_widen_roles_classes_or_write_space() {
     );
     let mut elsewhere = facts(2, DocClass::AgentMemory);
     elsewhere.ancestor_folders.clear();
-    assert!(keeper.authorize_read(&elsewhere).is_err());
+    assert!(keeper.check_read(&elsewhere).is_err());
     assert!(
         keeper
             .for_oauth(GrantId::from_bytes([3; 16]), grants(SpaceRole::Owner))
@@ -646,9 +644,9 @@ fn shared_chat_cannot_read_external_spaces_or_sender_profile() {
             grants(SpaceRole::Owner),
         )
         .unwrap();
-    assert!(agent.authorize_read(&facts(2, DocClass::UserDoc)).is_err());
-    assert!(agent.authorize_read(&facts(1, DocClass::Profile)).is_err());
-    assert!(agent.authorize_read(&facts(1, DocClass::UserDoc)).is_ok());
+    assert!(agent.check_read(&facts(2, DocClass::UserDoc)).is_err());
+    assert!(agent.check_read(&facts(1, DocClass::Profile)).is_err());
+    assert!(agent.check_read(&facts(1, DocClass::UserDoc)).is_ok());
 }
 
 #[test]
@@ -772,24 +770,24 @@ fn nested_keepers_can_only_retain_parent_package_exceptions() {
     resource.ancestor_folders.clear();
     resource.note = Some(outside.note_id.clone());
     assert_eq!(
-        parent.authorize_read(&resource),
+        parent.check_read(&resource),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        child.authorize_read(&resource),
+        child.check_read(&resource),
         Err(DomainError::ResourceNotFound)
     );
     resource
         .ancestor_folders
         .push(FolderId::from_bytes([3; 16]));
     assert_eq!(
-        child.authorize_read(&resource),
+        child.check_read(&resource),
         Err(DomainError::ResourceNotFound)
     );
     resource.ancestor_folders.clear();
     resource.note = Some(approved.note_id.clone());
-    assert!(parent.authorize_read(&resource).is_ok());
-    assert!(child.authorize_read(&resource).is_ok());
+    assert!(parent.check_read(&resource).is_ok());
+    assert!(child.check_read(&resource).is_ok());
     assert_eq!(
         child.authorize_ability_mutation(),
         Err(DomainError::AbilityWriteForbidden)
@@ -802,7 +800,7 @@ fn nested_keepers_can_only_retain_parent_package_exceptions() {
             BTreeSet::new(),
         )
         .unwrap();
-    assert!(without.authorize_read(&resource).is_err());
+    assert!(without.check_read(&resource).is_err());
 
     let mut scoped_grants = grants(SpaceRole::Owner);
     scoped_grants.get_mut(&space_id).unwrap().project_root = Some(FolderId::from_bytes([3; 16]));
@@ -820,8 +818,8 @@ fn nested_keepers_can_only_retain_parent_package_exceptions() {
             [approved].into(),
         )
         .unwrap();
-    assert!(scoped_human.authorize_read(&resource).is_err());
-    assert!(scoped_keeper.authorize_read(&resource).is_err());
+    assert!(scoped_human.check_read(&resource).is_err());
+    assert!(scoped_keeper.check_read(&resource).is_err());
 }
 
 #[test]
@@ -895,16 +893,17 @@ fn metadata_visibility_checks_do_not_taint_and_keeper_reads_only_pinned_project_
         .unwrap();
     let space = local.space;
     assert_eq!(
-        keeper.authorize_chat_read(&space, None, false),
+        keeper.check_chat_read(&space, None, false),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        keeper.authorize_chat_read(&space, Some(&other_project), false),
+        keeper.check_chat_read(&space, Some(&other_project), false),
         Err(DomainError::ResourceNotFound)
     );
     keeper
-        .authorize_chat_read(&space, Some(&project_root), false)
-        .unwrap();
+        .check_chat_read(&space, Some(&project_root), false)
+        .unwrap()
+        .commit(&keeper);
 }
 
 #[test]
@@ -1588,13 +1587,13 @@ fn preflight_taint_drops_write_roles_and_project_only_abilities_stay_confined() 
     let mut in_a = facts(1, DocClass::Skill);
     in_a.ancestor_folders = vec![proj_a];
     in_a.note = Some(ab.note_id.clone());
-    assert!(approved.authorize_read(&in_a).is_ok());
+    assert!(approved.check_read(&in_a).is_ok());
 
     let mut in_b = facts(1, DocClass::Skill);
     in_b.ancestor_folders = vec![proj_b];
     in_b.note = Some(ab.note_id);
     assert_eq!(
-        approved.authorize_read(&in_b),
+        approved.check_read(&in_b),
         Err(DomainError::ResourceNotFound)
     );
 }
@@ -1653,10 +1652,14 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_enforces_flat_grants(
         folder_write_locked: false,
         note: Some(NoteId::from_bytes([0x22; 16])),
     };
-    shared_run.authorize_read(&inst_skill).unwrap();
     shared_run
-        .authorize_folder_read(&inst_space, &FolderId::from_bytes([0x21; 16]), &[])
-        .unwrap();
+        .check_read(&inst_skill)
+        .unwrap()
+        .commit(&shared_run);
+    shared_run
+        .check_folder_read(&inst_space, &FolderId::from_bytes([0x21; 16]), &[])
+        .unwrap()
+        .commit(&shared_run);
     assert!(
         !shared_run.taint().is_tainted(),
         "SpaceKind::Instance reads must not trigger cross-space BranchTaint"
@@ -2153,7 +2156,7 @@ fn keeper_read_classes_exclude_encrypted_notes() {
         note: Some(NoteId::from_bytes([0x66; 16])),
     };
     assert_eq!(
-        keeper.authorize_read(&encrypted),
+        keeper.check_read(&encrypted),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
@@ -4045,7 +4048,7 @@ fn normalize_invariants_and_external_narrowing_tiers() {
         note: None,
     };
     assert_eq!(
-        inactive.authorize_read(&s1_facts),
+        inactive.check_read(&s1_facts),
         Err(DomainError::ResourceNotFound),
         "inactive management context must deny content reads even on its own Space"
     );
@@ -4206,41 +4209,122 @@ fn job_kind_and_ability_mute_ssot_guards_fail_closed() {
         encrypted: false,
     };
 
-    // Encrypted export requires DocClass::EncryptedNote AND no InAppProvider.
+    // Encrypted export requires DocClass::EncryptedNote AND DirectHuman (never Keeper/AgentRun/InAppProvider/PAT).
     assert_eq!(
         human_with_enc.can_view_job_kind(&space, &enc_export),
         Ok(())
     );
     assert_eq!(
-        human_with_enc.authorize_job_read(&space, Some(&enc_export)),
+        human_with_enc.check_job_read(&space, Some(&enc_export)),
+        Ok(notarium_core::auth::PendingTaint::CLEAN)
+    );
+    assert_eq!(
+        human_with_enc.authorize_job_write(&space, Some(&enc_export)),
         Ok(())
     );
-    assert_eq!(human_with_enc.authorize_job_write(&space, true), Ok(()));
+    assert_eq!(
+        human_with_enc.authorize_job_write(&space, Some(&ContentJobKind::Backup)),
+        Ok(())
+    );
 
     assert_eq!(
         human_no_enc.can_view_job_kind(&space, &enc_export),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        human_no_enc.authorize_job_read(&space, Some(&enc_export)),
+        human_no_enc.check_job_read(&space, Some(&enc_export)),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        human_no_enc.authorize_job_write(&space, true),
+        human_no_enc.authorize_job_write(&space, Some(&enc_export)),
         Err(DomainError::AccessDenied)
     );
     assert_eq!(
         human_no_enc.can_view_job_kind(&space, &plain_export),
         Ok(())
     );
+    assert_eq!(
+        human_no_enc.authorize_job_write(&space, Some(&plain_export)),
+        Ok(())
+    );
 
+    // Autonomous runs (Keeper, AgentRun, InAppProvider), external PATs, memory-only grants,
+    // and non-Owner Editors for Backup/Restore are rejected by positive allowlist.
     assert_eq!(
         iap_run.can_view_job_kind(&space, &enc_export),
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        iap_run.authorize_job_read(&space, Some(&enc_export)),
+        iap_run.can_view_job_kind(&space, &plain_export),
         Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        iap_run.check_job_read(&space, Some(&plain_export)),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        iap_run.check_job_read(&space, None),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        iap_run.authorize_job_write(&space, Some(&plain_export)),
+        Err(DomainError::AccessDenied)
+    );
+    let space_keeper = human_with_enc
+        .for_keeper(
+            AgentRunId::from_bytes([0x98; 16]),
+            space_id.clone(),
+            None,
+            BTreeSet::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        space_keeper.can_view_job_kind(&space, &plain_export),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        space_keeper.authorize_job_write(&space, Some(&ContentJobKind::Reindex)),
+        Err(DomainError::AccessDenied)
+    );
+    let editor_human = EngineAuthContext::for_human(VerifiedHuman::attest(
+        principal.clone(),
+        grant_id.clone(),
+        BTreeMap::from([(
+            space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: [DocClass::UserDoc].into(),
+                write_classes: [DocClass::UserDoc].into(),
+                project_root: None,
+            },
+        )]),
+        true,
+    ));
+    assert_eq!(
+        editor_human.authorize_job_write(&space, Some(&ContentJobKind::Reindex)),
+        Ok(())
+    );
+    assert_eq!(
+        editor_human.authorize_job_write(&space, Some(&ContentJobKind::Backup)),
+        Err(DomainError::AccessDenied)
+    );
+    let mem_only_human = EngineAuthContext::for_human(VerifiedHuman::attest(
+        principal.clone(),
+        grant_id.clone(),
+        BTreeMap::from([(
+            space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: [DocClass::AgentMemory].into(),
+                write_classes: [DocClass::AgentMemory].into(),
+                project_root: None,
+            },
+        )]),
+        true,
+    ));
+    assert_eq!(
+        mem_only_human.authorize_job_write(&space, Some(&ContentJobKind::Reindex)),
+        Err(DomainError::AccessDenied)
     );
 
     // SSOT `authorize_ability_mute`: lacking capability -> AbilityWriteForbidden;

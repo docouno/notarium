@@ -450,13 +450,6 @@ pub enum ChangeRead {
     ContinueSeed {
         cursor: SeedCursor,
     },
-    ProjectRecent {
-        scope: HistoryScope,
-        project: FolderId,
-        through: SpaceSeq,
-        after_timestamp: Option<Timestamp>,
-        limit: PageLimit,
-    },
 }
 /// Notes precede threads; an empty note phase does not require a dummy NoteId.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -551,6 +544,9 @@ pub struct ChatRead {
     pub thread: ChatThreadId,
     pub leaf: ThreadEntrySeq,
     pub before: Option<ThreadEntrySeq>,
+    /// Exclusive lower bound on returned entry sequences (`entry_seq > after`),
+    /// pushed into canonical SQL so scheduled runs skip prior audit history.
+    pub after: Option<ThreadEntrySeq>,
     pub max_entries: PageLimit,
 }
 #[derive(Clone, Debug)]

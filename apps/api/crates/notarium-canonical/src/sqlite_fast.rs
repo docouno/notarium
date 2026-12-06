@@ -474,6 +474,7 @@ pub(crate) async fn get_note_sqlite_local_fast(
         provenance,
         eager_raw_bytes,
         deferred_plan,
+        initial_taint,
     ) = fast_read_pool
         .with_read_conn_and_post(
             wal,
@@ -569,7 +570,7 @@ pub(crate) async fn get_note_sqlite_local_fast(
                 if live_effective_lc == Lifecycle::Purged {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                auth.authorize_read(&live_facts)?;
+                let initial_taint = auth.check_read(&live_facts)?;
 
                 let target_rev_id = live_head.head_rev_id.clone();
                 let raw_meta: Option<Vec<u8>> = {
@@ -660,6 +661,7 @@ pub(crate) async fn get_note_sqlite_local_fast(
                     nm.diagnostics,
                     provenance,
                     fast_local_read,
+                    initial_taint,
                 ))
             },
             move |(
@@ -673,6 +675,7 @@ pub(crate) async fn get_note_sqlite_local_fast(
                 diagnostics,
                 provenance,
                 fast_local_read,
+                initial_taint,
             )| {
                 let (eager_raw, deferred) = if byte_size <= 64 * 1024 {
                     let pub_id = fast_local_read.publication_id().to_owned();
@@ -695,6 +698,7 @@ pub(crate) async fn get_note_sqlite_local_fast(
                     provenance,
                     eager_raw,
                     deferred,
+                    initial_taint,
                 ))
             },
         )
@@ -738,10 +742,13 @@ pub(crate) async fn get_note_sqlite_local_fast(
         .map_err(|_| internal_not_committed("get_note_utf8", "note carrier is not valid UTF-8"))?;
 
     ctx.budget.remaining = caller_deadline.saturating_duration_since(tokio::time::Instant::now());
-    let (live_facts, live_lifecycle) =
+    let (live_facts, live_lifecycle, recheck_taint) =
         crate::domain::notes::recheck_note_read(store, &ctx, &request.note, false).await?;
+    let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
+    taint.stage(initial_taint);
+    taint.stage(recheck_taint);
     if live_facts.class != initial_facts.class || live_facts.project != initial_facts.project {
-        return Err(DomainError::ResourceNotFound.into());
+        return taint.finish(Err(DomainError::ResourceNotFound.into()));
     }
 
     let mut document = ClassifiedDocument::from_canonical(
@@ -764,20 +771,20 @@ pub(crate) async fn get_note_sqlite_local_fast(
     }
     drop(_active_read_permit);
     if ctx.budget.cancellation.is_cancelled() {
-        return Err(native_read_cancelled());
+        return taint.finish(Err(native_read_cancelled()));
     }
     if tokio::time::Instant::now() >= caller_deadline {
-        return Err(native_caller_deadline());
+        return taint.finish(Err(native_caller_deadline()));
     }
 
-    Ok(NoteSnapshot {
+    taint.finish(Ok(NoteSnapshot {
         document,
         parent: parent_opt,
         byte_size,
         fields,
         diagnostics,
         provenance: Some(provenance),
-    })
+    }))
 }
 
 // ============================================================================

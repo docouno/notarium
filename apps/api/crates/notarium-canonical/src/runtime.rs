@@ -167,6 +167,7 @@ pub(crate) struct CanonicalInner {
     pub backup_hold_workers: Arc<tokio::sync::RwLock<()>>,
     pub last_backup_memory_stats:
         std::sync::Mutex<Option<crate::backup::BackupExporterMemoryStats>>,
+    #[cfg(feature = "test-support")]
     pub backup_step_delay_us: std::sync::atomic::AtomicU64,
     /// Seqlock-style SQLite writer commit generation: even when idle, odd while
     /// a SQLite `COMMIT` is in flight (or a cancelled `sqlx` commit is draining).
@@ -604,6 +605,7 @@ impl CanonicalRuntime {
             backup_cleanups_closed: AtomicBool::new(false),
             backup_hold_workers: Arc::new(tokio::sync::RwLock::new(())),
             last_backup_memory_stats: std::sync::Mutex::new(None),
+            #[cfg(feature = "test-support")]
             backup_step_delay_us: std::sync::atomic::AtomicU64::new(0),
             sqlite_writer_commit_gen: std::sync::atomic::AtomicU64::new(0),
             sqlite_auth_commit_gen: std::sync::atomic::AtomicU64::new(0),
@@ -1371,7 +1373,7 @@ impl CanonicalStore {
             };
         }
         let statement_deadline = caller_deadline.min(tokio::time::Instant::now() + statement_limit);
-        let val = tokio::select! {
+        let op_res = tokio::select! {
             biased;
             error = &mut cancelled => return Err(error),
             _ = tokio::time::sleep_until(statement_deadline) => {
@@ -1380,29 +1382,41 @@ impl CanonicalStore {
                     "PostgreSQL read statement exceeded deadline",
                 ));
             }
-            result = op(lease.conn()) => result?,
+            result = op(lease.conn()) => result,
         };
-        if *can_cache_fast_conn {
-            lease.complete();
-            // This connection has read-specific session settings. Discard it if its private
-            // slot is occupied or the runtime is shutting down.
-            pooled.close_on_drop();
-            let mut slot = fast_read_conn.lock().expect("pg fast_read_conn mutex");
-            if slot.is_none() && !self.inner.shutting_down.load(Ordering::SeqCst) {
-                *slot = Some(pooled);
+        // Return healthy connections to the pool on both `Ok` and logical
+        // `PortError::Domain(_)` outcomes (e.g. ResourceNotFound/AccessDenied);
+        // keep `close_on_drop` strictly for operational/interrupted failures.
+        if op_res.is_ok() || matches!(op_res, Err(PortError::Domain(_))) {
+            if *can_cache_fast_conn {
+                lease.complete();
+                // This connection has read-specific session settings. Discard it if its private
+                // slot is occupied or the runtime is shutting down.
+                pooled.close_on_drop();
+                let mut slot = fast_read_conn.lock().expect("pg fast_read_conn mutex");
+                if slot.is_none() && !self.inner.shutting_down.load(Ordering::SeqCst) {
+                    *slot = Some(pooled);
+                }
+            } else {
+                let reset_res = tokio::select! {
+                    biased;
+                    error = &mut cancelled => Err(error),
+                    _ = tokio::time::sleep_until(caller_deadline) => Err(deadline_not_committed(
+                        "pg_read_cleanup_deadline", "PostgreSQL read cleanup exceeded caller deadline")),
+                    result = sqlx::raw_sql("RESET statement_timeout").execute(lease.conn()) =>
+                        result.map(|_| ()).map_err(|e| internal_not_committed("pg_read_reset", e.to_string())),
+                };
+                match reset_res {
+                    Ok(()) => lease.complete(),
+                    Err(reset_err) => {
+                        if op_res.is_ok() {
+                            return Err(reset_err);
+                        }
+                    }
+                }
             }
-        } else {
-            tokio::select! {
-                biased;
-                error = &mut cancelled => return Err(error),
-                _ = tokio::time::sleep_until(caller_deadline) => return Err(deadline_not_committed(
-                    "pg_read_cleanup_deadline", "PostgreSQL read cleanup exceeded caller deadline")),
-                result = sqlx::raw_sql("RESET statement_timeout").execute(lease.conn()) =>
-                    result.map_err(|e| internal_not_committed("pg_read_reset", e.to_string()))?,
-            };
-            lease.complete();
         }
-        Ok(val)
+        op_res
     }
 
     /// Executes a single read-only PostgreSQL statement in autocommit mode
@@ -1462,7 +1476,7 @@ impl CanonicalStore {
         let statement_limit = (*statement_timeout).min(PG_READ_SNAPSHOT_LIMIT);
         let statement_deadline = caller_deadline.min(tokio::time::Instant::now() + statement_limit);
         let mut lease = PgTransactionLease::new(&mut pooled);
-        let val = tokio::select! {
+        let op_res = tokio::select! {
             biased;
             error = &mut cancelled => return Err(error),
             _ = tokio::time::sleep_until(statement_deadline) => {
@@ -1471,10 +1485,12 @@ impl CanonicalStore {
                     "PostgreSQL read statement exceeded deadline",
                 ));
             }
-            result = op(lease.conn()) => result?,
+            result = op(lease.conn()) => result,
         };
-        lease.complete();
-        Ok(val)
+        if op_res.is_ok() || matches!(op_res, Err(PortError::Domain(_))) {
+            lease.complete();
+        }
+        op_res
     }
 
     pub(crate) async fn with_read_tx<F, T>(&self, op: F) -> Result<T, PortError>
@@ -1599,7 +1615,7 @@ impl CanonicalStore {
                     .as_millis()
                     .max(1);
                 let mut lease = PgTransactionLease::new(&mut pooled);
-                let run_res: Result<T, PortError> = {
+                let run_res: (Result<T, PortError>, bool) = {
                     let conn = lease.conn();
                     let fut = async {
                         let mut settings = format!(
@@ -1609,40 +1625,56 @@ impl CanonicalStore {
                             settings.push_str("; ");
                             settings.push_str(sql);
                         }
-                        let mut transaction = conn
+                        let mut transaction = match conn
                             .begin_with(sqlx::AssertSqlSafe(settings))
                             .await
-                            .map_err(|e| pg_read_error("pg_begin_read", e))?;
-                        let val = op(&mut BackendConn::Postgres(&mut transaction)).await?;
-                        transaction
-                            .commit()
-                            .await
-                            .map_err(|e| pg_read_error("pg_commit_read", e))?;
-                        Ok(val)
+                            .map_err(|e| pg_read_error("pg_begin_read", e))
+                        {
+                            Ok(tx) => tx,
+                            Err(err) => return (Err(err), false),
+                        };
+                        match op(&mut BackendConn::Postgres(&mut transaction)).await {
+                            Ok(val) => match transaction
+                                .commit()
+                                .await
+                                .map_err(|e| pg_read_error("pg_commit_read", e))
+                            {
+                                Ok(()) => (Ok(val), true),
+                                Err(err) => (Err(err), false),
+                            },
+                            Err(err @ PortError::Domain(_)) => {
+                                // Cleanly roll back read transaction on logical domain
+                                // errors so the healthy pooled connection is reused.
+                                let clean = transaction.rollback().await.is_ok();
+                                (Err(err), clean)
+                            }
+                            Err(err) => (Err(err), false),
+                        }
                     };
                     tokio::select! {
                         biased;
-                        error = &mut cancelled => Err(error),
+                        error = &mut cancelled => (Err(error), false),
                         _ = tokio::time::sleep_until(snapshot_deadline) => {
                             tracing::warn!(admission_us = now.duration_since(admission_started).as_micros() as u64,
                                 transaction_us = now.elapsed().as_micros() as u64,
                                 "PostgreSQL ordinary read reached its transaction deadline");
-                            Err(deadline_not_committed(
-                                "pg_read_tx_deadline",
-                                "PostgreSQL read transaction exceeded deadline",
-                            ))
+                            (
+                                Err(deadline_not_committed(
+                                    "pg_read_tx_deadline",
+                                    "PostgreSQL read transaction exceeded deadline",
+                                )),
+                                false,
+                            )
                         }
                         res = fut => res,
                     }
                 };
 
-                match run_res {
-                    Ok(val) => {
-                        lease.complete();
-                        Ok(val)
-                    }
-                    Err(err) => Err(err),
+                let (res, clean) = run_res;
+                if clean {
+                    lease.complete();
                 }
+                res
             }
         }
     }

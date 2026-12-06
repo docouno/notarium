@@ -53,131 +53,68 @@ impl AgentRunSupervisor {
                     }
                     // A failed drain can leave this exact claim in storage. Recheck
                     // it before releasing ownership, even after a known rollback.
-                    Err(error) => match self
-                        .settle_unpublished_claim(&run, deadline_from(MAINTENANCE_BUDGET))
-                        .await
-                    {
-                        ClaimSettlement::Pending | ClaimSettlement::Uncertain
-                            if pending_stalls < 3 =>
+                    Err(error) => {
+                        let policy = if pending_stalls >= 3
+                            && run.owner.check().is_ok()
+                            && !self.inner.shutdown.is_cancelled()
                         {
-                            pending_stalls += 1;
-                            drop(admission);
-                        }
-                        ClaimSettlement::Pending | ClaimSettlement::Uncertain
-                            if run.owner.check().is_ok() && !self.inner.shutdown.is_cancelled() =>
+                            SettlementPolicy::DismissBlockingPending
+                        } else {
+                            SettlementPolicy::PreservePending
+                        };
+                        match self
+                            .settle_unpublished_claim(
+                                &run,
+                                deadline_from(MAINTENANCE_BUDGET),
+                                policy,
+                            )
+                            .await
                         {
-                            // Clear blocking pending rows so finish_run_if_queue_empty
-                            // releases this live-generation claim cleanly instead of
-                            // abandoning active_run_id in storage.
-                            if let Ok(ctx) = run.cleanup_context()
-                                && let Ok(items) = self
-                                    .inner
-                                    .registry
-                                    .engine()
-                                    .list_pending_chat_inputs(ctx, run.thread.clone())
-                                    .await
+                            ClaimSettlement::Pending | ClaimSettlement::Uncertain
+                                if pending_stalls < 6
+                                    && run.owner.check().is_ok()
+                                    && !self.inner.shutdown.is_cancelled() =>
                             {
-                                for item in items {
-                                    if self.inner.shutdown.is_cancelled() {
-                                        break;
-                                    }
-                                    let key = PendingCredentialKey {
-                                        scope: run.scope.clone(),
-                                        thread: run.thread.clone(),
-                                        input: item.id,
-                                    };
-                                    let _ = self.dismiss(&run, &key).await;
-                                }
-                            }
-                            let settled = if self.inner.shutdown.is_cancelled() {
-                                ClaimSettlement::Cleared
-                            } else {
-                                self.settle_unpublished_claim(
-                                    &run,
-                                    deadline_from(MAINTENANCE_BUDGET),
-                                )
-                                .await
-                            };
-                            match settled {
-                                ClaimSettlement::Pending | ClaimSettlement::Uncertain
-                                    if pending_stalls < 6 && run.owner.check().is_ok() =>
-                                {
-                                    pending_stalls += 1;
-                                    drop(admission);
-                                }
-                                ClaimSettlement::Changed => {
-                                    if let Some(prev) = fallback_predecessor.take() {
-                                        self.finish_and_remove_run(
-                                            &run,
-                                            result.as_ref().err().cloned().or(Some(error)),
-                                        );
-                                        self.restore_predecessor(
-                                            (prev.scope.space_id.clone(), prev.thread.clone()),
-                                            Some(Arc::clone(&prev)),
-                                        );
-                                        *tracked_run = Arc::clone(&prev);
-                                        run = prev;
-                                        result = Ok(());
-                                        unsettled = None;
-                                        pending_stalls = 0;
-                                        internal_retries = 0;
-                                        delay = Duration::from_millis(25);
-                                        drop(admission);
-                                        continue;
-                                    }
-                                    if !self.inner.shutdown.is_cancelled() {
-                                        let _ = self.refresh_head(&run, None, true).await;
-                                    }
-                                    self.finish_and_remove_run(&run, result.err().or(Some(error)));
-                                    drop(admission);
-                                    return;
-                                }
-                                _ => {
-                                    if !self.inner.shutdown.is_cancelled() {
-                                        let _ = self.refresh_head(&run, None, true).await;
-                                    }
-                                    self.finish_and_remove_run(&run, result.err().or(Some(error)));
-                                    drop(admission);
-                                    return;
-                                }
-                            }
-                        }
-                        ClaimSettlement::Changed => {
-                            if let Some(prev) = fallback_predecessor.take() {
-                                self.finish_and_remove_run(
-                                    &run,
-                                    result.as_ref().err().cloned().or(Some(error)),
-                                );
-                                self.restore_predecessor(
-                                    (prev.scope.space_id.clone(), prev.thread.clone()),
-                                    Some(Arc::clone(&prev)),
-                                );
-                                *tracked_run = Arc::clone(&prev);
-                                run = prev;
-                                result = Ok(());
-                                unsettled = None;
-                                pending_stalls = 0;
-                                internal_retries = 0;
-                                delay = Duration::from_millis(25);
+                                pending_stalls += 1;
                                 drop(admission);
-                                continue;
                             }
-                            if !self.inner.shutdown.is_cancelled() {
-                                let _ = self.refresh_head(&run, None, true).await;
+                            ClaimSettlement::Changed => {
+                                if let Some(prev) = fallback_predecessor.take() {
+                                    self.finish_and_remove_run(
+                                        &run,
+                                        result.as_ref().err().cloned().or(Some(error)),
+                                    );
+                                    self.restore_predecessor(
+                                        (prev.scope.space_id.clone(), prev.thread.clone()),
+                                        Some(Arc::clone(&prev)),
+                                    );
+                                    *tracked_run = Arc::clone(&prev);
+                                    run = prev;
+                                    result = Ok(());
+                                    unsettled = None;
+                                    pending_stalls = 0;
+                                    internal_retries = 0;
+                                    delay = Duration::from_millis(25);
+                                    drop(admission);
+                                    continue;
+                                }
+                                if !self.inner.shutdown.is_cancelled() {
+                                    let _ = self.refresh_head(&run, None, true).await;
+                                }
+                                self.finish_and_remove_run(&run, result.err().or(Some(error)));
+                                drop(admission);
+                                return;
                             }
-                            self.finish_and_remove_run(&run, result.err().or(Some(error)));
-                            drop(admission);
-                            return;
+                            _ => {
+                                if !self.inner.shutdown.is_cancelled() {
+                                    let _ = self.refresh_head(&run, None, true).await;
+                                }
+                                self.finish_and_remove_run(&run, result.err().or(Some(error)));
+                                drop(admission);
+                                return;
+                            }
                         }
-                        _ => {
-                            if !self.inner.shutdown.is_cancelled() {
-                                let _ = self.refresh_head(&run, None, true).await;
-                            }
-                            self.finish_and_remove_run(&run, result.err().or(Some(error)));
-                            drop(admission);
-                            return;
-                        }
-                    },
+                    }
                     Ok(DrainOutcome::Changed) => {
                         if let Some(prev) = fallback_predecessor.take() {
                             // Storage confirmed `run` does not hold `active_run_id`,

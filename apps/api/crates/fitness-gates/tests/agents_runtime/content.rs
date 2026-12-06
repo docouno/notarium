@@ -28,7 +28,7 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
         .create_folder(CreateFolderSpec {
             scope: space.scope().clone(),
             active_epoch: storage.active_epoch,
-            folder_id: project_folder,
+            folder_id: project_folder.clone(),
             parent: None,
             slug: "runtime-corpus".into(),
             display_name: "Runtime corpus".into(),
@@ -72,9 +72,10 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
     );
     let note = page.structured_content["noteId"].as_str().unwrap();
     let id = NoteId::parse(note).unwrap();
-    let mut projected_notes = (20..=42)
-        .map(|tag| NoteId::from_bytes([tag; 16]))
-        .collect::<Vec<_>>();
+    let mut projected_notes = Vec::with_capacity(24);
+    for tag in 20..=42 {
+        projected_notes.push(append_note(fixture, space, tag).await);
+    }
     projected_notes.push(id.clone());
     fixture.projections.install(engine::ProjectionFixture {
         view_owner: NoteRef {
@@ -309,7 +310,7 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
             .count(),
         1
     );
-    replay_keeps_forward_link_receipt(fixture, account, &project).await;
+    replay_keeps_forward_link_receipt(fixture, space, &project_folder, account, &project).await;
     let unclosed = call(
         fixture,
         account,
@@ -517,6 +518,8 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
 
 async fn replay_keeps_forward_link_receipt(
     fixture: &RuntimeFixture,
+    space: &SpaceContext,
+    project_folder: &FolderId,
     account: &AccountContext,
     project: &str,
 ) {
@@ -552,29 +555,30 @@ async fn replay_keeps_forward_link_receipt(
         ),
         "create_notes must surface Unknown/RetrySameCommand instead of swallowing lost link ack into linkError: {first_err:?}"
     );
-    let recent = call(
-        fixture,
-        account,
-        172,
-        "recent_activity",
-        json!({"project": project, "limit": 10}),
-    )
-    .await
-    .unwrap()
-    .structured_content;
-    let items = recent["items"].as_array().unwrap();
-    let source = items
-        .iter()
-        .find(|item| item["title"] == "Retry source")
-        .expect("committed source note must appear in recent_activity")["noteId"]
-        .clone();
-    let target_a = items
-        .iter()
-        .find(|item| item["title"] == "Retry target")
-        .expect("committed target note must appear in recent_activity")["noteId"]
-        .as_str()
+    let source = fixture
+        .canonical
+        .resolve_note_target(
+            space.clone(),
+            Some(project_folder.clone()),
+            "Retry source".to_owned(),
+        )
+        .await
         .unwrap()
-        .to_owned();
+        .expect("committed source note must resolve canonically")
+        .note_id
+        .to_string();
+    let target_a = fixture
+        .canonical
+        .resolve_note_target(
+            space.clone(),
+            Some(project_folder.clone()),
+            "retry-target-a".to_owned(),
+        )
+        .await
+        .unwrap()
+        .expect("committed target note must resolve canonically")
+        .note_id
+        .to_string();
     let link = format!("- related: [[{target_a}|Retry target]]");
     let observed = call(
         fixture,

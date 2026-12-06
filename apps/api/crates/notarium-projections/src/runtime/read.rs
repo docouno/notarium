@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use croaring::Bitmap;
+use croaring::{Bitmap, Portable};
 use notarium_canonical::{
     LiveNoteStatus, LiveReadPermit, LiveSpaceHandle,
     codec::{cancelled_not_committed, csprng_16, deadline_not_committed, encode_msgpack},
@@ -21,8 +21,8 @@ use notarium_core::{
     error::{Diagnostic, PortError, ValidationReason},
     ids::*,
     model::{
-        DenseNodeId, DenseNodeIter, FolderRef, HistoryScope, Lifecycle, LifecycleMask, NoteRef,
-        SnapshotCut,
+        DenseNodeId, DenseNodeIter, DenseNodeSet, FolderRef, HistoryScope, Lifecycle,
+        LifecycleMask, NoteRef, SnapshotCut,
     },
     ports::*,
     query::{CursorPage, EffectiveRead, FieldFilterAstV1, KeysetCursor, Predicate, ReadRequest},
@@ -337,6 +337,34 @@ fn registration_gap(error: &PortError) -> bool {
 }
 
 impl ProjectionEngine {
+    /// Unified pre-projection canonical authorization across projection entrypoints.
+    /// Waits within `ctx.budget` across brief writer holds instead of skipping
+    /// authorization on `try_read()` contention, and always propagates
+    /// `HistoryIncarnationMismatch` instead of masking it.
+    pub(super) async fn preauthorize_projection_read(
+        &self,
+        ctx: &SpaceContext,
+        authorize: impl FnOnce(&LiveReadPermit) -> Result<(), PortError>,
+    ) -> Result<Option<LiveReadPermit>, PortError> {
+        let scope = ctx.scope();
+        if !ctx.auth().spaces().contains_key(&scope.space_id) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        match self
+            .canonical
+            .live_visibility_fence()
+            .read_verified_for_projection(scope, &ctx.budget)
+            .await
+        {
+            Ok(permit) => {
+                authorize(&permit)?;
+                Ok(Some(permit))
+            }
+            Err(err) if registration_gap(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     async fn choose_read(
         &self,
         ctx: &SpaceContext,
@@ -356,25 +384,15 @@ impl ProjectionEngine {
         let scope = ctx.scope();
         // Fail closed on unauthorized callers before waiting on projector lag
         // so `wait_for_cut` cannot act as a timing/existence oracle.
-        if !ctx.auth().spaces().contains_key(&scope.space_id) {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        if let Ok(live) = self.canonical.live_visibility_fence().space(scope)
-            && let Ok(permit) = live.try_read()
-        {
-            match query {
-                Some(RetainedQuery::Notes(notes)) => {
-                    authorize_notes(&permit, ctx, permit.root_folder_id(), notes)?;
-                }
-                Some(RetainedQuery::View(view)) => ensure_active(&permit, ctx, &view.view.note)?,
-                None if mark_taint => {
-                    authorize_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
-                }
-                None => {
-                    can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
-                }
+        self.preauthorize_projection_read(ctx, |permit| match query {
+            Some(RetainedQuery::Notes(notes)) => {
+                authorize_notes(permit, ctx, permit.root_folder_id(), notes).map(|_| ())
             }
-        }
+            Some(RetainedQuery::View(view)) => ensure_active(permit, ctx, &view.view.note),
+            None if mark_taint => authorize_space_entry(permit, ctx, permit.root_folder_id(), true),
+            None => can_view_space_entry(permit, ctx, permit.root_folder_id(), true),
+        })
+        .await?;
         let mut apply_overlay = query.is_some();
         loop {
             let erasure_floor = self
@@ -926,9 +944,10 @@ impl ProjectionEngine {
             return Err(DomainError::ResourceNotFound.into());
         }
         within_budget(&ctx, async {
-            if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
+            self.preauthorize_projection_read(&ctx, |permit| {
+                can_view_entry(permit, &ctx, &project.folder_id)
+            })
+            .await?;
             let required = match &causal {
                 CausalBasis::Await(watermarks) => watermarks.required(ctx.scope())?,
                 CausalBasis::Exact(receipts) => receipts
@@ -975,30 +994,17 @@ impl ProjectionEngine {
                         }
                     };
                     let seq = cut.cut.projected_seq;
-                    let folder = cut
+                    let _folder = cut
                         .store
                         .folder_by_id(ctx.scope(), seq, &project.folder_id)
                         .await?
-                        .filter(|row| row.is_project)
-                        .ok_or(DomainError::ResourceNotFound)?;
-                    let path = folder
-                        .norm_path_prefix
+                        .filter(|row| row.is_project && row.norm_path_prefix.is_some())
                         .ok_or(DomainError::ResourceNotFound)?;
                     let index = self.open_index_async(&cut).await?;
+                    // Projects cannot be nested inside other projects (canonical
+                    // folder invariants enforce root-level project placement), so
+                    // the project subtree bitmap directly equals project membership.
                     let mut members = query::folder_notes(&index, &project.folder_id, true)?;
-                    for nested in cut
-                        .store
-                        .active_descendants_of_kind(
-                            ctx.scope(),
-                            seq,
-                            &project.folder_id,
-                            &path,
-                            true,
-                        )
-                        .await?
-                    {
-                        members.andnot_inplace(&query::folder_notes(&index, &nested, true)?);
-                    }
                     {
                         let permit = cut.live.read(&ctx.budget).await?;
                         ensure_active_head(&permit, seq)?;
@@ -1712,7 +1718,8 @@ pub(super) fn authorize_entry(
         .folder_facts(folder)
         .ok_or(DomainError::ResourceNotFound)?;
     ctx.auth()
-        .authorize_folder_read(permit.space(), folder, &facts.ancestor_folders)?;
+        .check_folder_read(permit.space(), folder, &facts.ancestor_folders)?
+        .commit(ctx.auth());
     Ok(())
 }
 
@@ -1748,7 +1755,8 @@ fn authorize_query(
         .active_folder_facts(&entry, active_only)
         .ok_or(DomainError::ResourceNotFound)?;
     ctx.auth()
-        .authorize_folder_read(permit.space(), &entry, &facts.ancestor_folders)?;
+        .check_folder_read(permit.space(), &entry, &facts.ancestor_folders)?
+        .commit(ctx.auth());
     Ok(entry)
 }
 
@@ -1817,7 +1825,7 @@ pub(super) fn ensure_active(
     let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, note, true)? else {
         return Err(DomainError::ResourceNotFound.into());
     };
-    ctx.auth().authorize_read(&facts)?;
+    ctx.auth().check_read(&facts)?.commit(ctx.auth());
     Ok(())
 }
 
@@ -2930,6 +2938,37 @@ impl StructuralSnapshot for Snapshot {
         })
     }
 
+    fn filter_note_set<'a>(
+        &'a self,
+        filter: &'a FieldFilterAstV1,
+    ) -> PortFuture<'a, Option<DenseNodeSet>> {
+        Box::pin(async move {
+            self.within_request(async {
+                let Some((verified, _)) = self.filter_notes_bitmap(filter).await? else {
+                    return Ok(None);
+                };
+                Ok(Some(DenseNodeSet::PortableRoaring {
+                    generation: self.cut.generation,
+                    bytes: verified.serialize::<Portable>(),
+                }))
+            })
+            .await
+        })
+    }
+
+    fn folder_subtree_set<'a>(&'a self, folder: &'a FolderId) -> PortFuture<'a, DenseNodeSet> {
+        Box::pin(async move {
+            self.within_request(async {
+                let (verified, _) = self.folder_subtree_bitmap(folder).await?;
+                Ok(DenseNodeSet::PortableRoaring {
+                    generation: self.cut.generation,
+                    bytes: verified.serialize::<Portable>(),
+                })
+            })
+            .await
+        })
+    }
+
     fn neighbor_page(
         &self,
         node: DenseNodeId,
@@ -3063,6 +3102,7 @@ impl ProjectionEngine {
                 let handle = self.live_handle_async(ctx.scope(), &ctx.budget).await?;
                 let mut results = Vec::with_capacity(notes.len());
                 let mut checked_head = None;
+                let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
                 loop {
                     {
                         let permit = handle.read(&ctx.budget).await?;
@@ -3070,13 +3110,14 @@ impl ProjectionEngine {
                         can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
                         if checked_head != Some(permit.head()) {
                             results.clear();
+                            taint = notarium_core::auth::TaintScope::new(ctx.auth());
                             checked_head = Some(permit.head());
                         }
                         for note in notes[results.len()..].iter().take(VISIBILITY_BATCH) {
                             match permit.classify(ctx, note, true)? {
                                 LiveNoteStatus::ActiveVisible(facts) => {
                                     if mark_taint {
-                                        ctx.auth().authorize_read(&facts)?;
+                                        taint.stage(ctx.auth().check_read(&facts)?);
                                     }
                                     results.push(true);
                                 }
@@ -3084,7 +3125,7 @@ impl ProjectionEngine {
                             }
                         }
                         if results.len() == notes.len() {
-                            return Ok(results);
+                            return taint.finish(Ok(results));
                         }
                     }
                     tokio::task::yield_now().await;
@@ -3126,7 +3167,7 @@ impl StructuralReadPort for ProjectionEngine {
                 can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
                 match permit.classify(ctx, note, true)? {
                     LiveNoteStatus::ActiveVisible(facts) => {
-                        ctx.auth().authorize_read(&facts)?;
+                        ctx.auth().check_read(&facts)?.commit(ctx.auth());
                         Ok(true)
                     }
                     _ => Ok(false),

@@ -7,12 +7,12 @@ use notarium_core::{
     value::YamlValue,
 };
 use notarium_syntax::nota::effective_view_id;
+#[cfg(any(test, feature = "test-support"))]
+pub use notarium_syntax::nota::spec::compile_views;
 pub use notarium_syntax::nota::spec::{
     CompiledViews, DescriptorState, NotaDescriptor, SourceFolder, SourceScope, ViewCompileInput,
     ViewKind, ViewSource, compile_inputs,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use notarium_syntax::nota::spec::{compile_views, validate_view_config};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

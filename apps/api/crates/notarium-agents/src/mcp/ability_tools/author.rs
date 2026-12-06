@@ -577,16 +577,13 @@ fn build_edit_plan(
     if let Some(instructions) = instructions {
         let needs_leading_break = carrier.header.is_some()
             && carrier.body.start() > 0
-            && !matches!(
-                source.as_bytes().get(carrier.body.start() - 1),
-                Some(b'\n' | b'\r')
-            );
+            && !notarium_syntax::lines::ends_with_eol(&source[..carrier.body.start()]);
         let mut body = if needs_leading_break {
             format!("{}{instructions}", carrier.eol)
         } else {
             instructions.to_owned()
         };
-        if !body.ends_with('\n') && !body.ends_with('\r') {
+        if !notarium_syntax::lines::ends_with_eol(&body) {
             body.push_str(carrier.eol);
         }
         changes.push((CarrierEditOrigin::Body, carrier.body, body));
@@ -595,25 +592,61 @@ fn build_edit_plan(
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct EditAbilityPlan {
+struct NoteSpaceAnchor {
+    note: NoteRef,
+    history: HistoryScope,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum MuteTarget {
+    System { name: String },
+    Note(NoteSpaceAnchor),
+}
+
+impl MuteTarget {
+    fn identity(&self) -> AbilityIdentity {
+        match self {
+            Self::System { name } => AbilityIdentity::System { name: name.clone() },
+            Self::Note(anchor) => AbilityIdentity::Note {
+                note: anchor.note.clone(),
+            },
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum MutePlanMode {
+    Live {
+        kind: AbilityKind,
+        scope: AbilityScope,
+        base_revision: RevisionId,
+    },
+    MissingUnmute,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MuteAbilityPlan {
+    target: MuteTarget,
+    mode: MutePlanMode,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EditContentPlan {
     identity: AbilityIdentity,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    history: Option<HistoryScope>,
+    history: HistoryScope,
     kind: AbilityKind,
     scope: AbilityScope,
     base_revision: RevisionId,
     resolved_skills: Option<Vec<AbilityIdentity>>,
     #[serde(default)]
     rename_file: bool,
-    #[serde(default)]
-    missing_unmute: bool,
 }
 
 async fn load_saved_edit_source(
     call: &ToolCallContext<'_>,
     space_ctx: &SpaceContext,
     note: &NoteRef,
-    saved: &EditAbilityPlan,
+    saved: &EditContentPlan,
     validated_name: Option<String>,
     validated_desc: Option<Option<String>>,
 ) -> Result<(String, String, Option<String>, Vec<String>), PortError> {
@@ -668,24 +701,23 @@ async fn load_saved_edit_source(
 
 async fn load_mute_only_metadata(
     call: &ToolCallContext<'_>,
-    saved: &EditAbilityPlan,
+    identity: &AbilityIdentity,
+    base_revision: &RevisionId,
 ) -> Result<(String, Option<String>, Vec<String>), PortError> {
-    match &saved.identity {
-        AbilityIdentity::System { .. } => {
-            match call.ability_summary(saved.identity.clone()).await {
-                Ok(summary) => Ok((
-                    summary.name,
-                    summary.description,
-                    summary
-                        .skill_links
-                        .iter()
-                        .map(super::format_skill_link_json)
-                        .collect(),
-                )),
-                Err(err) if corpus::hidden(&err) => Ok((String::new(), None, Vec::new())),
-                Err(err) => Err(err),
-            }
-        }
+    match identity {
+        AbilityIdentity::System { .. } => match call.ability_summary(identity.clone()).await {
+            Ok(summary) => Ok((
+                summary.name,
+                summary.description,
+                summary
+                    .skill_links
+                    .iter()
+                    .map(super::format_skill_link_json)
+                    .collect(),
+            )),
+            Err(err) if corpus::hidden(&err) => Ok((String::new(), None, Vec::new())),
+            Err(err) => Err(err),
+        },
         AbilityIdentity::Note { note } => {
             let space_ctx = match session::space(call, &note.space_id).await {
                 Ok(ctx) => ctx,
@@ -699,7 +731,7 @@ async fn load_mute_only_metadata(
                     space_ctx.clone(),
                     GetNote {
                         note: note.note_id.clone(),
-                        revision: Some(saved.base_revision.clone()),
+                        revision: Some(base_revision.clone()),
                         causal: CausalBasis::Await(Default::default()),
                     },
                 )
@@ -792,11 +824,24 @@ async fn edit_mute(
 ) -> Result<Value, PortError> {
     let fresh_meta = std::sync::Mutex::new(None::<(String, Option<String>, Vec<String>)>);
     let (plan, replayed) = call
-        .journal_plan("edit-ability-plan", || async {
+        .journal_plan("edit-ability-mute-plan", || async {
             let identity = parse_explicit_identity(call, &args.reference)
                 .await?
                 .ok_or(DomainError::ResourceNotFound)?;
             authorize_ability_mute(&call.auth, &identity)?;
+            // Resolve active Space and HistoryScope unconditionally BEFORE
+            // inspecting `ability_summary` or `missing_unmute` so a missing-unmute
+            // plan can never bypass active-Space or HistoryIncarnation checks.
+            let target = match &identity {
+                AbilityIdentity::System { name } => MuteTarget::System { name: name.clone() },
+                AbilityIdentity::Note { note } => {
+                    let history = session::space(call, &note.space_id).await?.scope().clone();
+                    MuteTarget::Note(NoteSpaceAnchor {
+                        note: note.clone(),
+                        history,
+                    })
+                }
+            };
             let summary = match call.ability_summary(identity.clone()).await {
                 Ok(summary) => Some(summary),
                 Err(PortError::Domain(DomainError::ResourceNotFound))
@@ -815,15 +860,9 @@ async fn edit_mute(
                 Err(error) => return Err(error),
             };
             let Some(summary) = summary else {
-                return Ok(EditAbilityPlan {
-                    identity,
-                    history: None,
-                    kind: AbilityKind::Skill,
-                    scope: AbilityScope::System,
-                    base_revision: RevisionId::from_bytes([0; 16]),
-                    resolved_skills: None,
-                    rename_file: false,
-                    missing_unmute: true,
+                return Ok(MuteAbilityPlan {
+                    target,
+                    mode: MutePlanMode::MissingUnmute,
                 });
             };
             if let Some(expected) = &args.version_token
@@ -835,12 +874,6 @@ async fn edit_mute(
                 }
                 .into());
             }
-            let history = match &identity {
-                AbilityIdentity::Note { note } => {
-                    Some(session::space(call, &note.space_id).await?.scope().clone())
-                }
-                AbilityIdentity::System { .. } => None,
-            };
             let skills = summary
                 .skill_links
                 .iter()
@@ -848,95 +881,107 @@ async fn edit_mute(
                 .collect();
             *fresh_meta.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((summary.name, summary.description, skills));
-            Ok(EditAbilityPlan {
-                identity,
-                history,
-                kind: summary.kind,
-                scope: summary.reference.scope,
-                base_revision: summary.reference.revision,
-                resolved_skills: None,
-                rename_file: false,
-                missing_unmute: false,
+            Ok(MuteAbilityPlan {
+                target,
+                mode: MutePlanMode::Live {
+                    kind: summary.kind,
+                    scope: summary.reference.scope,
+                    base_revision: summary.reference.revision,
+                },
             })
         })
         .await?;
-    authorize_ability_mute(&call.auth, &plan.identity)?;
-    if plan.missing_unmute {
-        let res = call
-            .registry
-            .control
-            .set_ability_mute(
-                call.account(),
-                AccountMutation {
-                    identity: call.account_identity(ControlRevision::ZERO, "set-ability-mute", 0),
-                    input: SetAbilityMute {
-                        ability: plan.identity.clone(),
-                        muted: muted_flag,
-                        expected_revision: None,
+    let identity = plan.target.identity();
+    authorize_ability_mute(&call.auth, &identity)?;
+    // Always re-verify active Space + HistoryIncarnation BEFORE matching mode.
+    if let MuteTarget::Note(anchor) = &plan.target {
+        let space_ctx = session::space(call, &anchor.note.space_id).await?;
+        space_ctx.scope().check(&anchor.history)?;
+    }
+    match &plan.mode {
+        MutePlanMode::MissingUnmute => {
+            let res = call
+                .registry
+                .control
+                .set_ability_mute(
+                    call.account(),
+                    AccountMutation {
+                        identity: call.account_identity(
+                            ControlRevision::ZERO,
+                            "set-ability-mute",
+                            0,
+                        ),
+                        input: SetAbilityMute {
+                            ability: identity.clone(),
+                            muted: muted_flag,
+                            expected_revision: None,
+                        },
                     },
-                },
-            )
-            .await?;
-        call.mark_committed();
-        let mut payload = json!({
-            "outcome": "updated",
-            "ref": plan.identity.mute_key(),
-            "muted": res.value.muted,
-        });
-        if let AbilityIdentity::Note { note } = &plan.identity {
-            payload["noteId"] = json!(note.note_id);
-            payload["spaceId"] = json!(note.space_id);
+                )
+                .await?;
+            call.mark_committed();
+            let mut payload = json!({
+                "outcome": "updated",
+                "ref": identity.mute_key(),
+                "muted": res.value.muted,
+            });
+            if let AbilityIdentity::Note { note } = &identity {
+                payload["noteId"] = json!(note.note_id);
+                payload["spaceId"] = json!(note.space_id);
+            }
+            Ok(payload)
         }
-        return Ok(payload);
-    }
-    if let AbilityIdentity::Note { note } = &plan.identity {
-        let history = plan
-            .history
-            .as_ref()
-            .ok_or_else(|| invalid(ValidationReason::ScopeMismatch))?;
-        let space_ctx = session::space(call, &note.space_id).await?;
-        space_ctx.scope().check(history)?;
-    }
-    let (final_name, final_description, final_skills) = if replayed {
-        load_mute_only_metadata(call, &plan).await?
-    } else {
-        match fresh_meta.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            Some(meta) => meta,
-            None => load_mute_only_metadata(call, &plan).await?,
+        MutePlanMode::Live {
+            kind,
+            scope,
+            base_revision,
+        } => {
+            let (final_name, final_description, final_skills) = if replayed {
+                load_mute_only_metadata(call, &identity, base_revision).await?
+            } else {
+                match fresh_meta.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    Some(meta) => meta,
+                    None => load_mute_only_metadata(call, &identity, base_revision).await?,
+                }
+            };
+            let res = call
+                .registry
+                .control
+                .set_ability_mute(
+                    call.account(),
+                    AccountMutation {
+                        identity: call.account_identity(
+                            ControlRevision::ZERO,
+                            "set-ability-mute",
+                            0,
+                        ),
+                        input: SetAbilityMute {
+                            ability: identity.clone(),
+                            muted: muted_flag,
+                            expected_revision: args.version_token.clone(),
+                        },
+                    },
+                )
+                .await?;
+            call.mark_committed();
+            let mut payload = json!({
+                "outcome": "updated",
+                "ref": identity.mute_key(),
+                "versionToken": base_revision,
+                "kind": super::kind_name(*kind),
+                "name": final_name,
+                "description": final_description,
+                "scope": scope_json(scope),
+                "muted": res.value.muted,
+                "skills": final_skills,
+            });
+            if let AbilityIdentity::Note { note } = &identity {
+                payload["noteId"] = json!(note.note_id);
+                payload["spaceId"] = json!(note.space_id);
+            }
+            Ok(payload)
         }
-    };
-    let res = call
-        .registry
-        .control
-        .set_ability_mute(
-            call.account(),
-            AccountMutation {
-                identity: call.account_identity(ControlRevision::ZERO, "set-ability-mute", 0),
-                input: SetAbilityMute {
-                    ability: plan.identity.clone(),
-                    muted: muted_flag,
-                    expected_revision: args.version_token.clone(),
-                },
-            },
-        )
-        .await?;
-    call.mark_committed();
-    let mut payload = json!({
-        "outcome": "updated",
-        "ref": plan.identity.mute_key(),
-        "versionToken": plan.base_revision,
-        "kind": super::kind_name(plan.kind),
-        "name": final_name,
-        "description": final_description,
-        "scope": scope_json(&plan.scope),
-        "muted": res.value.muted,
-        "skills": final_skills,
-    });
-    if let AbilityIdentity::Note { note } = &plan.identity {
-        payload["noteId"] = json!(note.note_id);
-        payload["spaceId"] = json!(note.space_id);
     }
-    Ok(payload)
 }
 
 async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<Value, PortError> {
@@ -1109,15 +1154,14 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
             )?;
             *fresh_edit.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((source, final_name, final_description, final_skills));
-            Ok(EditAbilityPlan {
+            Ok(EditContentPlan {
                 identity,
-                history: Some(space_ctx.scope().clone()),
+                history: space_ctx.scope().clone(),
                 kind: parsed.kind,
                 scope,
                 base_revision: current_rev,
                 resolved_skills: new_skills,
                 rename_file,
-                missing_unmute: false,
             })
         })
         .await?;
@@ -1125,13 +1169,9 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
     let AbilityIdentity::Note { note } = &saved.identity else {
         return Err(DomainError::AbilityWriteForbidden.into());
     };
-    let saved_history = saved
-        .history
-        .as_ref()
-        .ok_or_else(|| invalid(ValidationReason::ScopeMismatch))?;
     require_skill_write(call, &note.space_id)?;
     let space_ctx = session::space(call, &note.space_id).await?;
-    space_ctx.scope().check(saved_history)?;
+    space_ctx.scope().check(&saved.history)?;
     let (source, final_name, final_description, final_skills) = if replayed {
         load_saved_edit_source(
             call,

@@ -346,16 +346,18 @@ impl ProjectorRuntime {
             old: descriptor,
             store: derived,
             recovery,
-        } = maintenance::select(&source, &cache_root, &coordinator, initial, &spaces).await?;
+        } = maintenance::select(
+            &source,
+            &cache_root,
+            &control,
+            &coordinator,
+            local_owner.clone(),
+            postgres_runtime_guard.clone(),
+            initial,
+            &spaces,
+        )
+        .await?;
         drop(source);
-        // Cancel any reserved startup recovery candidate if setup errors or
-        // the opening future is dropped before activation completes.
-        let mut candidate_guard = CandidateDropGuard {
-            control: coordinator.clone(),
-            candidate: recovery.clone(),
-            local_owner: local_owner.clone(),
-            postgres_runtime_guard: postgres_runtime_guard.clone(),
-        };
         let setup = async {
             let startup_scopes: Vec<HistoryScope> = spaces
                 .iter()
@@ -404,11 +406,8 @@ impl ProjectorRuntime {
         let (engine, generation, board_provider) = match setup {
             Ok(ready) => ready,
             Err(error) => {
-                candidate_guard.disarm();
-                if let Some(candidate) = &recovery {
-                    let _ =
-                        rotation::cancel_candidate_recovering(&control, &coordinator, candidate)
-                            .await;
+                if let Some(lease) = recovery {
+                    lease.cancel().await;
                 }
                 return Err(error);
             }
@@ -443,7 +442,11 @@ impl ProjectorRuntime {
             local_rotation: None,
             _board_provider: board_provider,
         };
-        if let Some(candidate) = recovery {
+        if let Some(mut lease) = recovery {
+            let candidate = lease
+                .candidate()
+                .expect("recovery lease always carries a reserved candidate")
+                .clone();
             let mut budget = runtime.engine.projection_context.budget.clone();
             budget.remaining = budget.remaining.saturating_sub(started.elapsed());
             let recovered = match maintenance::recover_generation(
@@ -463,25 +466,18 @@ impl ProjectorRuntime {
                     // reuse the cache root and have its reservation cancelled.
                     let _local_owner_hold = runtime.local_owner.clone();
                     let _pg_guard_hold = runtime.postgres_runtime_guard.clone();
-                    let control_hold = runtime.engine.control.clone();
                     let _ = runtime.shutdown().await;
-                    candidate_guard.disarm();
-                    if !rotation::commit_unknown(&error) {
-                        let _ = rotation::cancel_candidate_recovering(
-                            &control_hold,
-                            &coordinator,
-                            &candidate,
-                        )
-                        .await;
+                    if rotation::commit_unknown(&error) {
+                        lease.disarm();
+                    } else {
+                        lease.cancel().await;
                     }
                     return Err(error);
                 }
             };
-            candidate_guard.disarm();
+            lease.disarm();
             runtime.descriptor = recovered;
             runtime.engine.finish_startup_recovery();
-        } else {
-            candidate_guard.disarm();
         }
         let stop = Cancellation::default();
         let engine = Arc::clone(&runtime.engine);
@@ -1332,36 +1328,6 @@ impl ProjectionEngine {
             Ok(cut) if cut.cut.projected_seq == target => Ok(Some(cut)),
             Ok(_) | Err(PortError::DeadlineExceeded(_)) => Ok(None),
             Err(error) => Err(error),
-        }
-    }
-}
-
-struct CandidateDropGuard {
-    control: GenerationControl,
-    candidate: Option<GenerationDescriptor>,
-    local_owner: Option<Arc<std::fs::File>>,
-    postgres_runtime_guard: Option<Arc<PostgresRuntimeGuard>>,
-}
-
-impl CandidateDropGuard {
-    fn disarm(&mut self) {
-        self.candidate = None;
-    }
-}
-
-impl Drop for CandidateDropGuard {
-    fn drop(&mut self) {
-        if let Some(candidate) = self.candidate.take() {
-            let control = self.control.clone();
-            let local_owner = self.local_owner.take();
-            let postgres_runtime_guard = self.postgres_runtime_guard.take();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _local_owner = local_owner;
-                    let _pg_guard = postgres_runtime_guard;
-                    let _ = control.cancel_candidate(&candidate).await;
-                });
-            }
         }
     }
 }

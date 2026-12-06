@@ -57,6 +57,41 @@ struct PostgresControl {
     coordinator: Option<tokio::sync::Mutex<Option<PgConnection>>>,
 }
 
+async fn lock_coordinator_bounded<'a>(
+    session_lock: &'a tokio::sync::Mutex<Option<PgConnection>>,
+    deadline: tokio::time::Instant,
+    stop: Option<&Cancellation>,
+    cancel: Option<&Cancellation>,
+    timeout_code: &'static str,
+    timeout_msg: &'static str,
+) -> Result<tokio::sync::MutexGuard<'a, Option<PgConnection>>, PortError> {
+    tokio::select! {
+        biased;
+        () = async {
+            match stop {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        } => Err(notarium_canonical::codec::cancelled_not_committed(
+            timeout_code,
+            "coordinator lock interrupted by stop",
+        )),
+        () = async {
+            match cancel {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        } => Err(notarium_canonical::codec::cancelled_not_committed(
+            timeout_code,
+            "coordinator lock interrupted by cancellation",
+        )),
+        _ = tokio::time::sleep_until(deadline) => Err(
+            notarium_canonical::codec::deadline_not_committed(timeout_code, timeout_msg),
+        ),
+        guard = session_lock.lock() => Ok(guard),
+    }
+}
+
 impl PostgresControl {
     async fn write<T: Send + 'static>(
         &self,
@@ -97,7 +132,22 @@ impl PostgresControl {
         };
         let (pool, schema) = self.database.postgres_config().ok_or_else(invalid_row)?;
         if let Some(session_lock) = &self.coordinator {
-            let mut guard = session_lock.lock().await;
+            let mut guard = lock_coordinator_bounded(
+                session_lock,
+                deadline,
+                Some(stop),
+                Some(cancel),
+                "projection_handoff",
+                "coordinator lock wait exceeded deadline",
+            )
+            .await?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(interrupted_error(
+                    true,
+                    "coordinator write exceeded deadline",
+                ));
+            }
             // Take ownership before awaiting so cancellation/timeout drops the
             // interrupted PgConnection cleanly instead of reusing a mid-protocol socket.
             let mut session = guard
@@ -120,7 +170,7 @@ impl PostgresControl {
                 res = write_postgres_on_bounded(
                     &mut session,
                     schema,
-                    timeout,
+                    remaining,
                     &commit_started,
                     operation,
                 ) => res,
@@ -422,16 +472,29 @@ impl GenerationControl {
         Ok(state)
     }
 
-    pub(crate) async fn close_coordinator(&self) {
+    pub(crate) async fn close_coordinator_bounded(&self, deadline: tokio::time::Instant) {
         let ControlBackend::Postgres(pg) = self.0.as_ref() else {
             return;
         };
         let Some(session_lock) = &pg.coordinator else {
             return;
         };
-        let session = session_lock.lock().await.take();
+        let Ok(mut guard) = lock_coordinator_bounded(
+            session_lock,
+            deadline,
+            None,
+            None,
+            "projection_coordinator_close",
+            "coordinator close lock wait exceeded deadline",
+        )
+        .await
+        else {
+            return;
+        };
+        let session = guard.take();
+        drop(guard);
         if let Some(session) = session {
-            let _ = session.close().await;
+            let _ = tokio::time::timeout_at(deadline, session.close()).await;
         }
     }
 
@@ -450,7 +513,15 @@ impl GenerationControl {
         };
         let (_, schema) = pg.database.postgres_config().ok_or_else(invalid_row)?;
         let witness_deadline = tokio::time::Instant::now() + timeout;
-        let mut guard = session_lock.lock().await;
+        let mut guard = lock_coordinator_bounded(
+            session_lock,
+            witness_deadline,
+            None,
+            None,
+            "projection_coordinator_witness",
+            "coordinator witness lock wait exceeded deadline",
+        )
+        .await?;
         let remaining = witness_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(internal("projection_coordinator_witness_timeout"));

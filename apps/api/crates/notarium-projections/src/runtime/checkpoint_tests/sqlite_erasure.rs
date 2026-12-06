@@ -113,6 +113,7 @@ async fn sqlite_purge_and_redaction_advance_required_erasure_seq_and_scrub_async
                 thread: thread.clone(),
                 leaf: entry.value.seq,
                 before: None,
+                after: None,
                 max_entries: notarium_core::ports::PageLimit::new(10).unwrap(),
             },
         )

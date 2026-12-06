@@ -78,7 +78,7 @@ impl ProviderService {
         id: Option<ProviderResourceId>,
         page: &ControlPageRequest,
     ) -> Result<(ReadTransaction, OperationBudget, Cursor), PortError> {
-        let old: Option<Cursor> = page.continuation().map(parse).transpose()?;
+        let old: Option<Cursor> = page.continuation().map(parse_closed).transpose()?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.control.store.read(budget.clone()).await?;
         let cursor = budget

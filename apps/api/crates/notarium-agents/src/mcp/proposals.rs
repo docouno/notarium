@@ -412,12 +412,63 @@ pub(super) async fn prepare(
     })
 }
 
+fn proposal_target_spaces(action: &ProposedAction) -> std::collections::BTreeSet<SpaceId> {
+    let mut target_spaces = std::collections::BTreeSet::new();
+    match action {
+        ProposedAction::Notes(notes) => {
+            target_spaces.insert(notes.target_space().clone());
+        }
+        ProposedAction::Memory(plan) => {
+            target_spaces.insert(plan.scope.space_id.clone());
+        }
+        ProposedAction::Links(links) => {
+            for item in links {
+                if let Some(space_id) = item.target_space() {
+                    target_spaces.insert(space_id.clone());
+                }
+            }
+        }
+    }
+    target_spaces
+}
+
+async fn verify_live_proposal_human(
+    registry: &ToolRegistry,
+    owner: &ToolCallContext<'_>,
+    target_spaces: &std::collections::BTreeSet<SpaceId>,
+    is_memory: bool,
+) -> Result<(), PortError> {
+    let fresh = registry
+        .control
+        .revalidate_proposal_human(owner.account(), ProposalHumanAccess::Write)
+        .await?;
+    owner.revalidate_external_reads_with(&fresh)?;
+    for space_id in target_spaces {
+        let grant = fresh
+            .spaces()
+            .get(space_id)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if grant.role == notarium_core::auth::SpaceRole::Viewer
+            || grant.write_classes.is_empty()
+            || (is_memory
+                && !grant
+                    .write_classes
+                    .contains(&notarium_core::classes::DocClass::AgentMemory))
+        {
+            return Err(DomainError::SpaceReadOnly.into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn confirm(
     registry: &ToolRegistry,
     account: AccountContext,
     request: ConfirmProposedDiff,
 ) -> Result<ConfirmedDiffOutcome, PortError> {
     let (source, envelope, mut owner) = resolve_for_human(registry, account, &request).await?;
+    let target_spaces = proposal_target_spaces(&envelope.action);
+    let is_memory = matches!(envelope.action, ProposedAction::Memory(_));
     let tool = owner.tool;
     let step_auth = owner.auth.clone();
     let step_budget = owner.budget();
@@ -455,14 +506,38 @@ pub(super) async fn confirm(
     {
         owner.abort_tentative_plans().await;
     }
-    let result = outcome.map_err(|error| {
-        note_tools::batch_operational_error(tool.name(), error, owner.has_committed())
-    })?;
-    Ok(ConfirmedDiffOutcome {
-        proposal_id: request.proposal,
-        tool: tool.name().to_owned(),
-        result,
-    })
+    let committed = owner.has_committed();
+    let map_release_error = |error: PortError| match error {
+        PortError::Domain(
+            DomainError::AuthenticationFailed
+            | DomainError::AccessDenied
+            | DomainError::ResourceNotFound
+            | DomainError::SpaceReadOnly
+            | DomainError::AbilityWriteForbidden,
+        ) => error,
+        other => note_tools::batch_operational_error(tool.name(), other, committed),
+    };
+    match outcome {
+        Ok(result) => {
+            verify_live_proposal_human(registry, &owner, &target_spaces, is_memory)
+                .await
+                .map_err(map_release_error)?;
+            Ok(ConfirmedDiffOutcome {
+                proposal_id: request.proposal,
+                tool: tool.name().to_owned(),
+                result,
+            })
+        }
+        Err(error) => {
+            let mapped = note_tools::batch_operational_error(tool.name(), error, committed);
+            if super::should_revalidate_external_error(&mapped) {
+                verify_live_proposal_human(registry, &owner, &target_spaces, is_memory)
+                    .await
+                    .map_err(map_release_error)?;
+            }
+            Err(mapped)
+        }
+    }
 }
 
 pub(super) async fn preview(
@@ -471,22 +546,8 @@ pub(super) async fn preview(
     request: ConfirmProposedDiff,
 ) -> Result<ProposedDiffPreview, PortError> {
     let (_, envelope, mut owner) = resolve_for_human(registry, account, &request).await?;
-    let mut target_spaces = std::collections::BTreeSet::new();
-    match &envelope.action {
-        ProposedAction::Notes(notes) => {
-            target_spaces.insert(notes.target_space().clone());
-        }
-        ProposedAction::Memory(plan) => {
-            target_spaces.insert(plan.scope.space_id.clone());
-        }
-        ProposedAction::Links(links) => {
-            for item in links {
-                if let Some(space_id) = item.target_space() {
-                    target_spaces.insert(space_id.clone());
-                }
-            }
-        }
-    }
+    let target_spaces = proposal_target_spaces(&envelope.action);
+    let is_memory = matches!(envelope.action, ProposedAction::Memory(_));
 
     let preview_result: Result<ProposedDiffPreview, PortError> = async {
         let mut preview = ProposedDiffPreview {
@@ -539,45 +600,14 @@ pub(super) async fn preview(
     }
     .await;
 
-    let verify_live_human = || async {
-        let fresh = registry
-            .control
-            .revalidate_proposal_human(owner.account(), ProposalHumanAccess::Write)
-            .await?;
-        owner.revalidate_external_reads_with(&fresh)?;
-        for space_id in &target_spaces {
-            let grant = fresh
-                .spaces()
-                .get(space_id)
-                .ok_or(DomainError::ResourceNotFound)?;
-            if grant.role == notarium_core::auth::SpaceRole::Viewer
-                || grant.write_classes.is_empty()
-                || (matches!(envelope.action, ProposedAction::Memory(_))
-                    && !grant
-                        .write_classes
-                        .contains(&notarium_core::classes::DocClass::AgentMemory))
-            {
-                return Err(DomainError::SpaceReadOnly.into());
-            }
-        }
-        Ok::<(), PortError>(())
-    };
-
     match preview_result {
         Ok(preview) => {
-            verify_live_human().await?;
+            verify_live_proposal_human(registry, &owner, &target_spaces, is_memory).await?;
             Ok(preview)
         }
         Err(error) => {
-            if matches!(
-                error,
-                PortError::Domain(ref domain)
-                    if !matches!(
-                        domain,
-                        DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                    )
-            ) {
-                verify_live_human().await?;
+            if super::should_revalidate_external_error(&error) {
+                verify_live_proposal_human(registry, &owner, &target_spaces, is_memory).await?;
             }
             Err(error)
         }
@@ -922,6 +952,7 @@ pub(super) async fn personal_source(
                 thread: binding.thread.clone(),
                 leaf: binding.leaf,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1)?,
             },
         )

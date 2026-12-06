@@ -29,10 +29,18 @@ const MAX_PENDING_CREDENTIALS: usize = 4096;
 const PENDING_CREDENTIAL_TTL: Duration = Duration::from_secs(90 * 60);
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RedactionWatermark {
+    pub seq: SpaceSeq,
+    pub leaf: Option<ThreadEntrySeq>,
+    pub revision: RevisionId,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ThreadRedactionState {
     pub pending: usize,
     pub generation: u64,
+    pub watermark: Option<RedactionWatermark>,
 }
 
 #[derive(Clone)]
@@ -585,6 +593,7 @@ impl RevocationHub {
             key,
             signal: Some(signal),
             discard: true,
+            watermark: None,
         }
     }
 
@@ -719,11 +728,25 @@ pub(crate) struct ThreadRedactionGuard {
     key: (HistoryScope, ChatThreadId),
     signal: Option<Arc<watch::Sender<ThreadRedactionState>>>,
     discard: bool,
+    watermark: Option<RedactionWatermark>,
 }
 
 impl ThreadRedactionGuard {
     pub(crate) fn keep_history(&mut self) {
         self.discard = false;
+    }
+
+    pub(crate) fn record_watermark(
+        &mut self,
+        seq: SpaceSeq,
+        leaf: Option<ThreadEntrySeq>,
+        revision: RevisionId,
+    ) {
+        self.watermark = Some(RedactionWatermark {
+            seq,
+            leaf,
+            revision,
+        });
     }
 }
 
@@ -731,10 +754,35 @@ impl Drop for ThreadRedactionGuard {
     fn drop(&mut self) {
         if let Some(signal) = self.signal.take() {
             let discard = self.discard;
+            let watermark = self.watermark.take();
             signal.send_modify(|state| {
                 state.pending = state.pending.saturating_sub(1);
                 if discard {
                     state.generation = state.generation.saturating_add(1);
+                }
+                if let Some(incoming) = watermark {
+                    match &mut state.watermark {
+                        Some(existing) if incoming.seq > existing.seq => {
+                            let merged_leaf = match (existing.leaf, incoming.leaf) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
+                            *existing = RedactionWatermark {
+                                seq: incoming.seq,
+                                leaf: merged_leaf,
+                                revision: incoming.revision,
+                            };
+                        }
+                        Some(existing) => {
+                            if let Some(leaf) = incoming.leaf {
+                                existing.leaf =
+                                    Some(existing.leaf.map_or(leaf, |cur| cur.max(leaf)));
+                            }
+                        }
+                        None => state.watermark = Some(incoming),
+                    }
                 }
             });
             drop(signal);

@@ -235,6 +235,15 @@ fn links_and_tags(
     ))
 }
 
+/// Canonical leaf lookup key for a wikilink target: takes the final path
+/// component, normalizes via `lookup_key`, strips trailing `.md`, and rejects
+/// empty or dot-traversal names (`""`, `"."`, `".."`).
+pub fn normalize_wikilink_leaf(raw: &str) -> Option<String> {
+    let leaf = lookup_key(raw.rsplit('/').next().unwrap_or_default());
+    let leaf = leaf.strip_suffix(".md").unwrap_or(&leaf);
+    (!matches!(leaf, "" | "." | "..")).then(|| leaf.to_owned())
+}
+
 fn verify_link_line_round_trip(
     line: &str,
     expected_target: &str,
@@ -242,8 +251,12 @@ fn verify_link_line_round_trip(
 ) -> DomainResult<()> {
     let span = ByteSpan::new(0, line.len())?;
     let parsed = markdown::analyze(line, span)?;
-    let (links, _) = links_and_tags(line, &parsed.text_ranges)?;
-    if links.len() != 1
+    let (links, tags) = links_and_tags(line, &parsed.text_ranges)?;
+    if !parsed.headings.is_empty()
+        || !parsed.fences.is_empty()
+        || parsed.blocks.len() != 1
+        || !tags.is_empty()
+        || links.len() != 1
         || links[0].raw != expected_target
         || links[0].label.as_deref() != expected_label
     {
@@ -259,7 +272,7 @@ pub fn validate_link_relation(raw: &str) -> DomainResult<&str> {
     let rel = raw.trim();
     if rel.is_empty()
         || rel.chars().any(char::is_control)
-        || rel.contains([':', '[', ']', '|', '\\', '`'])
+        || rel.contains([':', '[', ']', '|', '\\', '`', '#'])
     {
         return Err(DomainError::validation(
             ValidationReason::InvalidPathComponent,

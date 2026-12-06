@@ -41,7 +41,11 @@ pub(crate) enum ReplayPolicy {
     Schema(Vec<ReplayResource>),
     Memory(ResolvedMemoryTarget),
     Chat(ChatThreadId, Option<ThreadEntrySeq>, Vec<NoteRef>),
-    Job(Option<JobId>, Vec<NoteId>, bool),
+    Job(
+        Option<JobId>,
+        Vec<NoteId>,
+        Option<notarium_core::ports::ContentJobKind>,
+    ),
 }
 
 #[derive(Debug)]
@@ -147,12 +151,9 @@ impl UnboundCommand {
         auth: &EngineAuthContext,
         job: Option<&JobId>,
         notes: &[NoteId],
-        encrypted_export: bool,
+        kind: Option<notarium_core::ports::ContentJobKind>,
     ) -> CommandIdentitySpec {
-        self.with_policy(
-            auth,
-            ReplayPolicy::Job(job.cloned(), notes.to_vec(), encrypted_export),
-        )
+        self.with_policy(auth, ReplayPolicy::Job(job.cloned(), notes.to_vec(), kind))
     }
 
     pub(crate) fn for_chat(
@@ -267,9 +268,11 @@ impl CommandIdentitySpec {
         if crate::runtime::are_any_notes_purge_fenced_tx(tx, &scope.space_id, &ids).await? {
             return Err(DomainError::ResourceNotFound.into());
         }
+        let mut taint = notarium_core::auth::PendingTaint::CLEAN;
         for note in notes {
-            authorize_resource(tx, &space, auth, &ReplayResource::Read(note)).await?;
+            taint.merge(authorize_resource(tx, &space, auth, &ReplayResource::Read(note)).await?);
         }
+        taint.commit(auth);
         Ok(())
     }
 
@@ -302,21 +305,25 @@ impl CommandIdentitySpec {
             ReplayPolicy::Chat(thread, leaf, reads) => {
                 crate::chats::authorize_chat_replay_tx(tx, &srec.space, auth, thread, *leaf)
                     .await?;
+                let mut taint = notarium_core::auth::PendingTaint::CLEAN;
                 for note in reads {
                     if note.space_id == srec.space.id {
-                        authorize_resource(
-                            tx,
-                            &srec,
-                            auth,
-                            &ReplayResource::Read(note.note_id.clone()),
-                        )
-                        .await?;
+                        taint.merge(
+                            authorize_resource(
+                                tx,
+                                &srec,
+                                auth,
+                                &ReplayResource::Read(note.note_id.clone()),
+                            )
+                            .await?,
+                        );
                     } else {
                         if auth
                             .spaces()
                             .get(&note.space_id)
                             .is_none_or(|g| g.read_classes.is_empty())
                         {
+                            taint.discard();
                             return Err(DomainError::ResourceNotFound.into());
                         }
                         let target_space = crate::runtime::load_space_record(tx, &note.space_id)
@@ -328,29 +335,33 @@ impl CommandIdentitySpec {
                         if target_space.space.lifecycle
                             != notarium_core::auth::SpaceLifecycle::Active
                         {
+                            taint.discard();
                             return Err(DomainError::ResourceNotFound.into());
                         }
-                        authorize_resource(
-                            tx,
-                            &target_space,
-                            auth,
-                            &ReplayResource::Read(note.note_id.clone()),
-                        )
-                        .await?;
+                        taint.merge(
+                            authorize_resource(
+                                tx,
+                                &target_space,
+                                auth,
+                                &ReplayResource::Read(note.note_id.clone()),
+                            )
+                            .await?,
+                        );
                         if target_space.space.kind != notarium_core::auth::SpaceKind::Instance {
-                            auth.taint().mark_external_read();
+                            taint.merge(notarium_core::auth::PendingTaint::external());
                         }
                     }
                 }
+                taint.commit(auth);
             }
-            ReplayPolicy::Job(job, notes, encrypted_export) => {
+            ReplayPolicy::Job(job, notes, kind) => {
                 crate::peers::authorize_job_replay_tx(
                     tx,
                     &srec.space,
                     auth,
                     job.as_ref(),
                     notes,
-                    *encrypted_export,
+                    kind.as_ref(),
                 )
                 .await?
             }
@@ -359,9 +370,11 @@ impl CommandIdentitySpec {
                 if matches!(policy, ReplayPolicy::Schema(_)) {
                     authorize_schema_space(auth, &srec.space)?;
                 }
+                let mut taint = notarium_core::auth::PendingTaint::CLEAN;
                 for target in targets {
-                    authorize_resource(tx, &srec, auth, target).await?;
+                    taint.merge(authorize_resource(tx, &srec, auth, target).await?);
                 }
+                taint.commit(auth);
             }
         }
         Ok(())
@@ -435,7 +448,7 @@ async fn authorize_resource(
     srec: &SpaceRecord,
     auth: &EngineAuthContext,
     target: &ReplayResource,
-) -> Result<(), PortError> {
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
     let note = match target {
         ReplayResource::WriteFolder(folder) => {
             let folder = folder.as_ref().unwrap_or(&srec.root_folder_id);
@@ -452,7 +465,8 @@ async fn authorize_resource(
                 return Err(DomainError::ResourceNotFound.into());
             }
             auth.can_view_folder(&srec.space, folder, &ancestry.ancestors)?;
-            return Ok(auth.authorize_direct_write(&facts, &facts)?);
+            auth.authorize_direct_write(&facts, &facts)?;
+            return Ok(notarium_core::auth::PendingTaint::CLEAN);
         }
         ReplayResource::WriteFolderSubtree(folder) => {
             let (facts, ancestry) = build_resource_facts_tx(
@@ -469,14 +483,15 @@ async fn authorize_resource(
             }
             auth.can_view_folder(&srec.space, folder, &ancestry.ancestors)?;
             auth.authorize_direct_write(&facts, &facts)?;
-            return crate::domain::folders::authorize_folder_subtree_tx(
+            crate::domain::folders::authorize_folder_subtree_tx(
                 tx,
                 &srec.space.id,
                 folder,
                 auth,
                 true,
             )
-            .await;
+            .await?;
+            return Ok(notarium_core::auth::PendingTaint::CLEAN);
         }
         ReplayResource::ReadLinkFolder(folder, source) => {
             let head =
@@ -487,12 +502,12 @@ async fn authorize_resource(
             if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            return Ok(auth.authorize_read(&facts)?);
+            return Ok(auth.check_read(&facts)?);
         }
         ReplayResource::View(note) => {
-            return crate::domain::board::authorized_view_head(tx, &srec.space, auth, note)
-                .await
-                .map(|_| ());
+            let (_, taint) =
+                crate::domain::board::authorized_view_head(tx, &srec.space, auth, note).await?;
+            return Ok(taint);
         }
         ReplayResource::Read(note)
         | ReplayResource::Write(note)
@@ -563,11 +578,12 @@ async fn authorize_resource(
             target,
             &facts,
             crate::domain::common::combine_lifecycle(head.lifecycle, ancestry.folder_lifecycle),
-        )?;
+        )
     } else if !matches!(target, ReplayResource::Create(..)) {
-        return Err(DomainError::ResourceNotFound.into());
+        Err(DomainError::ResourceNotFound.into())
+    } else {
+        Ok(notarium_core::auth::PendingTaint::CLEAN)
     }
-    Ok(())
 }
 
 pub(crate) fn destination(
@@ -586,7 +602,7 @@ pub(crate) fn authorize_head(
     target: &ReplayResource,
     facts: &ResourceFacts,
     lifecycle: notarium_core::model::Lifecycle,
-) -> Result<(), PortError> {
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
     if matches!(target, ReplayResource::View(_))
         && lifecycle != notarium_core::model::Lifecycle::Active
     {
@@ -605,9 +621,9 @@ pub(crate) fn authorize_head(
         return Err(DomainError::ResourceNotFound.into());
     }
     if matches!(target, ReplayResource::Read(_) | ReplayResource::View(_)) {
-        auth.authorize_read(facts)?;
+        Ok(auth.check_read(facts)?)
     } else {
         auth.authorize_direct_write(facts, facts)?;
+        Ok(notarium_core::auth::PendingTaint::CLEAN)
     }
-    Ok(())
 }

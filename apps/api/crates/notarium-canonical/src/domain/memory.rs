@@ -319,10 +319,11 @@ fn prepare_carrier(
         carrier = patch::apply(&carrier, &plan)?;
     }
     let header = frontmatter::analyze(&carrier, DocClass::AgentMemory)?;
-    let leading = if carrier.is_empty() || carrier.ends_with('\n') {
+    let eol = header.carrier.eol;
+    let leading = if carrier.is_empty() || notarium_syntax::lines::ends_with_eol(&carrier) {
         ""
     } else {
-        "\n"
+        eol
     };
     let end = carrier.len();
     let plan = patch::plan(
@@ -331,7 +332,7 @@ fn prepare_carrier(
         vec![(
             CarrierEditOrigin::Body,
             ByteSpan::new(end, end)?,
-            format!("{leading}- [{category}] {observation}\n"),
+            format!("{leading}- [{category}] {observation}{eol}"),
         )],
     )?;
     Ok(patch::apply(&carrier, &plan)?)

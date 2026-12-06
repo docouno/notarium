@@ -1659,12 +1659,13 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
 
     // Subscribe to lifecycle events with a context narrowed to `{Skill}` on `skill_proj`,
     // then trash `skill_proj` and verify fail-closed event and graph behavior.
-    // `SpaceEventKind::Job(Export { encrypted: true })` MUST be filtered out for both:
-    // 1. A Space-wide `InAppProvider` subscriber without `DocClass::EncryptedNote`, and
-    // 2. A non-provider subscriber whose `grant.read_classes` lacks `DocClass::EncryptedNote`.
-    // Publish at committed `last_seq` followed immediately by a positive-control
-    // `Export { encrypted: false }` job at `last_seq` so both streams prove the filter
-    // ran at `events.rs` (not dropped by `event.seq > permit.head()`).
+    // Space-level content jobs (`Export`/`Import`/`Backup`/`Restore`) are human-only
+    // (`DirectHuman`), and `Export { encrypted: true }` additionally requires
+    // `DocClass::EncryptedNote` read authority:
+    // 1. `DirectHuman` with `EncryptedNote` receives both encrypted and plain Export jobs,
+    // 2. `DirectHuman` without `EncryptedNote` skips `Export { encrypted: true }` and receives plain Export,
+    // 3. `InAppProvider` and `AgentRun` subscribers skip ALL Space-level content jobs
+    //    and receive the positive-control `Lifecycle(Active)` sentinel at `job_seq` directly.
     let provider_wide_scope = InAppProviderScope {
         provider: ProviderResourceId::from_bytes(random_bytes()),
         model: ModelProfileId::from_bytes(random_bytes()),
@@ -1710,7 +1711,36 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         .unwrap();
     let non_provider_no_enc_ctx =
         SpaceContext::new(non_provider_no_enc_auth, ab_scope.clone(), budget()).unwrap();
+    let human_no_enc_ctx = SpaceContext::new(
+        ab_owner
+            .auth()
+            .restrict_read_classes(&ab_scope.space_id, &BTreeSet::from([DocClass::UserDoc]))
+            .unwrap(),
+        ab_scope.clone(),
+        budget(),
+    )
+    .unwrap();
     let job_seq = store.read_space(&ab_scope.space_id).await.unwrap().last_seq;
+    let mut human_owner_job_stream = bus
+        .subscribe(
+            ab_owner.clone(),
+            ChangeCursor {
+                scope: ab_scope.clone(),
+                after: job_seq,
+            },
+        )
+        .await
+        .unwrap();
+    let mut human_no_enc_job_stream = bus
+        .subscribe(
+            human_no_enc_ctx,
+            ChangeCursor {
+                scope: ab_scope.clone(),
+                after: job_seq,
+            },
+        )
+        .await
+        .unwrap();
     let mut wide_job_stream = bus
         .subscribe(
             wide_provider_ctx,
@@ -1739,7 +1769,7 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
             scope: ab_scope.clone(),
             seq: job_seq,
             kind: SpaceEventKind::Job(notarium_core::ports::ContentJob {
-                id: encrypted_job_id,
+                id: encrypted_job_id.clone(),
                 kind: notarium_core::ports::ContentJobKind::Export {
                     notes: Vec::new(),
                     encrypted: true,
@@ -1775,31 +1805,96 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     )
     .await
     .unwrap();
+    bus.publish(
+        event_publication(),
+        SpaceEvent {
+            scope: ab_scope.clone(),
+            seq: job_seq,
+            kind: SpaceEventKind::Lifecycle(SpaceLifecycle::Active),
+        },
+    )
+    .await
+    .unwrap();
+
+    // DirectHuman owner with EncryptedNote receives both encrypted and plain Export jobs.
+    let first_owner = tokio::time::timeout(Duration::from_secs(2), human_owner_job_stream.next())
+        .await
+        .expect("DirectHuman owner must receive encrypted export job promptly")
+        .expect("stream must not error")
+        .expect("stream must stay open");
+    assert!(
+        matches!(
+            first_owner.kind,
+            SpaceEventKind::Job(ref job)
+                if job.id == encrypted_job_id
+                    && matches!(
+                        job.kind,
+                        notarium_core::ports::ContentJobKind::Export { encrypted: true, .. }
+                    )
+        ),
+        "DirectHuman owner must receive encrypted export job first, got {first_owner:?}"
+    );
+    let second_owner = tokio::time::timeout(Duration::from_secs(2), human_owner_job_stream.next())
+        .await
+        .expect("DirectHuman owner must receive plain export job promptly")
+        .expect("stream must not error")
+        .expect("stream must stay open");
+    assert!(
+        matches!(
+            second_owner.kind,
+            SpaceEventKind::Job(ref job)
+                if job.id == plain_job_id
+                    && matches!(
+                        job.kind,
+                        notarium_core::ports::ContentJobKind::Export { encrypted: false, .. }
+                    )
+        ),
+        "DirectHuman owner must receive plain export job second, got {second_owner:?}"
+    );
+
+    // DirectHuman without EncryptedNote skips encrypted Export and receives plain Export directly.
+    let first_human_no_enc =
+        tokio::time::timeout(Duration::from_secs(2), human_no_enc_job_stream.next())
+            .await
+            .expect("DirectHuman without EncryptedNote must receive plain export job promptly")
+            .expect("stream must not error")
+            .expect("stream must stay open");
+    assert!(
+        matches!(
+            first_human_no_enc.kind,
+            SpaceEventKind::Job(ref job)
+                if job.id == plain_job_id
+                    && matches!(
+                        job.kind,
+                        notarium_core::ports::ContentJobKind::Export { encrypted: false, .. }
+                    )
+        ),
+        "DirectHuman without EncryptedNote must skip Export {{ encrypted: true }} and receive plain job directly, got {first_human_no_enc:?}"
+    );
+
+    // Non-human subscribers (InAppProvider and AgentRun) skip ALL Space-level content jobs.
     for (label, stream) in [
         ("InAppProvider", &mut wide_job_stream),
         (
-            "non-provider without EncryptedNote",
+            "AgentRun without EncryptedNote",
             &mut non_provider_job_stream,
         ),
     ] {
         let delivered = tokio::time::timeout(Duration::from_secs(2), stream.next())
             .await
-            .expect("positive-control plain export job must arrive promptly")
+            .expect("positive-control Lifecycle(Active) sentinel must arrive promptly")
             .expect("stream must not error")
             .expect("stream must stay open");
         assert!(
             matches!(
                 delivered.kind,
-                SpaceEventKind::Job(ref job)
-                    if job.id == plain_job_id
-                        && matches!(
-                            job.kind,
-                            notarium_core::ports::ContentJobKind::Export { encrypted: false, .. }
-                        )
+                SpaceEventKind::Lifecycle(SpaceLifecycle::Active)
             ),
-            "{label} subscriber must skip Export {{ encrypted: true }} and receive plain positive-control job directly, got {delivered:?}"
+            "{label} subscriber must skip all human-only Space-level content jobs and receive Lifecycle(Active) directly, got {delivered:?}"
         );
     }
+    drop(human_owner_job_stream);
+    drop(human_no_enc_job_stream);
     drop(wide_job_stream);
     drop(non_provider_job_stream);
 

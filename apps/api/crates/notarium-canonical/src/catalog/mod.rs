@@ -1001,6 +1001,13 @@ impl ControlCatalogPort for CanonicalStore {
     ) -> PortFuture<'_, AbilitySummary> {
         Box::pin(abilities::ability_summary(self, ctx, identity))
     }
+    fn ability_summaries(
+        &self,
+        ctx: AccountContext,
+        identities: Vec<AbilityIdentity>,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
+        Box::pin(abilities::ability_summaries(self, ctx, identities))
+    }
     fn pin_schedule_abilities(
         &self,
         ctx: AccountContext,

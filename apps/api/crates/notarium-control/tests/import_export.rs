@@ -683,8 +683,9 @@ async fn verify(store: ControlStore, mut observer: Observer) {
         } else {
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
-        assert!(cut.page(TargetTable::Users, None, 1).await.is_err());
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // S4 watchdog (IMPL-729): idle cancelled/expired export handle must
+        // release its snapshot and export slot WITHOUT any caller poll on `cut`.
+        tokio::time::sleep(Duration::from_millis(60)).await;
         observer.snapshot_released().await;
         let replacement = export(
             &store,
@@ -696,7 +697,37 @@ async fn verify(store: ControlStore, mut observer: Observer) {
         drop(replacement);
         tokio::time::sleep(Duration::from_millis(50)).await;
         observer.snapshot_released().await;
+        assert!(cut.page(TargetTable::Users, None, 1).await.is_err());
         cut.close().await.unwrap();
+    }
+    // S4 watchdog (IMPL-729): idle cancelled/expired TargetImport handle must
+    // release its write transaction WITHOUT any caller poll on `import`.
+    observer
+        .execute("UPDATE v1_storage_epoch SET state='migrating'")
+        .await;
+    for cancel in [true, false] {
+        let mut context = ctx(ServicePurpose::Restore);
+        if !cancel {
+            context.budget.remaining = Duration::from_millis(30);
+        }
+        let cancellation = context.budget.cancellation.clone();
+        let mut import = store.begin_target_import(context).await.unwrap();
+        if cancel {
+            cancellation.cancel();
+        } else {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // A fresh import handle must open cleanly even while `import` is still
+        // alive and unpolled.
+        let replacement = store
+            .begin_target_import(ctx(ServicePurpose::Restore))
+            .await
+            .expect("watchdog must release idle TargetImport write lock without caller poll");
+        drop(replacement);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(import.append(&[user(99)]).await.is_err());
+        drop(import);
     }
     drop(observer);
     store.close().await;

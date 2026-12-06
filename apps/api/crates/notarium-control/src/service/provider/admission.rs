@@ -757,7 +757,7 @@ impl ProviderService {
         request: &RequestId,
         snapshot: &Snapshot,
     ) -> Result<HeaderMaterial, PortError> {
-        let encrypted: BTreeMap<String, String> = parse(&snapshot.resource.headers)?;
+        let encrypted: BTreeMap<String, String> = parse_closed(&snapshot.resource.headers)?;
         if encrypted.len() > 16 {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
@@ -773,7 +773,7 @@ impl ProviderService {
             names.push(name);
         }
         let credential_inject = if let Some(credential) = &snapshot.credential {
-            let mut inject: CredentialInjection = parse(&credential.injection)?;
+            let mut inject: CredentialInjection = parse_closed(&credential.injection)?;
             injection(&mut inject)?;
             batch.push((
                 EnvelopeAddress::credential(&CredentialId::parse(&credential.id)?),

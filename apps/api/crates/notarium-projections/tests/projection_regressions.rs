@@ -2206,6 +2206,7 @@ async fn personal_chat_audience_isolation_and_deferred_backlink_taint() {
         thread: thread.clone(),
         leaf: appended.value.seq,
         before: None,
+        after: None,
         max_entries: PageLimit::new(10).unwrap(),
     };
     assert!(
@@ -2495,6 +2496,7 @@ async fn event_scrub_on_redact_chat_and_restricted_subscriber_floor() {
                 thread: thread.clone(),
                 leaf: appended.value.seq,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(10).unwrap(),
             },
         )

@@ -1,5 +1,5 @@
 use super::*;
-use crate::service::abilities::{is_ability_muted_db, list_ability_mutes_db};
+use crate::service::abilities::{any_ability_muted_db, list_ability_mutes_db};
 use notarium_core::{classes::AbilityKind, model::Lifecycle};
 
 #[derive(Clone, Copy)]
@@ -608,10 +608,12 @@ impl ControlService {
         summaries: &[AbilitySummary],
         prechecked_mutes: Option<&BTreeSet<AbilityIdentity>>,
     ) -> Result<ApprovalDbCheck, PortError> {
-        for summary in summaries {
-            if is_ability_muted_db(tx, ctx.auth().principal(), &summary.reference.identity).await? {
-                return Ok(ApprovalDbCheck::Muted);
-            }
+        let identities: Vec<AbilityIdentity> = summaries
+            .iter()
+            .map(|summary| summary.reference.identity.clone())
+            .collect();
+        if any_ability_muted_db(tx, ctx.auth().principal(), &identities).await? {
+            return Ok(ApprovalDbCheck::Muted);
         }
         let has_slug_links = summaries.iter().any(|summary| {
             summary.kind == AbilityKind::Role
@@ -645,20 +647,26 @@ impl ControlService {
         skills: &[AbilityRef],
         mutes: &BTreeSet<AbilityIdentity>,
     ) -> Result<(Vec<AbilitySummary>, bool), PortError> {
-        let mut summaries = Vec::with_capacity(skills.len() + 1);
-        for reference in ability_refs(role, skills) {
-            let current = self
-                .catalog
-                .ability_summary(ctx.clone(), reference.identity.clone())
-                .await?;
+        let refs = ability_refs(role, skills);
+        let identities: Vec<AbilityIdentity> = refs
+            .iter()
+            .map(|reference| reference.identity.clone())
+            .collect();
+        let summaries = self
+            .catalog
+            .ability_summaries(ctx.clone(), identities)
+            .await?;
+        if summaries.len() != refs.len() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        for (reference, current) in refs.into_iter().zip(&summaries) {
             if current.reference != reference {
                 return Err(DomainError::RoleModifiedReconsent {
                     approved: reference.revision,
-                    current: current.reference.revision,
+                    current: current.reference.revision.clone(),
                 }
                 .into());
             }
-            summaries.push(current);
         }
         if !(ApprovalRefs { role, skills }).matches(
             scope,

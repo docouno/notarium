@@ -396,87 +396,29 @@ async fn plan_link_located(
             return Err(invalid(ValidationReason::InvalidQuery));
         }
         Target::Authored { name } => {
+            // `validate_authored_link_name` already forbids `/` and path traversal,
+            // so authored targets always resolve in the source note's parent folder
+            // using the canonical wikilink leaf normalizer.
             let parent = source_snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.parent.clone());
-            let (raw_dir, raw_leaf) = match name.rsplit_once('/') {
-                Some((dir, leaf)) => (Some(dir), leaf),
-                None => (None, name.as_str()),
-            };
-            let target_folder = if let Some(dir) = raw_dir {
-                let mut parts: Vec<String> = if !name.starts_with('/') {
-                    source_snapshot
-                        .as_ref()
-                        .and_then(|snapshot| {
-                            snapshot
-                                .provenance
-                                .as_ref()
-                                .and_then(|p| p.path.rsplit_once('/').map(|(d, _)| d))
-                        })
-                        .unwrap_or("")
-                        .split('/')
-                        .filter(|part| !part.is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let mut valid = true;
-                for part in dir.split('/').filter(|part| !part.is_empty()) {
-                    match part {
-                        "." => (),
-                        ".." => {
-                            if parts.pop().is_none() {
-                                valid = false;
-                                break;
-                            }
-                        }
-                        part => parts.push(part.to_owned()),
-                    }
-                }
-                if valid {
-                    let prefix = parts.join("/");
-                    call.registry
-                        .engine
-                        .resolve_folder_path(call.refresh_space(&scope)?, None, prefix)
-                        .await?
-                        .map(|folder| folder.reference.folder_id)
-                } else {
-                    None
-                }
-            } else {
-                parent.clone()
-            };
-            let leaf_key = notarium_syntax::unicode::lookup_key(raw_leaf);
-            let stripped_leaf = leaf_key.strip_suffix(".md").unwrap_or(&leaf_key);
-            if !matches!(stripped_leaf, "" | "." | "..") {
+            if let Some(normalized) = notarium_syntax::extract::normalize_wikilink_leaf(name) {
                 let mut probes: Vec<String> = Vec::with_capacity(2);
-                probes.push(raw_leaf.to_owned());
-                if stripped_leaf != raw_leaf {
-                    probes.push(stripped_leaf.to_owned());
+                probes.push(name.to_owned());
+                if normalized != name.as_str() {
+                    probes.push(normalized);
                 }
-                let check_folder = if raw_dir.is_some() {
-                    target_folder
-                } else {
-                    parent
-                };
-                if raw_dir.is_none() || check_folder.is_some() {
-                    for probe in probes {
-                        if call
-                            .registry
-                            .engine
-                            .resolve_note_target(
-                                call.refresh_space(&scope)?,
-                                check_folder.clone(),
-                                probe,
-                            )
-                            .await?
-                            .is_some_and(|found| {
-                                found.space_id == scope.scope().space_id && found.note_id == source
-                            })
-                        {
-                            return Err(invalid(ValidationReason::InvalidQuery));
-                        }
+                for probe in probes {
+                    if call
+                        .registry
+                        .engine
+                        .resolve_note_target(call.refresh_space(&scope)?, parent.clone(), probe)
+                        .await?
+                        .is_some_and(|found| {
+                            found.space_id == scope.scope().space_id && found.note_id == source
+                        })
+                    {
+                        return Err(invalid(ValidationReason::InvalidQuery));
                     }
                 }
             }

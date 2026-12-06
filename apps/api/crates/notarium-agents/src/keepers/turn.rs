@@ -373,6 +373,7 @@ impl KeeperTurn<'_> {
                     thread: self.log.clone(),
                     leaf,
                     before: None,
+                    after: None,
                     max_entries: PageLimit::new(1)?,
                 },
             )

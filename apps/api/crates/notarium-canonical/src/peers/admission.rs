@@ -866,7 +866,8 @@ async fn read_note_collab_admission_meta(
                 let srec = load_space_record(tx, &scope.space_id).await?;
                 srec.scope.check(&scope)?;
                 let (head, facts) = load_room_note_facts_tx(tx, &srec.space, &note, true).await?;
-                auth.authorize_read(&facts)?;
+                let mut taint = notarium_core::auth::TaintScope::new(&auth);
+                taint.stage(auth.check_read(&facts)?);
                 if head.doc_class != DocClass::UserDoc {
                     return Err(DomainError::validation(ValidationReason::ClassMismatch).into());
                 }
@@ -878,10 +879,10 @@ async fn read_note_collab_admission_meta(
                     {
                         Some(base)
                     }
-                    _ => None,
+                    Some(_) | None => None,
                 };
                 let room = load_collab_snapshot_tx(tx, &scope, &note).await?;
-                Ok((head, can_write, room, verified))
+                taint.finish(Ok((head, can_write, room, verified)))
             })
         })
         .await?;

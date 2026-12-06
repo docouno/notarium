@@ -59,14 +59,14 @@ pub(in crate::service::provider) fn completion_fingerprint(
         return Err(limited());
     }
     let messages = history(request, ProviderWireKind::OpenaiCompatible)?;
-    let tools = tools(&request.tools)?;
+    let _validated_tools = tools(&request.tools)?;
     let origins: Vec<_> = request
         .messages
         .iter()
         .flat_map(|message| message.parts.iter().map(|part| part.origin()))
         .collect();
     fingerprint((
-        "completion-v1",
+        "completion-v2",
         &request.selection.provider,
         &request.selection.model,
         &request.selection.project,
@@ -76,7 +76,7 @@ pub(in crate::service::provider) fn completion_fingerprint(
             request.budget.max_tool_calls,
         ),
         messages,
-        tools,
+        &request.tools,
         origins,
     ))
 }
@@ -140,16 +140,7 @@ pub(in crate::service::provider) fn endpoint(
     wire: ProviderWireKind,
     operation: &str,
 ) -> Result<String, PortError> {
-    let mut url = url::Url::parse(base).map_err(|_| invalid())?;
-    if url.query().is_some()
-        || url.fragment().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || !matches!(url.scheme(), "https" | "http")
-        || url.host_str().is_none()
-    {
-        return Err(invalid());
-    }
+    let mut url = crate::outbound::validate_provider_base_url(base, wire)?;
     let suffix = match (wire, operation) {
         (ProviderWireKind::OpenaiCompatible, "completion") => "chat/completions",
         (ProviderWireKind::OpenaiCompatible, "embedding") => "embeddings",
@@ -230,43 +221,9 @@ fn schema(
         ProviderToolSchema::Object {
             properties,
             required,
-            rules,
         } => {
-            if properties.len() > 128
-                || rules.len() > 16
-                || !required.iter().all(|key| properties.contains_key(key))
-            {
+            if properties.len() > 128 || !required.iter().all(|key| properties.contains_key(key)) {
                 return Err(invalid());
-            }
-            for rule in rules {
-                *nodes = nodes.checked_add(1).ok_or_else(limited)?;
-                if *nodes > 4096 {
-                    return Err(limited());
-                }
-                let keys = rule.referenced_keys();
-                if keys.is_empty() || keys.len() > 32 {
-                    return Err(invalid());
-                }
-                for key in keys {
-                    if !properties.contains_key(key) {
-                        return Err(invalid());
-                    }
-                    *bytes = bytes.checked_add(key.len()).ok_or_else(limited)?;
-                    if *bytes > MAX_TOOL_BYTES {
-                        return Err(limited());
-                    }
-                }
-                if let ProviderObjectRule::IfConstRequireElseForbid { value, .. }
-                | ProviderObjectRule::NotConstWithNonEmptyArray { value, .. } = rule
-                {
-                    if value.is_empty() || value.len() > 4096 || value.contains('\0') {
-                        return Err(invalid());
-                    }
-                    *bytes = bytes.checked_add(value.len()).ok_or_else(limited)?;
-                    if *bytes > MAX_TOOL_BYTES {
-                        return Err(limited());
-                    }
-                }
             }
             let mut fields = serde_json::Map::new();
             for (key, value) in properties {
@@ -284,13 +241,19 @@ fn schema(
             obj.insert("properties".into(), Value::Object(fields));
             obj.insert("required".into(), json!(required));
             obj.insert("additionalProperties".into(), json!(false));
-            ProviderObjectRule::apply_to_schema(rules, &mut obj);
             Value::Object(obj)
         }
         ProviderToolSchema::Map {
             values,
             min_properties,
+            max_properties,
         } => {
+            if min_properties.is_some_and(|min| min > 4096)
+                || max_properties.is_some_and(|max| max > 4096)
+                || matches!((min_properties, max_properties), (Some(min), Some(max)) if min > max)
+            {
+                return Err(limited());
+            }
             let mut obj = serde_json::Map::new();
             obj.insert("type".into(), json!("object"));
             obj.insert(
@@ -299,6 +262,9 @@ fn schema(
             );
             if let Some(min) = min_properties {
                 obj.insert("minProperties".into(), json!(min));
+            }
+            if let Some(max) = max_properties {
+                obj.insert("maxProperties".into(), json!(max));
             }
             Value::Object(obj)
         }

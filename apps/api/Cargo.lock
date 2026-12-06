@@ -2839,7 +2839,6 @@ dependencies = [
 name = "notarium-agents"
 version = "1.0.0-dev.0"
 dependencies = [
- "base64 0.22.1",
  "blake3",
  "getrandom 0.4.3",
  "notarium-control",
@@ -2870,8 +2869,6 @@ dependencies = [
  "notarium-syntax",
  "notarium-vault",
  "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -2991,11 +2988,6 @@ name = "notarium-http"
 version = "1.0.0-dev.0"
 dependencies = [
  "axum",
- "notarium-agents",
- "notarium-collab",
- "notarium-control",
- "notarium-core",
- "notarium-vault",
  "prost",
  "serde",
  "serde_json",
@@ -3021,12 +3013,6 @@ dependencies = [
 [[package]]
 name = "notarium-migrate"
 version = "1.0.0-dev.0"
-dependencies = [
- "notarium-canonical",
- "notarium-control",
- "notarium-core",
- "notarium-syntax",
-]
 
 [[package]]
 name = "notarium-projections"

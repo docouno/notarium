@@ -785,7 +785,9 @@ fn pack(
     let mut admitted_note = vec![false; hits.len()];
     let mut remaining = recall.tokens;
     let cap = recall.max_per_source.map_or(remaining, u32::from);
+    let max_note = recipient.and_then(notarium_core::ports::SearchRecipient::max_note_tokens);
     let mut source_remaining = vec![cap; hits.len()];
+    let mut note_spent = vec![0u32; hits.len()];
     let mut selected: Vec<Vec<bool>> = hits
         .iter()
         .map(|hit| vec![false; hit.chunks.len()])
@@ -802,10 +804,11 @@ fn pack(
     };
     let mut truncated = false;
     let mut admitted_notes = 0usize;
-    for ((((hit, mask), source), keep_title), is_admitted) in hits
+    for (((((hit, mask), source), spent), keep_title), is_admitted) in hits
         .iter()
         .zip(&mut selected)
         .zip(&mut source_remaining)
+        .zip(&mut note_spent)
         .zip(&mut keep_title_only)
         .zip(&mut admitted_note)
     {
@@ -815,8 +818,9 @@ fn pack(
         }
         if hit.chunks.is_empty() {
             let frame = title_only_framing(hit);
-            if frame <= remaining {
+            if frame <= remaining && max_note.is_none_or(|limit| frame <= limit) {
                 remaining -= frame;
+                *spent = frame;
                 *keep_title = true;
                 *is_admitted = true;
                 admitted_notes += 1;
@@ -833,6 +837,8 @@ fn pack(
                 &mut mask[idx],
                 &mut remaining,
                 source,
+                spent,
+                max_note,
             ) {
                 admitted = true;
                 break;
@@ -871,6 +877,8 @@ fn pack(
             &mut selected[note][rank],
             &mut remaining,
             &mut source_remaining[note],
+            &mut note_spent[note],
+            max_note,
         );
     }
     for (hit, mask) in hits.iter_mut().zip(selected) {
@@ -890,16 +898,25 @@ fn choose(
     selected: &mut bool,
     remaining: &mut u32,
     source: &mut u32,
+    note_spent: &mut u32,
+    max_note: Option<u32>,
 ) -> bool {
     let cost = chunk.part().tokens();
     let Some(charge) = cost.checked_add(framing) else {
         return false;
     };
-    if cost > *source || charge > *remaining {
+    let Some(next_note_spent) = note_spent.checked_add(charge) else {
+        return false;
+    };
+    if cost > *source
+        || charge > *remaining
+        || max_note.is_some_and(|limit| next_note_spent > limit)
+    {
         return false;
     }
     *remaining -= charge;
     *source -= cost;
+    *note_spent = next_note_spent;
     *selected = true;
     true
 }
@@ -1105,5 +1122,65 @@ mod pack_tests {
             NoteId::from_bytes([22; 16])
         );
         assert_eq!(recall_hits[0].chunks.len(), 2);
+    }
+
+    #[test]
+    fn pack_respects_max_note_tokens_with_framing_across_multi_space_budget() {
+        struct MultiSpaceFraming {
+            first: u32,
+            tail: u32,
+            budget: u32,
+        }
+        impl notarium_core::ports::SearchRecipient for MultiSpaceFraming {
+            fn admit<'a>(
+                &'a self,
+                _card: &'a notarium_core::classes::ClassifiedMetadata,
+            ) -> notarium_core::ports::PortFuture<'a, bool> {
+                Box::pin(async { Ok(true) })
+            }
+            fn framing_tokens(&self, _note: &NoteId, first_chunk: bool) -> u32 {
+                if first_chunk { self.first } else { self.tail }
+            }
+            fn max_note_tokens(&self) -> Option<u32> {
+                Some(self.budget)
+            }
+        }
+
+        // Caller budget is 40 tokens, framing(first) = 32, framing(tail) = 2.
+        // Local multi-Space recall opens `tokens = 131_072`, `max_per_source = 40`,
+        // `max_notes = 1`.
+        // Hit 31 (`[30]`) fits `max_per_source=40` alone but `30 + 32 = 62 > 40` and
+        // MUST NOT consume the single `max_notes` slot.
+        // Hit 32 (`[35, 6, 5]`) skips `35` (`35 + 32 > 40`), admits `6` (`6 + 32 = 38 <= 40`),
+        // and skips secondary `5` (`38 + (5 + 2) = 45 > 40`).
+        let mut hits = vec![
+            make_hit(31, 10.0, &[30]),
+            make_hit(32, 9.0, &[35, 6, 5]),
+            make_hit(33, 8.0, &[5]),
+        ];
+        let recipient = MultiSpaceFraming {
+            first: 32,
+            tail: 2,
+            budget: 40,
+        };
+        let truncated = pack(
+            &mut hits,
+            Recall {
+                graph_depth: 1,
+                tokens: 131_072,
+                max_per_source: Some(40),
+            },
+            Some(&recipient),
+            1,
+        );
+        assert!(truncated);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].card.document.provenance().reference().note_id,
+            NoteId::from_bytes([32; 16]),
+            "oversized hit 31 must not crowd out hit 32 that fits after framing"
+        );
+        assert_eq!(hits[0].chunks.len(), 1);
+        assert_eq!(hits[0].chunks[0].part().tokens(), 6);
     }
 }

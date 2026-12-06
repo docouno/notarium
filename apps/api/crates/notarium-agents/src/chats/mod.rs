@@ -215,16 +215,19 @@ struct SupervisorState {
 #[derive(Default)]
 struct ThreadRuns {
     gates: BTreeMap<ThreadKey, Weak<AsyncMutex<()>>>,
+    #[cfg(feature = "test-support")]
     gate_waiters: BTreeMap<ThreadKey, usize>,
     admitting: BTreeMap<AgentRunId, Cancellation>,
     active: BTreeMap<ThreadKey, Arc<ActiveRun>>,
 }
 
+#[cfg(feature = "test-support")]
 struct GateWaitGuard<'a> {
     threads: &'a Mutex<ThreadRuns>,
     key: ThreadKey,
 }
 
+#[cfg(feature = "test-support")]
 impl Drop for GateWaitGuard<'_> {
     fn drop(&mut self) {
         let mut threads = self
@@ -814,38 +817,69 @@ impl AgentRunSupervisor {
                     .inner
                     .revocations
                     .cancel_thread_runs(&scope, &thread);
-                if let Some(active) = service.active(&scope, &thread)
-                    && active.scope == scope
-                {
-                    if let Ok(committed) = &result {
+                if let Ok(committed) = &result {
+                    if let Some(hold) = hold.as_mut() {
+                        hold.record_watermark(
+                            committed.receipt.seq(),
+                            Some(current.thread.head),
+                            committed.value.thread_revision.clone(),
+                        );
+                    }
+                    if let Some(active) = service.active(&scope, &thread)
+                        && active.scope == scope
+                    {
                         active.stream.reconcile_redaction(
                             committed.receipt.seq(),
                             Some(current.thread.head),
                             &committed.value.thread_revision,
                         );
-                    } else if let Ok(latest_ctx) = SpaceContext::new(
+                        active.cancellation.cancel();
+                    }
+                } else {
+                    let active = service
+                        .active(&scope, &thread)
+                        .filter(|active| active.scope == scope);
+                    let latest_ctx = SpaceContext::new(
                         account.auth().clone(),
                         scope.clone(),
                         cleanup_budget(&account.budget.request),
                     )
                     .map_err(PortError::from)
-                    .or_else(|_| active.cleanup_context())
+                    .or_else(|_| {
+                        active
+                            .as_ref()
+                            .ok_or_else(owner_unavailable)
+                            .and_then(|run| run.cleanup_context())
+                    });
+                    if let Ok(latest_ctx) = latest_ctx
                         && let Ok(latest) = service
                             .thread_at(latest_ctx, &thread, ThreadEntrySeq::ZERO)
                             .await
-                        && latest
-                            .thread
-                            .active_run
-                            .as_ref()
-                            .is_none_or(|active_id| active_id == &active.id)
                     {
-                        active.stream.reconcile_redaction(
-                            latest.thread.updated_seq,
-                            None,
-                            &latest.thread.revision,
-                        );
+                        if let Some(hold) = hold.as_mut() {
+                            hold.record_watermark(
+                                latest.thread.updated_seq,
+                                None,
+                                latest.thread.revision.clone(),
+                            );
+                        }
+                        if let Some(active) = active.as_ref()
+                            && latest
+                                .thread
+                                .active_run
+                                .as_ref()
+                                .is_none_or(|active_id| active_id == &active.id)
+                        {
+                            active.stream.reconcile_redaction(
+                                latest.thread.updated_seq,
+                                None,
+                                &latest.thread.revision,
+                            );
+                        }
                     }
-                    active.cancellation.cancel();
+                    if let Some(active) = active {
+                        active.cancellation.cancel();
+                    }
                 }
             } else if let Some(hold) = hold.as_mut() {
                 hold.keep_history();
@@ -927,11 +961,10 @@ impl AgentRunSupervisor {
         owner: &AccountContext,
         scope: &HistoryScope,
     ) -> Result<SpaceContext, PortError> {
-        let writer = SpaceContext::new(
-            self.independent_chat_human(owner).await?,
-            scope.clone(),
-            owner.budget.clone(),
-        )?;
+        let dl = DeadlineContext::from_budget(&owner.budget);
+        let checked_owner = dl.account(owner.auth().clone())?;
+        let independent = self.independent_chat_human(&checked_owner).await?;
+        let writer = dl.space(independent, scope.clone())?;
         self.inner
             .registry
             .control()
@@ -976,6 +1009,7 @@ impl AgentRunSupervisor {
                     thread: thread.clone(),
                     leaf,
                     before: None,
+                    after: None,
                     max_entries: PageLimit::new(1)?,
                 },
             )
@@ -1000,25 +1034,25 @@ impl AgentRunSupervisor {
                 if head == ThreadEntrySeq::ZERO {
                     return Ok(());
                 }
-                (ctx, head)
+                let dl = DeadlineContext::from_budget(&ctx.budget);
+                let fresh_ctx = dl.space(ctx.auth().clone(), ctx.scope().clone())?;
+                (fresh_ctx, head)
             }
             None => {
                 run.owner.check()?;
+                let dl = DeadlineContext::from_budget(&cleanup_budget(&run.request));
                 let account = self
-                    .live_account(AccountContext::new(
-                        run.owner_auth.clone(),
-                        cleanup_budget(&run.request),
-                    ))
+                    .live_account(dl.account(run.owner_auth.clone())?)
                     .await?;
-                let ctx =
-                    SpaceContext::new(account.auth().clone(), run.scope.clone(), account.budget)?;
+                let probe_ctx = dl.space(account.auth().clone(), run.scope.clone())?;
                 let branch = self
-                    .thread_at(ctx.clone(), &run.thread, ThreadEntrySeq::ZERO)
+                    .thread_at(probe_ctx, &run.thread, ThreadEntrySeq::ZERO)
                     .await?;
                 if branch.thread.head == ThreadEntrySeq::ZERO {
                     return Ok(());
                 }
-                (ctx, branch.thread.head)
+                let tail_ctx = dl.space(account.auth().clone(), run.scope.clone())?;
+                (tail_ctx, branch.thread.head)
             }
         };
         let tail = self.thread_at(ctx, &run.thread, head).await?;
@@ -1100,18 +1134,21 @@ impl AgentRunSupervisor {
         if let Ok(guard) = gate.clone().try_lock_owned() {
             return Ok(guard);
         }
-        let key = (scope.space_id.clone(), thread.clone());
-        {
-            let mut threads = self
-                .inner
-                .threads
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            *threads.gate_waiters.entry(key.clone()).or_insert(0) += 1;
-        }
-        let _wait_guard = GateWaitGuard {
-            threads: &self.inner.threads,
-            key,
+        #[cfg(feature = "test-support")]
+        let _wait_guard = {
+            let key = (scope.space_id.clone(), thread.clone());
+            {
+                let mut threads = self
+                    .inner
+                    .threads
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                *threads.gate_waiters.entry(key.clone()).or_insert(0) += 1;
+            }
+            GateWaitGuard {
+                threads: &self.inner.threads,
+                key,
+            }
         };
         lock_gate(gate, &self.inner.shutdown, budget, deadline).await
     }
@@ -1433,7 +1470,10 @@ impl AgentRunSupervisor {
         };
 
         state.cancellation.cancel();
-        match self.settle_unpublished_claim(&state, launch_deadline).await {
+        match self
+            .settle_unpublished_claim(&state, launch_deadline, SettlementPolicy::PreservePending)
+            .await
+        {
             ClaimSettlement::Pending => {
                 candidate_guard.disarmed = true;
                 self.spawn_run(
@@ -1521,6 +1561,7 @@ impl AgentRunSupervisor {
         &self,
         run: &ActiveRun,
         deadline: Instant,
+        policy: SettlementPolicy,
     ) -> ClaimSettlement {
         let engine = self.inner.registry.engine();
         let request = ChatRunRequest {
@@ -1528,12 +1569,14 @@ impl AgentRunSupervisor {
             expected_run: run.id.clone(),
         };
         let mut delay = Duration::from_millis(25);
-        let mut shutdown_dismiss_rounds = 0u8;
+        let mut dismiss_rounds = 0u8;
+        let mut empty_rechecks = 0u8;
         loop {
             let owner_live = run.owner.check().is_ok();
+            let shutting_down = self.inner.shutdown.is_cancelled();
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return if owner_live && !self.inner.shutdown.is_cancelled() {
+                return if owner_live && !shutting_down {
                     ClaimSettlement::Uncertain
                 } else {
                     ClaimSettlement::Abandoned
@@ -1549,15 +1592,17 @@ impl AgentRunSupervisor {
                 Ok(FinishChatRunOutcome::Cleared) => return ClaimSettlement::Cleared,
                 Ok(FinishChatRunOutcome::Changed) => return ClaimSettlement::Changed,
                 Ok(FinishChatRunOutcome::Pending)
-                    if owner_live && !self.inner.shutdown.is_cancelled() =>
+                    if owner_live
+                        && !shutting_down
+                        && policy == SettlementPolicy::PreservePending =>
                 {
                     return ClaimSettlement::Pending;
                 }
-                Ok(FinishChatRunOutcome::Pending) if owner_live && shutdown_dismiss_rounds < 8 => {
-                    // This supervisor is shutting down while the writer generation is still live.
-                    // Dismiss pending inputs bounded by caller deadline so `active_run_id` clears
-                    // instead of stranding the thread on a live generation.
-                    shutdown_dismiss_rounds += 1;
+                Ok(FinishChatRunOutcome::Pending) if owner_live && dismiss_rounds < 8 => {
+                    // Dismiss blocking pending inputs bounded by caller deadline so
+                    // `finish_run_if_queue_empty` can clear this live-generation claim
+                    // instead of stranding `active_run_id` in storage.
+                    dismiss_rounds += 1;
                     let Ok(list_ctx) = run.settlement_context_bounded(
                         deadline.saturating_duration_since(Instant::now()),
                     ) else {
@@ -1569,6 +1614,20 @@ impl AgentRunSupervisor {
                     else {
                         return ClaimSettlement::Abandoned;
                     };
+                    if items.is_empty() {
+                        // Queue just emptied between `finish_run_if_queue_empty` and
+                        // `list_pending_chat_inputs`; re-check finish instead of abandoning.
+                        if empty_rechecks < 2 {
+                            empty_rechecks += 1;
+                            continue;
+                        }
+                        return if shutting_down {
+                            ClaimSettlement::Abandoned
+                        } else {
+                            ClaimSettlement::Uncertain
+                        };
+                    }
+                    empty_rechecks = 0;
                     let mut dismissed_any = false;
                     for item in items {
                         let rem = deadline.saturating_duration_since(Instant::now());
@@ -1601,13 +1660,23 @@ impl AgentRunSupervisor {
                     if dismissed_any {
                         continue;
                     }
-                    return ClaimSettlement::Abandoned;
+                    return if shutting_down {
+                        ClaimSettlement::Abandoned
+                    } else {
+                        ClaimSettlement::Pending
+                    };
                 }
-                Ok(FinishChatRunOutcome::Pending) => return ClaimSettlement::Abandoned,
+                Ok(FinishChatRunOutcome::Pending) => {
+                    return if shutting_down || !owner_live {
+                        ClaimSettlement::Abandoned
+                    } else {
+                        ClaimSettlement::Pending
+                    };
+                }
                 Err(error) if !queue::retry_cleanup(&error) => {
                     return ClaimSettlement::Abandoned;
                 }
-                _ if !owner_live || self.inner.shutdown.is_cancelled() => {
+                _ if !owner_live || shutting_down => {
                     return ClaimSettlement::Abandoned;
                 }
                 _ => (),
@@ -1852,6 +1921,56 @@ fn maintenance(budget: CallBudget) -> MaintenanceContext {
 
 fn invalid(reason: ValidationReason) -> PortError {
     DomainError::validation(reason).into()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SettlementPolicy {
+    PreservePending,
+    DismissBlockingPending,
+}
+
+#[derive(Clone)]
+pub(super) struct DeadlineContext {
+    request: RequestId,
+    deadline: Instant,
+    cancellation: Cancellation,
+}
+
+impl DeadlineContext {
+    pub(super) fn from_budget(budget: &CallBudget) -> Self {
+        Self {
+            request: budget.request.clone(),
+            deadline: deadline_from(budget.remaining),
+            cancellation: budget.cancellation.clone(),
+        }
+    }
+
+    pub(super) fn budget(&self) -> Result<CallBudget, PortError> {
+        if self.cancellation.is_cancelled() {
+            return Err(gate_cancelled());
+        }
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(gate_deadline());
+        }
+        Ok(CallBudget {
+            request: self.request.clone(),
+            cancellation: self.cancellation.clone(),
+            remaining,
+        })
+    }
+
+    pub(super) fn account(&self, auth: EngineAuthContext) -> Result<AccountContext, PortError> {
+        Ok(AccountContext::new(auth, self.budget()?))
+    }
+
+    pub(super) fn space(
+        &self,
+        auth: EngineAuthContext,
+        scope: HistoryScope,
+    ) -> Result<SpaceContext, PortError> {
+        Ok(SpaceContext::new(auth, scope, self.budget()?)?)
+    }
 }
 
 fn deadline_from(remaining: Duration) -> Instant {
