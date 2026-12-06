@@ -622,6 +622,7 @@ impl Generation {
 
 #[derive(Default)]
 struct SpaceSlot {
+    scope: std::sync::OnceLock<HistoryScope>,
     cut: ArcSwapOption<PublishedCut>,
     history_ended: Cancellation,
     lookup_bound: AtomicBool,
@@ -655,7 +656,14 @@ impl SpaceSlot {
         }
     }
 
+    fn bind_scope(&self, scope: &HistoryScope) {
+        let _ = self.scope.set(scope.clone());
+    }
+
     fn replace(&self, cut: Option<Arc<PublishedCut>>) {
+        if let Some(published) = &cut {
+            self.bind_scope(&published.cut.scope);
+        }
         self.cut.store(cut);
         self.progress
             .send_modify(|revision| *revision = revision.wrapping_add(1));

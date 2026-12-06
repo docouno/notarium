@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::sync::OwnedSemaphorePermit;
 
-fn budget_failure(effect: CommitEffect) -> OperationalFailure {
+pub(super) fn budget_failure(effect: CommitEffect) -> OperationalFailure {
     OperationalFailure::new(
         ContentDigest::from_bytes(*blake3::hash(b"control operation budget").as_bytes()),
         effect,
@@ -23,18 +23,24 @@ fn budget_failure(effect: CommitEffect) -> OperationalFailure {
     .expect("non-retryable failure is valid")
 }
 
+/// Reserve headroom before a held PostgreSQL canonical `FOR SHARE` pin's
+/// `idle_in_transaction_session_timeout` so Control statements/locks fail
+/// cleanly before the canonical lock can expire.
+const PIN_WRITE_MARGIN: Duration = Duration::from_millis(300);
+
 #[derive(Clone)]
 pub(crate) struct OperationBudget {
     pub started: Instant,
     remaining: Duration,
     cancellation: Cancellation,
+    cap_deadline: Option<Instant>,
 }
 impl OperationBudget {
     pub fn context(&self, request: notarium_core::ids::RequestId) -> CallBudget {
         CallBudget {
             request,
             cancellation: self.cancellation.clone(),
-            remaining: self.remaining.saturating_sub(self.started.elapsed()),
+            remaining: self.remaining_now(),
         }
     }
     pub fn new(budget: CallBudget) -> Self {
@@ -42,19 +48,46 @@ impl OperationBudget {
             started: Instant::now(),
             remaining: budget.remaining,
             cancellation: budget.cancellation,
+            cap_deadline: None,
+        }
+    }
+    /// Returns a budget clamped strictly before an expiring canonical lock
+    /// deadline (if any), keeping Control's `statement_timeout`, lock waits,
+    /// and transaction execution inside the canonical pin window.
+    pub fn clamped_to_pin(&self, pin_deadline: Option<Instant>) -> Self {
+        let cap_deadline = match (self.cap_deadline, pin_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Self {
+            started: self.started,
+            remaining: self.remaining,
+            cancellation: self.cancellation.clone(),
+            cap_deadline,
         }
     }
     pub fn cancellation(&self) -> &Cancellation {
         &self.cancellation
     }
     pub fn remaining_now(&self) -> Duration {
-        self.remaining.saturating_sub(self.started.elapsed())
+        let base = self.remaining.saturating_sub(self.started.elapsed());
+        match self.cap_deadline {
+            Some(cap) => base.min(
+                cap.saturating_duration_since(Instant::now())
+                    .saturating_sub(PIN_WRITE_MARGIN),
+            ),
+            None => base,
+        }
     }
     pub fn check(&self, effect: CommitEffect) -> Result<(), PortError> {
         if self.cancellation.is_cancelled() {
             return Err(PortError::Cancelled(budget_failure(effect)));
         }
-        if self.started.elapsed() >= self.remaining {
+        if self.started.elapsed() >= self.remaining
+            || self.cap_deadline.is_some_and(|cap| {
+                cap.saturating_duration_since(Instant::now()) <= PIN_WRITE_MARGIN
+            })
+        {
             return Err(PortError::DeadlineExceeded(budget_failure(effect)));
         }
         Ok(())
@@ -119,14 +152,25 @@ impl OperationBudget {
     }
     pub async fn configure(&self, tx: &mut Transaction) -> Result<(), PortError> {
         // Override pool-default 250ms statement_timeout as well as idle timeout
-        // so bounded cuts/imports/exports honour their explicit operation budget.
+        // so bounded cuts/imports/exports honour their explicit operation budget,
+        // while never exceeding a held canonical PostgreSQL `FOR SHARE` pin.
         if let Transaction::Postgres(tx) = tx {
-            let millis = self
-                .remaining
-                .saturating_sub(self.started.elapsed())
-                .saturating_add(Duration::from_secs(1))
-                .as_millis()
-                .clamp(1, i32::MAX as u128);
+            let base = self.remaining.saturating_sub(self.started.elapsed());
+            let capped = match self.cap_deadline {
+                Some(cap) => {
+                    let pin_rem = cap
+                        .saturating_duration_since(Instant::now())
+                        .saturating_sub(PIN_WRITE_MARGIN);
+                    if pin_rem.is_zero() {
+                        return Err(PortError::DeadlineExceeded(budget_failure(
+                            CommitEffect::NotCommitted,
+                        )));
+                    }
+                    base.min(pin_rem)
+                }
+                None => base.saturating_add(Duration::from_secs(1)),
+            };
+            let millis = capped.as_millis().clamp(1, i32::MAX as u128);
             let setting = format!("{millis}ms");
             sqlx::query(
                 "SELECT set_config('statement_timeout',$1,true), set_config('idle_in_transaction_session_timeout',$1,true)",

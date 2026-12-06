@@ -188,6 +188,65 @@ impl EvictedPeerScope {
     }
 }
 
+pub(crate) const MAX_TRACKED_POLICY_EVICTIONS: usize = 128;
+
+#[derive(Default)]
+pub(crate) struct BoundedPolicyEvictions {
+    scopes: HashMap<EvictedPeerScope, u64>,
+    overflow_gen: u64,
+}
+
+impl BoundedPolicyEvictions {
+    pub(crate) fn record(&mut self, evicted: EvictedPeerScope, eviction_gen: u64) {
+        if let Some(existing) = self.scopes.get_mut(&evicted) {
+            *existing = (*existing).max(eviction_gen);
+        } else if self.scopes.len() < MAX_TRACKED_POLICY_EVICTIONS {
+            self.scopes.insert(evicted, eviction_gen);
+        } else {
+            self.overflow_gen = self.overflow_gen.max(eviction_gen);
+        }
+    }
+
+    pub(crate) fn matching_gen<F>(&self, settled: u64, mut predicate: F) -> Option<u64>
+    where
+        F: FnMut(&EvictedPeerScope) -> bool,
+    {
+        let matched = self
+            .scopes
+            .iter()
+            .filter(|(scope, entry_gen)| **entry_gen > settled && predicate(scope))
+            .map(|(_, entry_gen)| *entry_gen)
+            .max();
+        let overflow = (self.overflow_gen > settled).then_some(self.overflow_gen);
+        matched.into_iter().chain(overflow).max()
+    }
+
+    pub(crate) fn unsettled_snapshot(
+        &self,
+        settled: u64,
+    ) -> (std::collections::HashSet<EvictedPeerScope>, bool) {
+        let scopes = self
+            .scopes
+            .iter()
+            .filter(|(_, entry_gen)| **entry_gen > settled)
+            .map(|(scope, _)| scope.clone())
+            .collect();
+        (scopes, self.overflow_gen > settled)
+    }
+
+    pub(crate) fn prune_settled(&mut self, cur_settled: u64) {
+        self.scopes.retain(|_, entry_gen| *entry_gen > cur_settled);
+        if self.overflow_gen <= cur_settled {
+            self.overflow_gen = 0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_len(&self) -> usize {
+        self.scopes.len()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RoomHandle {
     lease: Arc<RoomLease>,
@@ -202,7 +261,7 @@ pub(crate) struct RoomHandle {
     pending_broad_change: Arc<AtomicBool>,
     policy_eviction_requested: Arc<AtomicU64>,
     policy_eviction_settled: Arc<AtomicU64>,
-    policy_evicted_scopes: Arc<std::sync::Mutex<HashMap<EvictedPeerScope, u64>>>,
+    policy_evicted_scopes: Arc<std::sync::Mutex<BoundedPolicyEvictions>>,
     opening_space_epoch: AuthorityVersion,
 }
 
@@ -222,15 +281,12 @@ impl RoomHandle {
             .unwrap_or_else(|e| e.into_inner());
         let settled = self.policy_eviction_settled.load(Ordering::Acquire);
         if eviction_gen > settled {
-            scopes
-                .entry(evicted)
-                .and_modify(|entry_gen| *entry_gen = (*entry_gen).max(eviction_gen))
-                .or_insert(eviction_gen);
+            scopes.record(evicted, eviction_gen);
         }
         eviction_gen
     }
 
-    pub fn policy_eviction_matching<F>(&self, mut predicate: F) -> Option<u64>
+    pub fn policy_eviction_matching<F>(&self, predicate: F) -> Option<u64>
     where
         F: FnMut(&EvictedPeerScope) -> bool,
     {
@@ -243,28 +299,30 @@ impl RoomHandle {
             .policy_evicted_scopes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        scopes
-            .iter()
-            .filter(|(scope, entry_gen)| **entry_gen > settled && predicate(scope))
-            .map(|(_, entry_gen)| *entry_gen)
-            .max()
+        scopes.matching_gen(settled, predicate)
     }
 
-    pub fn unsettled_policy_evictions(&self) -> std::collections::HashSet<EvictedPeerScope> {
+    pub fn unsettled_policy_evictions(
+        &self,
+    ) -> (std::collections::HashSet<EvictedPeerScope>, bool) {
         let settled = self.policy_eviction_settled.load(Ordering::Acquire);
         let req = self.policy_eviction_requested.load(Ordering::Acquire);
         if req <= settled {
-            return std::collections::HashSet::new();
+            return (std::collections::HashSet::new(), false);
         }
         let scopes = self
             .policy_evicted_scopes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        scopes
-            .iter()
-            .filter(|(_, entry_gen)| **entry_gen > settled)
-            .map(|(scope, _)| scope.clone())
-            .collect()
+        scopes.unsettled_snapshot(settled)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_policy_eviction_len(&self) -> usize {
+        self.policy_evicted_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tracked_len()
     }
 
     pub fn mark_policy_eviction_settled(&self, seen_gen: u64) {
@@ -277,7 +335,7 @@ impl RoomHandle {
                 .policy_evicted_scopes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            scopes.retain(|_, entry_gen| *entry_gen > cur_settled);
+            scopes.prune_settled(cur_settled);
         }
     }
 
@@ -432,7 +490,9 @@ impl RoomHandle {
             pending_broad_change: Arc::new(AtomicBool::new(false)),
             policy_eviction_requested: Arc::new(AtomicU64::new(0)),
             policy_eviction_settled: Arc::new(AtomicU64::new(0)),
-            policy_evicted_scopes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            policy_evicted_scopes: Arc::new(std::sync::Mutex::new(
+                BoundedPolicyEvictions::default(),
+            )),
             opening_space_epoch: 0,
         }
     }
@@ -474,7 +534,7 @@ pub(crate) struct Room {
     last_self_seq: Arc<AtomicU64>,
     policy_eviction_requested: Arc<AtomicU64>,
     policy_eviction_settled: Arc<AtomicU64>,
-    policy_evicted_scopes: Arc<std::sync::Mutex<HashMap<EvictedPeerScope, u64>>>,
+    policy_evicted_scopes: Arc<std::sync::Mutex<BoundedPolicyEvictions>>,
     twin: TwinDoc,
     carrier: RoomCarrierState,
     last_seq: u64,
@@ -511,7 +571,8 @@ impl Room {
         let last_self_seq = Arc::new(AtomicU64::new(record.updated_seq.get()));
         let policy_eviction_requested = Arc::new(AtomicU64::new(0));
         let policy_eviction_settled = Arc::new(AtomicU64::new(0));
-        let policy_evicted_scopes = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let policy_evicted_scopes =
+            Arc::new(std::sync::Mutex::new(BoundedPolicyEvictions::default()));
         let handle = RoomHandle {
             lease: lease.clone(),
             commands,
@@ -1515,7 +1576,9 @@ mod tests {
             pending_broad_change: Arc::new(AtomicBool::new(false)),
             policy_eviction_requested: Arc::new(AtomicU64::new(0)),
             policy_eviction_settled: Arc::new(AtomicU64::new(0)),
-            policy_evicted_scopes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            policy_evicted_scopes: Arc::new(std::sync::Mutex::new(
+                BoundedPolicyEvictions::default(),
+            )),
             opening_space_epoch: 0,
         }
     }

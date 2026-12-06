@@ -173,6 +173,67 @@ async fn exercise(pg: bool) {
         .await
         .unwrap();
     assert_eq!(full.detail.unwrap().resources.len(), 1);
+    // An external caller whose Space membership narrowed mid-call must be
+    // rejected by `record_agent_retrieval` (`check_external_read_not_narrowed`)
+    // without committing any `agent_retrievals` row.
+    let revoked_space_id = SpaceId::from_bytes([0xE9; 16]);
+    let mut stale_spaces = ctx.auth().spaces().clone();
+    stale_spaces.insert(
+        revoked_space_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Viewer,
+            read_classes: notarium_core::classes::DocClass::all(),
+            write_classes: std::collections::BTreeSet::new(),
+            project_root: None,
+        },
+    );
+    let mut stale_human = VerifiedHuman::attest(
+        ctx.auth().principal().clone(),
+        ctx.auth().grant().clone(),
+        stale_spaces,
+        false,
+    )
+    .with_human_management(ctx.auth().human_management())
+    .with_instance_space(ctx.auth().instance_space().cloned());
+    if let Some(cred) = ctx.auth().credential().cloned() {
+        stale_human = stale_human.with_credential(cred);
+    }
+    let stale_ext_ctx = AccountContext::new(EngineAuthContext::for_human(stale_human), budget());
+    let stale_retrieval_id = RequestId::from_bytes([0xE9; 16]);
+    let ret_err = service
+        .record_agent_retrieval(
+            stale_ext_ctx,
+            AgentRetrieval {
+                id: stale_retrieval_id.clone(),
+                call: Some(RequestId::from_bytes([2; 16])),
+                kind: RetrievalKind::FullText,
+                result_count: 1,
+                hits: vec![notarium_core::model::NoteRef {
+                    space_id: revoked_space_id,
+                    note_id: NoteId::from_bytes([0xE9; 16]),
+                }],
+                top_score: Some(0.9),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            ret_err,
+            Err(notarium_core::error::PortError::Domain(
+                notarium_core::DomainError::ResourceNotFound
+            ))
+        ),
+        "narrowed external caller must be rejected from record_agent_retrieval, got {:?}",
+        ret_err
+    );
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM agent_retrievals")
+            .await,
+        0,
+        "rejected record_agent_retrieval must leave 0 rows in agent_retrievals"
+    );
     // Space-narrowed PATs cannot inspect account-wide agent call logs.
     assert!(matches!(
         service

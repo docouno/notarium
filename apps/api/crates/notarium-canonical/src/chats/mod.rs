@@ -88,9 +88,7 @@ use crate::{
             CommandDeadline, FolderAncestryCache, derive_command_identity_spec,
             extract_agent_run_from_auth, load_note_head_row_tx, validate_mutation_identity,
         },
-        notes::{
-            read_space_and_receipt, read_space_and_receipt_staged, try_replay_completed_receipt,
-        },
+        notes::{read_space_and_receipt_staged, try_replay_completed_receipt_staged},
     },
     runtime::{
         insert_revision_row, is_note_purge_fenced_tx, load_folder_head_row, load_space_record,
@@ -2004,10 +2002,11 @@ async fn append_chat_impl(
         // already invalidated. Resolve its current visibility before returning it.
         if matches!(replayed.value.kind, StoredChatEntryKindV1::Compaction) {
             let limit = notarium_core::ports::PageLimit::new(1)?;
+            let staged_ctx = ctx.with_staged_taint();
             let branch = deadline
                 .prepare(&ctx.budget, || {
                     store.read_chat(
-                        ctx.clone(),
+                        staged_ctx.clone(),
                         ChatRead {
                             thread: replayed.value.thread.clone(),
                             leaf: replayed.value.seq,
@@ -2018,6 +2017,7 @@ async fn append_chat_impl(
                     )
                 })
                 .await?;
+            ctx.commit_staged_taint(&staged_ctx);
             if !branch.entries.first().is_some_and(|entry| {
                 entry.seq == replayed.value.seq && entry.kind == ChatEntryKind::Compaction
             }) {
@@ -3281,9 +3281,9 @@ async fn consume_chat_input_impl(
                 request.input.current_leaf,
             );
 
-    if let Some(replayed) = deadline
+    if let Some((replayed, replay_taint)) = deadline
         .prepare(&ctx.budget, || {
-            try_replay_completed_receipt::<StoredCommittedConsumedPendingV1>(
+            try_replay_completed_receipt_staged::<StoredCommittedConsumedPendingV1>(
                 store,
                 &space_rec.scope,
                 &idemp,
@@ -3292,6 +3292,7 @@ async fn consume_chat_input_impl(
         })
         .await?
     {
+        replay_taint.commit(ctx.auth());
         let committed = replayed.into_committed();
         if matches!(&committed.value, ConsumedPending::Appended { entry, .. } if entry.tainted) {
             ctx.auth().taint().mark_external_read();
@@ -3881,9 +3882,9 @@ async fn redact_chat_entry_impl(
             .for_chat(ctx.auth(), &request.input.thread, Vec::new());
 
     if idemp.canonical_effect().is_none()
-        && let Some(replayed) = deadline
+        && let Some((replayed, replay_taint)) = deadline
             .prepare(&ctx.budget, || {
-                try_replay_completed_receipt::<StoredCommittedRedactedChatV1>(
+                try_replay_completed_receipt_staged::<StoredCommittedRedactedChatV1>(
                     store,
                     &space_rec.scope,
                     &idemp,
@@ -3892,6 +3893,7 @@ async fn redact_chat_entry_impl(
             })
             .await?
     {
+        replay_taint.commit(ctx.auth());
         let committed = replayed.into_committed();
         store.inner.live_visibility.record_erasure(
             committed.receipt.scope(),
@@ -3926,7 +3928,8 @@ async fn redact_chat_entry_impl(
                 forbid_project_agent_run(&auth, &live_space.space)?;
 
                 let th = load_thread_head_tx(tx, &scope.space_id, &input.thread).await?;
-                authorize_thread_mutation(&auth, &live_space.space, &th, false)?.discard();
+                let redact_taint =
+                    authorize_thread_mutation(&auth, &live_space.space, &th, th.tainted_mask != 0)?;
                 if input.expected_thread_revision != th.head_rev_id {
                     return Err(DomainError::RevisionConflict {
                         current: th.head_rev_id,
@@ -4232,6 +4235,12 @@ async fn redact_chat_entry_impl(
                 )?;
 
                 item_ctx.on_commit(move || observe_commit.store(true, Ordering::Release));
+                if redact_taint.will_taint() {
+                    let auth_commit = auth.clone();
+                    item_ctx.on_commit(move || redact_taint.commit(&auth_commit));
+                } else {
+                    redact_taint.discard();
+                }
                 Ok(ItemCommitArtifacts {
                     command_id: cmd_id,
                     command_kind: "redact_chat_entry".to_owned(),
@@ -4700,7 +4709,6 @@ async fn mark_descendant_compactions_stale_tx(
     redaction_seq: i64,
     zero_refs: &mut Vec<ContentDigest>,
 ) -> Result<Vec<ThreadEntrySeq>, PortError> {
-    const FAST_COMPACTION_LIMIT: usize = 256;
     const FAST_PROBE_PAGE: usize = 256;
     const MAX_RAW_COMPACTION_PROBE: usize = 4096;
     let space_id = &scope.space_id;
@@ -4708,22 +4716,21 @@ async fn mark_descendant_compactions_stale_tx(
 
     // 1. Bounded paged raw index probe via `idx_chat_entries_compaction`:
     //    Scan at most `MAX_RAW_COMPACTION_PROBE` (4096) raw compaction entries
-    //    in pages of 256 (`entry_seq > cursor`) without filtering `branch_depth`
-    //    in SQL, and filter `branch_depth > target_depth` in Rust with a separate
-    //    deep-candidate cap (`FAST_COMPACTION_LIMIT = 256`).
-    //    - Shallower sibling-branch compactions never force a full subtree walk
-    //      unless total raw index entries exceed 4096.
+    //    in pages of 256 (`LIMIT 257` so an exact multiple of 256 / 4096 never
+    //    triggers a false downward-CTE fallback) without filtering
+    //    `branch_depth` in SQL, and filter `branch_depth > target_depth` in Rust.
     //    - 0 deep candidates within the bounded probe -> O(1) immediate return.
-    //    - 1..=256 deep candidates -> Align-then-Spine with mod-256 deduplication.
-    //    - >256 deep candidates or >4096 raw entries -> 1-query downward CTE via
+    //    - 1..=4096 raw entries -> Align-then-Spine processed in 256-candidate
+    //      chunks with shared `resolved_base` memoization.
+    //    - >4096 raw entries (or spine step cutoff) -> 1-query downward CTE via
     //      `idx_chat_entries_parent`.
-    let page_limit = FAST_PROBE_PAGE as i64;
+    let page_limit = (FAST_PROBE_PAGE + 1) as i64;
     let mut cursor = target_raw;
     let mut raw_scanned = 0usize;
     let mut deep_candidates: Vec<(i64, u32)> = Vec::new();
     let mut use_downward_cte = false;
     loop {
-        let page: Vec<(i64, i32)> = match tx {
+        let mut page: Vec<(i64, i32)> = match tx {
             BackendConn::Sqlite(conn) => sqlx::query_as(
                 "SELECT entry_seq, CAST(branch_depth AS INTEGER)
                  FROM chat_entries INDEXED BY idx_chat_entries_compaction
@@ -4757,6 +4764,10 @@ async fn mark_descendant_compactions_stale_tx(
             .await
             .map_err(|err| internal_not_committed("pg_desc_compactions", err.to_string()))?,
         };
+        let has_more = page.len() > FAST_PROBE_PAGE;
+        if has_more {
+            page.truncate(FAST_PROBE_PAGE);
+        }
         let page_len = page.len();
         if page_len == 0 {
             break;
@@ -4768,13 +4779,9 @@ async fn mark_descendant_compactions_stale_tx(
         for (cand_raw, cand_depth_raw) in page {
             if cand_depth_raw >= 0 && (cand_depth_raw as u32) > target_depth {
                 deep_candidates.push((cand_raw, cand_depth_raw as u32));
-                if deep_candidates.len() > FAST_COMPACTION_LIMIT {
-                    use_downward_cte = true;
-                    break;
-                }
             }
         }
-        if use_downward_cte || page_len < FAST_PROBE_PAGE {
+        if !has_more {
             break;
         }
         if raw_scanned >= MAX_RAW_COMPACTION_PROBE {
@@ -4790,144 +4797,164 @@ async fn mark_descendant_compactions_stale_tx(
         descendant_compactions_downward_tx(tx, space_id, thread_id, target_raw).await?
     } else {
         let mut matched = Vec::new();
-        let mut near_eligible: Vec<(i64, ThreadEntrySeq)> = Vec::new();
-        let mut near_reqs: Vec<(ChatThreadId, ThreadEntrySeq, u32)> = Vec::new();
-        let mut far_eligible: Vec<(i64, ThreadEntrySeq, u32)> = Vec::new();
-        let mut align_reqs: Vec<(ChatThreadId, ThreadEntrySeq, u32)> = Vec::new();
+        let mut resolved_base: std::collections::HashMap<i64, Option<i64>> =
+            std::collections::HashMap::new();
+        let mut verified_base: std::collections::HashMap<i64, bool> =
+            std::collections::HashMap::new();
+        let mut cutoff_hit = false;
+        let spine_base = ((target_depth / 256) + 1) * 256;
 
-        for (cand_raw, cand_depth) in deep_candidates {
-            let cand_seq = queue::seq_from_db(cand_raw)?;
-            if cand_depth - target_depth < 256 {
-                near_eligible.push((cand_raw, cand_seq));
-                near_reqs.push((thread_id.clone(), cand_seq, target_depth));
-            } else {
-                let aligned_depth = (cand_depth / 256) * 256;
-                far_eligible.push((cand_raw, cand_seq, aligned_depth));
-                if aligned_depth < cand_depth {
-                    align_reqs.push((thread_id.clone(), cand_seq, aligned_depth));
-                }
-            }
-        }
+        for batch in deep_candidates.chunks(FAST_PROBE_PAGE) {
+            let mut near_eligible: Vec<(i64, ThreadEntrySeq)> = Vec::new();
+            let mut near_reqs: Vec<(ChatThreadId, ThreadEntrySeq, u32)> = Vec::new();
+            let mut far_eligible: Vec<(i64, ThreadEntrySeq, u32)> = Vec::new();
+            let mut align_reqs: Vec<(ChatThreadId, ThreadEntrySeq, u32)> = Vec::new();
 
-        if !near_reqs.is_empty() {
-            let jumped =
-                search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &near_reqs).await?;
-            for (cand_raw, cand_seq) in near_eligible {
-                if jumped.get(&(thread_id.clone(), cand_seq, target_depth))
-                    == Some(&target_entry_seq)
-                {
-                    matched.push(cand_raw);
-                }
-            }
-        }
-
-        if !far_eligible.is_empty() {
-            let spine_base = ((target_depth / 256) + 1) * 256;
-            let aligned_map = if align_reqs.is_empty() {
-                BTreeMap::new()
-            } else {
-                search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &align_reqs).await?
-            };
-            let mut cand_aligned: Vec<(i64, i64, u32)> = Vec::with_capacity(far_eligible.len());
-            let mut spine_starts_set = BTreeSet::new();
-            for (cand_raw, cand_seq, aligned_depth) in far_eligible {
-                let aligned_seq = if aligned_depth == 0 {
-                    continue;
-                } else if let Some(&landed) =
-                    aligned_map.get(&(thread_id.clone(), cand_seq, aligned_depth))
-                {
-                    landed.get() as i64
+            for &(cand_raw, cand_depth) in batch {
+                let cand_seq = queue::seq_from_db(cand_raw)?;
+                if cand_depth - target_depth < 256 {
+                    near_eligible.push((cand_raw, cand_seq));
+                    near_reqs.push((thread_id.clone(), cand_seq, target_depth));
                 } else {
-                    cand_raw
-                };
-                if aligned_depth > spine_base {
-                    spine_starts_set.insert(aligned_seq);
-                }
-                cand_aligned.push((cand_raw, aligned_seq, aligned_depth));
-            }
-
-            let spine_starts: Vec<i64> = spine_starts_set.into_iter().collect();
-            let spine_edges =
-                walk_anc_256_spine_tx(tx, space_id, thread_id, &spine_starts, spine_base).await?;
-
-            // Resolve each unique aligned node down to its `spine_base` ancestor in memory,
-            // memoizing only proven outcomes so an ultra-deep spine cutoff never poisons
-            // shorter paths — if any walk hits the step bound, fall back to the exact
-            // downward recursive CTE.
-            let mut resolved_base: std::collections::HashMap<i64, Option<i64>> =
-                std::collections::HashMap::new();
-            let mut unique_base_nodes = BTreeSet::new();
-            let mut path = Vec::new();
-            let mut cutoff_hit = false;
-            for &(_, aligned_seq, aligned_depth) in &cand_aligned {
-                if resolved_base.contains_key(&aligned_seq) {
-                    continue;
-                }
-                path.clear();
-                let landed = if aligned_depth == spine_base {
-                    path.push(aligned_seq);
-                    Some(aligned_seq)
-                } else {
-                    let mut cur = aligned_seq;
-                    let mut steps = 0usize;
-                    loop {
-                        if let Some(&cached) = resolved_base.get(&cur) {
-                            break cached;
-                        }
-                        if steps > 100_000 {
-                            cutoff_hit = true;
-                            break None;
-                        }
-                        steps += 1;
-                        path.push(cur);
-                        let Some(&(depth, anc_256)) = spine_edges.get(&cur) else {
-                            break None;
-                        };
-                        if depth == spine_base {
-                            break Some(cur);
-                        }
-                        if depth < spine_base {
-                            break None;
-                        }
-                        let Some(next) = anc_256 else {
-                            break None;
-                        };
-                        cur = next;
+                    let aligned_depth = (cand_depth / 256) * 256;
+                    far_eligible.push((cand_raw, cand_seq, aligned_depth));
+                    if aligned_depth < cand_depth {
+                        align_reqs.push((thread_id.clone(), cand_seq, aligned_depth));
                     }
+                }
+            }
+
+            if !near_reqs.is_empty() {
+                let jumped =
+                    search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &near_reqs).await?;
+                for (cand_raw, cand_seq) in near_eligible {
+                    if jumped.get(&(thread_id.clone(), cand_seq, target_depth))
+                        == Some(&target_entry_seq)
+                    {
+                        matched.push(cand_raw);
+                    }
+                }
+            }
+
+            if !far_eligible.is_empty() {
+                let aligned_map = if align_reqs.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &align_reqs).await?
                 };
+                let mut cand_aligned: Vec<(i64, i64, u32)> = Vec::with_capacity(far_eligible.len());
+                let mut spine_starts_set = BTreeSet::new();
+                for (cand_raw, cand_seq, aligned_depth) in far_eligible {
+                    let aligned_seq = if aligned_depth == 0 {
+                        continue;
+                    } else if let Some(&landed) =
+                        aligned_map.get(&(thread_id.clone(), cand_seq, aligned_depth))
+                    {
+                        landed.get() as i64
+                    } else {
+                        cand_raw
+                    };
+                    if aligned_depth > spine_base && !resolved_base.contains_key(&aligned_seq) {
+                        spine_starts_set.insert(aligned_seq);
+                    }
+                    cand_aligned.push((cand_raw, aligned_seq, aligned_depth));
+                }
+
+                let spine_edges = if spine_starts_set.is_empty() {
+                    std::collections::HashMap::new()
+                } else {
+                    let spine_starts: Vec<i64> = spine_starts_set.into_iter().collect();
+                    walk_anc_256_spine_tx(tx, space_id, thread_id, &spine_starts, spine_base)
+                        .await?
+                };
+
+                let mut unique_base_nodes = BTreeSet::new();
+                let mut path = Vec::new();
+                for &(_, aligned_seq, aligned_depth) in &cand_aligned {
+                    if let Some(&cached) = resolved_base.get(&aligned_seq) {
+                        if let Some(base_seq) = cached
+                            && !verified_base.contains_key(&base_seq)
+                        {
+                            unique_base_nodes.insert(base_seq);
+                        }
+                        continue;
+                    }
+                    path.clear();
+                    let landed = if aligned_depth == spine_base {
+                        path.push(aligned_seq);
+                        Some(aligned_seq)
+                    } else {
+                        let mut cur = aligned_seq;
+                        let mut steps = 0usize;
+                        loop {
+                            if let Some(&cached) = resolved_base.get(&cur) {
+                                break cached;
+                            }
+                            if steps > 100_000 {
+                                cutoff_hit = true;
+                                break None;
+                            }
+                            steps += 1;
+                            path.push(cur);
+                            let Some(&(depth, anc_256)) = spine_edges.get(&cur) else {
+                                break None;
+                            };
+                            if depth == spine_base {
+                                break Some(cur);
+                            }
+                            if depth < spine_base {
+                                break None;
+                            }
+                            let Some(next) = anc_256 else {
+                                break None;
+                            };
+                            cur = next;
+                        }
+                    };
+                    if cutoff_hit {
+                        break;
+                    }
+                    if let Some(base_seq) = landed
+                        && !verified_base.contains_key(&base_seq)
+                    {
+                        unique_base_nodes.insert(base_seq);
+                    }
+                    for node in path.drain(..) {
+                        resolved_base.insert(node, landed);
+                    }
+                }
+
                 if cutoff_hit {
+                    matched =
+                        descendant_compactions_downward_tx(tx, space_id, thread_id, target_raw)
+                            .await?;
                     break;
                 }
-                if let Some(base_seq) = landed {
-                    unique_base_nodes.insert(base_seq);
+                if !unique_base_nodes.is_empty() {
+                    let mut final_reqs = Vec::with_capacity(unique_base_nodes.len());
+                    for base_raw in &unique_base_nodes {
+                        final_reqs.push((
+                            thread_id.clone(),
+                            queue::seq_from_db(*base_raw)?,
+                            target_depth,
+                        ));
+                    }
+                    let final_jumped =
+                        search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &final_reqs)
+                            .await?;
+                    for base_raw in unique_base_nodes {
+                        let base_seq = queue::seq_from_db(base_raw)?;
+                        let is_match =
+                            final_jumped.get(&(thread_id.clone(), base_seq, target_depth))
+                                == Some(&target_entry_seq);
+                        verified_base.insert(base_raw, is_match);
+                    }
                 }
-                for node in path.drain(..) {
-                    resolved_base.insert(node, landed);
-                }
-            }
-
-            if cutoff_hit {
-                matched =
-                    descendant_compactions_downward_tx(tx, space_id, thread_id, target_raw).await?;
-            } else {
-                let mut final_reqs = Vec::with_capacity(unique_base_nodes.len());
-                for base_raw in &unique_base_nodes {
-                    final_reqs.push((
-                        thread_id.clone(),
-                        queue::seq_from_db(*base_raw)?,
-                        target_depth,
-                    ));
-                }
-                let final_jumped =
-                    search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &final_reqs).await?;
                 for (cand_raw, aligned_seq, _) in cand_aligned {
-                    if let Some(Some(base_raw)) = resolved_base.get(&aligned_seq) {
-                        let base_seq = queue::seq_from_db(*base_raw)?;
-                        if final_jumped.get(&(thread_id.clone(), base_seq, target_depth))
-                            == Some(&target_entry_seq)
-                        {
-                            matched.push(cand_raw);
-                        }
+                    if let Some(Some(base_raw)) = resolved_base.get(&aligned_seq)
+                        && verified_base.get(base_raw).copied().unwrap_or(false)
+                    {
+                        matched.push(cand_raw);
                     }
                 }
             }

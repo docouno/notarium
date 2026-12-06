@@ -777,7 +777,37 @@ impl WriteResources {
         } = self;
         let result = match inner {
             Transaction::Sqlite(tx) => tx.commit().await.map_err(database),
-            Transaction::Postgres(tx) => tx.commit().await.map_err(database),
+            Transaction::Postgres(mut tx) => {
+                if let Some(pin_deadline) = schedule_pin.as_ref().and_then(|pin| pin.pin_deadline())
+                {
+                    let rem = pin_deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem <= Duration::from_millis(150) {
+                        let _ = tx.rollback().await;
+                        Err(PortError::DeadlineExceeded(lease::budget_failure(
+                            CommitEffect::NotCommitted,
+                        )))
+                    } else {
+                        let commit_ms = rem
+                            .saturating_sub(Duration::from_millis(75))
+                            .as_millis()
+                            .clamp(1, i32::MAX as u128);
+                        let setting = format!("{commit_ms}ms");
+                        match sqlx::query("SELECT set_config('statement_timeout',$1,true)")
+                            .bind(&setting)
+                            .execute(&mut *tx)
+                            .await
+                        {
+                            Ok(_) => tx.commit().await.map_err(database),
+                            Err(err) => {
+                                let _ = tx.rollback().await;
+                                Err(database_not_committed(err))
+                            }
+                        }
+                    }
+                } else {
+                    tx.commit().await.map_err(database)
+                }
+            }
         };
         let fence_result = if let Some(fence) = file_fence {
             fence.release()
@@ -823,6 +853,11 @@ impl WriteTransaction {
         self.resources
             .as_ref()
             .is_some_and(|resources| resources.schedule_pin.is_some())
+    }
+    pub(crate) fn pin_deadline(&self) -> Option<std::time::Instant> {
+        self.resources
+            .as_ref()
+            .and_then(|resources| resources.schedule_pin.as_ref()?.pin_deadline())
     }
     pub(crate) async fn rollback(mut self) -> Result<(), PortError> {
         let resources = self.resources.take().expect("live write transaction");

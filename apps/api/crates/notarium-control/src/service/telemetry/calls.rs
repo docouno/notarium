@@ -158,8 +158,11 @@ impl ControlService {
             .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
-        budget.run(async{
+        let write_res = budget.run(async{
             let auth=self.revalidate_with_keeper(tx.inner_mut(),ctx.auth(),keeper.as_ref()).await?;
+            if ctx.auth().is_external_principal() {
+                ctx.auth().check_external_read_not_narrowed(&auth)?;
+            }
             if let Some(row)=rows!(tx.inner_mut(),AgentRetrievalsRow,fetch_optional,"SELECT * FROM agent_retrievals WHERE retrieval_id=$1","SELECT * FROM v1_control.agent_retrievals WHERE retrieval_id=$1 FOR UPDATE";request.id.as_str())? {
                 if row.owner_id!=auth.principal().as_str() || parse::<ContentDigest>(&row.filters)?!=fingerprint {return Err(DomainError::IdempotencyKeyReused.into());}return Ok(());
             }
@@ -217,7 +220,11 @@ impl ControlService {
                 }
             }
             Ok(())
-        },CommitEffect::NotCommitted).await?;
+        },CommitEffect::NotCommitted).await;
+        if let Err(err) = write_res {
+            budget.rollback_tx(tx).await;
+            return Err(err);
+        }
         budget.commit_tx(tx).await
     }
 }

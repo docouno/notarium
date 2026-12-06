@@ -170,6 +170,7 @@ fn refresh_workers(
             let engine = Arc::clone(engine);
             let generation_clone = Arc::clone(generation);
             let slot = generation.ensure_slot(&id);
+            slot.bind_scope(&scope);
             let scope_clone = scope.clone();
             let seed_slots = Arc::clone(seed_slots);
             let worker_stop = stop.clone();

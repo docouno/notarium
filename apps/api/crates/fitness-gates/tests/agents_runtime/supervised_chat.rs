@@ -2059,5 +2059,142 @@ async fn sqlite_claim_settlement_uncertain_retries_and_shutdown_dismisses_all_pe
         fixture.projections.dismiss_calls.load(Ordering::SeqCst) >= 2,
         "shutdown settlement must dismiss all 2 blocking pending inputs instead of aborting on item 1"
     );
+
+    // Part C: Exhausting `MAX_DRAIN_INTERNAL_RETRIES` (8 `PortError::Internal` failures)
+    // exits `run_task` while `active_run_id` remains in Canonical on the SAME writer
+    // generation. A subsequent `enqueue_input` on the same supervisor must reclaim
+    // the recorded abandoned claim instead of wedging on `InvalidAuthority`.
+    let supervisor_c = AgentRunSupervisor::new_local(
+        local.registry.clone(),
+        fixture.revocations.clone(),
+        ExclusiveDataRoot::attest_open_writer(),
+    );
+    let thread_c = ChatThreadId::from_bytes([0xE7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
+    fixture
+        .canonical
+        .create_chat(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE5; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: thread_c.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: actor.clone(),
+                    project_folder: None,
+                    title: "Abandoned Same-Gen Reclaim".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let started_c = supervisor_c
+        .enqueue_input(
+            owner.clone(),
+            make_input(&thread_c, 20, ThreadEntrySeq::ZERO, "start run c"),
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    let leaf_c = match started_c.outcome {
+        SubmitUserChatOutcome::Appended(entry) => entry.value.seq,
+        other => panic!("expected Appended, got {other:?}"),
+    };
+    let (mut wire_c, _) = timeout(Duration::from_secs(10), read_request(&listener))
+        .await
+        .unwrap();
+    let queued_c = supervisor_c
+        .enqueue_input(
+            owner.clone(),
+            make_input(&thread_c, 21, leaf_c, "pending before internal outage"),
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(queued_c.outcome, SubmitUserChatOutcome::Queued(_)));
+
+    let internal_err = || {
+        PortError::Internal(
+            OperationalFailure::new(
+                ContentDigest::from_bytes([0xE4; 32]),
+                CommitEffect::NotCommitted,
+                RetryAdvice::RetrySameCommand,
+                true,
+            )
+            .unwrap(),
+        )
+    };
+    {
+        let mut faults = fixture.projections.list_pending_faults.lock().unwrap();
+        // 8 retries in `drain_locked` + 1 final `drain_locked` + 3 `PreservePending`
+        // + 1 `DismissBlockingPending` failure => `run_task` abandons while
+        // `active_run_id` stays in Canonical under the current writer generation.
+        for _ in 0..14 {
+            faults.push_back(Some(internal_err()));
+        }
+    }
+    send_ollama(
+        &mut wire_c,
+        json!({"role":"assistant","content":"Done C1."}),
+        "stop",
+    )
+    .await;
+    drop(wire_c);
+
+    // Wait for `run_task` to finish abandoning its in-memory run while storage
+    // still holds `active_run_id`.
+    timeout(Duration::from_secs(15), async {
+        while supervisor_c.active_task_count() > 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture
+        .projections
+        .list_pending_faults
+        .lock()
+        .unwrap()
+        .clear();
+    let stranded = branch(&fixture, &personal, &thread_c, ThreadEntrySeq::ZERO).await;
+    assert!(
+        stranded.thread.active_run.is_some(),
+        "setup: exhausted Internal retries should leave active_run_id in storage before reclaim"
+    );
+
+    // Next `enqueue_input` on the same supervisor must reclaim the abandoned claim
+    // and execute a fresh turn instead of wedging on `InvalidAuthority`.
+    let recovered_c = supervisor_c
+        .enqueue_input(
+            owner.clone(),
+            make_input(&thread_c, 22, stranded.thread.head, "after recovery"),
+            options.clone(),
+        )
+        .await
+        .expect("enqueue_input must reclaim abandoned same-gen claim");
+    assert!(
+        matches!(recovered_c.outcome, SubmitUserChatOutcome::Appended(_)),
+        "expected Appended after reclaiming abandoned same-gen claim, got {:?}",
+        recovered_c.outcome
+    );
+    let (mut wire_c2, _) = timeout(Duration::from_secs(10), read_request(&listener))
+        .await
+        .unwrap();
+    send_ollama(
+        &mut wire_c2,
+        json!({"role":"assistant","content":"Done C2."}),
+        "stop",
+    )
+    .await;
+    drop(wire_c2);
+    let _idle_c = idle_leaf(&fixture, &personal, &thread_c).await;
+    supervisor_c.shutdown();
     fixture.close().await;
 }

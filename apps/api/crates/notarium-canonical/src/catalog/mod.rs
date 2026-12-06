@@ -1008,14 +1008,6 @@ impl ControlCatalogPort for CanonicalStore {
     ) -> PortFuture<'_, Vec<AbilitySummary>> {
         Box::pin(abilities::ability_summaries(self, ctx, identities))
     }
-    fn pin_schedule_abilities(
-        &self,
-        ctx: AccountContext,
-        refs: Vec<AbilityRef>,
-        muted: std::collections::BTreeSet<AbilityIdentity>,
-    ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
-        Box::pin(abilities::pin_schedule(self, ctx, refs, muted))
-    }
     fn pin_schedule_abilities_checked(
         &self,
         ctx: AccountContext,

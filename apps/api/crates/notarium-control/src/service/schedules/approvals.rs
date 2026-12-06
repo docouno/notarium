@@ -250,13 +250,16 @@ impl ApprovalRefs<'_> {
                         space_id: None,
                         note_id,
                     } => {
+                        let role_space = role.reference.note_ref().map(|note| &note.space_id);
                         let matching: Vec<&AbilitySummary> = skill_summaries
                             .iter()
                             .copied()
                             .filter(|skill| {
                                 matches!(
                                     &skill.reference.identity,
-                                    AbilityIdentity::Note { note } if &note.note_id == note_id
+                                    AbilityIdentity::Note { note }
+                                        if &note.note_id == note_id
+                                            && role_space == Some(&note.space_id)
                                 ) && notarium_core::ports::ability_link_matches_summary(
                                     role,
                                     link,
@@ -662,10 +665,38 @@ impl ControlService {
         summaries: &[AbilitySummary],
         prechecked_mutes: Option<&BTreeSet<AbilityIdentity>>,
     ) -> Result<ApprovalDbCheck, PortError> {
-        let identities: Vec<AbilityIdentity> = summaries
+        let mut identities: Vec<AbilityIdentity> = summaries
             .iter()
             .map(|summary| summary.reference.identity.clone())
             .collect();
+        for summary in summaries
+            .iter()
+            .filter(|summary| summary.kind == AbilityKind::Role)
+        {
+            if summary.reference.scope == AbilityScope::Instance {
+                continue;
+            }
+            let Some(role_note) = summary.reference.note_ref() else {
+                continue;
+            };
+            for link in &summary.skill_links {
+                if let AbilitySkillLink::Note {
+                    space_id: None,
+                    note_id,
+                } = link
+                {
+                    let preferred = AbilityIdentity::Note {
+                        note: NoteRef {
+                            space_id: role_note.space_id.clone(),
+                            note_id: note_id.clone(),
+                        },
+                    };
+                    if !identities.contains(&preferred) {
+                        identities.push(preferred);
+                    }
+                }
+            }
+        }
         if any_ability_muted_db(tx, ctx.auth().principal(), &identities).await? {
             return Ok(ApprovalDbCheck::Muted);
         }

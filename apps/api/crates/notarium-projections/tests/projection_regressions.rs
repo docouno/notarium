@@ -4654,8 +4654,8 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
         "query_view(Open) UnsupportedSortType on foreign Space must commit BranchTaint"
     );
 
-    // 4. Cross-Space `note_links` with mismatched cursor (`cursor.note != note`) must fail
-    //    `CursorStale` BEFORE checking note visibility and leave `BranchTaint` clean.
+    // 4a. Cross-Space `note_links` with mismatched cursor (`cursor.note != note`) must fail
+    //     `CursorStale` BEFORE checking note visibility and leave `BranchTaint` clean.
     let (auth_nl, ctx_b_nl) = make_cross_agent();
     let mismatched_cursor = notarium_projections::NoteLinkCursor {
         cut: notarium_core::model::SnapshotCut {
@@ -4691,6 +4691,268 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
     assert!(
         !auth_nl.taint().is_tainted(),
         "note_links mismatched cursor rejection must not taint BranchTaint"
+    );
+
+    // 4b. Cross-Space `note_links` with MATCHING `(scope, note, direction)` but stale `cut`
+    //     must also fail `CursorStale` BEFORE `authorize_graph_entry` (zero taint).
+    let (auth_nl_stale, ctx_b_nl_stale) = make_cross_agent();
+    let stale_cut_cursor = notarium_projections::NoteLinkCursor {
+        cut: notarium_core::model::SnapshotCut {
+            scope: scope_b.clone(),
+            generation: gen1,
+            canonical_seq: SpaceSeq::new(1).unwrap(),
+            projected_seq: SpaceSeq::new(1).unwrap(),
+        },
+        note: view_note_id.clone(),
+        direction: NoteLinkDirection::Outgoing,
+        src_dense_id: 0,
+        link_ord: 0,
+    };
+    let nl_stale_err = runtime
+        .engine()
+        .note_links(
+            ctx_b_nl_stale,
+            &view_note_id,
+            NoteLinkDirection::Outgoing,
+            Some(&stale_cut_cursor),
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            nl_stale_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+        ),
+        "note_links with stale cut on matching note must fail CursorStale, got {:?}",
+        nl_stale_err.err()
+    );
+    assert!(
+        !auth_nl_stale.taint().is_tainted(),
+        "note_links stale cut rejection must not taint BranchTaint"
+    );
+
+    // 4c. Cross-Space `chat_backlinks_page`: stale `after.generation` and wrong-incarnation
+    //     `causal` fail BEFORE `can_view_active` (zero taint, even on absent note IDs),
+    //     while a future target-Space cutoff fails `InvalidCutoff` WITH taint.
+    let absent_note = NoteId::from_bytes(rand16());
+    let (auth_cb_gen, ctx_b_cb_gen) = make_cross_agent();
+    let stale_gen_cursor = notarium_projections::ChatBacklinkCursor {
+        scope: scope_b.clone(),
+        note: absent_note.clone(),
+        generation: notarium_core::ids::ProjectionGeneration::new(99).unwrap(),
+        after: (
+            scope_b.space_id.clone(),
+            notarium_core::ids::ChatThreadId::from_bytes(rand16()),
+            notarium_core::ids::ThreadEntrySeq::new(1).unwrap(),
+        ),
+    };
+    let cb_gen_err = runtime
+        .engine()
+        .chat_backlinks_page(
+            ctx_b_cb_gen,
+            &absent_note,
+            CausalBasis::Await(AwaitWatermarks::default()),
+            Some(&stale_gen_cursor),
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            cb_gen_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+        ),
+        "chat_backlinks_page with stale generation cursor on absent note must fail CursorStale before note check, got {:?}",
+        cb_gen_err.err()
+    );
+    assert!(!auth_cb_gen.taint().is_tainted());
+
+    let wrong_inc_scope_b = HistoryScope {
+        space_id: scope_b.space_id.clone(),
+        incarnation: HistoryIncarnation::from_bytes(rand16()),
+    };
+    let (auth_cb_inc, ctx_b_cb_inc) = make_cross_agent();
+    let cb_inc_err = runtime
+        .engine()
+        .chat_backlinks_page(
+            ctx_b_cb_inc,
+            &absent_note,
+            CausalBasis::Await(AwaitWatermarks::at(
+                wrong_inc_scope_b.clone(),
+                SpaceSeq::new(1).unwrap(),
+            )),
+            None,
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            cb_inc_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::HistoryIncarnationMismatch
+        ),
+        "chat_backlinks_page with wrong causal incarnation on absent note must fail HistoryIncarnationMismatch before note check, got {:?}",
+        cb_inc_err.err()
+    );
+    assert!(!auth_cb_inc.taint().is_tainted());
+
+    let (auth_cb_cut, ctx_b_cb_cut) = make_cross_agent();
+    let cb_cut_err = runtime
+        .engine()
+        .chat_backlinks_page(
+            ctx_b_cb_cut,
+            &absent_note,
+            CausalBasis::Await(AwaitWatermarks::at(scope_b.clone(), SpaceSeq::MAX)),
+            None,
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            cb_cut_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidCutoff
+        ),
+        "chat_backlinks_page with future cutoff must fail InvalidCutoff before note check, got {:?}",
+        cb_cut_err.err()
+    );
+    assert!(
+        auth_cb_cut.taint().is_tainted(),
+        "chat_backlinks_page target-Space InvalidCutoff must commit taint"
+    );
+
+    // 4d. Cross-Space `list_notes(Open)` and `query_view(Open)` check causal incarnation
+    //     and pure filter syntax (`InvalidRange` / `UnsupportedQueryVersion`) BEFORE target
+    //     folder/note existence checks (zero taint), and `query_view(Open)` commits taint on
+    //     `DuplicateViewId` from an authorized foreign view note.
+    let (auth_ln_inc, ctx_b_ln_inc) = make_cross_agent();
+    let ln_inc_err = runtime
+        .engine()
+        .list_notes(
+            ctx_b_ln_inc,
+            ReadRequest::Open {
+                query: NoteQuery {
+                    tag: None,
+                    folder: Some(FolderId::from_bytes(rand16())),
+                    recursive: true,
+                    classes: DocClass::all(),
+                    lifecycle: LifecycleMask::Active,
+                    filter: empty_filter(),
+                    sort: SortSpec::default(),
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::at(
+                    wrong_inc_scope_b,
+                    SpaceSeq::new(1).unwrap(),
+                )),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            ln_inc_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::HistoryIncarnationMismatch
+        ),
+        "list_notes(Open) with wrong causal incarnation and absent folder must fail HistoryIncarnationMismatch, got {:?}",
+        ln_inc_err.err()
+    );
+    assert!(!auth_ln_inc.taint().is_tainted());
+
+    let (auth_ln_ver, ctx_b_ln_ver) = make_cross_agent();
+    let bad_ver_filter = FieldFilterAstV1 {
+        version: 2,
+        predicate: Predicate::All(Vec::new()),
+    };
+    let ln_ver_err = runtime
+        .engine()
+        .list_notes(
+            ctx_b_ln_ver,
+            ReadRequest::Open {
+                query: NoteQuery {
+                    tag: None,
+                    folder: Some(FolderId::from_bytes(rand16())),
+                    recursive: true,
+                    classes: DocClass::all(),
+                    lifecycle: LifecycleMask::Active,
+                    filter: bad_ver_filter,
+                    sort: SortSpec::default(),
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            ln_ver_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::UnsupportedQueryVersion
+        ),
+        "list_notes(Open) with UnsupportedQueryVersion on absent folder must fail UnsupportedQueryVersion before folder check, got {:?}",
+        ln_ver_err.err()
+    );
+    assert!(!auth_ln_ver.taint().is_tainted());
+
+    // DuplicateViewId on an authorized foreign view note must commit BranchTaint.
+    let dup_view_key = ViewKey::from_bytes(rand16());
+    let dup_view_note_id = NoteId::from_bytes(rand16());
+    let dup_view_carrier = format!(
+        "---\ntitle: Dup View Note\n---\n\n\
+         ```nota\nid: {dup_view_key}\ntype: table\nsource: {{scope: space}}\n```\n\n\
+         ```nota\nid: {dup_view_key}\ntype: table\nsource: {{scope: space}}\n```\n"
+    );
+    store
+        .create_note(
+            owner_b.clone(),
+            mutation(
+                &owner_b,
+                CreateNote {
+                    folder_page: false,
+                    note: dup_view_note_id.clone(),
+                    parent: None,
+                    slug: "dup-view-note".to_owned(),
+                    class: DocClass::UserDoc,
+                    carrier: dup_view_carrier,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(&store, &runtime, &scope_b).await;
+    let (auth_dup_v, ctx_b_dup_v) = make_cross_agent();
+    let dup_v_err = runtime
+        .engine()
+        .query_view(
+            ctx_b_dup_v,
+            ReadRequest::Open {
+                query: ViewQuery {
+                    view: ViewRef {
+                        note: dup_view_note_id,
+                        key: dup_view_key,
+                    },
+                    filter: empty_filter(),
+                    sort: None,
+                    group_by: None,
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            dup_v_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::DuplicateViewId
+        ),
+        "query_view on duplicate view id note must fail DuplicateViewId, got {:?}",
+        dup_v_err.err()
+    );
+    assert!(
+        auth_dup_v.taint().is_tainted(),
+        "query_view(Open) DuplicateViewId on foreign Space must commit BranchTaint"
     );
 
     runtime.shutdown().await.unwrap();

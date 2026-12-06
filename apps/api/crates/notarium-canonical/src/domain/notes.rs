@@ -7339,7 +7339,7 @@ pub(super) async fn get_note_impl(
     mut ctx: SpaceContext,
     request: GetNote,
     deadline: &super::common::CommandDeadline,
-) -> Result<NoteSnapshot, PortError> {
+) -> Result<(NoteSnapshot, notarium_core::auth::PendingTaint), PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
     let req_note = request.note.clone();
@@ -7601,13 +7601,14 @@ pub(super) async fn get_note_impl(
         recheck_note_read(store, &ctx, &request.note, false)
             .await
             .map_err(|err| record_failure("current_authorization", err))?;
-    let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
-    taint.stage(initial_taint);
-    taint.stage(recheck_taint);
+    let mut pending_taint = notarium_core::auth::PendingTaint::CLEAN;
+    pending_taint.merge(initial_taint);
+    pending_taint.merge(recheck_taint);
     if request.revision.is_none()
         && (current.class != live_facts.class || current.project != live_facts.project)
     {
-        return taint.finish(Err(DomainError::ResourceNotFound.into()));
+        pending_taint.discard();
+        return Err(DomainError::ResourceNotFound.into());
     }
 
     let mut document = ClassifiedDocument::from_canonical(
@@ -7624,14 +7625,17 @@ pub(super) async fn get_note_impl(
     document.bind_current(current, live_lifecycle)?;
 
     deadline.remaining(&ctx.budget)?;
-    taint.finish(Ok(NoteSnapshot {
-        document,
-        parent: parent_opt,
-        byte_size,
-        fields,
-        diagnostics,
-        provenance: Some(provenance),
-    }))
+    Ok((
+        NoteSnapshot {
+            document,
+            parent: parent_opt,
+            byte_size,
+            fields,
+            diagnostics,
+            provenance: Some(provenance),
+        },
+        pending_taint,
+    ))
 }
 
 pub(super) async fn get_note_metadata_impl(
@@ -7639,7 +7643,13 @@ pub(super) async fn get_note_metadata_impl(
     mut ctx: SpaceContext,
     request: GetNote,
     deadline: &super::common::CommandDeadline,
-) -> Result<notarium_core::ports::NoteMetadataSnapshot, PortError> {
+) -> Result<
+    (
+        notarium_core::ports::NoteMetadataSnapshot,
+        notarium_core::auth::PendingTaint,
+    ),
+    PortError,
+> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
     let req_note = request.note.clone();
@@ -7827,9 +7837,6 @@ pub(super) async fn get_note_metadata_impl(
         })
         .await?;
 
-    let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
-    taint.stage(read_taint);
-
     let mut metadata = ClassifiedMetadata::from_canonical(
         NoteRef {
             space_id: ctx.scope().space_id.clone(),
@@ -7843,12 +7850,15 @@ pub(super) async fn get_note_metadata_impl(
     metadata.bind_current(live_facts, live_lifecycle)?;
 
     deadline.remaining(&ctx.budget)?;
-    taint.finish(Ok(notarium_core::ports::NoteMetadataSnapshot {
-        metadata,
-        parent: parent_opt,
-        byte_size,
-        provenance: Some(provenance),
-    }))
+    Ok((
+        notarium_core::ports::NoteMetadataSnapshot {
+            metadata,
+            parent: parent_opt,
+            byte_size,
+            provenance: Some(provenance),
+        },
+        read_taint,
+    ))
 }
 
 pub(super) async fn get_note_metadata_batch_impl(
@@ -7856,9 +7866,15 @@ pub(super) async fn get_note_metadata_batch_impl(
     mut ctx: SpaceContext,
     requests: Vec<GetNote>,
     deadline: &super::common::CommandDeadline,
-) -> Result<Vec<Option<notarium_core::ports::NoteMetadataSnapshot>>, PortError> {
+) -> Result<
+    (
+        Vec<Option<notarium_core::ports::NoteMetadataSnapshot>>,
+        notarium_core::auth::PendingTaint,
+    ),
+    PortError,
+> {
     if requests.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), notarium_core::auth::PendingTaint::CLEAN));
     }
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
@@ -8134,7 +8150,7 @@ pub(super) async fn get_note_metadata_batch_impl(
         })
         .await?;
 
-    let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
+    let mut pending_taint = notarium_core::auth::PendingTaint::CLEAN;
     let mut snapshots = Vec::with_capacity(planned.len());
     for entry in planned {
         let Some((
@@ -8165,7 +8181,7 @@ pub(super) async fn get_note_metadata_batch_impl(
             digest,
         )?;
         metadata.bind_current(live_facts, live_lifecycle)?;
-        taint.stage(item_taint);
+        pending_taint.merge(item_taint);
         snapshots.push(Some(notarium_core::ports::NoteMetadataSnapshot {
             metadata,
             parent: parent_opt,
@@ -8174,7 +8190,7 @@ pub(super) async fn get_note_metadata_batch_impl(
         }));
     }
     deadline.remaining(&ctx.budget)?;
-    taint.finish(Ok(snapshots))
+    Ok((snapshots, pending_taint))
 }
 
 /// Authorize the current owner and location after immutable CAS bytes have arrived.
@@ -8251,11 +8267,13 @@ pub(crate) async fn is_live_visible_impl(
 
 pub(crate) async fn hydrate_cards_impl(
     store: &CanonicalStore,
-    ctx: SpaceContext,
+    mut ctx: SpaceContext,
     cut: SnapshotCut,
     notes: Vec<NoteId>,
-) -> Result<Vec<Option<NoteCard>>, PortError> {
+    deadline: &super::common::CommandDeadline,
+) -> Result<(Vec<Option<NoteCard>>, notarium_core::auth::PendingTaint), PortError> {
     ctx.scope().check(&cut.scope)?;
+    ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
     if notes.is_empty() {
         let scope = ctx.scope().clone();
         let cut_seq = cut.canonical_seq;
@@ -8267,7 +8285,7 @@ pub(crate) async fn hydrate_cards_impl(
                 })
             })
             .await?;
-        return Ok(Vec::new());
+        return Ok((Vec::new(), notarium_core::auth::PendingTaint::CLEAN));
     }
 
     #[allow(clippy::type_complexity)]
@@ -8424,6 +8442,7 @@ pub(crate) async fn hydrate_cards_impl(
     let byte_limiter = Arc::new(tokio::sync::Semaphore::new(
         HYDRATE_CARD_MAX_INFLIGHT_KIB as usize,
     ));
+    ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
     let scope_for_blobs = ctx.scope().clone();
     let blob_budget = ctx.budget.clone();
     let mut loaded_slots: Vec<Option<(NoteId, SearchMetadataPlan, String)>> =
@@ -8480,6 +8499,7 @@ pub(crate) async fn hydrate_cards_impl(
         if loaded_ids.is_empty() {
             BTreeMap::new()
         } else {
+            ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
             let scope = ctx.scope().clone();
             let auth = ctx.auth().clone();
             store
@@ -8534,7 +8554,7 @@ pub(crate) async fn hydrate_cards_impl(
                 .await?
         };
 
-    let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
+    let mut pending_taint = notarium_core::auth::PendingTaint::CLEAN;
     let mut hydrated = Vec::with_capacity(loaded_slots.len());
     for slot in loaded_slots {
         let Some((nid, mut plan, preview)) = slot else {
@@ -8552,7 +8572,7 @@ pub(crate) async fn hydrate_cards_impl(
             hydrated.push(None);
             continue;
         };
-        taint.stage(item_taint);
+        pending_taint.merge(item_taint);
         hydrated.push(Some(NoteCard {
             document,
             title: plan.title,
@@ -8565,7 +8585,7 @@ pub(crate) async fn hydrate_cards_impl(
         space_id: ctx.scope().space_id.clone(),
         folder_id: notarium_core::ids::FolderId::from_bytes([0u8; 16]),
     };
-    taint.finish(Ok(hydrated))
+    Ok((hydrated, pending_taint))
 }
 
 struct SearchMetadataPlan {
@@ -8690,6 +8710,17 @@ pub(crate) fn missing_applied_outcome() -> PortError {
     )
 }
 
+pub(crate) async fn try_replay_completed_receipt_staged<R: serde::de::DeserializeOwned>(
+    store: &CanonicalStore,
+    scope: &notarium_core::model::HistoryScope,
+    idemp: &crate::writer::CommandIdentitySpec,
+    budget: Option<&notarium_core::ports::CallBudget>,
+) -> Result<Option<(R, notarium_core::auth::PendingTaint)>, PortError> {
+    read_space_and_receipt_staged(store, scope, idemp, budget)
+        .await
+        .map(|(_, receipt)| receipt)
+}
+
 pub(crate) async fn try_replay_completed_receipt<R: serde::de::DeserializeOwned>(
     store: &CanonicalStore,
     scope: &notarium_core::model::HistoryScope,
@@ -8709,11 +8740,19 @@ pub(super) async fn replay_command<R: serde::de::DeserializeOwned>(
 ) -> Result<Option<R>, PortError> {
     let mut budget = ctx.budget.clone();
     budget.remaining = deadline.remaining(&budget)?;
-    deadline
+    let replayed = deadline
         .prepare(&budget, || {
-            try_replay_completed_receipt(store, ctx.scope(), idemp, Some(&budget))
+            try_replay_completed_receipt_staged(store, ctx.scope(), idemp, Some(&budget))
         })
-        .await
+        .await?;
+    Ok(replayed.map(|(decoded, pending_taint)| {
+        if let Some(auth) = idemp.authority_auth() {
+            pending_taint.commit(auth);
+        } else {
+            pending_taint.discard();
+        }
+        decoded
+    }))
 }
 
 pub(crate) async fn read_space_and_receipt_staged<R: serde::de::DeserializeOwned>(

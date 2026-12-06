@@ -120,7 +120,9 @@ impl ControlService {
                 }
                 Change::Delete(_) => (None, Ok(None), None),
             };
-            let mut tx = match self.store.write(budget.clone()).await {
+            let write_budget =
+                budget.clamped_to_pin(schedule_pin.as_deref().and_then(|pin| pin.pin_deadline()));
+            let mut tx = match self.store.write(write_budget.clone()).await {
                 Ok(tx) => tx,
                 Err(error) => {
                     if let Some(mut pin) = schedule_pin.take() {
@@ -132,7 +134,7 @@ impl ControlService {
             if let Some(pin) = schedule_pin.take() {
                 tx.hold_schedule_pin(pin);
             }
-            let body_res = budget.run(async {
+            let body_res = write_budget.run(async {
             let (owner,_) = self.scoped_manager(tx.inner_mut(),ctx.auth(),ctx.auth().principal()).await?;
             let auth = self.revalidate(tx.inner_mut(),ctx.auth()).await?;
             let active_instance = Self::active_instance_space(tx.inner_mut(), false)
@@ -438,11 +440,12 @@ impl ControlService {
             let (revision, committed_value, events, enqueued) = match body_res {
                 Ok(values) => values,
                 Err(err) => {
-                    budget.rollback_tx(tx).await;
+                    write_budget.rollback_tx(tx).await;
                     return Err(err);
                 }
             };
-            self.commit_revocations(tx, &budget, &enqueued).await?;
+            self.commit_revocations(tx, &write_budget, &enqueued)
+                .await?;
             self.flush_pending_events(&budget, &events, &enqueued)
                 .await?;
             Ok(ControlCommit {

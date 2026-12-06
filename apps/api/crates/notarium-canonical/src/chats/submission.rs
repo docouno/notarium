@@ -84,7 +84,7 @@ pub(super) async fn lookup(
     let deadline = CommandDeadline::start(&ctx.budget, "lookup_user_chat_input");
     let value = deadline
         .prepare_read(&ctx.budget, || {
-            try_replay_completed_receipt::<StoredUserChatSubmissionV1>(
+            try_replay_completed_receipt_staged::<StoredUserChatSubmissionV1>(
                 store,
                 ctx.scope(),
                 &idemp,
@@ -92,7 +92,10 @@ pub(super) async fn lookup(
             )
         })
         .await?;
-    Ok(value.map(|stored| stored.into_outcome(ctx.auth())))
+    Ok(value.map(|(stored, taint)| {
+        taint.commit(ctx.auth());
+        stored.into_outcome(ctx.auth())
+    }))
 }
 
 pub(super) async fn submit(
@@ -104,7 +107,7 @@ pub(super) async fn submit(
     let idemp = identity(&ctx, &request)?;
     let (space, receipt) = deadline
         .prepare_read(&ctx.budget, || {
-            read_space_and_receipt::<StoredUserChatSubmissionV1>(
+            read_space_and_receipt_staged::<StoredUserChatSubmissionV1>(
                 store,
                 ctx.scope(),
                 &idemp,
@@ -112,7 +115,8 @@ pub(super) async fn submit(
             )
         })
         .await?;
-    if let Some(receipt) = receipt {
+    if let Some((receipt, taint)) = receipt {
+        taint.commit(ctx.auth());
         return Ok(receipt.into_outcome(ctx.auth()));
     }
     content::require_human_text(&request.body)?;
@@ -166,9 +170,9 @@ pub(super) async fn submit(
                     if diagnostic.reason == ValidationReason::DuplicateKey
             );
         if check_replay
-            && let Some(replayed) = deadline
+            && let Some((replayed, taint)) = deadline
                 .prepare(&ctx.budget, || {
-                    try_replay_completed_receipt::<StoredUserChatSubmissionV1>(
+                    try_replay_completed_receipt_staged::<StoredUserChatSubmissionV1>(
                         store,
                         &space.scope,
                         &idemp,
@@ -177,6 +181,7 @@ pub(super) async fn submit(
                 })
                 .await?
         {
+            taint.commit(ctx.auth());
             return Ok(replayed.into_outcome(ctx.auth()));
         }
         if let Some(outcome) = precheck? {

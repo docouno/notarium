@@ -309,22 +309,23 @@ impl CanonicalStore {
         if self.is_sqlite_local() && request.revision.is_none() {
             return crate::sqlite_fast::get_note_sqlite_local_fast(self, ctx, request).await;
         }
+        let auth = ctx.auth().clone();
         let budget = ctx.budget.clone();
         let deadline = common::CommandDeadline::start(&budget, "get_note");
-        if self.is_postgres() {
-            return Self::run_pg_read_request(
-                budget,
-                notes::get_note_impl(self, ctx, request, &deadline),
-            )
-            .await;
-        }
-        let result = deadline
-            .wait(&budget, || {
-                notes::get_note_impl(self, ctx, request, &deadline)
-            })
-            .await?;
-        deadline.remaining(&budget)?;
-        result
+        let (snap, taint) = if self.is_postgres() {
+            Self::run_pg_read_request(budget, notes::get_note_impl(self, ctx, request, &deadline))
+                .await?
+        } else {
+            let result = deadline
+                .wait(&budget, || {
+                    notes::get_note_impl(self, ctx, request, &deadline)
+                })
+                .await?;
+            deadline.remaining(&budget)?;
+            result?
+        };
+        taint.commit(&auth);
+        Ok(snap)
     }
 
     pub async fn get_note_metadata(
@@ -332,22 +333,26 @@ impl CanonicalStore {
         ctx: SpaceContext,
         request: GetNote,
     ) -> Result<notarium_core::ports::NoteMetadataSnapshot, PortError> {
+        let auth = ctx.auth().clone();
         let budget = ctx.budget.clone();
         let deadline = common::CommandDeadline::start(&budget, "get_note_metadata");
-        if self.is_postgres() {
-            return Self::run_pg_read_request(
+        let (snap, taint) = if self.is_postgres() {
+            Self::run_pg_read_request(
                 budget,
                 notes::get_note_metadata_impl(self, ctx, request, &deadline),
             )
-            .await;
-        }
-        let result = deadline
-            .wait(&budget, || {
-                notes::get_note_metadata_impl(self, ctx, request, &deadline)
-            })
-            .await?;
-        deadline.remaining(&budget)?;
-        result
+            .await?
+        } else {
+            let result = deadline
+                .wait(&budget, || {
+                    notes::get_note_metadata_impl(self, ctx, request, &deadline)
+                })
+                .await?;
+            deadline.remaining(&budget)?;
+            result?
+        };
+        taint.commit(&auth);
+        Ok(snap)
     }
 
     pub async fn get_note_metadata_batch(
@@ -355,22 +360,26 @@ impl CanonicalStore {
         ctx: SpaceContext,
         requests: Vec<GetNote>,
     ) -> Result<Vec<Option<notarium_core::ports::NoteMetadataSnapshot>>, PortError> {
+        let auth = ctx.auth().clone();
         let budget = ctx.budget.clone();
         let deadline = common::CommandDeadline::start(&budget, "get_note_metadata_batch");
-        if self.is_postgres() {
-            return Self::run_pg_read_request(
+        let (snaps, taint) = if self.is_postgres() {
+            Self::run_pg_read_request(
                 budget,
                 notes::get_note_metadata_batch_impl(self, ctx, requests, &deadline),
             )
-            .await;
-        }
-        let result = deadline
-            .wait(&budget, || {
-                notes::get_note_metadata_batch_impl(self, ctx, requests, &deadline)
-            })
-            .await?;
-        deadline.remaining(&budget)?;
-        result
+            .await?
+        } else {
+            let result = deadline
+                .wait(&budget, || {
+                    notes::get_note_metadata_batch_impl(self, ctx, requests, &deadline)
+                })
+                .await?;
+            deadline.remaining(&budget)?;
+            result?
+        };
+        taint.commit(&auth);
+        Ok(snaps)
     }
 
     pub async fn read_changes(
@@ -405,10 +414,16 @@ impl CanonicalStore {
         cut: SnapshotCut,
         notes: Vec<NoteId>,
     ) -> Result<Vec<Option<NoteCard>>, PortError> {
+        let auth = ctx.auth().clone();
         let budget = ctx.budget.clone();
-        common::CommandDeadline::start(&budget, "hydrate_cards")
-            .prepare(&budget, || notes::hydrate_cards_impl(self, ctx, cut, notes))
-            .await
+        let deadline = common::CommandDeadline::start(&budget, "hydrate_cards");
+        let (cards, taint) = deadline
+            .prepare(&budget, || {
+                notes::hydrate_cards_impl(self, ctx, cut, notes, &deadline)
+            })
+            .await?;
+        taint.commit(&auth);
+        Ok(cards)
     }
 
     pub async fn resolve_note_alias(

@@ -201,24 +201,81 @@ pub struct AgentRunSupervisor {
 
 type ThreadKey = (SpaceId, ChatThreadId);
 
+const MAX_ABANDONED_CLAIMS: usize = 512;
+
 struct SupervisorState {
     registry: Arc<ToolRegistry>,
     revocations: Arc<RevocationHub>,
     coordination: Coordination,
     run_slots: Arc<Semaphore>,
-    threads: Mutex<ThreadRuns>,
+    threads: Arc<Mutex<ThreadRuns>>,
     shutdown: Cancellation,
     #[cfg(feature = "test-support")]
     active_tasks: std::sync::atomic::AtomicUsize,
 }
 
+#[derive(Clone)]
+pub(super) struct ClaimTarget {
+    id: AgentRunId,
+    scope: HistoryScope,
+    thread: ChatThreadId,
+    auth: EngineAuthContext,
+    request: RequestId,
+    owner: Arc<OwnerLease>,
+}
+
+impl ClaimTarget {
+    fn settlement_context_bounded(&self, remaining: Duration) -> Result<SpaceContext, PortError> {
+        let mut budget = cleanup_budget(&self.request);
+        budget.remaining = budget.remaining.min(remaining);
+        Ok(SpaceContext::new(
+            self.auth.clone(),
+            self.scope.clone(),
+            budget,
+        )?)
+    }
+}
+
+pub(super) struct ThreadGateEntry {
+    mutex: Arc<AsyncMutex<()>>,
+    threads: Weak<Mutex<ThreadRuns>>,
+    key: ThreadKey,
+}
+
+impl ThreadGateEntry {
+    pub(super) async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.mutex.lock().await
+    }
+}
+
+impl Drop for ThreadGateEntry {
+    fn drop(&mut self) {
+        if let Some(threads) = self.threads.upgrade() {
+            let mut state = threads.lock().unwrap_or_else(|error| error.into_inner());
+            if state
+                .gates
+                .get(&self.key)
+                .is_some_and(|weak| weak.strong_count() == 0)
+            {
+                state.gates.remove(&self.key);
+            }
+        }
+    }
+}
+
+pub(super) struct ThreadGateGuard {
+    _entry: Arc<ThreadGateEntry>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
 #[derive(Default)]
 struct ThreadRuns {
-    gates: BTreeMap<ThreadKey, Weak<AsyncMutex<()>>>,
+    gates: BTreeMap<ThreadKey, Weak<ThreadGateEntry>>,
     #[cfg(feature = "test-support")]
     gate_waiters: BTreeMap<ThreadKey, usize>,
     admitting: BTreeMap<AgentRunId, Cancellation>,
     active: BTreeMap<ThreadKey, Arc<ActiveRun>>,
+    abandoned: BTreeMap<ThreadKey, ClaimTarget>,
 }
 
 #[cfg(feature = "test-support")]
@@ -273,9 +330,32 @@ struct ActiveRun {
     stream: Arc<RunStream>,
     cancellation: Cancellation,
     lease: RunRevocationLease,
-    owner: OwnerLease,
+    owner: Arc<OwnerLease>,
     _slot: Arc<OwnedSemaphorePermit>,
     admitted: AtomicBool,
+}
+
+impl ActiveRun {
+    pub(super) fn claim_target(&self) -> ClaimTarget {
+        ClaimTarget {
+            id: self.id.clone(),
+            scope: self.scope.clone(),
+            thread: self.thread.clone(),
+            auth: self.auth.clone(),
+            request: self.request.clone(),
+            owner: Arc::clone(&self.owner),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum SettlementMode {
+    /// Called inline from `launch()` while no detached worker owns the claim yet.
+    InlineLaunch,
+    /// Called from `run_task()` while holding the thread gate; live retryable
+    /// errors return `Uncertain` immediately so `run_task` drops the gate
+    /// before sleeping.
+    DetachedDrain,
 }
 
 enum LaunchOutcome {
@@ -359,7 +439,7 @@ impl AgentRunSupervisor {
                 revocations,
                 coordination,
                 run_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CHAT_RUNS)),
-                threads: Mutex::new(ThreadRuns::default()),
+                threads: Arc::new(Mutex::new(ThreadRuns::default())),
                 shutdown: Cancellation::default(),
                 #[cfg(feature = "test-support")]
                 active_tasks: std::sync::atomic::AtomicUsize::new(0),
@@ -1095,20 +1175,123 @@ impl AgentRunSupervisor {
         Ok(())
     }
 
-    fn thread_gate(&self, scope: &HistoryScope, thread: &ChatThreadId) -> Arc<AsyncMutex<()>> {
+    fn thread_gate(&self, scope: &HistoryScope, thread: &ChatThreadId) -> Arc<ThreadGateEntry> {
         let mut state = self
             .inner
             .threads
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        state.gates.retain(|_, gate| gate.strong_count() != 0);
         let key = (scope.space_id.clone(), thread.clone());
-        if let Some(gate) = state.gates.get(&key).and_then(Weak::upgrade) {
-            return gate;
+        if let Some(entry) = state.gates.get(&key).and_then(Weak::upgrade) {
+            return entry;
         }
-        let gate = Arc::new(AsyncMutex::new(()));
-        state.gates.insert(key, Arc::downgrade(&gate));
-        gate
+        let entry = Arc::new(ThreadGateEntry {
+            mutex: Arc::new(AsyncMutex::new(())),
+            threads: Arc::downgrade(&self.inner.threads),
+            key: key.clone(),
+        });
+        state.gates.insert(key, Arc::downgrade(&entry));
+        entry
+    }
+
+    fn record_abandoned_claim(&self, run: &ActiveRun) {
+        if run.owner.check().is_err() {
+            return;
+        }
+        let key = (run.scope.space_id.clone(), run.thread.clone());
+        let mut state = self
+            .inner
+            .threads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !state.abandoned.contains_key(&key)
+            && state.abandoned.len() >= MAX_ABANDONED_CLAIMS
+            && let Some(evict_key) = state
+                .abandoned
+                .iter()
+                .find(|(_, claim)| claim.owner.check().is_err())
+                .map(|(k, _)| k.clone())
+                .or_else(|| state.abandoned.keys().next().cloned())
+        {
+            state.abandoned.remove(&evict_key);
+        }
+        state.abandoned.insert(key, run.claim_target());
+    }
+
+    pub(super) fn clear_abandoned_claim(
+        &self,
+        scope: &HistoryScope,
+        thread: &ChatThreadId,
+        run_id: Option<&AgentRunId>,
+    ) {
+        let key = (scope.space_id.clone(), thread.clone());
+        let mut state = self
+            .inner
+            .threads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state
+            .abandoned
+            .get(&key)
+            .is_some_and(|claim| run_id.is_none_or(|id| &claim.id == id))
+        {
+            state.abandoned.remove(&key);
+        }
+    }
+
+    /// Reclaims a same-generation claim previously abandoned by this supervisor
+    /// after transient `Internal` cleanup exhaustion so the thread cannot wedge
+    /// waiting for a writer generation turnover.
+    pub(super) async fn reclaim_abandoned_claim(
+        &self,
+        scope: &HistoryScope,
+        thread: &ChatThreadId,
+        orphaned: &AgentRunId,
+        deadline: Instant,
+    ) -> Result<bool, PortError> {
+        let key = (scope.space_id.clone(), thread.clone());
+        let claim = {
+            let mut state = self
+                .inner
+                .threads
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let Some(existing) = state.abandoned.get(&key) else {
+                return Ok(false);
+            };
+            if &existing.id != orphaned || existing.scope != *scope {
+                return Ok(false);
+            }
+            if existing.owner.check().is_err() {
+                state.abandoned.remove(&key);
+                return Ok(false);
+            }
+            existing.clone()
+        };
+        let mut retries = 0u8;
+        match self
+            .settle_claim_target(
+                &claim,
+                deadline,
+                SettlementPolicy::DismissBlockingPending,
+                SettlementMode::InlineLaunch,
+                &mut retries,
+            )
+            .await
+        {
+            ClaimSettlement::Cleared | ClaimSettlement::Changed => {
+                self.clear_abandoned_claim(scope, thread, Some(orphaned));
+                Ok(true)
+            }
+            ClaimSettlement::Pending | ClaimSettlement::Uncertain | ClaimSettlement::Abandoned => {
+                if claim.owner.check().is_err() {
+                    self.clear_abandoned_claim(scope, thread, Some(orphaned));
+                    Ok(false)
+                } else {
+                    Err(owner_unavailable())
+                }
+            }
+        }
     }
 
     #[cfg(feature = "test-support")]
@@ -1129,10 +1312,13 @@ impl AgentRunSupervisor {
         thread: &ChatThreadId,
         budget: &mut CallBudget,
         deadline: Instant,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>, PortError> {
-        let gate = self.thread_gate(scope, thread);
-        if let Ok(guard) = gate.clone().try_lock_owned() {
-            return Ok(guard);
+    ) -> Result<ThreadGateGuard, PortError> {
+        let entry = self.thread_gate(scope, thread);
+        if let Ok(guard) = entry.mutex.clone().try_lock_owned() {
+            return Ok(ThreadGateGuard {
+                _entry: entry,
+                _guard: guard,
+            });
         }
         #[cfg(feature = "test-support")]
         let _wait_guard = {
@@ -1150,7 +1336,11 @@ impl AgentRunSupervisor {
                 key,
             }
         };
-        lock_gate(gate, &self.inner.shutdown, budget, deadline).await
+        let guard = lock_gate(entry.mutex.clone(), &self.inner.shutdown, budget, deadline).await?;
+        Ok(ThreadGateGuard {
+            _entry: entry,
+            _guard: guard,
+        })
     }
 
     fn active(&self, scope: &HistoryScope, thread: &ChatThreadId) -> Option<Arc<ActiveRun>> {
@@ -1325,18 +1515,29 @@ impl AgentRunSupervisor {
         if let Some(previous) = leaf.thread.active_run.as_ref()
             && predecessor_id.is_none()
         {
-            if thread.active_run.as_ref() != Some(previous) || !owner.can_recover(previous) {
-                return Ok(LaunchOutcome::Settled(owner_unavailable()));
-            }
-            refresh_account(&mut account, launch_deadline)?;
-            let recovered = self
-                .recover_orphaned_run(&account, &request.scope, &request.thread, previous, || {
-                    owner.check()?;
-                    lease.check()
-                })
-                .await?;
-            if recovered != FinishChatRunOutcome::Cleared {
-                return Err(owner_unavailable());
+            if !self
+                .reclaim_abandoned_claim(&request.scope, &request.thread, previous, launch_deadline)
+                .await?
+            {
+                if thread.active_run.as_ref() != Some(previous) || !owner.can_recover(previous) {
+                    return Ok(LaunchOutcome::Settled(owner_unavailable()));
+                }
+                refresh_account(&mut account, launch_deadline)?;
+                let recovered = self
+                    .recover_orphaned_run(
+                        &account,
+                        &request.scope,
+                        &request.thread,
+                        previous,
+                        || {
+                            owner.check()?;
+                            lease.check()
+                        },
+                    )
+                    .await?;
+                if recovered != FinishChatRunOutcome::Cleared {
+                    return Err(owner_unavailable());
+                }
             }
             owner.check()?;
             lease.check()?;
@@ -1379,7 +1580,7 @@ impl AgentRunSupervisor {
             )),
             cancellation,
             lease,
-            owner,
+            owner: Arc::new(owner),
             _slot: slot,
             admitted: AtomicBool::new(false),
         });
@@ -1393,6 +1594,7 @@ impl AgentRunSupervisor {
             if self.inner.shutdown.is_cancelled() {
                 return Ok(LaunchOutcome::Settled(owner_unavailable()));
             }
+            threads.abandoned.remove(&key);
             threads.active.insert(key.clone(), state.clone())
         };
         struct ActiveCandidateGuard<'a> {
@@ -1476,6 +1678,7 @@ impl AgentRunSupervisor {
                 &state,
                 launch_deadline,
                 SettlementPolicy::PreservePending,
+                SettlementMode::InlineLaunch,
                 &mut launch_internal_retries,
             )
             .await
@@ -1520,6 +1723,7 @@ impl AgentRunSupervisor {
             }
             ClaimSettlement::Abandoned => {
                 candidate_guard.disarmed = true;
+                self.record_abandoned_claim(&state);
                 if let Some(previous) = candidate_guard.previous.take() {
                     self.restore_predecessor(key, Some(previous));
                 } else {
@@ -1568,6 +1772,20 @@ impl AgentRunSupervisor {
         run: &ActiveRun,
         deadline: Instant,
         policy: SettlementPolicy,
+        mode: SettlementMode,
+        internal_retries: &mut u8,
+    ) -> ClaimSettlement {
+        let target = run.claim_target();
+        self.settle_claim_target(&target, deadline, policy, mode, internal_retries)
+            .await
+    }
+
+    async fn settle_claim_target(
+        &self,
+        run: &ClaimTarget,
+        deadline: Instant,
+        policy: SettlementPolicy,
+        mode: SettlementMode,
         internal_retries: &mut u8,
     ) -> ClaimSettlement {
         const MAX_DRAIN_INTERNAL_RETRIES: u8 = 8;
@@ -1741,7 +1959,15 @@ impl AgentRunSupervisor {
                 Err(error) if !should_retry_cleanup(&error, internal_retries) || !owner_live => {
                     return ClaimSettlement::Abandoned;
                 }
-                Err(_) => (),
+                Err(_) => {
+                    if mode == SettlementMode::DetachedDrain && !self.inner.shutdown.is_cancelled()
+                    {
+                        // Release the thread gate in `run_task` before sleeping so
+                        // concurrent submissions/redactions are never blocked by
+                        // live backoff sleeps on `finish_run_if_queue_empty`.
+                        return ClaimSettlement::Uncertain;
+                    }
+                }
             }
             let wait = delay.min(deadline.saturating_duration_since(Instant::now()));
             if wait.is_zero() {

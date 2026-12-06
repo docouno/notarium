@@ -2649,14 +2649,13 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::AbilitySummary> {
         self.inner.ability_summary(ctx, identity)
     }
-    fn pin_schedule_abilities(
+    fn pin_schedule_abilities_checked(
         &self,
         ctx: AccountContext,
         refs: Vec<notarium_core::ports::AbilityRef>,
         muted: std::collections::BTreeSet<AbilityIdentity>,
-    ) -> notarium_core::ports::PortFuture<'_, Box<dyn notarium_core::ports::ScheduleAbilityLease>>
-    {
-        self.inner.pin_schedule_abilities(ctx, refs, muted)
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ScheduleAbilityPin> {
+        self.inner.pin_schedule_abilities_checked(ctx, refs, muted)
     }
     fn pin_ability_revision(
         &self,
@@ -15188,12 +15187,12 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 self.inner.ability_summary(ctx, identity)
             }
         }
-        fn pin_schedule_abilities(
+        fn pin_schedule_abilities_checked(
             &self,
             _: AccountContext,
             _: Vec<AbilityRef>,
             _: BTreeSet<AbilityIdentity>,
-        ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
+        ) -> PortFuture<'_, notarium_core::ports::ScheduleAbilityPin> {
             unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
         }
         fn note(&self, ctx: AccountContext, note: NoteRef) -> PortFuture<'_, CatalogNote> {
@@ -20981,7 +20980,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 target: EgressTarget::InAppProvider {
                     provider: local_26b_alt.resource.id.clone(),
                     model: local_26b_alt.model.clone(),
-                    primary_project: None,
+                    primary_project: Some(s1_primary_project.clone()),
                 },
                 request_key: CommandKey::from_bytes([
                     0xC5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6,
@@ -21044,6 +21043,118 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
 
     // Stage 3b (Space incarnation rotation): rotate `s2`'s incarnation via `restore_cursors`,
     // then replay `s2_p1_cursor` -> must fail `HistoryIncarnationMismatch`!
+    // (c2) `list_notes` Stage-1 cursor invariants on FOREIGN Space `s2_p1_handle`:
+    //      seed 2 UserDoc notes so `nextCursor` is guaranteed present, then verify
+    //      that limit mismatch and `s2` Editor->Viewer `write_classes` downgrade
+    //      fail Stage 1 `CursorScopeMismatch` with ZERO taint (falling through to
+    //      Stage 3 on foreign Space `s2` would taint), while editing an unrelated
+    //      Space's grant preserves valid pagination.
+    for (idx, title) in [(1u8, "S2 Stage1 Note A"), (2u8, "S2 Stage1 Note B")] {
+        fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human_with_s2.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xC5, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, idx,
+                    ]),
+                },
+                "create_note",
+                json!({
+                    "project": s2_p1_handle,
+                    "title": title,
+                    "body": format!("# {title}\n\nForeign Space pagination seed."),
+                }),
+            )
+            .await
+            .expect("create note in foreign s2_p1_handle for list_notes Stage-1 checks");
+    }
+    let (_ln_auth, ln_acc) = make_in_app_run(9, human_with_s2.auth().spaces().clone());
+    let ln_page1 = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&ln_acc, 40),
+            "list_notes",
+            json!({ "project": s2_p1_handle, "limit": 1 }),
+        )
+        .await
+        .expect("list_notes page 1 on foreign s2_p1_handle")
+        .structured_content;
+    let ln_cursor = ln_page1["nextCursor"]
+        .as_str()
+        .expect("2-note foreign project must emit list_notes nextCursor");
+
+    let (auth_lim, acc_lim) = make_in_app_run(9, human_with_s2.auth().spaces().clone());
+    let lim_err = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_lim, 41),
+            "list_notes",
+            json!({ "project": s2_p1_handle, "limit": 2, "cursor": ln_cursor }),
+        )
+        .await;
+    assert!(
+        matches!(
+            lim_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::CursorScopeMismatch
+        ),
+        "pg={pg}: foreign list_notes limit mismatch must fail Stage 1 CursorScopeMismatch, got {:?}",
+        lim_err.err()
+    );
+    assert!(
+        !auth_lim.taint().is_tainted(),
+        "pg={pg}: Stage-1 limit mismatch on foreign Space must not taint"
+    );
+
+    let mut downgraded = human_with_s2.auth().spaces().clone();
+    if let Some(g) = downgraded.get_mut(&s2_rec.scope.space_id) {
+        g.write_classes.clear();
+    }
+    let (auth_ro, acc_ro) = make_in_app_run(9, downgraded);
+    let ro_err = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_ro, 42),
+            "list_notes",
+            json!({ "project": s2_p1_handle, "limit": 1, "cursor": ln_cursor }),
+        )
+        .await;
+    assert!(
+        matches!(
+            ro_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::CursorScopeMismatch
+        ),
+        "pg={pg}: foreign list_notes write_classes downgrade must fail Stage 1 CursorScopeMismatch, got {:?}",
+        ro_err.err()
+    );
+    assert!(
+        !auth_ro.taint().is_tainted(),
+        "pg={pg}: Stage-1 write_classes downgrade on foreign Space must not taint"
+    );
+
+    let mut unrelated_changed = human_with_s2.auth().spaces().clone();
+    if let Some(g) = unrelated_changed.get_mut(&personal_scope.scope().space_id) {
+        g.write_classes.clear();
+    }
+    let (_auth_unrel, acc_unrel) = make_in_app_run(9, unrelated_changed);
+    let ok_page2 = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_unrel, 43),
+            "list_notes",
+            json!({ "project": s2_p1_handle, "limit": 1, "cursor": ln_cursor }),
+        )
+        .await;
+    assert!(
+        ok_page2.is_ok(),
+        "pg={pg}: changing an unrelated Space grant must not break foreign list_notes pagination, got {:?}",
+        ok_page2.err()
+    );
+
+    // (c3) Rotate s2's incarnation and assert cursor replay fails `HistoryIncarnationMismatch`.
     let s2_latest = fixture
         .canonical
         .read_space(&s2_rec.scope.space_id)
@@ -21229,89 +21340,11 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .await
         .expect("oldest active ability cursor must survive ProjectUnavailable start_session without eviction")
         .structured_content;
-    assert_eq!(
-        survived_page["items"].as_array().map(Vec::len),
-        Some(1),
-        "pg={pg}: oldest active cursor must still return its next page"
-    );
-
-    // (e) `list_notes` Stage-1 cursor invariants: limit mismatch and Editor->Viewer
-    //     write-class downgrade (affecting `folderPage.createWith`) fail Stage 1
-    //     `CursorScopeMismatch` with zero taint, while unrelated Space grant edits
-    //     preserve valid pagination.
-    let (_ln_auth, ln_acc) = make_in_app_run(9, human_with_s2.auth().spaces().clone());
-    let ln_page1 = fixture
-        .registry
-        .call_tool(
-            in_app_ctx(&ln_acc, 40),
-            "list_notes",
-            json!({ "project": proj_handle, "limit": 1 }),
-        )
-        .await
-        .expect("list_notes page 1 for Stage-1 checks")
-        .structured_content;
-    if let Some(ln_cursor) = ln_page1["nextCursor"].as_str() {
-        let (auth_lim, acc_lim) = make_in_app_run(9, human_with_s2.auth().spaces().clone());
-        let lim_err = fixture
-            .registry
-            .call_tool(
-                in_app_ctx(&acc_lim, 41),
-                "list_notes",
-                json!({ "project": proj_handle, "limit": 2, "cursor": ln_cursor }),
-            )
-            .await;
-        assert!(
-            matches!(
-                lim_err,
-                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                    if diagnostic.reason == ValidationReason::CursorScopeMismatch
-            ),
-            "pg={pg}: list_notes limit mismatch must fail Stage 1 CursorScopeMismatch, got {:?}",
-            lim_err.err()
+        assert_eq!(
+            survived_page["items"].as_array().map(Vec::len),
+            Some(1),
+            "pg={pg}: oldest active cursor must still return its next page"
         );
-        assert!(!auth_lim.taint().is_tainted());
-
-        let mut downgraded = human_with_s2.auth().spaces().clone();
-        if let Some(g) = downgraded.get_mut(&personal_scope.scope().space_id) {
-            g.write_classes.clear();
-        }
-        let (auth_ro, acc_ro) = make_in_app_run(9, downgraded);
-        let ro_err = fixture
-            .registry
-            .call_tool(
-                in_app_ctx(&acc_ro, 42),
-                "list_notes",
-                json!({ "project": proj_handle, "limit": 1, "cursor": ln_cursor }),
-            )
-            .await;
-        assert!(
-            matches!(
-                ro_err,
-                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                    if diagnostic.reason == ValidationReason::CursorScopeMismatch
-            ),
-            "pg={pg}: list_notes write_classes downgrade must fail Stage 1 CursorScopeMismatch, got {:?}",
-            ro_err.err()
-        );
-        assert!(!auth_ro.taint().is_tainted());
-
-        let mut unrelated_changed = human_with_s2.auth().spaces().clone();
-        unrelated_changed.remove(&s2_rec.scope.space_id);
-        let (_auth_unrel, acc_unrel) = make_in_app_run(9, unrelated_changed);
-        let ok_page2 = fixture
-            .registry
-            .call_tool(
-                in_app_ctx(&acc_unrel, 43),
-                "list_notes",
-                json!({ "project": proj_handle, "limit": 1, "cursor": ln_cursor }),
-            )
-            .await;
-            assert!(
-                ok_page2.is_ok(),
-                "pg={pg}: changing an unrelated Space grant must not break list_notes pagination, got {:?}",
-                ok_page2.err()
-            );
-        }
     })
     .await;
 

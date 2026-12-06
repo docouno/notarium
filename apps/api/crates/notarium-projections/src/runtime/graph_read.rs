@@ -88,7 +88,12 @@ impl ProjectionEngine {
                     if matches!(
                         &err,
                         PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                            if diagnostic.reason == ValidationReason::InvalidQuery
+                            if !matches!(
+                                diagnostic.reason,
+                                ValidationReason::CursorStale
+                                    | ValidationReason::NotReady
+                                    | ValidationReason::GenerationMismatch
+                            )
                     ) {
                         ctx.commit_staged_taint(&staged);
                     }
@@ -111,6 +116,18 @@ impl ProjectionEngine {
         }
         let scope = ctx.scope();
         self.preauthorize_projection_read(ctx, |permit| {
+            super::read::can_view_space_entry(permit, ctx, permit.root_folder_id(), true)?;
+            query.filter.validate_declared(&BTreeMap::new())?;
+            if let Some(causal) = &query.causal {
+                match causal {
+                    CausalBasis::Await(watermarks) => {
+                        watermarks.required(scope)?;
+                    }
+                    CausalBasis::Exact(receipts) => {
+                        receipts.for_scope(scope)?;
+                    }
+                }
+            }
             can_view_graph_query(permit, ctx, permit.root_folder_id(), &query.tier)
         })
         .await?;

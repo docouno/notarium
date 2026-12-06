@@ -741,21 +741,15 @@ pub(super) async fn retrieve(
         } else {
             RetrievalKind::FullText
         };
-        call.registry
-            .telemetry
-            .record_agent_retrieval(
-                call.account(),
-                AgentRetrieval {
-                    id: call.call_id.clone(),
-                    call: Some(call.call_id.clone()),
-                    kind,
-                    result_count: u32::try_from(hits.len())
-                        .map_err(|_| DomainError::validation(ValidationReason::InvalidLimit))?,
-                    hits,
-                    top_score: best,
-                },
-            )
-            .await?;
+        call.set_pending_retrieval(AgentRetrieval {
+            id: call.call_id.clone(),
+            call: Some(call.call_id.clone()),
+            kind,
+            result_count: u32::try_from(hits.len())
+                .map_err(|_| DomainError::validation(ValidationReason::InvalidLimit))?,
+            hits,
+            top_score: best,
+        });
 
         let mut result = if recall {
             json!({"sources": output, "context": combined, "tokens": budget - remaining,

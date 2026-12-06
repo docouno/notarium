@@ -362,12 +362,12 @@ impl ControlCatalogPort for Catalog {
                 .ok_or(DomainError::ResourceNotFound.into())
         })
     }
-    fn pin_schedule_abilities(
+    fn pin_schedule_abilities_checked(
         &self,
         ctx: AccountContext,
         refs: Vec<AbilityRef>,
-        _muted: std::collections::BTreeSet<AbilityIdentity>,
-    ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
+        muted: std::collections::BTreeSet<AbilityIdentity>,
+    ) -> PortFuture<'_, notarium_core::ports::ScheduleAbilityPin> {
         Box::pin(async move {
             if self.pin_schedule_gate.enabled.swap(false, Ordering::SeqCst) {
                 self.pin_schedule_gate.entered.add_permits(1);
@@ -385,35 +385,56 @@ impl ControlCatalogPort for Catalog {
                 .find(|(id, _)| !ctx.auth().is_instance_space(id))
                 .ok_or(DomainError::ResourceNotFound)?;
             let facts = self.space(ctx.budget.clone(), space.clone()).await?;
+            let mut mismatched = refs
+                .iter()
+                .any(|reference| muted.contains(&reference.identity));
             if let Some(folder_id) = &grant.project_root {
-                self.project(
-                    SpaceContext::new(
-                        ctx.auth().clone(),
-                        facts.history.clone(),
-                        ctx.budget.clone(),
-                    )?,
-                    FolderRef {
-                        space_id: space.clone(),
-                        folder_id: folder_id.clone(),
-                    },
-                )
-                .await?;
+                match self
+                    .project(
+                        SpaceContext::new(
+                            ctx.auth().clone(),
+                            facts.history.clone(),
+                            ctx.budget.clone(),
+                        )?,
+                        FolderRef {
+                            space_id: space.clone(),
+                            folder_id: folder_id.clone(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                        mismatched = true;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             let entries = self.ability_entries.lock().unwrap();
             let mut summaries = Vec::with_capacity(refs.len());
-            for reference in refs {
-                let summary = entries
-                    .iter()
-                    .rev()
-                    .find(|entry| entry.reference.identity == reference.identity)
-                    .filter(|entry| entry.reference == reference)
-                    .ok_or(DomainError::ResourceNotFound)?;
-                summaries.push(summary.clone());
+            if !mismatched {
+                for reference in refs {
+                    let Some(summary) = entries
+                        .iter()
+                        .rev()
+                        .find(|entry| entry.reference.identity == reference.identity)
+                        .filter(|entry| entry.reference == reference)
+                    else {
+                        mismatched = true;
+                        break;
+                    };
+                    summaries.push(summary.clone());
+                }
             }
-            Ok(Box::new(TestSchedulePin {
+            let lease = Box::new(TestSchedulePin {
                 history: facts.history,
-                summaries,
-            }) as Box<dyn ScheduleAbilityLease>)
+                summaries: if mismatched { Vec::new() } else { summaries },
+            }) as Box<dyn ScheduleAbilityLease>;
+            if mismatched {
+                Ok(notarium_core::ports::ScheduleAbilityPin::Mismatched(lease))
+            } else {
+                Ok(notarium_core::ports::ScheduleAbilityPin::Ready(lease))
+            }
         })
     }
     fn note(&self, ctx: AccountContext, note: NoteRef) -> PortFuture<'_, CatalogNote> {

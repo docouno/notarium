@@ -160,7 +160,21 @@ pub(crate) struct HubInner {
 #[derive(Clone, Debug, Default)]
 struct UnsettledRoomMeta {
     policy_evicted_scopes: HashSet<EvictedPeerScope>,
+    policy_evictions_overflowed: bool,
     opening_space_epoch: AuthorityVersion,
+}
+
+impl UnsettledRoomMeta {
+    fn record_policy_eviction(&mut self, evicted: EvictedPeerScope) {
+        if self.policy_evicted_scopes.contains(&evicted) {
+            return;
+        }
+        if self.policy_evicted_scopes.len() < crate::room::MAX_TRACKED_POLICY_EVICTIONS {
+            self.policy_evicted_scopes.insert(evicted);
+        } else {
+            self.policy_evictions_overflowed = true;
+        }
+    }
 }
 
 struct PeerRegistration {
@@ -671,9 +685,10 @@ impl CollabHub {
                 });
                 let matches_evicted_now =
                     affected.contains(&(scope.space_id.clone(), note.clone()));
-                let matches_prior_policy = meta.policy_evicted_scopes.iter().any(|evicted_scope| {
-                    evicted_scope.matches_selector_versioned(selector, authority_version)
-                });
+                let matches_prior_policy = meta.policy_evictions_overflowed
+                    || meta.policy_evicted_scopes.iter().any(|evicted_scope| {
+                        evicted_scope.matches_selector_versioned(selector, authority_version)
+                    });
                 matches_space_close || matches_evicted_now || matches_prior_policy
             })
             .map(|(key, _)| key.clone())
@@ -855,14 +870,11 @@ impl HubInner {
     /// Lock order across `HubInner` is strictly:
     /// `peers` -> `active` -> `unsettled_shutdown_rooms`.
     pub fn unregister_peer(&self, id: u64, revoked: bool) {
-        let evicted = {
-            let mut peers = self.peers.lock().expect("peer registry");
-            peers
-                .remove(&id)
-                .and_then(|peer| revoked.then_some((peer.scope, peer.note, peer.evicted_scope)))
-        };
-        if let Some((scope, note, evicted_scope)) = evicted {
-            self.record_policy_eviction_for_key(&scope, &note, evicted_scope);
+        let mut peers = self.peers.lock().expect("peer registry");
+        if let Some(peer) = peers.remove(&id)
+            && revoked
+        {
+            self.record_policy_eviction_for_key(&peer.scope, &peer.note, peer.evicted_scope);
         }
     }
 
@@ -887,7 +899,7 @@ impl HubInner {
             .lock()
             .expect("shutdown rooms");
         if let Some(meta) = unsettled.get_mut(&(scope.clone(), note.clone())) {
-            meta.policy_evicted_scopes.insert(evicted);
+            meta.record_policy_eviction(evicted);
         }
     }
 
@@ -998,8 +1010,11 @@ impl HubInner {
         {
             active.remove(&key);
             if !settled {
+                let (policy_evicted_scopes, policy_evictions_overflowed) =
+                    room.unsettled_policy_evictions();
                 let meta = UnsettledRoomMeta {
-                    policy_evicted_scopes: room.unsettled_policy_evictions(),
+                    policy_evicted_scopes,
+                    policy_evictions_overflowed,
                     opening_space_epoch: room.opening_space_epoch(),
                 };
                 self.unsettled_shutdown_rooms
@@ -2625,7 +2640,8 @@ mod tests {
             .unwrap()
         };
 
-        // 1. Overlapping policy evictions on a RoomHandle: deduplicated and ABA-free.
+        // 1. Overlapping policy evictions on a RoomHandle: deduplicated, ABA-free,
+        //    max-gen overwrite preserved, and bounded at `MAX_TRACKED_POLICY_EVICTIONS`.
         let room =
             RoomHandle::detached_for_test(scope.clone(), note.clone(), Arc::from("test-owner"));
         let ctx_a = make_ctx(0xA1, 1);
@@ -2636,9 +2652,28 @@ mod tests {
         let g1_dup = room.record_policy_eviction(scope_a.clone());
         assert!(g1_dup > g1);
         let g2 = room.record_policy_eviction(scope_b.clone());
-        assert_eq!(room.unsettled_policy_evictions().len(), 2);
+        assert_eq!(
+            room.tracked_policy_eviction_len(),
+            2,
+            "internal map must deduplicate duplicate scope_a entries"
+        );
+        let (unsettled_initial, overflow_initial) = room.unsettled_policy_evictions();
+        assert_eq!(unsettled_initial.len(), 2);
+        assert!(!overflow_initial);
+        // Settle only `g1` first: `scope_a` MUST remain unsettled at `g1_dup` (proving max-gen overwrite).
+        room.mark_policy_eviction_settled(g1);
+        assert_eq!(
+            room.policy_eviction_matching(|s| {
+                s.matches_selector_versioned(
+                    &RevocationSelector::Principal(PrincipalId::from_bytes([0xA1; 16])),
+                    2,
+                )
+            }),
+            Some(g1_dup),
+            "settling stale g1 must retain scope_a at newer generation g1_dup"
+        );
         room.mark_policy_eviction_settled(g1_dup);
-        let after_partial = room.unsettled_policy_evictions();
+        let (after_partial, _) = room.unsettled_policy_evictions();
         assert!(
             !after_partial.contains(&scope_a) && after_partial.contains(&scope_b),
             "settling gen <= g1_dup must retain newer scope_b eviction"
@@ -2653,19 +2688,88 @@ mod tests {
             Some(g2)
         );
         room.mark_policy_eviction_settled(g2);
-        assert!(room.unsettled_policy_evictions().is_empty());
+        let (empty_scopes, empty_overflow) = room.unsettled_policy_evictions();
+        assert!(empty_scopes.is_empty() && !empty_overflow);
 
-        // 2. Fallback into `unsettled_shutdown_rooms` when `active` does not contain the room
-        //    (e.g., `PeerState::Ending` unregistering after `room_stopped(settled = false)`).
+        // Overflow bound on RoomHandle: >128 distinct scopes cap storage at 128 and
+        // conservatively match any selector until settled.
+        let mut last_overflow_gen = 0u64;
+        for idx in 0..=(crate::room::MAX_TRACKED_POLICY_EVICTIONS as u64 + 4) {
+            let mut p = [0u8; 16];
+            p[..8].copy_from_slice(&(idx + 1).to_le_bytes());
+            let ver = 1;
+            let mut grant = SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            };
+            let _ = &mut grant;
+            let verified = VerifiedHuman::attest(
+                PrincipalId::from_bytes(p),
+                GrantId::from_bytes(p),
+                BTreeMap::from([(scope.space_id.clone(), grant)]),
+                false,
+            )
+            .with_principal_version(ver)
+            .with_space_versions(BTreeMap::from([(scope.space_id.clone(), (ver, 1))]));
+            let ctx_i = SpaceContext::new(
+                EngineAuthContext::for_human(verified),
+                scope.clone(),
+                CallBudget {
+                    request: RequestId::from_bytes(p),
+                    cancellation: Cancellation::default(),
+                    remaining: Duration::from_secs(5),
+                },
+            )
+            .unwrap();
+            last_overflow_gen = room.record_policy_eviction(EvictedPeerScope::from_context(&ctx_i));
+        }
+        assert_eq!(
+            room.tracked_policy_eviction_len(),
+            crate::room::MAX_TRACKED_POLICY_EVICTIONS,
+            "RoomHandle eviction tracking must stay capped at MAX_TRACKED_POLICY_EVICTIONS"
+        );
+        assert_eq!(
+            room.policy_eviction_matching(|_| false),
+            Some(last_overflow_gen),
+            "overflowed RoomHandle must conservatively match any revocation selector"
+        );
+        let (_, overflowed_flag) = room.unsettled_policy_evictions();
+        assert!(overflowed_flag);
+        room.mark_policy_eviction_settled(last_overflow_gen);
+        assert!(room.policy_eviction_matching(|_| false).is_none());
+
+        // 2. Fallback into `unsettled_shutdown_rooms` even when `active` holds a
+        //    replacement room for a DIFFERENT HistoryIncarnation (proving incarnation guard).
+        let replacement_scope = HistoryScope {
+            space_id: scope.space_id.clone(),
+            incarnation: HistoryIncarnation::from_bytes([0xEE; 16]),
+        };
+        let replacement_room = RoomHandle::detached_for_test(
+            replacement_scope,
+            note.clone(),
+            Arc::from("replacement-owner"),
+        );
+        hub.0.active.lock().unwrap().insert(
+            (scope.space_id.clone(), note.clone()),
+            replacement_room.clone(),
+        );
         hub.0.unsettled_shutdown_rooms.lock().unwrap().insert(
             (scope.clone(), note.clone()),
             UnsettledRoomMeta {
                 policy_evicted_scopes: HashSet::new(),
+                policy_evictions_overflowed: false,
                 opening_space_epoch: 1,
             },
         );
         hub.0
             .record_policy_eviction_for_key(&scope, &note, scope_a.clone());
+        assert_eq!(
+            replacement_room.tracked_policy_eviction_len(),
+            0,
+            "old-incarnation eviction must not pollute active replacement room"
+        );
         {
             let map = hub.0.unsettled_shutdown_rooms.lock().unwrap();
             let meta = map.get(&(scope.clone(), note.clone())).unwrap();
@@ -2686,6 +2790,11 @@ mod tests {
                 )
             }));
         }
+        hub.0
+            .active
+            .lock()
+            .unwrap()
+            .remove(&(scope.space_id.clone(), note.clone()));
 
         drop(hub);
         assert!(

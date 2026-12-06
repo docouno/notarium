@@ -243,6 +243,23 @@ impl ControlService {
                     res = tx.commit() => res?,
                 }
             } else {
+                let pin_deadline = tx.pin_deadline();
+                let pg_commit_budget = match pin_deadline {
+                    Some(dl) => {
+                        let rem = dl
+                            .saturating_duration_since(std::time::Instant::now())
+                            .saturating_sub(Duration::from_millis(100));
+                        if rem.is_zero() {
+                            let _ = tx.rollback().await;
+                            return Err(unavailable(
+                                "canonical schedule pin expired before control commit",
+                                CommitEffect::NotCommitted,
+                            ));
+                        }
+                        rem.min(DETACHED_DELIVERY_BUDGET)
+                    }
+                    None => DETACHED_DELIVERY_BUDGET,
+                };
                 let commit_outcome = tokio::select! {
                     biased;
                     () = shutdown.cancelled() => {
@@ -251,7 +268,7 @@ impl ControlService {
                             CommitEffect::Unknown,
                         ));
                     }
-                    res = tokio::time::timeout(DETACHED_DELIVERY_BUDGET, tx.commit()) => res,
+                    res = tokio::time::timeout(pg_commit_budget, tx.commit()) => res,
                 };
                 match commit_outcome {
                     Ok(Ok(())) => {}

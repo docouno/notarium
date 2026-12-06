@@ -591,6 +591,7 @@ impl ToolRegistry {
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
+            pending_retrieval: std::sync::Mutex::new(None),
             committed: std::sync::atomic::AtomicBool::new(false),
             replayed: std::sync::atomic::AtomicBool::new(false),
             check_writes: std::sync::atomic::AtomicBool::new(check_writes),
@@ -788,6 +789,20 @@ impl ToolRegistry {
             pre_telemetry_rejected = true;
         }
 
+        // Commit deferred retrieval audit strictly after `McpToolResult::new`
+        // and the ExternalMcp pre-telemetry release gate succeed, so a mid-call
+        // Space/class revocation never leaves split-brain `agent_retrievals`
+        // rows paired with a `Failed` / 0-byte `agent_calls` record.
+        if result.is_ok()
+            && let Some(retrieval) = call.take_pending_retrieval()
+            && let Err(error) = self
+                .telemetry
+                .record_agent_retrieval(call.account(), retrieval)
+                .await
+        {
+            result = Err(error);
+        }
+
         let (outcome, failure) = match &result {
             Ok(_) => (AgentOutcome::Succeeded, None),
             Err(error) => classify_failure(error),
@@ -930,6 +945,7 @@ struct ToolCallContext<'a> {
     egress: std::sync::Mutex<BranchEgressScope>,
     selection_cache: SelectionCache,
     tentative_plans: std::sync::Mutex<Vec<CommandKey>>,
+    pending_retrieval: std::sync::Mutex<Option<notarium_core::ports::AgentRetrieval>>,
     committed: std::sync::atomic::AtomicBool,
     replayed: std::sync::atomic::AtomicBool,
     check_writes: std::sync::atomic::AtomicBool,
@@ -938,6 +954,20 @@ struct ToolCallContext<'a> {
 }
 
 impl<'a> ToolCallContext<'a> {
+    pub(super) fn set_pending_retrieval(&self, retrieval: notarium_core::ports::AgentRetrieval) {
+        *self
+            .pending_retrieval
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(retrieval);
+    }
+
+    fn take_pending_retrieval(&self) -> Option<notarium_core::ports::AgentRetrieval> {
+        self.pending_retrieval
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     pub(super) fn mark_committed(&self) {
         self.committed
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1060,6 +1090,7 @@ impl<'a> ToolCallContext<'a> {
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
+            pending_retrieval: std::sync::Mutex::new(None),
             committed: std::sync::atomic::AtomicBool::new(false),
             replayed: std::sync::atomic::AtomicBool::new(false),
             check_writes: std::sync::atomic::AtomicBool::new(
@@ -1096,6 +1127,7 @@ impl<'a> ToolCallContext<'a> {
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
+            pending_retrieval: std::sync::Mutex::new(None),
             committed: std::sync::atomic::AtomicBool::new(false),
             replayed: std::sync::atomic::AtomicBool::new(false),
             check_writes: std::sync::atomic::AtomicBool::new(

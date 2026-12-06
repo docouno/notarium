@@ -1419,6 +1419,7 @@ async fn resolve_ability(
     explicit_project: Option<&str>,
     project_ref: Option<&FolderRef>,
     episode: Option<&EpisodeId>,
+    preloaded_episode: Option<&notarium_core::ports::AgentEpisode>,
     allow_muted: bool,
 ) -> Result<ResolvedAbility, PortError> {
     let trimmed = selector.trim();
@@ -1441,7 +1442,7 @@ async fn resolve_ability(
         explicit_project,
         project_ref,
         episode,
-        None,
+        preloaded_episode,
         false,
     )
     .await?;
@@ -1680,6 +1681,7 @@ async fn get(call: &mut ToolCallContext<'_>, args: GetArgs) -> Result<Value, Por
         args.project.as_deref(),
         None,
         args.session.as_ref(),
+        None,
         allow_muted,
     )
     .await?;
@@ -1973,7 +1975,7 @@ async fn replay_bound_role_payload(
     if !saved.already_active {
         call.mark_replayed();
     }
-    replay_bind_episode_role(call, episode_id, saved).await?;
+    replay_bind_episode_role(call, episode_id, saved, true).await?;
     replay_pinned_role_payload(call, saved, Some(budget_tokens), false)
         .await
         .map_err(|err| {
@@ -2046,6 +2048,15 @@ async fn use_ability(
 
     let prep_checkpoint = call.egress_checkpoint();
     let mut foreign_observed = false;
+    let preloaded_episode = match args.session.as_ref() {
+        Some(ep_id) => Some(
+            call.registry
+                .control
+                .get_episode(call.account(), ep_id.clone())
+                .await?,
+        ),
+        None => None,
+    };
     let prepared: Result<PreparedAbilityUse, PortError> = async {
         let resolved = resolve_ability(
             call,
@@ -2055,6 +2066,7 @@ async fn use_ability(
             args.project.as_deref(),
             None,
             args.session.as_ref(),
+            preloaded_episode.as_ref(),
             false,
         )
         .await?;
@@ -2169,11 +2181,13 @@ async fn use_ability(
             && call.auth.is_external_principal()
         {
             let explicit_space_override = args.space.is_some() && args.project.is_none();
+            let explicit_project = args.project.is_some().then_some(project.as_ref()).flatten();
             let plan = bind_episode_role_from_mcp(
                 call,
                 episode_id,
+                preloaded_episode.as_ref(),
                 &summary,
-                project.as_ref(),
+                explicit_project,
                 explicit_space_override,
             )
             .await?;
@@ -2236,6 +2250,7 @@ async fn replay_bind_episode_role(
     call: &ToolCallContext<'_>,
     episode_id: &EpisodeId,
     plan: &RoleBindPlan,
+    replayed_journal: bool,
 ) -> Result<(), PortError> {
     if !call.auth.is_external_principal()
         || call.auth.chat_audience() == Some(ChatAudience::Shared)
@@ -2247,11 +2262,13 @@ async fn replay_bind_episode_role(
         return Err(DomainError::CrossSpaceTainted.into());
     }
     if plan.already_active {
-        let _ = call
-            .registry
-            .control
-            .get_episode(call.account(), episode_id.clone())
-            .await?;
+        if replayed_journal {
+            let _ = call
+                .registry
+                .control
+                .get_episode(call.account(), episode_id.clone())
+                .await?;
+        }
         return Ok(());
     }
     call.registry
@@ -2276,8 +2293,9 @@ async fn replay_bind_episode_role(
 async fn bind_episode_role_from_mcp(
     call: &ToolCallContext<'_>,
     episode_id: &EpisodeId,
+    preloaded_episode: Option<&notarium_core::ports::AgentEpisode>,
     summary: &AbilitySummary,
-    project: Option<&FolderRef>,
+    explicit_project: Option<&FolderRef>,
     explicit_space_override: bool,
 ) -> Result<RoleBindPlan, PortError> {
     if !call.auth.is_external_principal()
@@ -2296,23 +2314,30 @@ async fn bind_episode_role_from_mcp(
         Some(saved) => (saved, true),
         None => {
             let built: Result<RoleBindPlan, PortError> = async {
-                let episode = call
-                    .registry
-                    .control
-                    .get_episode(call.account(), episode_id.clone())
-                    .await?;
+                let fetched_episode = match preloaded_episode {
+                    Some(_) => None,
+                    None => Some(
+                        call.registry
+                            .control
+                            .get_episode(call.account(), episode_id.clone())
+                            .await?,
+                    ),
+                };
+                let episode = preloaded_episode
+                    .or(fetched_episode.as_ref())
+                    .expect("episode loaded");
                 let hint_unavailable = episode
                     .diagnostics
                     .contains(&EpisodeDiagnostic::ProjectUnavailable);
-                let clear_project_hint = project.is_none() && explicit_space_override;
-                let effective_project = if let Some(proj) = project {
+                let clear_project_hint = explicit_project.is_none() && explicit_space_override;
+                let effective_project = if let Some(proj) = explicit_project {
                     Some(proj.clone())
                 } else if clear_project_hint {
                     None
                 } else {
                     episode.project_hint.clone()
                 };
-                if (hint_unavailable && project.is_none() && !clear_project_hint)
+                if (hint_unavailable && explicit_project.is_none() && !clear_project_hint)
                     || !role_scope_matches_project(
                         &summary.reference.scope,
                         effective_project.as_ref(),
@@ -2323,7 +2348,7 @@ async fn bind_episode_role_from_mcp(
                 if effective_project.is_none() {
                     session::ensure_space_wide_episode_admitted(call).await?;
                 }
-                if let Some(proj) = project {
+                if let Some(proj) = explicit_project {
                     session::project_for_folder(call, proj).await?;
                 }
                 let already_active = episode.active_role.as_ref() == Some(&summary.reference)
@@ -2332,7 +2357,7 @@ async fn bind_episode_role_from_mcp(
                 Ok(RoleBindPlan {
                     already_active,
                     role: summary.reference.clone(),
-                    project_hint: project.cloned(),
+                    project_hint: explicit_project.cloned(),
                     clear_project_hint,
                 })
             }
@@ -2374,7 +2399,7 @@ async fn bind_episode_role_from_mcp(
     if replayed && !plan.already_active {
         call.mark_replayed();
     }
-    replay_bind_episode_role(call, episode_id, &plan).await?;
+    replay_bind_episode_role(call, episode_id, &plan, replayed).await?;
     Ok(plan)
 }
 
@@ -2596,6 +2621,7 @@ pub(super) async fn validate_session_role(
         None,
         None,
         project,
+        None,
         None,
         false,
     )

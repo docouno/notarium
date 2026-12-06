@@ -301,8 +301,10 @@ impl EventBusPort for SpaceEventBus {
                     .slot(&scope.space_id)
                     .ok_or_else(|| DomainError::validation(ValidationReason::NotReady))?;
                 if slot.is_detached()
+                    || slot.scope.get().is_some_and(|s| s != scope)
                     || slot
-                        .admitted_cut()
+                        .cut
+                        .load_full()
                         .is_some_and(|cut| cut.cut.scope != *scope)
                 {
                     return Err(DomainError::validation(ValidationReason::NotReady).into());

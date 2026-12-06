@@ -934,17 +934,27 @@ impl CanonicalStore {
         caller: ChangeCaller<'_>,
         request: ChangeRead,
     ) -> Result<ChangeReadResult, PortError> {
-        let budget = caller.budget();
-        crate::domain::common::CommandDeadline::start(budget, "read_changes")
-            .prepare(budget, || self.read_change_page(caller, request))
-            .await
+        let budget = caller.budget().clone();
+        let deadline = crate::domain::common::CommandDeadline::start(&budget, "read_changes");
+        let (result, taint) = deadline
+            .prepare(&budget, || {
+                self.read_change_page(&caller, request, &deadline)
+            })
+            .await?;
+        if let ChangeCaller::Space(ctx) | ChangeCaller::Activity(ctx) = caller {
+            taint.commit(ctx.auth());
+        } else {
+            taint.discard();
+        }
+        Ok(result)
     }
 
     async fn read_change_page(
         &self,
-        caller: ChangeCaller<'_>,
+        caller: &ChangeCaller<'_>,
         request: ChangeRead,
-    ) -> Result<ChangeReadResult, PortError> {
+        deadline: &crate::domain::common::CommandDeadline,
+    ) -> Result<(ChangeReadResult, notarium_core::auth::PendingTaint), PortError> {
         match request {
             ChangeRead::Log {
                 after,
@@ -952,10 +962,10 @@ impl CanonicalStore {
                 limit,
             } => {
                 caller.enforce_space_scope(&after.scope)?;
-                let page = self
-                    .read_change_log_page(&caller, after, through, limit)
+                let (page, taint) = self
+                    .read_change_log_page(caller, after, through, limit, deadline)
                     .await?;
-                Ok(ChangeReadResult::Log(page))
+                Ok((ChangeReadResult::Log(page), taint))
             }
             ChangeRead::Seed {
                 scope,
@@ -963,23 +973,24 @@ impl CanonicalStore {
                 limit,
             } => {
                 caller.enforce_space_scope(&scope)?;
-                let seed = self
-                    .read_seed_page(&caller, scope, cutoff, None, limit)
+                let (seed, taint) = self
+                    .read_seed_page(caller, scope, cutoff, None, limit, deadline)
                     .await?;
-                Ok(ChangeReadResult::Seed(seed))
+                Ok((ChangeReadResult::Seed(seed), taint))
             }
             ChangeRead::ContinueSeed { cursor } => {
                 caller.enforce_space_scope(&cursor.cutoff.scope)?;
-                let seed = self
+                let (seed, taint) = self
                     .read_seed_page(
-                        &caller,
+                        caller,
                         cursor.cutoff.scope,
                         Some(cursor.cutoff.after),
                         Some(cursor.after),
                         cursor.limit,
+                        deadline,
                     )
                     .await?;
-                Ok(ChangeReadResult::Seed(seed))
+                Ok((ChangeReadResult::Seed(seed), taint))
             }
         }
     }
@@ -990,8 +1001,10 @@ impl CanonicalStore {
         after: ChangeCursor,
         through: SpaceSeq,
         limit: PageLimit,
-    ) -> Result<ChangePage, PortError> {
-        let budget = caller.budget();
+        deadline: &crate::domain::common::CommandDeadline,
+    ) -> Result<(ChangePage, notarium_core::auth::PendingTaint), PortError> {
+        let mut budget = caller.budget().clone();
+        budget.remaining = deadline.remaining(&budget)?;
         let with_provenance = matches!(caller, ChangeCaller::Activity(_));
         let space_auth = match caller {
             ChangeCaller::Space(ctx) | ChangeCaller::Activity(ctx) => Some(ctx.auth().clone()),
@@ -999,7 +1012,7 @@ impl CanonicalStore {
         };
 
         let (page, page_taint) = self
-            .with_read_tx_budget(Some(budget), |tx| {
+            .with_read_tx_budget(Some(&budget), |tx| {
                 Box::pin(async move {
                     let space_rec = load_space_record(tx, &after.scope.space_id).await?;
                     // History check BEFORE comparing any SpaceSeq!
@@ -1519,12 +1532,7 @@ impl CanonicalStore {
                 })
             })
             .await?;
-        if let ChangeCaller::Space(ctx) | ChangeCaller::Activity(ctx) = caller {
-            page_taint.commit(ctx.auth());
-        } else {
-            page_taint.discard();
-        }
-        Ok(page)
+        Ok((page, page_taint))
     }
 
     async fn read_seed_page(
@@ -1534,8 +1542,10 @@ impl CanonicalStore {
         requested_cutoff: Option<SpaceSeq>,
         resume_after: Option<SeedPosition>,
         limit: PageLimit,
-    ) -> Result<ChangeSeed, PortError> {
-        let budget = caller.budget();
+        deadline: &crate::domain::common::CommandDeadline,
+    ) -> Result<(ChangeSeed, notarium_core::auth::PendingTaint), PortError> {
+        let mut budget = caller.budget().clone();
+        budget.remaining = deadline.remaining(&budget)?;
         let space_auth = match caller {
             ChangeCaller::Space(sctx) | ChangeCaller::Activity(sctx) => Some(sctx.auth().clone()),
             ChangeCaller::Maintenance(_) => None,
@@ -1545,7 +1555,7 @@ impl CanonicalStore {
         // Execute metadata/revision/fence scan inside bounded short read transaction;
         // then load immutable verified CAS blobs outside SQL lock!
         let (pinned_cutoff, note_items, thread_items, next_cursor) = self
-            .with_read_tx_budget(Some(budget), |tx| {
+            .with_read_tx_budget(Some(&budget), |tx| {
                 let scope_in = scope.clone();
                 let auth_in = space_auth.clone();
                 Box::pin(async move {
@@ -1863,8 +1873,9 @@ impl CanonicalStore {
         // Hydrate verified CAS carriers outside the SQL read transaction!
         let mut hydrated_notes = Vec::with_capacity(note_items.len());
         for pending in note_items {
+            budget.remaining = deadline.remaining(&budget)?;
             let raw_bytes = match store_cl
-                .read_verified_blob_with_budget(&pinned_cutoff.scope, pending.digest, Some(budget))
+                .read_verified_blob_with_budget(&pinned_cutoff.scope, pending.digest, Some(&budget))
                 .await
             {
                 Ok(b) => b,
@@ -1900,8 +1911,9 @@ impl CanonicalStore {
         }
 
         let cutoff = pinned_cutoff.clone();
+        budget.remaining = deadline.remaining(&budget)?;
         let (seed, seed_taint) = self
-            .with_read_tx_budget(Some(budget), |tx| {
+            .with_read_tx_budget(Some(&budget), |tx| {
                 Box::pin(async move {
                     let space = load_space_record(tx, &cutoff.scope.space_id).await?;
                     space.scope.check(&cutoff.scope)?;
@@ -1970,12 +1982,7 @@ impl CanonicalStore {
                 })
             })
             .await?;
-        if let ChangeCaller::Space(ctx) | ChangeCaller::Activity(ctx) = caller {
-            seed_taint.commit(ctx.auth());
-        } else {
-            seed_taint.discard();
-        }
-        Ok(seed)
+        Ok((seed, seed_taint))
     }
 }
 

@@ -348,7 +348,9 @@ impl ControlService {
                 }
             }
         }
-        let mut tx = match self.store.write(budget.clone()).await {
+        let write_budget =
+            budget.clamped_to_pin(ability_pin.as_deref().and_then(|pin| pin.pin_deadline()));
+        let mut tx = match self.store.write(write_budget.clone()).await {
             Ok(tx) => tx,
             Err(err) => {
                 if let Some(mut pin) = ability_pin {
@@ -360,7 +362,7 @@ impl ControlService {
         if let Some(pin) = ability_pin {
             tx.hold_schedule_pin(pin);
         }
-        let mute_res = budget
+        let mute_res = write_budget
             .run(
                 async {
                     let auth = self.revalidate(tx.inner_mut(), ctx.auth()).await?;
@@ -444,11 +446,11 @@ impl ControlService {
         let (revision, saved) = match mute_res {
             Ok(values) => values,
             Err(err) => {
-                budget.rollback_tx(tx).await;
+                write_budget.rollback_tx(tx).await;
                 return Err(err);
             }
         };
-        budget.commit_tx(tx).await?;
+        write_budget.commit_tx(tx).await?;
         Ok(ControlCommit {
             revision,
             value: saved.value,

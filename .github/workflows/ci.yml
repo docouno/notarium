@@ -149,6 +149,7 @@ jobs:
             export CARGO_TERM_COLOR=never
             cargo fmt --all -- --check --config-path "$PWD/rustfmt.toml"
             cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+            cargo test --locked --offline -p fitness-gates --features storage-bench --examples --no-run
           '
       - run: make build app=api
       - name: Keep only reusable Cargo dependencies

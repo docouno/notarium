@@ -229,6 +229,16 @@ impl CanonicalDisclosureGuard {
         self.snapshot_deadline
     }
 
+    pub(super) fn pg_hold_deadline(&self) -> Option<Instant> {
+        match self.connection {
+            DisclosureConnection::Postgres {
+                hold_for_share: true,
+                ..
+            } => Some(self.snapshot_deadline),
+            _ => None,
+        }
+    }
+
     fn mark_timeout(&mut self) {
         if let DisclosureConnection::Sqlite {
             snapshot: Some(snap),

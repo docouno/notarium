@@ -68,6 +68,7 @@ impl AgentRunSupervisor {
                                 &run,
                                 deadline_from(MAINTENANCE_BUDGET),
                                 policy,
+                                SettlementMode::DetachedDrain,
                                 &mut internal_retries,
                             )
                             .await
@@ -80,7 +81,7 @@ impl AgentRunSupervisor {
                                 pending_stalls = pending_stalls.saturating_add(1);
                                 drop(admission);
                             }
-                            ClaimSettlement::Pending
+                            ClaimSettlement::Pending | ClaimSettlement::Uncertain
                                 if run.owner.check().is_ok()
                                     && self.inner.shutdown.is_cancelled()
                                     && !ran_shutdown_dismiss =>
@@ -96,6 +97,7 @@ impl AgentRunSupervisor {
                                 drop(admission);
                             }
                             ClaimSettlement::Changed => {
+                                self.clear_abandoned_claim(&run.scope, &run.thread, Some(&run.id));
                                 if let Some(prev) = fallback_predecessor.take() {
                                     self.finish_and_remove_run(
                                         &run,
@@ -126,6 +128,11 @@ impl AgentRunSupervisor {
                             ClaimSettlement::Abandoned
                             | ClaimSettlement::Uncertain
                             | ClaimSettlement::Pending => {
+                                // Record any live-generation abandoned claim before restoring
+                                // `fallback_predecessor` so if `run` won storage and `prev`
+                                // subsequently observes `Changed`, a future `enqueue_input` /
+                                // `start` still clears `run.id` cleanly instead of wedging.
+                                self.record_abandoned_claim(&run);
                                 if let Some(prev) = fallback_predecessor.take()
                                     && prev.owner.check().is_ok()
                                 {
@@ -156,6 +163,7 @@ impl AgentRunSupervisor {
                                 return;
                             }
                             ClaimSettlement::Cleared => {
+                                self.clear_abandoned_claim(&run.scope, &run.thread, Some(&run.id));
                                 if !self.inner.shutdown.is_cancelled() {
                                     let _ = self.refresh_head(&run, None, true).await;
                                 }

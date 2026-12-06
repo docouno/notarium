@@ -158,10 +158,38 @@ impl ProjectionEngine {
                 .read_verified_for_projection(scope, &ctx.budget)
                 .await?;
             super::read::can_view_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
-            // Reject mismatched cursor scope/note BEFORE checking note visibility or
-            // awaiting/tainting on any foreign causal watermarks.
-            if after.is_some_and(|cursor| cursor.scope != *scope || &cursor.note != note) {
+            // Reject mismatched cursor scope/note/generation, target-Space causal
+            // incarnation mismatches, and future target-Space cutoffs BEFORE
+            // checking note visibility or awaiting foreign watermarks.
+            if after.is_some_and(|cursor| {
+                cursor.scope != *scope
+                    || &cursor.note != note
+                    || cursor.generation != self.active_generation()
+            }) {
                 return Err(DomainError::validation(ValidationReason::CursorStale).into());
+            }
+            let mut target_required = SpaceSeq::ZERO;
+            match &causal {
+                CausalBasis::Exact(tokens) => {
+                    for token in tokens.tokens() {
+                        if token.scope().space_id == scope.space_id {
+                            scope.check(token.scope())?;
+                            target_required = target_required.max(token.seq());
+                        }
+                    }
+                }
+                CausalBasis::Await(awaiting) => {
+                    for (candidate, seq) in awaiting.scopes() {
+                        if candidate.space_id == scope.space_id {
+                            scope.check(candidate)?;
+                            target_required = target_required.max(*seq);
+                        }
+                    }
+                }
+            }
+            if let Err(err) = check_causal_head(&permit, target_required) {
+                ctx.auth().mark_chat_read_taint(permit.space(), false);
+                return Err(err);
             }
             super::read::can_view_active(&permit, &ctx, note)?;
         }
@@ -326,7 +354,10 @@ impl ProjectionEngine {
                 .await?;
             super::read::can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
             let required = watermarks.remove(target).unwrap_or(SpaceSeq::ZERO);
-            check_causal_head(&permit, required)?;
+            if let Err(err) = check_causal_head(&permit, required) {
+                ctx.auth().mark_chat_read_taint(permit.space(), false);
+                return Err(err);
+            }
             required.max(permit.required_erasure_seq())
         };
         let remaining = ctx.budget.remaining.saturating_sub(started.elapsed());

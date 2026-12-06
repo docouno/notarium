@@ -241,6 +241,12 @@ pub fn attached_skills_match_links(
 pub trait ScheduleAbilityLease: Send {
     fn history(&self) -> &HistoryScope;
     fn abilities(&self) -> &[AbilitySummary];
+    /// Wall-clock deadline before which a held backend disclosure lock
+    /// (such as a PostgreSQL `FOR SHARE` transaction timeout) is guaranteed to
+    /// remain live, or `None` for non-expiring in-memory pins.
+    fn pin_deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
     /// Explicitly roll back and recycle any pinned storage snapshot connection.
     fn close(&mut self) -> PortFuture<'_, ()>;
 }
@@ -451,31 +457,38 @@ pub trait ControlCatalogPort: Send + Sync {
             Ok(out)
         })
     }
-    /// Pin current exact ability note tips together with the target Space (and
-    /// Instance Space when referenced) and optional project. A missing project or
-    /// changed/unreadable ability makes acquisition fail. Empty references still
-    /// pin the scope for a schedule composed entirely of built-in abilities.
-    fn pin_schedule_abilities(
-        &self,
-        ctx: AccountContext,
-        refs: Vec<AbilityRef>,
-        muted: std::collections::BTreeSet<AbilityIdentity>,
-    ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>>;
     /// Pin the target Space (and Instance Space when accessible) while checking
     /// `refs` against live catalog state and shadow precedence. Unlike
-    /// `pin_schedule_abilities`, a role/skill mismatch or shadowing condition
-    /// returns `ScheduleAbilityPin::Mismatched(lease)` with the Space pin still
-    /// held so Control can commit a `RoleChanged` pause atomically without racing
-    /// a transient catalog change.
+    /// `pin_schedule_abilities`, a role/skill mismatch, missing project root,
+    /// or shadowing condition returns `ScheduleAbilityPin::Mismatched(lease)`
+    /// with the Space pin still held so Control can commit a `RoleChanged`
+    /// pause atomically without racing a transient catalog change.
     fn pin_schedule_abilities_checked(
         &self,
         ctx: AccountContext,
         refs: Vec<AbilityRef>,
         muted: std::collections::BTreeSet<AbilityIdentity>,
-    ) -> PortFuture<'_, ScheduleAbilityPin> {
+    ) -> PortFuture<'_, ScheduleAbilityPin>;
+    /// Convenience wrapper over [`Self::pin_schedule_abilities_checked`] that
+    /// requires a `Ready` pin and closes the lease with `ResourceNotFound` on
+    /// `Mismatched`.
+    fn pin_schedule_abilities(
+        &self,
+        ctx: AccountContext,
+        refs: Vec<AbilityRef>,
+        muted: std::collections::BTreeSet<AbilityIdentity>,
+    ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
         Box::pin(async move {
-            let lease = self.pin_schedule_abilities(ctx, refs, muted).await?;
-            Ok(ScheduleAbilityPin::Ready(lease))
+            match self
+                .pin_schedule_abilities_checked(ctx, refs, muted)
+                .await?
+            {
+                ScheduleAbilityPin::Ready(lease) => Ok(lease),
+                ScheduleAbilityPin::Mismatched(mut lease) => {
+                    let _ = lease.close().await;
+                    Err(DomainError::ResourceNotFound.into())
+                }
+            }
         })
     }
     /// Pin one live note-backed ability at `expected` revision across a Control

@@ -728,12 +728,6 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
         if let Some(project) = &episode.project_hint {
             project_for_folder(call, project).await?;
         }
-        let role = ability_tools::render_session_role(
-            call,
-            &episode,
-            plan.role.as_ref().or(episode.active_role.as_ref()),
-        )
-        .await?;
         let context = call
             .registry
             .control
@@ -747,6 +741,14 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
         if context.episode.project_hint != episode.project_hint {
             return Err(invalid(ValidationReason::ScopeMismatch));
         }
+        let is_read_only_preview =
+            call.auth.bearer_scope() == Some(BearerScope::Read) && plan.role.is_some();
+        let role_ref = if plan_replayed || is_read_only_preview {
+            plan.role.as_ref().or(context.episode.active_role.as_ref())
+        } else {
+            context.episode.active_role.as_ref()
+        };
+        let role = ability_tools::render_session_role(call, &context.episode, role_ref).await?;
         let abilities = ability_tools::session_ability_summaries(call, &context.episode).await?;
 
         let mut selection = Vec::new();

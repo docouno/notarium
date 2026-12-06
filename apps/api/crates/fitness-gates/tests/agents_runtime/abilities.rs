@@ -1538,6 +1538,223 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
         unmuted_shadow_err.err()
     );
 
+    // Unqualified `AbilitySkillLink::Note { space_id: None, note_id }` under a
+    // `PrincipalKind::Keeper(_)` context: must pin Ready while only in Instance
+    // Space, and must return `ScheduleAbilityPin::Mismatched` as soon as a
+    // same-Space `.abilities/*.md` note with the same `NoteId` appears (even
+    // if malformed/unhealthy, matching `schedule_ability_candidate`).
+    let inst_skill_note_id = slug_approval.approved_skills[0]
+        .note_ref()
+        .unwrap()
+        .note_id
+        .clone();
+    let unq_role_note = NoteId::from_bytes([205; 16]);
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                admin_refreshed.auth().clone(),
+                shared.history.clone(),
+                budget(),
+            )
+            .unwrap(),
+            notarium_core::ports::Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: admin_refreshed.auth().principal().clone(),
+                    key: CommandKey::from_bytes([205; 16]),
+                    hash: ContentDigest::from_bytes([205; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: unq_role_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "unq-note-shadow-role".into(),
+                    class: DocClass::Skill,
+                    carrier: format!(
+                        "---\nkind: role\nname: unq-note-shadow-role\nskills:\n  - {}\n---\nUNQ_ROLE_BODY\n",
+                        inst_skill_note_id.as_str()
+                    ),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let unq_approval = fixture
+        .control
+        .schedule_ability_candidate(
+            admin_refreshed.clone(),
+            ScheduleAbilitySelection {
+                space: shared.history.space_id.clone(),
+                project: None,
+                role: AbilityIdentity::Note {
+                    note: NoteRef {
+                        space_id: shared.history.space_id.clone(),
+                        note_id: unq_role_note.clone(),
+                    },
+                },
+            },
+        )
+        .await
+        .expect("unqualified note link should fall back to Instance skill");
+    assert_eq!(unq_approval.approved_skills.len(), 1);
+    assert_eq!(
+        unq_approval.approved_skills[0].scope,
+        AbilityScope::Instance
+    );
+    let unq_keeper_auth = admin_refreshed
+        .auth()
+        .for_keeper_with_abilities(
+            AgentRunId::from_bytes([206; 16]),
+            shared.history.space_id.clone(),
+            None,
+            std::collections::BTreeSet::from([
+                NoteRef {
+                    space_id: shared.history.space_id.clone(),
+                    note_id: unq_role_note.clone(),
+                },
+                unq_approval.approved_skills[0].note_ref().unwrap().clone(),
+            ]),
+            std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+    let unq_refs = vec![
+        unq_approval.approved_role.clone(),
+        unq_approval.approved_skills[0].clone(),
+    ];
+    match fixture
+        .canonical
+        .pin_schedule_abilities_checked(
+            AccountContext::new(unq_keeper_auth.clone(), budget()),
+            unq_refs.clone(),
+            std::collections::BTreeSet::new(),
+        )
+        .await
+        .unwrap()
+    {
+        notarium_core::ports::ScheduleAbilityPin::Ready(mut lease) => {
+            lease.close().await.unwrap();
+        }
+        notarium_core::ports::ScheduleAbilityPin::Mismatched(mut lease) => {
+            lease.close().await.unwrap();
+            panic!("unshadowed unqualified note link must pin Ready");
+        }
+    }
+    // Create an UNHEALTHY local `.abilities/*.md` note in `shared` with the SAME `NoteId`:
+    // Keeper `pin_schedule_abilities_checked` must detect shadowing (`ignore_keeper_pin_mask: true`)
+    // and return `Mismatched` with the disclosure pin still held.
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                admin_refreshed.auth().clone(),
+                shared.history.clone(),
+                budget(),
+            )
+            .unwrap(),
+            notarium_core::ports::Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: admin_refreshed.auth().principal().clone(),
+                    key: CommandKey::from_bytes([207; 16]),
+                    hash: ContentDigest::from_bytes([207; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: inst_skill_note_id.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "unhealthy-same-id-shadow".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: skill\n---\nMISSING_NAME_UNHEALTHY\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    match fixture
+        .canonical
+        .pin_schedule_abilities_checked(
+            AccountContext::new(unq_keeper_auth.clone(), budget()),
+            unq_refs,
+            std::collections::BTreeSet::new(),
+        )
+        .await
+        .unwrap()
+    {
+        notarium_core::ports::ScheduleAbilityPin::Mismatched(mut lease) => {
+            lease.close().await.unwrap();
+        }
+        notarium_core::ports::ScheduleAbilityPin::Ready(mut lease) => {
+            lease.close().await.unwrap();
+            panic!(
+                "same-Space note with matching NoteId must shadow unqualified Note link under Keeper auth"
+            );
+        }
+    }
+
+    // Frontmatter `aliases` self-link rejection via MCP `link` (parity with projections).
+    let alias_note_id = NoteId::from_bytes([208; 16]);
+    fixture
+        .canonical
+        .create_note(
+            SpaceContext::new(
+                admin_refreshed.auth().clone(),
+                shared.history.clone(),
+                budget(),
+            )
+            .unwrap(),
+            notarium_core::ports::Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: admin_refreshed.auth().principal().clone(),
+                    key: CommandKey::from_bytes([208; 16]),
+                    hash: ContentDigest::from_bytes([208; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNote {
+                    note: alias_note_id.clone(),
+                    parent: None,
+                    slug: "frontmatter-alias-note".into(),
+                    class: DocClass::UserDoc,
+                    carrier:
+                        "---\ntitle: Alias Target\naliases:\n  - Unique Self Alias\n---\nBody\n"
+                            .into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let self_alias_link = call(
+        &fixture,
+        &admin_refreshed,
+        209,
+        "link",
+        json!({
+            "from": alias_note_id.as_str(),
+            "relation": "links-to",
+            "toTitle": "unique self alias",
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            self_alias_link,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidQuery
+        ),
+        "MCP link to source note's own frontmatter alias must fail InvalidQuery, got {:?}",
+        self_alias_link.err()
+    );
+
     fixture
         .storage
         .clock

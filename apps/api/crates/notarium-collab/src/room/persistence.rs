@@ -69,7 +69,7 @@ impl Room {
                 .policy_evicted_scopes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            scopes.retain(|_, entry_gen| *entry_gen > cur_settled);
+            scopes.prune_settled(cur_settled);
         }
     }
 

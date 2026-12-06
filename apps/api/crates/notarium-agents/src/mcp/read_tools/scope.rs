@@ -32,8 +32,23 @@ pub(super) fn targets<'a>(
     episode: Option<&'a EpisodeId>,
     all_spaces: bool,
 ) -> notarium_core::ports::PortFuture<'a, ReadTargets> {
+    targets_with_episode(call, project, episode, None, all_spaces)
+}
+
+#[inline(never)]
+pub(super) fn targets_with_episode<'a>(
+    call: &'a ToolCallContext<'_>,
+    project: Option<&'a str>,
+    episode: Option<&'a EpisodeId>,
+    preloaded_episode: Option<&'a notarium_core::ports::AgentEpisode>,
+    all_spaces: bool,
+) -> notarium_core::ports::PortFuture<'a, ReadTargets> {
     Box::pin(async move {
-        let target = session::selected_project(call, project, episode).await?;
+        let target = if preloaded_episode.is_some() {
+            session::selected_project_for_episode(call, project, preloaded_episode).await?
+        } else {
+            session::selected_project(call, project, episode).await?
+        };
         if let Some(project) = target {
             session::project_for_folder(call, &project).await?;
             return Ok(ReadTargets {

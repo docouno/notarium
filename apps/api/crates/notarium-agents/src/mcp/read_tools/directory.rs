@@ -4,7 +4,7 @@ use super::{
     },
     cursor::NoteContinuation,
     predicates::Filters,
-    scope::{ReadTarget, targets},
+    scope::{ReadTarget, targets_with_episode},
 };
 use notarium_core::{
     DomainError,
@@ -102,6 +102,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     // credentials, cursor-Space grant (including write classes), chat audience,
     // egress target, limit, and pure filter arguments up front so mismatched
     // grants/filters/limits cannot probe the cursor's Space at Stage 2.
+    let mut preloaded_episode: Option<notarium_core::ports::AgentEpisode> = None;
     if let Some(prev) = &previous {
         let static_fingerprint = note_static_fingerprint(
             call,
@@ -135,9 +136,17 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             {
                 return Err(DomainError::ResourceNotFound.into());
             }
+            preloaded_episode = Some(loaded);
         }
     }
-    let resolved = targets(call, args.project.as_deref(), args.session.as_ref(), false).await?;
+    let resolved = targets_with_episode(
+        call,
+        args.project.as_deref(),
+        args.session.as_ref(),
+        preloaded_episode.as_ref(),
+        false,
+    )
+    .await?;
     let targeted_project = resolved.targeted_project;
     let Some(target) = resolved.targets.into_iter().next() else {
         if previous.is_some() {

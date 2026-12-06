@@ -372,20 +372,47 @@ impl ProjectionEngine {
         query: Option<&RetainedQuery>,
     ) -> Result<ChosenRead, PortError> {
         let scope = ctx.scope();
-        // Fail closed on unauthorized callers before waiting on projector lag
-        // so `wait_for_cut` cannot act as a timing/existence oracle, without
-        // committing branch taint before delivery succeeds.
-        self.preauthorize_projection_read(ctx, |permit| match query {
-            Some(RetainedQuery::Notes(notes)) => can_view_query_entry(
-                permit,
-                ctx,
-                permit.root_folder_id(),
-                notes.folder.as_ref(),
-                matches!(notes.lifecycle, LifecycleMask::Active),
-            )
-            .map(|_| ()),
-            Some(RetainedQuery::View(view)) => can_view_active(permit, ctx, &view.view.note),
-            None => can_view_space_entry(permit, ctx, permit.root_folder_id(), true),
+        // Fail closed on unauthorized callers, pure caller-side filter syntax,
+        // and target-Space causal incarnation mismatches BEFORE target note/folder
+        // visibility checks or `wait_for_cut` so none of those paths can act as a
+        // zero-taint existence or timing oracle.
+        self.preauthorize_projection_read(ctx, |permit| {
+            let active_only = match query {
+                Some(RetainedQuery::Notes(notes)) => {
+                    matches!(notes.lifecycle, LifecycleMask::Active)
+                }
+                Some(RetainedQuery::View(_)) | None => true,
+            };
+            can_view_space_entry(permit, ctx, permit.root_folder_id(), active_only)?;
+            match query {
+                Some(RetainedQuery::Notes(notes)) => {
+                    notes.filter.validate_declared(&BTreeMap::new())?;
+                }
+                Some(RetainedQuery::View(view)) => {
+                    view.filter.validate_declared(&BTreeMap::new())?;
+                }
+                None => {}
+            }
+            match causal {
+                CausalBasis::Await(watermarks) => {
+                    watermarks.required(scope)?;
+                }
+                CausalBasis::Exact(receipts) => {
+                    receipts.for_scope(scope)?;
+                }
+            }
+            match query {
+                Some(RetainedQuery::Notes(notes)) => can_view_query_entry(
+                    permit,
+                    ctx,
+                    permit.root_folder_id(),
+                    notes.folder.as_ref(),
+                    active_only,
+                )
+                .map(|_| ()),
+                Some(RetainedQuery::View(view)) => can_view_active(permit, ctx, &view.view.note),
+                None => Ok(()),
+            }
         })
         .await?;
         let mut apply_overlay = query.is_some();
@@ -951,6 +978,15 @@ impl ProjectionEngine {
         }
         within_budget(&ctx, async {
             self.preauthorize_projection_read(&ctx, |permit| {
+                can_view_space_entry(permit, &ctx, permit.root_folder_id(), true)?;
+                match &causal {
+                    CausalBasis::Await(watermarks) => {
+                        watermarks.required(ctx.scope())?;
+                    }
+                    CausalBasis::Exact(receipts) => {
+                        receipts.for_scope(ctx.scope())?;
+                    }
+                }
                 can_view_entry(permit, &ctx, &project.folder_id)
             })
             .await?;
@@ -2020,18 +2056,19 @@ impl ViewGraphPort for ProjectionEngine {
                             match attempt_result {
                                 Err(error) if attempt < 2 && registration_gap(&error) => continue,
                                 Err(error) => {
+                                    // `staged` is only tainted after live view/note authorization
+                                    // succeeds; commit staged taint on any post-auth domain
+                                    // diagnostic (except transient cut/cursor races) and on
+                                    // post-auth `ResourceNotFound` (missing view key on visible note).
                                     let should_commit = match &error {
                                         PortError::Domain(DomainError::ResourceNotFound) => true,
                                         PortError::Domain(DomainError::ValidationFailed {
                                             diagnostic,
-                                        }) => matches!(
+                                        }) => !matches!(
                                             diagnostic.reason,
-                                            ValidationReason::InvalidQuery
-                                                | ValidationReason::UnsupportedSortType
-                                                | ValidationReason::InvalidView
-                                                | ValidationReason::PendingView
-                                                | ValidationReason::UnsupportedQueryVersion
-                                                | ValidationReason::InvalidLimit
+                                            ValidationReason::CursorStale
+                                                | ValidationReason::NotReady
+                                                | ValidationReason::GenerationMismatch
                                         ),
                                         _ => false,
                                     };
@@ -2120,12 +2157,11 @@ impl ProjectionEngine {
                                         error,
                                         PortError::Domain(DomainError::ValidationFailed {
                                             ref diagnostic
-                                        }) if matches!(
+                                        }) if !matches!(
                                             diagnostic.reason,
-                                            ValidationReason::InvalidQuery
-                                                | ValidationReason::UnsupportedSortType
-                                                | ValidationReason::UnsupportedQueryVersion
-                                                | ValidationReason::InvalidLimit
+                                            ValidationReason::CursorStale
+                                                | ValidationReason::NotReady
+                                                | ValidationReason::GenerationMismatch
                                         )
                                     ) {
                                         ctx.commit_staged_taint(&staged);
@@ -2766,12 +2802,19 @@ impl Snapshot {
         &self,
         filter: &FieldFilterAstV1,
     ) -> Result<Option<(Bitmap, SpaceSeq)>, PortError> {
+        // Validate pure caller-side filter syntax before inspecting Space schema.
+        filter.validate_declared(&BTreeMap::new())?;
         let permit = self.read_live().await?;
         if permit.space().lifecycle != SpaceLifecycle::Active {
             return Err(DomainError::ResourceNotFound.into());
         }
+        if let Err(err) = filter.validate_declared(&self.published.fields) {
+            // Schema-disclosing `InvalidQuery` on a foreign Space must taint
+            // the caller even when this snapshot is running in preflight mode.
+            authorize_space_entry(&permit, &self.ctx, &self.published.root_folder_id, true)?;
+            return Err(err.into());
+        }
         drop(permit);
-        filter.validate_declared(&self.published.fields)?;
         if matches!(&filter.predicate, Predicate::All(terms) if terms.is_empty()) {
             return Ok(None);
         }

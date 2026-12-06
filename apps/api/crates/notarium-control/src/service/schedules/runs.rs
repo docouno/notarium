@@ -136,7 +136,9 @@ impl ControlService {
                 Ok(None) => (Ok(None), None),
                 Err(error) => (Err(error), None),
             };
-            let mut tx = match self.store.write(budget.clone()).await {
+            let write_budget = budget
+                .clamped_to_pin(schedule_pin.as_deref().and_then(|pin| pin.pin_deadline()));
+            let mut tx = match self.store.write(write_budget.clone()).await {
                 Ok(tx) => tx,
                 Err(error) => {
                     if let Some(mut pin) = schedule_pin.take() {
@@ -148,7 +150,7 @@ impl ControlService {
             if let Some(pin) = schedule_pin.take() {
                 tx.hold_schedule_pin(pin);
             }
-            let claim_res = budget.run(async {
+            let claim_res = write_budget.run(async {
                 let owner = user(tx.inner_mut(), &observed.owner_id).await?;
                 let run = AgentRunId::from_bytes(crate::auth::token::random()?);
                 let lease = LeaseEpoch::new(1)?;
@@ -329,11 +331,11 @@ impl ControlService {
             let (mut result, events, enqueued, claimed_at) = match claim_res {
                 Ok(values) => values,
                 Err(err) => {
-                    budget.rollback_tx(tx).await;
+                    write_budget.rollback_tx(tx).await;
                     return Err(err);
                 }
             };
-            self.commit_revocations(tx, &budget, &enqueued).await?;
+            self.commit_revocations(tx, &write_budget, &enqueued).await?;
             self.flush_pending_events(&budget, &events, &enqueued)
                 .await?;
             if let (ScheduleClaim::Claimed { context, .. }, Some(claimed_at)) =

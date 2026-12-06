@@ -513,6 +513,7 @@ pub(crate) struct PeerGuard {
     input_stopped: Cancellation,
     stopped: Cancellation,
     lease_lost: Cancellation,
+    policy_closed: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) struct PeerAdmission<'a> {
@@ -545,6 +546,7 @@ impl PeerGuard {
             input_stopped: Cancellation::default(),
             stopped: Cancellation::default(),
             lease_lost: Cancellation::default(),
+            policy_closed: std::sync::atomic::AtomicBool::new(false),
         });
         let peer = Arc::downgrade(&guard);
         let released = guard.lease_lost.clone();
@@ -571,7 +573,7 @@ impl PeerGuard {
     pub(crate) fn attach_hub_registration(&self, hub: Weak<HubInner>, id: u64) {
         if self.lease_lost.is_cancelled() {
             if let Some(hub) = hub.upgrade() {
-                hub.unregister_peer(id, self.cancellation.is_cancelled());
+                hub.unregister_peer(id, self.is_policy_evicted());
             }
             return;
         }
@@ -579,6 +581,13 @@ impl PeerGuard {
         if self.lease_lost.is_cancelled() {
             self.unregister_hub_peer();
         }
+    }
+
+    fn is_policy_evicted(&self) -> bool {
+        self.cancellation.is_cancelled()
+            || self
+                .policy_closed
+                .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn unregister_hub_peer(&self) {
@@ -590,7 +599,7 @@ impl PeerGuard {
         if let Some((hub, id)) = entry
             && let Some(hub) = hub.upgrade()
         {
-            hub.unregister_peer(id, self.cancellation.is_cancelled());
+            hub.unregister_peer(id, self.is_policy_evicted());
         }
     }
 
@@ -715,6 +724,10 @@ impl PeerGuard {
     }
 
     fn close_locked(&self, mut state: MutexGuard<'_, PeerState>, close: SessionClose) {
+        if close.code == SessionClose::POLICY.code {
+            self.policy_closed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         let retired = std::mem::replace(&mut *state, PeerState::Closed(close));
         // Mark any policy eviction pending on the active room and remove the
         // peer from the hub before dropping `retired` (releasing the

@@ -52,6 +52,12 @@ impl ScheduleAbilityLease for SchedulePin {
         &self.abilities
     }
 
+    fn pin_deadline(&self) -> Option<std::time::Instant> {
+        self.guard
+            .as_ref()
+            .and_then(|g| g.pg_hold_deadline().map(tokio::time::Instant::into_std))
+    }
+
     fn close(&mut self) -> PortFuture<'_, ()> {
         Box::pin(async move {
             if let Some(guard) = self.guard.take() {
@@ -945,36 +951,11 @@ fn schedule_target_space(auth: &EngineAuthContext) -> Result<SpaceId, PortError>
     Ok(target)
 }
 
-pub(super) async fn pin_schedule(
-    store: &CanonicalStore,
-    ctx: AccountContext,
-    refs: Vec<AbilityRef>,
-    muted: BTreeSet<AbilityIdentity>,
-) -> Result<Box<dyn ScheduleAbilityLease>, PortError> {
-    match pin_schedule_inner(store, ctx, refs, muted, false).await? {
-        notarium_core::ports::ScheduleAbilityPin::Ready(lease) => Ok(lease),
-        notarium_core::ports::ScheduleAbilityPin::Mismatched(mut lease) => {
-            let _ = lease.close().await;
-            Err(DomainError::ResourceNotFound.into())
-        }
-    }
-}
-
 pub(super) async fn pin_schedule_checked(
     store: &CanonicalStore,
     ctx: AccountContext,
     refs: Vec<AbilityRef>,
     muted: BTreeSet<AbilityIdentity>,
-) -> Result<notarium_core::ports::ScheduleAbilityPin, PortError> {
-    pin_schedule_inner(store, ctx, refs, muted, true).await
-}
-
-async fn pin_schedule_inner(
-    store: &CanonicalStore,
-    ctx: AccountContext,
-    refs: Vec<AbilityRef>,
-    muted: BTreeSet<AbilityIdentity>,
-    hold_on_mismatch: bool,
 ) -> Result<notarium_core::ports::ScheduleAbilityPin, PortError> {
     if refs.len() > MAX_ATTACHED_SKILLS + 1 {
         return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
@@ -982,9 +963,6 @@ async fn pin_schedule_inner(
     let mut initial_mismatch = refs
         .iter()
         .any(|reference| muted.contains(&reference.identity));
-    if initial_mismatch && !hold_on_mismatch {
-        return Err(DomainError::ResourceNotFound.into());
-    }
     let target_space = schedule_target_space(ctx.auth())?;
     let grant = ctx
         .auth()
@@ -996,9 +974,6 @@ async fn pin_schedule_inner(
     for reference in &refs {
         if let AbilityIdentity::Note { note } = &reference.identity {
             if note.space_id != target_space && inst_space.as_ref() != Some(&note.space_id) {
-                if !hold_on_mismatch {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
                 initial_mismatch = true;
                 continue;
             }
@@ -1021,10 +996,24 @@ async fn pin_schedule_inner(
                 let (history, abilities, matched, needs_inst_pin) = {
                     let mut tx = guard.connection();
                     let mut spaces = BTreeMap::new();
+                    let mut mismatched = initial_mismatch;
                     for sid in &pin_spaces {
-                        let rec = load_space_record(&mut tx, sid).await?;
+                        let rec = match load_space_record(&mut tx, sid).await {
+                            Ok(rec) => rec,
+                            Err(PortError::Domain(DomainError::ResourceNotFound))
+                                if sid != &target_space =>
+                            {
+                                mismatched = true;
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        };
                         if rec.space.lifecycle != SpaceLifecycle::Active {
-                            return Err(DomainError::ResourceNotFound.into());
+                            if sid == &target_space {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            mismatched = true;
+                            continue;
                         }
                         spaces.insert(sid.clone(), rec);
                     }
@@ -1040,13 +1029,14 @@ async fn pin_schedule_inner(
                             space_id: target_space.clone(),
                             folder_id: project.clone(),
                         };
-                        let (_, row) =
-                            folder_metadata(&mut tx, ctx.auth(), target_rec, reference).await?;
-                        if !row.is_project {
-                            return Err(DomainError::ResourceNotFound.into());
+                        match folder_metadata(&mut tx, ctx.auth(), target_rec, reference).await {
+                            Ok((_, row)) if row.is_project => {}
+                            Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                                mismatched = true;
+                            }
+                            Err(err) => return Err(err),
                         }
                     }
-                    let mut mismatched = initial_mismatch;
                     let mut abilities = Vec::with_capacity(refs.len());
                     let mut live_ancestry = FolderAncestryCache::default();
                     if !mismatched {
@@ -1108,9 +1098,6 @@ async fn pin_schedule_inner(
                             abilities.push(current);
                         }
                     }
-                    if mismatched && !hold_on_mismatch {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
                     // Guard slug-based and unqualified note-ID skill links on any pinned Role
                     // against higher-precedence shadowing or equal-precedence ambiguity.
                     let needs_slug_check = !mismatched
@@ -1121,7 +1108,7 @@ async fn pin_schedule_inner(
                                     .iter()
                                     .any(|link| matches!(link, AbilitySkillLink::Slug(_)))
                         });
-                    let need_inst_for_pin = (needs_slug_check || (mismatched && hold_on_mismatch))
+                    let need_inst_for_pin = (needs_slug_check || mismatched)
                         && inst_space.as_ref().is_some_and(|inst| {
                             ctx.auth().spaces().contains_key(inst) && !pin_spaces.contains(inst)
                         });
@@ -1265,7 +1252,7 @@ async fn pin_schedule_inner(
                                         }
                                         Err(err) => return Err(err),
                                     };
-                                    if let Some(cand) = summary_from_note_tx(
+                                    if summary_from_note_tx(
                                         &mut tx,
                                         ctx.auth(),
                                         role_space_rec,
@@ -1280,12 +1267,10 @@ async fn pin_schedule_inner(
                                         None,
                                         None,
                                         &mut live_ancestry,
-                                        false,
+                                        true,
                                     )
                                     .await?
-                                        && cand.kind == AbilityKind::Skill
-                                        && cand.healthy
-                                        && role.reference.scope.can_attach(&cand.reference.scope)
+                                    .is_some()
                                     {
                                         mismatched = true;
                                         break 'note_shadow;
@@ -1293,11 +1278,7 @@ async fn pin_schedule_inner(
                                 }
                             }
                         }
-                        if mismatched && !hold_on_mismatch {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
                         if mismatched
-                            && hold_on_mismatch
                             && inst_space.as_ref().is_some_and(|inst| {
                                 ctx.auth().spaces().contains_key(inst) && !pin_spaces.contains(inst)
                             })

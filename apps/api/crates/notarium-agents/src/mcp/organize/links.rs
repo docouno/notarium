@@ -405,17 +405,28 @@ async fn plan_link_located(
             let parent = source_snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.parent.clone());
-            if notarium_syntax::extract::normalize_wikilink_leaf(name).is_some()
-                && call
+            if let Some(norm) = notarium_syntax::extract::normalize_wikilink_leaf(name) {
+                let resolved = call
                     .registry
                     .engine
                     .resolve_note_target(call.refresh_space(&scope)?, parent, name.clone())
-                    .await?
-                    .is_some_and(|found| {
-                        found.space_id == scope.scope().space_id && found.note_id == source
-                    })
-            {
-                return Err(invalid(ValidationReason::InvalidQuery));
+                    .await?;
+                if resolved.as_ref().is_some_and(|found| {
+                    found.space_id == scope.scope().space_id && found.note_id == source
+                }) {
+                    return Err(invalid(ValidationReason::InvalidQuery));
+                }
+                // `notarium-projections` also indexes frontmatter `slug` and
+                // `aliases` (up to 64 strings). When no higher-tier filename,
+                // title, or historical alias matched another note, reject an
+                // authored target matching the source note's own frontmatter
+                // `slug` or `aliases` (except v1 `NoteId`s, which resolve by ID).
+                if resolved.is_none()
+                    && NoteId::parse_v1(name).is_err()
+                    && source_frontmatter_matches_wikilink(call, &scope, &source, &norm).await?
+                {
+                    return Err(invalid(ValidationReason::InvalidQuery));
+                }
             }
         }
         Target::Stable { .. } => (),
@@ -433,6 +444,61 @@ async fn plan_link_located(
         relation: edge.relation.trim().to_owned(),
         target,
     })
+}
+
+/// Checks whether `norm` (normalized wikilink leaf) matches the source note's
+/// own frontmatter `slug` or `aliases` (first 64 strings), mirroring
+/// `notarium-projections`'s candidate key indexing (`links.rs::candidate_keys`).
+async fn source_frontmatter_matches_wikilink(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    source: &NoteId,
+    norm: &str,
+) -> Result<bool, PortError> {
+    const MAX_AUTHORED_ALIASES_PER_NOTE: usize = 64;
+    let snap = call
+        .registry
+        .engine
+        .get_note(
+            call.refresh_space(scope)?,
+            GetNote {
+                note: source.clone(),
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await?;
+    let raw = snap.document.explicit_read(scope.auth())?;
+    let Ok(analyzed) = notarium_syntax::frontmatter::analyze(raw, snap.document.class()) else {
+        return Ok(false);
+    };
+    let Some(fields) = analyzed.fields else {
+        return Ok(false);
+    };
+    let matches_key = |candidate: &str| {
+        let key = notarium_syntax::unicode::lookup_key(candidate);
+        !matches!(key.as_str(), "" | "." | "..") && key == norm
+    };
+    if let Some(notarium_core::value::YamlValue::String(slug)) = fields.get("slug")
+        && matches_key(slug)
+    {
+        return Ok(true);
+    }
+    if let Some(notarium_core::value::YamlValue::Sequence(aliases)) = fields.get("aliases") {
+        let mut checked = 0usize;
+        for alias in aliases {
+            if let notarium_core::value::YamlValue::String(alias) = alias {
+                if checked >= MAX_AUTHORED_ALIASES_PER_NOTE {
+                    break;
+                }
+                if matches_key(alias) {
+                    return Ok(true);
+                }
+                checked += 1;
+            }
+        }
+    }
+    Ok(false)
 }
 
 async fn authorize_trashed_replay_source(
