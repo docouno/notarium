@@ -3,6 +3,8 @@
 mod ability_cases;
 #[path = "agents_runtime/authoring_authority.rs"]
 mod authoring_authority_cases;
+#[path = "agents_runtime/boundary_invariants.rs"]
+mod boundary_invariants;
 #[path = "agents_runtime/compaction.rs"]
 mod compaction_cases;
 #[path = "agents_runtime/content.rs"]

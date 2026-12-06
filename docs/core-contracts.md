@@ -38,10 +38,15 @@ contexts carry zero ability-authoring and human-management authority. Both old a
 are checked on direct writes. A run pins its
 write Space; non-tainting metadata visibility checks (`can_view_resource`,
 `can_view_folder`) filter listings and references without tainting the branch,
-whereas content-bearing `check_read` / `check_folder_read` return a linear
-`#[must_use]` `PendingTaint` that callers stage in `TaintScope` and commit to
-already-existing clones strictly on `Ok` delivery (or discard cleanly on
-error/rejection). Shared chat limits reads
+whereas Canonical, Projection, Events and Search reads enforce a unified
+Two-Phase Space Boundary Gate (`check_space_boundary` +
+`PendingTaint::finish_boundary`, backed by monotonic `u32` `BranchTaint` bits):
+Phase 0 validates Space membership, active lifecycle, history incarnation and
+pure filter syntax without tainting, and Phase 1 stages the Space boundary so
+`Ok` and post-boundary `DomainError` results commit taint while transient
+operational failures discard it. Content-bearing `check_read` /
+`check_folder_read` likewise return a linear `#[must_use]` `PendingTaint` that
+callers stage in `TaintScope` and commit on delivery or discard on rejection. Shared chat limits reads
 to its Space (and to matching project-scoped threads when a Keeper is pinned to a
 `project_root`) and excludes the sender's profile.
 A scheduled credential also binds its own Keeper log. Nested Keeper runs can
@@ -69,7 +74,10 @@ Rust code that controls the canonical/admission owner. Adapters must recheck liv
 visibility and revocation at use time.
 
 Provider dispatch uses `ProviderEgressCatalogPort` to verify current metadata for
-every origin and the selected active project under a short read-only snapshot. On
+every origin and the selected active project under a short read-only snapshot,
+while isolating scheduled Keeper `ApprovedAbilitiesPin` liveness checks
+(`ProviderEgressRequest::resolve_approved_abilities`) from disclosure origins at
+the type level (`DisclosureSpaces` vs `AbilitySpaces`). On
 local SQLite, its in-memory disclosure pin excludes local canonical mutations to
 participating Spaces until `mark_dispatched` / release; on Cloud PostgreSQL, the
 read-only snapshot returns its connection immediately after verification so

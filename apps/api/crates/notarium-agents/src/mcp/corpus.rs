@@ -1,4 +1,4 @@
-use super::{EgressTarget, ToolCallContext, invalid, session};
+use super::{ToolCallContext, invalid, session};
 use notarium_core::{
     DomainError,
     classes::{
@@ -32,14 +32,17 @@ async fn catalog_note(
         .registry
         .catalog
         .note(call.account(), reference.clone())
-        .await?;
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     if note.reference != reference || note.facts.space.id != *space {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
     if note.lifecycle != Lifecycle::Active || note.facts.class == DocClass::EncryptedNote {
         return Err(DomainError::ResourceNotFound.into());
     }
-    call.auth.can_view_resource(&note.facts)?;
+    call.auth
+        .can_view_resource(&note.facts)
+        .map_err(|err| call.collapse_hidden(err.into()))?;
     Ok(note)
 }
 
@@ -80,7 +83,8 @@ pub(super) async fn locate_note_preflight(
         .registry
         .catalog
         .locate_note(call.account(), id.clone())
-        .await?;
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     if note.reference.note_id != *id || note.facts.space.id != note.reference.space_id {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
@@ -90,8 +94,12 @@ pub(super) async fn locate_note_preflight(
     if !call.auth.spaces().contains_key(&note.reference.space_id) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    call.auth.can_view_resource(&note.facts)?;
-    let scope = session::space(call, &note.reference.space_id).await?;
+    call.auth
+        .can_view_resource(&note.facts)
+        .map_err(|err| call.collapse_hidden(err.into()))?;
+    let scope = session::space(call, &note.reference.space_id)
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     admit_provider_note_read(call, &scope, &note).await?;
     Ok((scope, note))
 }
@@ -104,15 +112,13 @@ pub(super) async fn admit_provider_note_read(
     if note.reference.space_id != scope.scope().space_id {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    if matches!(call.target, EgressTarget::ExternalMcp) {
+    if !call.is_in_app() {
         return Ok(None);
     }
     let in_project = |project: &FolderRef| note.facts.ancestor_folders.contains(&project.folder_id);
-    let admitted = match source_policy(call, scope, in_project).await {
-        Ok(admitted) => admitted,
-        Err(error) if hidden(&error) => return Err(DomainError::ResourceNotFound.into()),
-        Err(error) => return Err(error),
-    };
+    let admitted = source_policy(call, scope, in_project)
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     if admitted
         .as_ref()
         .is_some_and(|rule| !rule.policy.allowed_classes.contains(&note.facts.class))
@@ -151,19 +157,15 @@ pub(super) async fn admit_folder_boundary(
     if folder.space_id != scope.scope().space_id {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    if matches!(call.target, EgressTarget::ExternalMcp) {
+    if !call.is_in_app() {
         return Ok(());
     }
-    let admitted = match source_policy(call, scope, |boundary| {
+    let admitted = source_policy(call, scope, |boundary| {
         folder.space_id == boundary.space_id
             && (folder.folder_id == boundary.folder_id || ancestors.contains(&boundary.folder_id))
     })
     .await
-    {
-        Ok(admitted) => admitted,
-        Err(error) if hidden(&error) => return Err(DomainError::ResourceNotFound.into()),
-        Err(error) => return Err(error),
-    };
+    .map_err(|err| call.collapse_hidden(err))?;
     if let Some(class) = required_class
         && admitted
             .as_ref()
@@ -221,10 +223,12 @@ async fn note_policy(
     if metadata.reference().space_id != scope.scope().space_id {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    if matches!(call.target, EgressTarget::ExternalMcp) {
+    if !call.is_in_app() {
         return Ok(None);
     }
-    let admitted = source_policy(call, scope, |project| metadata.in_project(project)).await?;
+    let admitted = source_policy(call, scope, |project| metadata.in_project(project))
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     if admitted.as_ref().is_some_and(|rule| {
         !rule
             .policy
@@ -232,7 +236,7 @@ async fn note_policy(
             .contains(&metadata.current_class())
             || !rule.policy.allowed_classes.contains(&metadata.class())
     }) {
-        return Err(invalid(ValidationReason::ClassEgressForbidden));
+        return Err(DomainError::ResourceNotFound.into());
     }
     Ok(admitted)
 }
@@ -242,11 +246,8 @@ pub(super) async fn admit_note_metadata_write(
     scope: &SpaceContext,
     metadata: &ClassifiedMetadata,
 ) -> Result<(), PortError> {
-    match note_policy(call, scope, metadata).await {
-        Ok(_) => Ok(()),
-        Err(error) if hidden(&error) => Err(DomainError::ResourceNotFound.into()),
-        Err(error) => Err(error),
-    }
+    let _ = note_policy(call, scope, metadata).await?;
+    Ok(())
 }
 
 pub(super) async fn admit_search_card(
@@ -259,7 +260,8 @@ pub(super) async fn admit_search_card(
     }
     // Hydration already bound current facts. Disclosure rechecks the source at delivery.
     if let Some(selection) = note_policy(call, scope, card).await? {
-        ClassEgressFence::provider_note_metadata_preflight(card, scope.auth(), &selection.policy)?;
+        ClassEgressFence::provider_note_metadata_preflight(card, scope.auth(), &selection.policy)
+            .map_err(|err| call.collapse_hidden(err.into()))?;
     }
     Ok(())
 }
@@ -270,8 +272,8 @@ async fn admit_metadata(
     metadata: &ClassifiedMetadata,
 ) -> Result<(), PortError> {
     if let Some(selection) = note_policy(call, scope, metadata).await? {
-        let _ =
-            ClassEgressFence::provider_note_metadata(metadata, scope.auth(), &selection.policy)?;
+        let _ = ClassEgressFence::provider_note_metadata(metadata, scope.auth(), &selection.policy)
+            .map_err(|err| call.collapse_hidden(err.into()))?;
     } else {
         let _ = ClassEgressFence::mcp_note_metadata(metadata, scope.auth())?;
     }
@@ -288,7 +290,8 @@ pub(super) async fn note_metadata_visible_preflight(
             metadata,
             scope.auth(),
             &selection.policy,
-        )?;
+        )
+        .map_err(|err| call.collapse_hidden(err.into()))?;
     } else {
         let _ = ClassEgressFence::search_preflight(metadata.clone(), scope.auth())?;
     }
@@ -309,7 +312,7 @@ pub(super) async fn record_note_origin_by_id(
     scope: &SpaceContext,
     note: &NoteId,
 ) -> Result<(), PortError> {
-    if matches!(call.target, EgressTarget::ExternalMcp) {
+    if !call.is_in_app() {
         return Ok(());
     }
     let observed = call
@@ -323,7 +326,8 @@ pub(super) async fn record_note_origin_by_id(
                 causal: notarium_core::receipt::CausalBasis::Await(Default::default()),
             },
         )
-        .await?;
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     note_metadata(call, scope, &observed.metadata).await
 }
 
@@ -332,7 +336,7 @@ pub(super) async fn record_folder_origin(
     scope: &SpaceContext,
     folder: &FolderRef,
 ) -> Result<(), PortError> {
-    if matches!(call.target, EgressTarget::ExternalMcp) {
+    if !call.is_in_app() {
         return Ok(());
     }
     let proof = call
@@ -342,7 +346,8 @@ pub(super) async fn record_folder_origin(
             call.account().with_preflight_taint(),
             CatalogDisclosure::Folder(folder.clone()),
         )
-        .await?;
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     if !matches!(
         proof.current(),
         ProviderCurrentContent::Folder {
@@ -354,9 +359,12 @@ pub(super) async fn record_folder_origin(
         return Err(DomainError::ResourceNotFound.into());
     }
     if let Some(selection) =
-        source_policy(call, scope, |project| proof.current().in_project(project)).await?
+        source_policy(call, scope, |project| proof.current().in_project(project))
+            .await
+            .map_err(|err| call.collapse_hidden(err))?
     {
-        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
+        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)
+            .map_err(|err| call.collapse_hidden(err.into()))?;
         call.record_current(proof.current())?;
     }
     Ok(())
@@ -366,7 +374,7 @@ pub(super) async fn record_space_origin(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
 ) -> Result<(), PortError> {
-    if matches!(call.target, EgressTarget::ExternalMcp) {
+    if !call.is_in_app() {
         return Ok(());
     }
     let proof = call
@@ -376,7 +384,8 @@ pub(super) async fn record_space_origin(
             call.account().with_preflight_taint(),
             CatalogDisclosure::Space(scope.scope().clone()),
         )
-        .await?;
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     if !matches!(
         proof.current(),
         ProviderCurrentContent::Space { history, .. } if history == scope.scope()
@@ -384,9 +393,12 @@ pub(super) async fn record_space_origin(
         return Err(DomainError::ResourceNotFound.into());
     }
     if let Some(selection) =
-        source_policy(call, scope, |project| proof.current().in_project(project)).await?
+        source_policy(call, scope, |project| proof.current().in_project(project))
+            .await
+            .map_err(|err| call.collapse_hidden(err))?
     {
-        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
+        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)
+            .map_err(|err| call.collapse_hidden(err.into()))?;
         call.record_current(proof.current())?;
     }
     Ok(())
@@ -399,8 +411,8 @@ pub(super) async fn note_document(
 ) -> Result<String, PortError> {
     let metadata = document.metadata();
     if let Some(selection) = note_policy(call, scope, &metadata).await? {
-        let content =
-            ClassEgressFence::provider(document.clone(), scope.auth(), &selection.policy)?;
+        let content = ClassEgressFence::provider(document.clone(), scope.auth(), &selection.policy)
+            .map_err(|err| call.collapse_hidden(err.into()))?;
         call.record_note_document(document)?;
         Ok(content.text().to_owned())
     } else {
@@ -423,8 +435,8 @@ pub(super) async fn admit_metadata_with_selection(
     selection: Option<&ProviderSelection>,
 ) -> Result<(), PortError> {
     if let Some(selection) = selection {
-        let _ =
-            ClassEgressFence::provider_note_metadata(metadata, scope.auth(), &selection.policy)?;
+        let _ = ClassEgressFence::provider_note_metadata(metadata, scope.auth(), &selection.policy)
+            .map_err(|err| call.collapse_hidden(err.into()))?;
         call.record_note_metadata(metadata)
     } else {
         let _ = ClassEgressFence::mcp_note_metadata(metadata, scope.auth())?;
@@ -448,9 +460,11 @@ pub(super) async fn search_part_with_selection(
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let _ = ClassEgressFence::provider_note_metadata(card, scope.auth(), &selection.policy)?;
+        let _ = ClassEgressFence::provider_note_metadata(card, scope.auth(), &selection.policy)
+            .map_err(|err| call.collapse_hidden(err.into()))?;
         let content =
-            ClassEgressFence::provider_part(part.part().clone(), scope.auth(), &selection.policy)?;
+            ClassEgressFence::provider_part(part.part().clone(), scope.auth(), &selection.policy)
+                .map_err(|err| call.collapse_hidden(err.into()))?;
         call.record_note_metadata(card)?;
         call.record_note_metadata(document)?;
         Ok(content.text().to_owned())
@@ -492,7 +506,8 @@ pub(super) async fn folder_metadata_proof(
             call.account().with_preflight_taint(),
             CatalogDisclosure::Folder(folder.reference.clone()),
         )
-        .await?;
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     let ProviderCurrentContent::Folder {
         reference,
         history,
@@ -511,12 +526,17 @@ pub(super) async fn folder_metadata_proof(
     let ancestor_folders = ancestor_folders.clone();
     let ancestor_revisions = ancestor_revisions.clone();
     if let Some(selection) =
-        source_policy(call, scope, |project| proof.current().in_project(project)).await?
+        source_policy(call, scope, |project| proof.current().in_project(project))
+            .await
+            .map_err(|err| call.collapse_hidden(err))?
     {
-        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
+        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)
+            .map_err(|err| call.collapse_hidden(err.into()))?;
         call.record_current(proof.current())?;
     }
-    let text = ClassEgressFence::mcp_metadata(&proof, scope.auth())?.to_owned();
+    let text = ClassEgressFence::mcp_metadata(&proof, scope.auth())
+        .map_err(|err| call.collapse_hidden(err.into()))?
+        .to_owned();
     let card = serde_json::from_str(&text).map_err(|_| invalid(ValidationReason::InvalidState))?;
     Ok(FolderMetadataProof {
         card,
@@ -547,7 +567,8 @@ pub(super) async fn folder_metadata(
             call.account().with_preflight_taint(),
             CatalogDisclosure::Folder(folder.reference.clone()),
         )
-        .await?;
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     admit_folder_disclosure(call, scope, folder, proof).await
 }
 
@@ -629,12 +650,17 @@ async fn admit_folder_disclosure(
         return Err(DomainError::ResourceNotFound.into());
     }
     if let Some(selection) =
-        source_policy(call, scope, |project| proof.current().in_project(project)).await?
+        source_policy(call, scope, |project| proof.current().in_project(project))
+            .await
+            .map_err(|err| call.collapse_hidden(err))?
     {
-        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
+        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)
+            .map_err(|err| call.collapse_hidden(err.into()))?;
         call.record_current(proof.current())?;
     }
-    let text = ClassEgressFence::mcp_metadata(&proof, scope.auth())?.to_owned();
+    let text = ClassEgressFence::mcp_metadata(&proof, scope.auth())
+        .map_err(|err| call.collapse_hidden(err.into()))?
+        .to_owned();
     serde_json::from_str(&text).map_err(|_| invalid(ValidationReason::InvalidState))
 }
 

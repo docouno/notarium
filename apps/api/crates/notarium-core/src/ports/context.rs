@@ -485,6 +485,7 @@ pub enum ServicePurpose {
     Backup,
     Restore,
     CollabRecovery,
+    ChatRecovery,
 }
 #[derive(Clone, Debug)]
 /// Service authority is never parsed from an external request.

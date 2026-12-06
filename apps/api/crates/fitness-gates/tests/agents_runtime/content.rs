@@ -557,11 +557,7 @@ async fn replay_keeps_forward_link_receipt(
     );
     let source = fixture
         .canonical
-        .resolve_note_target(
-            space.clone(),
-            Some(project_folder.clone()),
-            "Retry source".to_owned(),
-        )
+        .resolve_note_alias(space.clone(), Some(project_folder.clone()), "Retry source")
         .await
         .unwrap()
         .expect("committed source note must resolve canonically")
@@ -569,10 +565,10 @@ async fn replay_keeps_forward_link_receipt(
         .to_string();
     let target_a = fixture
         .canonical
-        .resolve_note_target(
+        .resolve_note_alias(
             space.clone(),
             Some(project_folder.clone()),
-            "retry-target-a".to_owned(),
+            "retry-target-a",
         )
         .await
         .unwrap()

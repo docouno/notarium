@@ -107,32 +107,56 @@ impl AgentRunSupervisor {
         lookup.budget = refresh_budget(&lookup.budget, op_deadline)?;
         let identity = input.identity.clone();
         let mentions_agent = input.mentions_agent;
-        let (outcome, may_start) = if let Some(outcome) =
-            engine.lookup_user_chat_input(lookup, &input).await?
-        {
-            (outcome, true)
-        } else {
-            refresh_account(&mut account, op_deadline)?;
-            let owner = self.independent_chat_human(&account).await?;
-            ctx.budget = refresh_budget(&ctx.budget, op_deadline)?;
-            let latest = self
-                .thread_at(ctx.clone(), &thread, ThreadEntrySeq::ZERO)
-                .await?;
-            if latest.thread.kind == ChatThreadKind::KeeperLog {
-                return Err(DomainError::SpaceReadOnly.into());
-            }
-            if let Some(orphaned) = latest.thread.active_run.as_ref()
-                && self.active(&scope, &thread).is_none()
-            {
-                match self
-                    .reclaim_abandoned_claim(&scope, &thread, orphaned, op_deadline)
-                    .await?
+        let (outcome, may_start) =
+            if let Some(outcome) = engine.lookup_user_chat_input(lookup, &input).await? {
+                (outcome, true)
+            } else {
+                refresh_account(&mut account, op_deadline)?;
+                let owner = self.independent_chat_human(&account).await?;
+                ctx.budget = refresh_budget(&ctx.budget, op_deadline)?;
+                let latest = self
+                    .thread_at(ctx.clone(), &thread, ThreadEntrySeq::ZERO)
+                    .await?;
+                if latest.thread.kind == ChatThreadKind::KeeperLog {
+                    return Err(DomainError::SpaceReadOnly.into());
+                }
+                if let Some(orphaned) = latest.thread.active_run.as_ref()
+                    && self.active(&scope, &thread).is_none()
+                    && !self
+                        .inner
+                        .revocations
+                        .is_run_live(&scope.space_id, orphaned)
                 {
-                    ReclaimOutcome::Cleared => {}
-                    ReclaimOutcome::Changed => {
-                        return Err(owner_unavailable());
-                    }
-                    ReclaimOutcome::NotTracked => {
+                    refresh_account(&mut account, op_deadline)?;
+                    let local_reclaimed = self
+                        .recover_active_claim(
+                            &account,
+                            &scope,
+                            &thread,
+                            orphaned,
+                            OrphanRecovery::LocalAbandoned,
+                            || {
+                                if ownership_lost.is_cancelled() {
+                                    return Err(owner_unavailable());
+                                }
+                                if let Some(lease) = route.as_mut() {
+                                    lease.check()?;
+                                }
+                                Ok(())
+                            },
+                        )
+                        .await;
+                    let try_prior_owner = match local_reclaimed {
+                        Ok(FinishChatRunOutcome::Cleared) => false,
+                        Ok(FinishChatRunOutcome::Changed | FinishChatRunOutcome::Pending) => {
+                            return Err(owner_unavailable());
+                        }
+                        Err(PortError::Domain(DomainError::ValidationFailed {
+                            ref diagnostic,
+                        })) if diagnostic.reason == ValidationReason::InvalidAuthority => true,
+                        Err(error) => return Err(error),
+                    };
+                    if try_prior_owner {
                         let (can_recover, mut recovery_fence) = match &self.inner.coordination {
                             Coordination::Local => (true, None),
                             Coordination::Clustered(authority) => match authority
@@ -151,18 +175,25 @@ impl AgentRunSupervisor {
                         if can_recover {
                             refresh_account(&mut account, op_deadline)?;
                             let recovered = self
-                                .recover_orphaned_run(&account, &scope, &thread, orphaned, || {
-                                    if ownership_lost.is_cancelled() {
-                                        return Err(owner_unavailable());
-                                    }
-                                    if let Some(lease) = route.as_mut() {
-                                        lease.check()?;
-                                    }
-                                    if let Some(fence) = recovery_fence.as_mut() {
-                                        fence.check()?;
-                                    }
-                                    Ok(())
-                                })
+                                .recover_active_claim(
+                                    &account,
+                                    &scope,
+                                    &thread,
+                                    orphaned,
+                                    OrphanRecovery::PriorOwner,
+                                    || {
+                                        if ownership_lost.is_cancelled() {
+                                            return Err(owner_unavailable());
+                                        }
+                                        if let Some(lease) = route.as_mut() {
+                                            lease.check()?;
+                                        }
+                                        if let Some(fence) = recovery_fence.as_mut() {
+                                            fence.check()?;
+                                        }
+                                        Ok(())
+                                    },
+                                )
                                 .await;
                             match recovered {
                                 Ok(
@@ -181,58 +212,57 @@ impl AgentRunSupervisor {
                         }
                     }
                 }
-            }
-            refresh_account(&mut account, op_deadline)?;
-            ctx.budget = refresh_budget(&ctx.budget, op_deadline)?;
-            let pending_guard = PendingSlotGuard::new(
-                &self.inner.revocations,
-                self.inner.revocations.register_pending(
-                    maintenance(account.budget.clone()),
-                    key.clone(),
-                    owner,
-                    &input.identity,
-                    options,
-                )?,
-            );
-            ctx.budget = refresh_budget(&ctx.budget, op_deadline)?;
-            let mut submitted = self
-                .publish_input(ctx.clone(), input.clone(), &mut route)
-                .await;
-            if let Err(first) = &submitted
-                && unknown_commit(first)
-                && !ownership_lost.is_cancelled()
-                && route.as_ref().is_none_or(|lease| lease.check().is_ok())
-                && let Ok(retry_budget) = refresh_budget(&ctx.budget, op_deadline)
-            {
-                ctx.budget = retry_budget;
-                match self.publish_input(ctx.clone(), input, &mut route).await {
-                    Ok(outcome) => submitted = Ok(outcome),
-                    Err(retry) if unknown_commit(&retry) => submitted = Err(retry),
-                    Err(_) => (),
-                }
-            }
-            let outcome = match submitted {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    if unknown_commit(&error) {
-                        pending_guard.disarm();
+                refresh_account(&mut account, op_deadline)?;
+                ctx.budget = refresh_budget(&ctx.budget, op_deadline)?;
+                let pending_guard = PendingSlotGuard::new(
+                    &self.inner.revocations,
+                    self.inner.revocations.register_pending(
+                        maintenance(account.budget.clone()),
+                        key.clone(),
+                        owner,
+                        &input.identity,
+                        options,
+                    )?,
+                );
+                ctx.budget = refresh_budget(&ctx.budget, op_deadline)?;
+                let mut submitted = self
+                    .publish_input(ctx.clone(), input.clone(), &mut route)
+                    .await;
+                if let Err(first) = &submitted
+                    && unknown_commit(first)
+                    && !ownership_lost.is_cancelled()
+                    && route.as_ref().is_none_or(|lease| lease.check().is_ok())
+                    && let Ok(retry_budget) = refresh_budget(&ctx.budget, op_deadline)
+                {
+                    ctx.budget = retry_budget;
+                    match self.publish_input(ctx.clone(), input, &mut route).await {
+                        Ok(outcome) => submitted = Ok(outcome),
+                        Err(retry) if unknown_commit(&retry) => submitted = Err(retry),
+                        Err(_) => (),
                     }
-                    return Err(error);
                 }
+                let outcome = match submitted {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        if unknown_commit(&error) {
+                            pending_guard.disarm();
+                        }
+                        return Err(error);
+                    }
+                };
+                if matches!(
+                    outcome,
+                    SubmitUserChatOutcome::Full { .. } | SubmitUserChatOutcome::Changed
+                ) {
+                    pending_guard.finish();
+                } else {
+                    pending_guard.disarm();
+                }
+                (
+                    outcome,
+                    latest.thread.kind == ChatThreadKind::Personal || mentions_agent,
+                )
             };
-            if matches!(
-                outcome,
-                SubmitUserChatOutcome::Full { .. } | SubmitUserChatOutcome::Changed
-            ) {
-                pending_guard.finish();
-            } else {
-                pending_guard.disarm();
-            }
-            (
-                outcome,
-                latest.thread.kind == ChatThreadKind::Personal || mentions_agent,
-            )
-        };
         let mut run = None;
         if let SubmitUserChatOutcome::Appended(entry) = &outcome
             && let Some(sender) =

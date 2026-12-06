@@ -996,6 +996,12 @@ type SelectionCacheKey = SpaceId;
 type SelectionCache =
     std::sync::Mutex<std::collections::HashMap<SelectionCacheKey, Option<ProviderSelection>>>;
 
+pub(super) struct NarrowedSpace {
+    pub scope: SpaceContext,
+    pub allowed_classes: Option<std::collections::BTreeSet<notarium_core::classes::DocClass>>,
+    pub project_only: Option<FolderRef>,
+}
+
 struct ToolCallContext<'a> {
     registry: &'a ToolRegistry,
     auth: EngineAuthContext,
@@ -1020,6 +1026,63 @@ struct ToolCallContext<'a> {
 }
 
 impl<'a> ToolCallContext<'a> {
+    pub(super) fn is_in_app(&self) -> bool {
+        matches!(self.target, EgressTarget::InAppProvider { .. })
+    }
+
+    pub(super) fn collapse_hidden(&self, error: PortError) -> PortError {
+        if self.is_in_app() && corpus::hidden(&error) {
+            DomainError::ResourceNotFound.into()
+        } else {
+            error
+        }
+    }
+
+    pub(super) async fn narrowed_space(
+        &self,
+        mut scope: SpaceContext,
+    ) -> Result<Option<NarrowedSpace>, PortError> {
+        if !self.is_in_app() {
+            return Ok(Some(NarrowedSpace {
+                scope,
+                allowed_classes: None,
+                project_only: None,
+            }));
+        }
+        let selection = match self.provider_selection(&scope).await {
+            Ok(Some(selection)) => selection,
+            Ok(None) => return Ok(None),
+            Err(error) if corpus::hidden(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let allowed: std::collections::BTreeSet<notarium_core::classes::DocClass> = selection
+            .policy
+            .allowed_classes
+            .into_iter()
+            .filter(|class| *class != notarium_core::classes::DocClass::EncryptedNote)
+            .collect();
+        if allowed.is_empty() {
+            return Ok(None);
+        }
+        scope = match scope.restrict_read_classes(&allowed) {
+            Ok(narrowed) => narrowed,
+            Err(DomainError::ResourceNotFound) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(required) = &selection.project_only {
+            scope = match scope.restrict_to_project(required) {
+                Ok(narrowed) => narrowed,
+                Err(DomainError::ResourceNotFound) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+        }
+        Ok(Some(NarrowedSpace {
+            scope,
+            allowed_classes: Some(allowed),
+            project_only: selection.project_only,
+        }))
+    }
+
     pub(super) fn set_pending_retrieval(&self, retrieval: notarium_core::ports::AgentRetrieval) {
         *self
             .pending_retrieval

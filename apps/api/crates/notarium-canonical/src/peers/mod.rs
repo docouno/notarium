@@ -1358,17 +1358,25 @@ async fn get_job_impl(
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
 
-    let (found, taint) = store
+    let (tx_result, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let srec = load_space_record(tx, &scope.space_id).await?;
                 srec.scope.check(&scope)?;
-                read_visible_job_tx(tx, &srec.space, &auth, &job).await
+                auth.can_view_job_kind(&srec.space, &ContentJobKind::Backup)?;
+                let mut boundary = auth.check_space_boundary(&srec.space)?;
+                let inner = match read_visible_job_tx(tx, &srec.space, &auth, &job).await {
+                    Ok((found, item_taint)) => {
+                        boundary.merge(item_taint);
+                        Ok(found)
+                    }
+                    Err(err) => Err(err),
+                };
+                Ok((inner, boundary))
             })
         })
         .await?;
-    taint.commit(ctx.auth());
-    Ok(found)
+    boundary.finish_boundary(ctx.auth(), tx_result)
 }
 
 fn canonicalize_job_states(states: &[JobState]) -> Vec<JobState> {
@@ -1410,192 +1418,211 @@ async fn list_jobs_impl(
     let auth = ctx.auth().clone();
     let inner = std::sync::Arc::clone(&store.inner);
 
-    let (page, page_taint) = store
+    let (tx_result, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let job_reads = &inner.job_reads;
                 let srec = load_space_record(tx, &scope_in.space_id).await?;
                 srec.scope.check(&scope_in)?;
-                let list_taint = check_job_read_on_space(&auth, &srec.space)?;
-
-                let (effective_read_id, base_cut, fingerprint, states, limit, after_key_opt) =
-                    match request {
-                        ReadRequest::Open { query, causal } => {
-                            match &causal {
-                                CausalBasis::Exact(receipts) => {
-                                    for r in receipts.for_scope(&srec.scope)? {
-                                        if r.seq() > srec.last_seq {
+                let mut page_taint = check_job_read_on_space(&auth, &srec.space)?;
+                let inner = async {
+                    let (effective_read_id, base_cut, fingerprint, states, limit, after_key_opt) =
+                        match request {
+                            ReadRequest::Open { query, causal } => {
+                                match &causal {
+                                    CausalBasis::Exact(receipts) => {
+                                        for r in receipts.for_scope(&srec.scope)? {
+                                            if r.seq() > srec.last_seq {
+                                                return Err(DomainError::validation(
+                                                    ValidationReason::InvalidCutoff,
+                                                )
+                                                .into());
+                                            }
+                                        }
+                                    }
+                                    CausalBasis::Await(watermarks) => {
+                                        if watermarks.required(&srec.scope)? > srec.last_seq {
                                             return Err(DomainError::validation(
-                                                ValidationReason::InvalidCutoff,
+                                                ValidationReason::NotReady,
                                             )
                                             .into());
                                         }
                                     }
                                 }
-                                CausalBasis::Await(watermarks) => {
-                                    if watermarks.required(&srec.scope)? > srec.last_seq {
-                                        return Err(DomainError::validation(
-                                            ValidationReason::NotReady,
-                                        )
-                                        .into());
-                                    }
+                                let norm_states = canonicalize_job_states(&query.states);
+                                let fp = compute_job_query_fingerprint(&srec.scope, &norm_states);
+                                let read_id = new_effective_read_id()?;
+                                (
+                                    read_id,
+                                    srec.last_seq,
+                                    fp,
+                                    norm_states,
+                                    query.limit,
+                                    None::<(i64, String)>,
+                                )
+                            }
+                            ReadRequest::Continue { cursor } => {
+                                srec.scope.check(&cursor.scope)?;
+                                if cursor.version != 1 {
+                                    return Err(DomainError::validation(
+                                        ValidationReason::CursorScopeMismatch,
+                                    )
+                                    .into());
                                 }
-                            }
-                            let norm_states = canonicalize_job_states(&query.states);
-                            let fp = compute_job_query_fingerprint(&srec.scope, &norm_states);
-                            let read_id = new_effective_read_id()?;
-                            (
-                                read_id,
-                                srec.last_seq,
-                                fp,
-                                norm_states,
-                                query.limit,
-                                None::<(i64, String)>,
-                            )
-                        }
-                        ReadRequest::Continue { cursor } => {
-                            srec.scope.check(&cursor.scope)?;
-                            if cursor.version != 1 {
-                                return Err(DomainError::validation(
-                                    ValidationReason::CursorScopeMismatch,
-                                )
-                                .into());
-                            }
-                            let Some(retained) = job_reads.get(&cursor.effective_read) else {
-                                return Err(
-                                    DomainError::validation(ValidationReason::CursorStale).into()
-                                );
-                            };
-                            if retained.principal != *auth.principal() {
-                                return Err(DomainError::validation(
-                                    ValidationReason::CursorScopeMismatch,
-                                )
-                                .into());
-                            }
-                            let eff = EffectiveRead {
-                                id: retained.id.clone(),
-                                cut: SnapshotCut {
-                                    scope: retained.scope.clone(),
-                                    generation: ProjectionGeneration::ZERO,
-                                    canonical_seq: retained.base_cut,
-                                    projected_seq: retained.base_cut,
-                                },
-                                fingerprint: retained.fingerprint,
-                                exact_receipts: ReceiptSet::default(),
-                                overlay: Vec::new(),
-                            };
-                            cursor.check(&eff)?;
-                            if retained.base_cut != srec.last_seq
-                                || retained.progress_digest
-                                    != job_progress_digest(tx, &srec.space, &auth, &retained.states)
+                                let Some(retained) = job_reads.get(&cursor.effective_read) else {
+                                    return Err(DomainError::validation(
+                                        ValidationReason::CursorStale,
+                                    )
+                                    .into());
+                                };
+                                if retained.principal != *auth.principal() {
+                                    return Err(DomainError::validation(
+                                        ValidationReason::CursorScopeMismatch,
+                                    )
+                                    .into());
+                                }
+                                let eff = EffectiveRead {
+                                    id: retained.id.clone(),
+                                    cut: SnapshotCut {
+                                        scope: retained.scope.clone(),
+                                        generation: ProjectionGeneration::ZERO,
+                                        canonical_seq: retained.base_cut,
+                                        projected_seq: retained.base_cut,
+                                    },
+                                    fingerprint: retained.fingerprint,
+                                    exact_receipts: ReceiptSet::default(),
+                                    overlay: Vec::new(),
+                                };
+                                cursor.check(&eff)?;
+                                if retained.base_cut != srec.last_seq
+                                    || retained.progress_digest
+                                        != job_progress_digest(
+                                            tx,
+                                            &srec.space,
+                                            &auth,
+                                            &retained.states,
+                                        )
                                         .await?
-                            {
-                                return Err(
-                                    DomainError::validation(ValidationReason::CursorStale).into()
-                                );
-                            }
-                            if cursor.last.cells.len() != 1 {
-                                return Err(DomainError::validation(
-                                    ValidationReason::CursorScopeMismatch,
+                                {
+                                    return Err(DomainError::validation(
+                                        ValidationReason::CursorStale,
+                                    )
+                                    .into());
+                                }
+                                if cursor.last.cells.len() != 1 {
+                                    return Err(DomainError::validation(
+                                        ValidationReason::CursorScopeMismatch,
+                                    )
+                                    .into());
+                                }
+                                let SortCell::Value(ScalarValue::Number(num)) =
+                                    &cursor.last.cells[0]
+                                else {
+                                    return Err(DomainError::validation(
+                                        ValidationReason::CursorScopeMismatch,
+                                    )
+                                    .into());
+                                };
+                                let last_seq_i64: i64 =
+                                    num.as_json().as_i64().ok_or_else(|| {
+                                        DomainError::validation(
+                                            ValidationReason::CursorScopeMismatch,
+                                        )
+                                    })?;
+                                (
+                                    retained.id,
+                                    retained.base_cut,
+                                    retained.fingerprint,
+                                    retained.states,
+                                    retained.limit,
+                                    Some((last_seq_i64, cursor.last.entity_id.as_str().to_owned())),
                                 )
-                                .into());
                             }
-                            let SortCell::Value(ScalarValue::Number(num)) = &cursor.last.cells[0]
-                            else {
-                                return Err(DomainError::validation(
-                                    ValidationReason::CursorScopeMismatch,
-                                )
-                                .into());
-                            };
-                            let last_seq_i64: i64 = num.as_json().as_i64().ok_or_else(|| {
-                                DomainError::validation(ValidationReason::CursorScopeMismatch)
-                            })?;
-                            (
-                                retained.id,
-                                retained.base_cut,
-                                retained.fingerprint,
-                                retained.states,
-                                retained.limit,
-                                Some((last_seq_i64, cursor.last.entity_id.as_str().to_owned())),
+                        };
+
+                    let fetch_limit = i64::from(limit.get()) + 1;
+                    let base_cut_i64 = base_cut.get() as i64;
+                    let page_cap = usize::from(limit.get());
+                    let mut items = Vec::with_capacity(page_cap);
+                    let mut scan_after = after_key_opt.clone();
+                    let mut last_seq_for_cursor = 0;
+                    // Read ahead to the next visible job; hidden exports must not become cursor keys.
+                    let has_more =
+                        'pages: loop {
+                            let rows = query_jobs_page_tx(
+                                tx,
+                                &srec.scope.space_id,
+                                base_cut_i64,
+                                &states,
+                                scan_after.as_ref(),
+                                fetch_limit,
                             )
+                            .await?;
+                            let exhausted = rows.len() < fetch_limit as usize;
+                            for (seq, job) in rows {
+                                scan_after = Some((seq, job.id.as_str().to_owned()));
+                                let item_taint =
+                                    match authorize_job_payload_tx(tx, &srec.space, &auth, &job)
+                                        .await
+                                    {
+                                        Ok(taint) => taint,
+                                        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                                            continue;
+                                        }
+                                        Err(err) => return Err(err),
+                                    };
+                                if items.len() == page_cap {
+                                    item_taint.discard();
+                                    break 'pages true;
+                                }
+                                page_taint.merge(item_taint);
+                                last_seq_for_cursor = seq;
+                                items.push(job);
+                            }
+                            if exhausted {
+                                break false;
+                            }
+                        };
+
+                    let next = if has_more {
+                        let last_job = items.last().expect("non-empty page when has_more");
+                        if after_key_opt.is_none() {
+                            job_reads.register(RetainedJobRead {
+                                id: effective_read_id.clone(),
+                                scope: srec.scope.clone(),
+                                principal: auth.principal().clone(),
+                                fingerprint,
+                                base_cut,
+                                progress_digest: job_progress_digest(
+                                    tx,
+                                    &srec.space,
+                                    &auth,
+                                    &states,
+                                )
+                                .await?,
+                                states,
+                                limit,
+                                created_at: Instant::now(),
+                            });
                         }
+                        let seq_num = ExactNumber::from(last_seq_for_cursor);
+                        Some(KeysetCursor {
+                            version: 1,
+                            scope: srec.scope.clone(),
+                            fingerprint,
+                            effective_read: effective_read_id,
+                            generation: ProjectionGeneration::ZERO,
+                            base_cut,
+                            last: SortTuple {
+                                cells: vec![SortCell::Value(ScalarValue::Number(seq_num))],
+                                entity_id: last_job.id.clone(),
+                            },
+                        })
+                    } else {
+                        None
                     };
 
-                let fetch_limit = i64::from(limit.get()) + 1;
-                let base_cut_i64 = base_cut.get() as i64;
-                let page_cap = usize::from(limit.get());
-                let mut items = Vec::with_capacity(page_cap);
-                let mut scan_after = after_key_opt.clone();
-                let mut last_seq_for_cursor = 0;
-                let mut page_taint = list_taint;
-                // Read ahead to the next visible job; hidden exports must not become cursor keys.
-                let has_more = 'pages: loop {
-                    let rows = query_jobs_page_tx(
-                        tx,
-                        &srec.scope.space_id,
-                        base_cut_i64,
-                        &states,
-                        scan_after.as_ref(),
-                        fetch_limit,
-                    )
-                    .await?;
-                    let exhausted = rows.len() < fetch_limit as usize;
-                    for (seq, job) in rows {
-                        scan_after = Some((seq, job.id.as_str().to_owned()));
-                        let item_taint =
-                            match authorize_job_payload_tx(tx, &srec.space, &auth, &job).await {
-                                Ok(taint) => taint,
-                                Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
-                                Err(err) => return Err(err),
-                            };
-                        if items.len() == page_cap {
-                            item_taint.discard();
-                            break 'pages true;
-                        }
-                        page_taint.merge(item_taint);
-                        last_seq_for_cursor = seq;
-                        items.push(job);
-                    }
-                    if exhausted {
-                        break false;
-                    }
-                };
-
-                let next = if has_more {
-                    let last_job = items.last().expect("non-empty page when has_more");
-                    if after_key_opt.is_none() {
-                        job_reads.register(RetainedJobRead {
-                            id: effective_read_id.clone(),
-                            scope: srec.scope.clone(),
-                            principal: auth.principal().clone(),
-                            fingerprint,
-                            base_cut,
-                            progress_digest: job_progress_digest(tx, &srec.space, &auth, &states)
-                                .await?,
-                            states,
-                            limit,
-                            created_at: Instant::now(),
-                        });
-                    }
-                    let seq_num = ExactNumber::from(last_seq_for_cursor);
-                    Some(KeysetCursor {
-                        version: 1,
-                        scope: srec.scope.clone(),
-                        fingerprint,
-                        effective_read: effective_read_id,
-                        generation: ProjectionGeneration::ZERO,
-                        base_cut,
-                        last: SortTuple {
-                            cells: vec![SortCell::Value(ScalarValue::Number(seq_num))],
-                            entity_id: last_job.id.clone(),
-                        },
-                    })
-                } else {
-                    None
-                };
-
-                Ok((
-                    CursorPage {
+                    Ok(CursorPage {
                         items,
                         next,
                         scope: srec.scope,
@@ -1603,14 +1630,14 @@ async fn list_jobs_impl(
                         projected_seq: base_cut,
                         incomplete: false,
                         diagnostics: Vec::new(),
-                    },
-                    page_taint,
-                ))
+                    })
+                }
+                .await;
+                Ok((inner, page_taint))
             })
         })
         .await?;
-    page_taint.commit(ctx.auth());
-    Ok(page)
+    boundary.finish_boundary(ctx.auth(), tx_result)
 }
 
 /// Heartbeats can change the visible progress of a running job without a SpaceSeq.

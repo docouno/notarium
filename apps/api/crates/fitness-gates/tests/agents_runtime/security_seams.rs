@@ -2198,8 +2198,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                 project: None,
                 extra_spaces: std::collections::BTreeSet::new(),
                 project_folders: std::collections::BTreeSet::new(),
-                approved_abilities: Vec::new(),
-                approved_abilities_auth: None,
+                approved_abilities: None,
                 origins: vec![
                     proofs[0].current().origin(),
                     shared_full_proof.current().origin(),

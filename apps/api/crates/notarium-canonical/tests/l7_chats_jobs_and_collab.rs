@@ -6064,8 +6064,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
             project: None,
             extra_spaces: BTreeSet::new(),
             project_folders: BTreeSet::new(),
-            approved_abilities: Vec::new(),
-            approved_abilities_auth: None,
+            approved_abilities: None,
         };
         store.acquire_egress(account, req, Cancellation::default())
     };
@@ -6683,8 +6682,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
             project: None,
             extra_spaces: BTreeSet::from([foreign_scope.space_id.clone()]),
             project_folders: BTreeSet::new(),
-            approved_abilities: Vec::new(),
-            approved_abilities_auth: None,
+            approved_abilities: None,
         };
         store.acquire_egress(account, req, Cancellation::default())
     };
@@ -7072,8 +7070,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 project: None,
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
-                approved_abilities: Vec::new(),
-                approved_abilities_auth: None,
+                approved_abilities: None,
             },
             Cancellation::default(),
         )
@@ -7308,8 +7305,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 project: None,
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
-                approved_abilities: Vec::new(),
-                approved_abilities_auth: None,
+                approved_abilities: None,
             },
             Cancellation::default(),
         )
@@ -7328,8 +7324,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 project: None,
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
-                approved_abilities: Vec::new(),
-                approved_abilities_auth: None,
+                approved_abilities: None,
             },
             Cancellation::default(),
         )
@@ -7354,8 +7349,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 project: None,
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
-                approved_abilities: Vec::new(),
-                approved_abilities_auth: None,
+                approved_abilities: None,
             },
             Cancellation::default(),
         )

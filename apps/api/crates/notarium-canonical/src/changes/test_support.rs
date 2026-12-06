@@ -1190,6 +1190,17 @@ impl CanonicalStore {
                             internal_not_committed("sqlite_taint_tool_diag", err.to_string())
                         })?;
                         sqlx::query(
+                            "UPDATE chat_threads SET ext_space_tainted_mask = ext_space_tainted_mask | 1
+                             WHERE space_id = ? AND thread_id = ?",
+                        )
+                        .bind(space.as_str())
+                        .bind(thread.as_str())
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_taint_thread_diag", err.to_string())
+                        })?;
+                        sqlx::query(
                             "INSERT INTO chat_proposals(
                                  space_id, thread_id, entry_seq, model_entry_seq, call_id,
                                  effect_kind, envelope_json, envelope_blake3, created_space_seq
@@ -1222,6 +1233,17 @@ impl CanonicalStore {
                         .await
                         .map_err(|err| {
                             internal_not_committed("pg_taint_tool_diag", err.to_string())
+                        })?;
+                        sqlx::query(
+                            "UPDATE chat_threads SET ext_space_tainted_mask = ext_space_tainted_mask | 1
+                             WHERE space_id = $1 AND thread_id = $2",
+                        )
+                        .bind(space.as_str())
+                        .bind(thread.as_str())
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("pg_taint_thread_diag", err.to_string())
                         })?;
                         sqlx::query(
                             "INSERT INTO chat_proposals(

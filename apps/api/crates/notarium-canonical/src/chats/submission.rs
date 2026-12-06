@@ -26,13 +26,17 @@ pub(super) struct StoredQueuedChatMetadataV1 {
 }
 
 impl StoredUserChatSubmissionV1 {
-    fn into_outcome(self, auth: &EngineAuthContext) -> SubmitUserChatOutcome {
+    fn into_outcome_with_replay(
+        self,
+        auth: &EngineAuthContext,
+        replayed: bool,
+    ) -> SubmitUserChatOutcome {
         match self {
             Self::Appended(entry) => {
                 if entry.value.tainted {
                     auth.taint().mark_external_read();
                 }
-                SubmitUserChatOutcome::Appended(entry.into_committed())
+                SubmitUserChatOutcome::Appended(entry.into_committed_with_replay(replayed))
             }
             Self::Queued(input) => SubmitUserChatOutcome::Queued(QueuedChatInput {
                 id: input.id,
@@ -94,7 +98,7 @@ pub(super) async fn lookup(
         .await?;
     Ok(value.map(|(stored, taint)| {
         taint.commit(ctx.auth());
-        stored.into_outcome(ctx.auth())
+        stored.into_outcome_with_replay(ctx.auth(), true)
     }))
 }
 
@@ -117,7 +121,7 @@ pub(super) async fn submit(
         .await?;
     if let Some((receipt, taint)) = receipt {
         taint.commit(ctx.auth());
-        return Ok(receipt.into_outcome(ctx.auth()));
+        return Ok(receipt.into_outcome_with_replay(ctx.auth(), true));
     }
     content::require_human_text(&request.body)?;
     authorize_chat_write_on_space(ctx.auth(), &space.space)?;
@@ -189,7 +193,7 @@ pub(super) async fn submit(
                 precheck_taint.discard();
             }
             taint.commit(ctx.auth());
-            return Ok(replayed.into_outcome(ctx.auth()));
+            return Ok(replayed.into_outcome_with_replay(ctx.auth(), true));
         }
         if let Some((outcome, leaf_taint)) = precheck? {
             leaf_taint.commit(ctx.auth());
@@ -239,11 +243,11 @@ pub(super) async fn submit(
         }),
     };
     let result = deadline
-        .submit::<StoredUserChatSubmissionV1>(store, &ctx.budget, intent)
+        .submit_with_replay::<StoredUserChatSubmissionV1>(store, &ctx.budget, intent)
         .await;
     settle_queue_upload(deadline, &ctx.budget, discard, &result).await?;
     match result {
-        Ok(stored) => Ok(stored.into_outcome(ctx.auth())),
+        Ok((stored, replayed)) => Ok(stored.into_outcome_with_replay(ctx.auth(), replayed)),
         Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {
             if conflict_tainted.load(Ordering::Acquire) {
                 ctx.auth().taint().mark_external_read();
@@ -274,18 +278,16 @@ async fn authorize_input_thread_tx(
     authorize_chat_write_on_space(auth, &space.space)?;
     forbid_project_agent_run(auth, &space.space)?;
     let head = load_thread_head_tx(tx, &space.scope.space_id, thread).await?;
-    authorize_thread_mutation(auth, &space.space, &head, false)?.discard();
+    let thread_taint = admit_thread(auth, &space.space, &head, ThreadAccessMode::Mutate)?;
     if head.kind == ChatThreadKind::KeeperLog {
+        thread_taint.discard();
         return Err(DomainError::SpaceReadOnly.into());
     }
-    let tainted = read_leaf_taint(tx, &space.scope.space_id, thread, leaf).await?;
-    let head_tainted = if head.head_leaf_seq == leaf {
-        tainted
-    } else {
-        read_leaf_taint(tx, &space.scope.space_id, thread, head.head_leaf_seq).await?
-    };
-    let leaf_taint = authorize_thread_mutation(auth, &space.space, &head, tainted || head_tainted)?;
-    Ok((head, leaf_taint))
+    if let Err(err) = require_leaf_exists_tx(tx, &space.scope.space_id, thread, leaf).await {
+        thread_taint.discard();
+        return Err(err);
+    }
+    Ok((head, thread_taint))
 }
 
 async fn submit_tx(
@@ -339,8 +341,12 @@ async fn submit_tx(
             in_flight_run: run.clone(),
             mentions_agent: request.mentions_agent,
         };
-        let persisted_taint = auth.taint().is_tainted() || leaf_taint.will_taint();
-        let artifacts = enqueue_chat_tx(tx, item_ctx, input, persisted_taint, staged).await?;
+        let persisted_taint_bits = u32::try_from(head.tainted_mask)
+            .unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
+            | auth.taint().bits()
+            | leaf_taint.bits();
+        let artifacts =
+            enqueue_chat_tx(tx, item_ctx, input, &head, persisted_taint_bits, staged).await?;
         item_ctx.record_delivery_taint(auth.clone(), leaf_taint);
         return Ok(artifacts);
     }

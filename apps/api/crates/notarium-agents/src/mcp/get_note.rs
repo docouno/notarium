@@ -105,7 +105,7 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
                 .registry
                 .engine
                 .resolve_folder_path(
-                    call.space(ctx.scope().clone())?.with_preflight_taint(),
+                    call.space(ctx.scope().clone())?,
                     snapshot.parent,
                     String::new(),
                 )
@@ -248,41 +248,15 @@ async fn describe_view(
     let mut projected_seq = head;
     let mut canonical_seq = head;
     let mut groups = None;
-    let mut query_scope = call.space(ctx.scope().clone())?;
-    if !external {
-        match call.provider_selection(&query_scope).await {
-            Ok(Some(selection)) => {
-                query_scope =
-                    match query_scope.restrict_read_classes(&selection.policy.allowed_classes) {
-                        Ok(narrowed) => narrowed,
-                        Err(DomainError::ResourceNotFound) => {
-                            item["status"] = json!("ready");
-                            item["rows"] = Value::Array(Vec::new());
-                            return Ok(item);
-                        }
-                        Err(error) => return Err(error.into()),
-                    };
-                if let Some(required) = selection.project_only {
-                    query_scope = match query_scope.restrict_to_project(&required) {
-                        Ok(narrowed) => narrowed,
-                        Err(DomainError::ResourceNotFound) => {
-                            item["status"] = json!("ready");
-                            item["rows"] = Value::Array(Vec::new());
-                            return Ok(item);
-                        }
-                        Err(error) => return Err(error.into()),
-                    };
-                }
-            }
-            Ok(None) => {}
-            Err(error) if corpus::hidden(&error) => {
-                item["status"] = json!("ready");
-                item["rows"] = Value::Array(Vec::new());
-                return Ok(item);
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    let Some(narrowed) = call
+        .narrowed_space(call.space(ctx.scope().clone())?)
+        .await?
+    else {
+        item["status"] = json!("ready");
+        item["rows"] = Value::Array(Vec::new());
+        return Ok(item);
+    };
+    let query_scope = narrowed.scope;
     for page_idx in 0..MAX_VIEW_SCAN_PAGES {
         let result = call
             .registry
@@ -389,35 +363,13 @@ async fn graph(
     head: SpaceSeq,
 ) -> Result<Value, PortError> {
     let external = matches!(call.target, EgressTarget::ExternalMcp);
-    let mut query_scope = call.space(ctx.scope().clone())?;
-    if !external {
-        match call.provider_selection(&query_scope).await {
-            Ok(Some(selection)) => {
-                query_scope =
-                    match query_scope.restrict_read_classes(&selection.policy.allowed_classes) {
-                        Ok(narrowed) => narrowed,
-                        Err(DomainError::ResourceNotFound) => {
-                            return Ok(json!({"status": "ready", "edges": []}));
-                        }
-                        Err(error) => return Err(error.into()),
-                    };
-                if let Some(required) = selection.project_only {
-                    query_scope = match query_scope.restrict_to_project(&required) {
-                        Ok(narrowed) => narrowed,
-                        Err(DomainError::ResourceNotFound) => {
-                            return Ok(json!({"status": "ready", "edges": []}));
-                        }
-                        Err(error) => return Err(error.into()),
-                    };
-                }
-            }
-            Ok(None) => {}
-            Err(error) if corpus::hidden(&error) => {
-                return Ok(json!({"status": "ready", "edges": []}));
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    let Some(narrowed) = call
+        .narrowed_space(call.space(ctx.scope().clone())?)
+        .await?
+    else {
+        return Ok(json!({"status": "ready", "edges": []}));
+    };
+    let query_scope = narrowed.scope;
     let result = call
         .registry
         .engine

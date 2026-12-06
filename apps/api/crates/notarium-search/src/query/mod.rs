@@ -108,14 +108,28 @@ impl SearchEngine {
 
     async fn query_at_cut(
         &self,
-        mut ctx: SpaceContext,
+        ctx: SpaceContext,
         request: SearchQuery,
         delivery: QueryDelivery<'_>,
         clock: &Clock,
     ) -> Result<SearchResult, PortError> {
+        // Phase 0 (zero taint): check membership, pure filter syntax, causal
+        // incarnation, and query-text syntax before crossing the Space boundary.
         if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
             return Err(DomainError::ResourceNotFound.into());
         }
+        request
+            .filter
+            .validate_declared(&std::collections::BTreeMap::new())?;
+        let required = match &request.causal {
+            CausalBasis::Await(watermarks) => watermarks.required(ctx.scope())?,
+            CausalBasis::Exact(receipts) => receipts
+                .for_scope(ctx.scope())?
+                .into_iter()
+                .map(|receipt| receipt.seq())
+                .max()
+                .unwrap_or_default(),
+        };
         let recall = delivery.recall;
         let browse = request.text.trim().is_empty();
         let filtered = request.folder.is_some()
@@ -129,29 +143,46 @@ impl SearchEngine {
                 .classes
                 .iter()
                 .all(|class| *class == DocClass::EncryptedNote);
-        let preflight = true;
+        let staged = ctx.with_staged_taint();
+        let res = self
+            .query_at_cut_staged(
+                staged.clone(),
+                request,
+                delivery,
+                clock,
+                required,
+                browse,
+                filtered,
+                empty_query,
+                encrypted_only,
+            )
+            .await;
+        notarium_core::auth::PendingTaint::from_bits(staged.auth().taint().bits())
+            .finish_boundary(ctx.auth(), res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn query_at_cut_staged(
+        &self,
+        mut ctx: SpaceContext,
+        request: SearchQuery,
+        delivery: QueryDelivery<'_>,
+        clock: &Clock,
+        required: notarium_core::ids::SpaceSeq,
+        browse: bool,
+        filtered: bool,
+        empty_query: bool,
+        encrypted_only: bool,
+    ) -> Result<SearchResult, PortError> {
+        let recall = delivery.recall;
         if empty_query || encrypted_only {
-            let snapshot = self
-                .projection(&ctx, request.causal, clock, preflight)
-                .await?;
-            // 1. Pure caller-side filter syntax check before folder probes
-            //    (prevents zero-taint folder existence oracles).
-            request
-                .filter
-                .validate_declared(&std::collections::BTreeMap::new())?;
-            // 2. Authorize target folder BEFORE Space-schema filter validation
-            //    so inaccessible folders fail ResourceNotFound without revealing schema.
+            let snapshot = self.projection(&ctx, request.causal, clock).await?;
+            // Authorize target folder BEFORE Space-schema filter validation
+            // so inaccessible folders fail ResourceNotFound without revealing schema.
             if let Some(folder) = &request.folder {
                 let _ = snapshot.folder_descendants(folder).await?;
             }
-            // 3. Space-schema filter validation (taints on foreign schema mismatch).
             let _ = snapshot.filter_notes(&request.filter).await?;
-            // 4. Explicit folder-targeted search observes target folder existence
-            //    even on zero-hit / empty / encrypted-only results; commit foreign
-            //    Space taint (respecting `SpaceKind::Instance` exemption).
-            if request.folder.is_some() {
-                self.mark_foreign_folder_observation(&ctx, None).await?;
-            }
             return Ok(SearchResult {
                 hits: Vec::new(),
                 chat_hits: Vec::new(),
@@ -166,18 +197,7 @@ impl SearchEngine {
             CausalBasis::Await(_) => request.causal.clone(),
             CausalBasis::Exact(_) => CausalBasis::Exact(Default::default()),
         };
-        let initial_snapshot = self
-            .projection(&ctx, structural_causal, clock, preflight)
-            .await?;
-        let required = match &request.causal {
-            CausalBasis::Await(watermarks) => watermarks.required(ctx.scope())?,
-            CausalBasis::Exact(receipts) => receipts
-                .for_scope(ctx.scope())?
-                .into_iter()
-                .map(|receipt| receipt.seq())
-                .max()
-                .unwrap_or_default(),
-        };
+        let initial_snapshot = self.projection(&ctx, structural_causal, clock).await?;
         let pinned = self.pin_space(ctx.scope().clone())?;
         let handle = &pinned.handle;
         let aligned = self
@@ -188,7 +208,6 @@ impl SearchEngine {
                 initial_snapshot,
                 handle,
                 clock,
-                preflight,
             )
             .await?;
         let snapshot = aligned.snapshot;
@@ -530,13 +549,6 @@ impl SearchEngine {
                 aligned.cut.canonical_seq,
             )
             .await?;
-        if request.folder.is_some() {
-            self.mark_foreign_folder_observation(
-                &ctx,
-                chat_record.as_ref().map(|record| record.space.kind),
-            )
-            .await?;
-        }
         Ok(SearchResult {
             hits,
             chat_hits,
@@ -548,38 +560,6 @@ impl SearchEngine {
                 || chat_truncated
                 || packing_truncated,
         })
-    }
-
-    async fn mark_foreign_folder_observation(
-        &self,
-        ctx: &SpaceContext,
-        known_kind: Option<notarium_core::auth::SpaceKind>,
-    ) -> Result<(), PortError> {
-        let space_id = &ctx.scope().space_id;
-        if ctx.auth().is_instance_space(space_id)
-            || !ctx
-                .auth()
-                .pinned_write_space()
-                .is_some_and(|write_space| write_space != space_id)
-        {
-            return Ok(());
-        }
-        let kind = match known_kind {
-            Some(kind) => kind,
-            None => {
-                self.services
-                    .deps
-                    .canonical
-                    .read_space(space_id)
-                    .await?
-                    .space
-                    .kind
-            }
-        };
-        if kind != notarium_core::auth::SpaceKind::Instance {
-            ctx.auth().taint().mark_external_read();
-        }
-        Ok(())
     }
 
     async fn vector_candidates(

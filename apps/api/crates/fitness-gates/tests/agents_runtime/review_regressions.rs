@@ -9838,8 +9838,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                 project: Some(p1.clone()),
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
-                approved_abilities: Vec::new(),
-                approved_abilities_auth: None,
+                approved_abilities: None,
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -9882,8 +9881,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                 project: Some(p1.clone()),
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
-                approved_abilities: Vec::new(),
-                approved_abilities_auth: None,
+                approved_abilities: None,
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -9906,8 +9904,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                 project: Some(p1),
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
-                approved_abilities: Vec::new(),
-                approved_abilities_auth: None,
+                approved_abilities: None,
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -18667,8 +18664,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 project: None,
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
-                approved_abilities: Vec::new(),
-                approved_abilities_auth: None,
+                approved_abilities: None,
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -18702,8 +18698,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 project: None,
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
-                approved_abilities: Vec::new(),
-                approved_abilities_auth: None,
+                approved_abilities: None,
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -18718,23 +18713,13 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     );
 
     // -------------------------------------------------------------------------
-    // 9. Failed unscoped `search` / `recall` after observing a foreign Space
-    //    under `InAppProvider` must record `ProviderOrigin::Space` in the
-    //    returned `ToolCallFailure.egress` alongside `BranchTaint`.
+    // 9. Failed project-targeted `search` after observing a foreign Space under
+    //    `InAppProvider` must record `ProviderOrigin::Space` in the returned
+    //    `ToolCallFailure.egress` alongside `BranchTaint`.
     // -------------------------------------------------------------------------
     search.shutdown().await;
-    let (foreign_space_id, primary_space_id) =
-        if shared_s.history.space_id < personal_scope.scope().space_id {
-            (
-                shared_s.history.space_id.clone(),
-                personal_scope.scope().space_id.clone(),
-            )
-        } else {
-            (
-                personal_scope.scope().space_id.clone(),
-                shared_s.history.space_id.clone(),
-            )
-        };
+    let primary_space_id = personal_scope.scope().space_id.clone();
+    let foreign_space_id = shared_s.history.space_id.clone();
     let err_egress_run = human
         .auth()
         .for_agent_run(
@@ -18759,7 +18744,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 ]),
             },
             "search",
-            json!({ "query": "foreign-error-origin" }),
+            json!({ "query": "foreign-error-origin", "project": shared_proj_handle }),
         )
         .await
     else {
@@ -21879,14 +21864,58 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             query::{FieldFilterAstV1, Predicate},
             receipt::AwaitWatermarks,
         };
-        // 1. Direct `SearchPort::search` with `folder: Some(s2_p1_id)` on foreign `s2`:
-        let (auth_dir_search, _) = make_in_app_run(11, human_with_s2.auth().spaces().clone());
-        assert!(!auth_dir_search.taint().is_tainted());
-        let search_s2_empty = search
+        // 1. Direct `SearchPort::search` on foreign `s2` with both punctuation-only
+        //    ("!!!") and real alphanumeric non-matching ("zzznonexistenttoken999")
+        //    queries, both folder-scoped and Space-wide, commits `BranchTaint` even
+        //    on zero hits; paired primary-Space control remains untainted.
+        for (idx, (query_text, folder_filter)) in [
+            ("!!!", Some(s2_p1_id.clone())),
+            ("zzznonexistenttoken999", Some(s2_p1_id.clone())),
+            ("zzznonexistenttoken999", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (auth_dir_search, _) =
+                make_in_app_run(11 + idx as u8, human_with_s2.auth().spaces().clone());
+            assert!(!auth_dir_search.taint().is_tainted());
+            let search_s2_empty = search
+                .search(
+                    SpaceContext::new(auth_dir_search.clone(), s2_rec.scope.clone(), budget())
+                        .unwrap(),
+                    SearchQuery {
+                        text: query_text.to_owned(),
+                        filter: FieldFilterAstV1 {
+                            version: 1,
+                            predicate: Predicate::All(Vec::new()),
+                        },
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                        top_k: PageLimit::new(5).unwrap(),
+                        model: None,
+                        causal: CausalBasis::Await(AwaitWatermarks::default()),
+                        include_chats: false,
+                        folder: folder_filter,
+                    },
+                )
+                .await
+                .expect("direct search on foreign s2 must succeed");
+            assert!(search_s2_empty.hits.is_empty());
+            assert!(
+                auth_dir_search.taint().is_tainted(),
+                "pg={pg}: direct SearchPort::search ({query_text}) on foreign Space must commit BranchTaint even on zero hits"
+            );
+        }
+        let (primary_search_ctrl, _) = make_in_app_run(15, human_with_s2.auth().spaces().clone());
+        let primary_empty = search
             .search(
-                SpaceContext::new(auth_dir_search.clone(), s2_rec.scope.clone(), budget()).unwrap(),
+                SpaceContext::new(
+                    primary_search_ctrl.clone(),
+                    personal_scope.scope().clone(),
+                    budget(),
+                )
+                .unwrap(),
                 SearchQuery {
-                    text: "!!!".to_owned(),
+                    text: "zzznonexistenttoken999".to_owned(),
                     filter: FieldFilterAstV1 {
                         version: 1,
                         predicate: Predicate::All(Vec::new()),
@@ -21896,15 +21925,15 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                     model: None,
                     causal: CausalBasis::Await(AwaitWatermarks::default()),
                     include_chats: false,
-                    folder: Some(s2_p1_id.clone()),
+                    folder: Some(proj_id.clone()),
                 },
             )
             .await
-            .expect("direct folder-targeted search on foreign s2 must succeed");
-        assert!(search_s2_empty.hits.is_empty());
+            .expect("primary-Space search control must succeed");
+        assert!(primary_empty.hits.is_empty());
         assert!(
-            auth_dir_search.taint().is_tainted(),
-            "pg={pg}: direct SearchPort::search with folder: Some(..) on foreign Space must commit BranchTaint even on zero hits"
+            !primary_search_ctrl.taint().is_tainted(),
+            "pg={pg}: paired primary-Space direct search control must remain untainted"
         );
 
         // 2. `resolve_note_alias_tx` Step 1 must not short-circuit on `EncryptedNote` `slug_fold`:
@@ -22081,8 +22110,12 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 project: Some(s1_primary_project.clone()),
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
-                approved_abilities: approved,
-                approved_abilities_auth: auth,
+                approved_abilities: (!approved.is_empty()).then_some(
+                    notarium_core::ports::ApprovedAbilitiesPin {
+                        abilities: approved,
+                        auth,
+                    },
+                ),
             }
         };
         // With `approved_abilities_auth = Some(unnarrowed_keeper)`, query-narrowed Keeper succeeds!

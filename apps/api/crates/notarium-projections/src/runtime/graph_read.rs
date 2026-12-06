@@ -74,8 +74,7 @@ impl ProjectionEngine {
             let result = self.graph_at_current_cut(&staged, &query).await;
             match result {
                 Ok(graph) => {
-                    ctx.commit_staged_taint(&staged);
-                    return Ok(graph);
+                    return super::read::finish_staged_boundary(ctx, &staged, Ok(graph));
                 }
                 Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                     if diagnostic.reason == ValidationReason::CursorStale && attempt == 0 =>
@@ -84,23 +83,7 @@ impl ProjectionEngine {
                     continue;
                 }
                 Err(err) => {
-                    if matches!(
-                        &err,
-                        PortError::Domain(DomainError::ResourceNotFound)
-                            | PortError::Domain(DomainError::ValidationFailed { .. })
-                    ) && !matches!(
-                        &err,
-                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                            if matches!(
-                                diagnostic.reason,
-                                ValidationReason::CursorStale
-                                    | ValidationReason::NotReady
-                                    | ValidationReason::GenerationMismatch
-                            )
-                    ) {
-                        ctx.commit_staged_taint(&staged);
-                    }
-                    return Err(err);
+                    return super::read::finish_staged_boundary(ctx, &staged, Err(err));
                 }
             }
         }
@@ -118,10 +101,11 @@ impl ProjectionEngine {
             return Err(DomainError::AccessDenied.into());
         }
         let scope = ctx.scope();
-        self.preauthorize_projection_read(ctx, |permit| {
-            super::read::can_view_space_entry(permit, ctx, permit.root_folder_id(), true)
-        })
-        .await?;
+        let pre_permit = self
+            .preauthorize_projection_read(ctx, |permit| {
+                super::read::can_view_space_entry(permit, ctx, permit.root_folder_id(), true)
+            })
+            .await?;
         query.validate()?;
         query.filter.validate_declared(&BTreeMap::new())?;
         if let Some(causal) = &query.causal {
@@ -133,6 +117,11 @@ impl ProjectionEngine {
                     receipts.for_scope(scope)?;
                 }
             }
+        }
+        if let Some(permit) = pre_permit {
+            ctx.auth()
+                .check_space_boundary(permit.space())?
+                .commit(ctx.auth());
         }
         let cut = if let Some(causal) = &query.causal {
             let grace = (ctx.budget.remaining / 2).min(Duration::from_millis(50));
@@ -337,15 +326,7 @@ impl ProjectionEngine {
             self.note_links_at_current_cut(&staged, note, direction, after, limit),
         )
         .await;
-        if result.is_ok()
-            || matches!(
-                result,
-                Err(PortError::Domain(DomainError::ResourceNotFound))
-            )
-        {
-            ctx.commit_staged_taint(&staged);
-        }
-        result
+        super::read::finish_staged_boundary(&ctx, &staged, result)
     }
 
     async fn note_links_at_current_cut(

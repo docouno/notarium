@@ -748,6 +748,11 @@ canonical_port!(ChatPort;
             Ok(finished)
         })
     }
+    fn reclaim_local_abandoned_run(&self, authority: ServiceAuthority, ctx: SpaceContext, request: ChatRunRequest) -> PortFuture<'_, FinishChatRunOutcome> {
+        Box::pin(async move {
+            ChatPort::reclaim_local_abandoned_run(&self.0, authority, ctx, request).await
+        })
+    }
 );
 
 fn lose_ack(slot: &Mutex<usize>) -> bool {
@@ -799,13 +804,14 @@ impl NoteReadPort for TestEngine {
         Box::pin(self.0.list_child_folders(ctx, base, after, at_seq, limit))
     }
 
-    fn resolve_note_target(
+    fn note_claims_authored_link(
         &self,
         ctx: SpaceContext,
-        parent: Option<FolderId>,
-        target: String,
-    ) -> PortFuture<'_, Option<NoteRef>> {
-        Box::pin(self.0.resolve_note_target(ctx, parent, target))
+        note: NoteId,
+        revision: Option<RevisionId>,
+        name: String,
+    ) -> PortFuture<'_, bool> {
+        Box::pin(self.0.note_claims_authored_link(ctx, note, revision, name))
     }
 
     fn space_schema_snapshot(

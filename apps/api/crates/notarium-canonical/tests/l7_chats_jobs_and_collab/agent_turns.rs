@@ -632,7 +632,7 @@ async fn clean_leaf_retains_audit_taint(store: &CanonicalStore) {
         .await
         .unwrap()
         .value;
-    assert!(!forked.tainted);
+    assert!(forked.tainted);
     let active = claim_run(
         store,
         owner_ctx(&scope, owner.clone()),
@@ -642,7 +642,7 @@ async fn clean_leaf_retains_audit_taint(store: &CanonicalStore) {
         ThreadEntrySeq::ZERO,
     )
     .await;
-    assert!(!active.auth().taint().is_tainted());
+    assert!(active.auth().taint().is_tainted());
     let fresh = store
         .append_chat(
             active.clone(),
@@ -651,7 +651,7 @@ async fn clean_leaf_retains_audit_taint(store: &CanonicalStore) {
         .await
         .unwrap()
         .value;
-    assert!(!fresh.tainted);
+    assert!(fresh.tainted);
     assert_eq!(store.execute_diagnostic_read_sql_for_test(None, &format!(
         "SELECT CAST(ext_space_tainted_mask AS BIGINT) FROM chat_threads WHERE space_id='{}' AND thread_id='{}'",
         scope.space_id.as_str(), thread.as_str(),
@@ -1332,8 +1332,7 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
         project: None,
         extra_spaces: BTreeSet::new(),
         project_folders: BTreeSet::new(),
-        approved_abilities: Vec::new(),
-        approved_abilities_auth: None,
+        approved_abilities: None,
     };
     let mut first = store
         .acquire_egress(account(), request.clone(), Cancellation::default())
@@ -1385,8 +1384,7 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
         project: None,
         extra_spaces: BTreeSet::new(),
         project_folders: BTreeSet::new(),
-        approved_abilities: Vec::new(),
-        approved_abilities_auth: None,
+        approved_abilities: None,
     };
     assert!(
         matches!(

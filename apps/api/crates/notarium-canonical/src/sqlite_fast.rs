@@ -462,6 +462,249 @@ pub(crate) async fn get_note_sqlite_local_fast(
     let causal = request.causal.clone();
     let wal_for_err = Arc::clone(wal);
 
+    let (tx_result, mut boundary) = fast_read_pool
+        .with_read_conn_and_post(
+            wal,
+            Some(&ctx.budget),
+            move |conn| {
+                let space_rec =
+                    load_space_record_rusqlite_read(conn, &scope.space_id, &wal_for_err)?;
+                space_rec.scope.check(&scope)?;
+                if space_rec.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                let mut boundary = auth.check_space_boundary(&space_rec.space)?;
+
+                let inner = (|| -> Result<_, PortError> {
+                    let required_seq = match &causal {
+                        CausalBasis::Exact(receipts) => {
+                            let mut max_s = SpaceSeq::ZERO;
+                            for r in receipts.for_scope(&scope)? {
+                                let s = r.seq();
+                                if s > SpaceSeq::ZERO {
+                                    if s > space_rec.last_seq {
+                                        return Err(DomainError::validation(
+                                            ValidationReason::InvalidCutoff,
+                                        )
+                                        .into());
+                                    }
+                                    let mut cstmt = conn
+                                        .prepare_cached(
+                                            "SELECT 1 FROM change_commands
+                                             WHERE space_id = ?1 AND history_incarnation = ?2 AND last_seq = ?3
+                                             LIMIT 1",
+                                        )
+                                        .map_err(|err| {
+                                            internal_not_committed(
+                                                "sqlite_check_cutoff",
+                                                err.to_string(),
+                                            )
+                                        })?;
+                                    let found: Option<i64> = cstmt
+                                        .query_row(
+                                            params![
+                                                scope.space_id.as_str(),
+                                                scope.incarnation.as_bytes().as_slice(),
+                                                s.get() as i64,
+                                            ],
+                                            |row| row.get(0),
+                                        )
+                                        .optional()
+                                        .map_err(|err| {
+                                            map_interrupt_or_internal(err, "sqlite_check_cutoff")
+                                        })?;
+                                    if found.is_none() {
+                                        return Err(DomainError::validation(
+                                            ValidationReason::InvalidCutoff,
+                                        )
+                                        .into());
+                                    }
+                                }
+                                max_s = max_s.max(s);
+                            }
+                            max_s
+                        }
+                        CausalBasis::Await(wm) => {
+                            let s = wm.required(&scope)?;
+                            if s > space_rec.last_seq {
+                                return Err(
+                                    DomainError::validation(ValidationReason::InvalidCutoff).into(),
+                                );
+                            }
+                            s
+                        }
+                    };
+                    if required_seq > space_rec.last_seq {
+                        return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
+                    }
+
+                    if is_note_purge_fenced_rusqlite(conn, &scope.space_id, req_note.as_str())? {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+
+                    let live_head = load_note_head_row_rusqlite(conn, &scope.space_id, &req_note)?;
+                    if live_head.lifecycle == Lifecycle::Purged {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+
+                    let (live_facts, ancestry) = build_resource_facts_rusqlite(
+                        conn,
+                        &space_rec.space,
+                        &live_head.parent_folder_id,
+                        live_head.doc_class,
+                        Some(live_head.note_id.clone()),
+                        false,
+                    )?;
+                    let live_effective_lc = crate::domain::common::combine_lifecycle(
+                        live_head.lifecycle,
+                        ancestry.folder_lifecycle,
+                    );
+                    if live_effective_lc == Lifecycle::Purged {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    boundary.merge(auth.check_read(&live_facts)?);
+
+                    let target_rev_id = live_head.head_rev_id.clone();
+                    let raw_meta: Option<Vec<u8>> = {
+                        let mut rstmt = conn
+                            .prepare_cached(
+                                "SELECT metadata_msgpack FROM revisions
+                                 WHERE space_id = ?1 AND rev_id = ?2 AND entity_type = 'note' AND entity_key = ?3",
+                            )
+                            .map_err(|err| {
+                                internal_not_committed("sqlite_get_note_rev", err.to_string())
+                            })?;
+                        rstmt
+                            .query_row(
+                                params![
+                                    scope.space_id.as_str(),
+                                    target_rev_id.as_str(),
+                                    req_note.as_str(),
+                                ],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(|err| map_interrupt_or_internal(err, "sqlite_get_note_rev"))?
+                    };
+                    let Some(raw_meta) = raw_meta else {
+                        return Err(DomainError::ResourceNotFound.into());
+                    };
+                    let env = RevisionMetadataEnvelope::decode(&raw_meta)?;
+                    let RevisionMetadataPayload::Note(nm) = env.payload else {
+                        return Err(internal_not_committed(
+                            "corrupt_note_rev_payload",
+                            "expected Note metadata payload",
+                        ));
+                    };
+                    if nm.lifecycle == Lifecycle::Purged {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let digest = nm.content_digest.ok_or_else(|| {
+                        internal_not_committed(
+                            "note_rev_missing_digest",
+                            "note revision lacks digest",
+                        )
+                    })?;
+                    let provenance = ancestry.note_provenance(
+                        &req_note,
+                        &nm.slug,
+                        nm.title,
+                        live_head.last_actor_id,
+                        live_head.updated_at,
+                    );
+                    let parent_opt = (nm.parent_folder_id != space_rec.root_folder_id)
+                        .then_some(nm.parent_folder_id);
+                    let effective_lc = live_effective_lc;
+
+                    let fields: BTreeMap<String, FieldObservation<FieldValue>> =
+                        if live_head.doc_class == DocClass::EncryptedNote {
+                            BTreeMap::new()
+                        } else {
+                            let cur_schema =
+                                load_current_space_schema_rusqlite(conn, &scope.space_id)?;
+                            if cur_schema.as_ref().map(|s| &s.schema_revision)
+                                == nm.schema_revision.as_ref()
+                            {
+                                nm.evaluated_fields
+                            } else {
+                                evaluate_fields_with_schema(
+                                    nm.raw_fields.as_ref(),
+                                    nm.diagnostics.first(),
+                                    cur_schema.as_ref().map(|s| &s.fields),
+                                )
+                            }
+                        };
+
+                    let (raw_size, pub_id) =
+                        load_active_blob_meta_rusqlite(conn, &scope.space_id, digest)?;
+                    let fast_local_read = FastLocalBlobReadPlan::new(
+                        Arc::clone(&local_store),
+                        scope.space_id.clone(),
+                        pub_id,
+                        digest,
+                        raw_size,
+                    );
+
+                    Ok((
+                        target_rev_id,
+                        live_facts,
+                        effective_lc,
+                        digest,
+                        parent_opt,
+                        nm.byte_size,
+                        fields,
+                        nm.diagnostics,
+                        provenance,
+                        fast_local_read,
+                    ))
+                })();
+
+                Ok((inner, boundary))
+            },
+            move |(inner, boundary)| match inner {
+                Err(err) => Ok((Err(err), boundary)),
+                Ok((
+                    rev_id,
+                    live_facts,
+                    lifecycle,
+                    digest,
+                    parent_opt,
+                    byte_size,
+                    fields,
+                    diagnostics,
+                    provenance,
+                    fast_local_read,
+                )) => {
+                    let (eager_raw, deferred) = if byte_size <= 64 * 1024 {
+                        let pub_id = fast_local_read.publication_id().to_owned();
+                        (
+                            Some((pub_id, fast_local_read.read_verified_or_not_found()?)),
+                            None,
+                        )
+                    } else {
+                        (None, Some(fast_local_read))
+                    };
+                    Ok((
+                        Ok((
+                            rev_id,
+                            live_facts,
+                            lifecycle,
+                            digest,
+                            parent_opt,
+                            byte_size,
+                            fields,
+                            diagnostics,
+                            provenance,
+                            eager_raw,
+                            deferred,
+                        )),
+                        boundary,
+                    ))
+                }
+            },
+        )
+        .await?;
+
     let (
         rev_id,
         initial_facts,
@@ -474,235 +717,20 @@ pub(crate) async fn get_note_sqlite_local_fast(
         provenance,
         eager_raw_bytes,
         deferred_plan,
-        initial_taint,
-    ) = fast_read_pool
-        .with_read_conn_and_post(
-            wal,
-            Some(&ctx.budget),
-            move |conn| {
-                let space_rec =
-                    load_space_record_rusqlite_read(conn, &scope.space_id, &wal_for_err)?;
-                space_rec.scope.check(&scope)?;
-                if space_rec.space.lifecycle != SpaceLifecycle::Active {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-
-                let required_seq = match &causal {
-                    CausalBasis::Exact(receipts) => {
-                        let mut max_s = SpaceSeq::ZERO;
-                        for r in receipts.for_scope(&scope)? {
-                            let s = r.seq();
-                            if s > SpaceSeq::ZERO {
-                                if s > space_rec.last_seq {
-                                    return Err(DomainError::validation(
-                                        ValidationReason::InvalidCutoff,
-                                    )
-                                    .into());
-                                }
-                                let mut cstmt = conn
-                                    .prepare_cached(
-                                        "SELECT 1 FROM change_commands
-                                         WHERE space_id = ?1 AND history_incarnation = ?2 AND last_seq = ?3
-                                         LIMIT 1",
-                                    )
-                                    .map_err(|err| {
-                                        internal_not_committed("sqlite_check_cutoff", err.to_string())
-                                    })?;
-                                let found: Option<i64> = cstmt
-                                    .query_row(
-                                        params![
-                                            scope.space_id.as_str(),
-                                            scope.incarnation.as_bytes().as_slice(),
-                                            s.get() as i64,
-                                        ],
-                                        |row| row.get(0),
-                                    )
-                                    .optional()
-                                    .map_err(|err| {
-                                        map_interrupt_or_internal(err, "sqlite_check_cutoff")
-                                    })?;
-                                if found.is_none() {
-                                    return Err(DomainError::validation(
-                                        ValidationReason::InvalidCutoff,
-                                    )
-                                    .into());
-                                }
-                            }
-                            max_s = max_s.max(s);
-                        }
-                        max_s
-                    }
-                    CausalBasis::Await(wm) => {
-                        let s = wm.required(&scope)?;
-                        if s > space_rec.last_seq {
-                            return Err(
-                                DomainError::validation(ValidationReason::InvalidCutoff).into()
-                            );
-                        }
-                        s
-                    }
-                };
-                if required_seq > space_rec.last_seq {
-                    return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
-                }
-
-                if is_note_purge_fenced_rusqlite(conn, &scope.space_id, req_note.as_str())? {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-
-                let live_head = load_note_head_row_rusqlite(conn, &scope.space_id, &req_note)?;
-                if live_head.lifecycle == Lifecycle::Purged {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-
-                let (live_facts, ancestry) = build_resource_facts_rusqlite(
-                    conn,
-                    &space_rec.space,
-                    &live_head.parent_folder_id,
-                    live_head.doc_class,
-                    Some(live_head.note_id.clone()),
-                    false,
-                )?;
-                let live_effective_lc = crate::domain::common::combine_lifecycle(
-                    live_head.lifecycle,
-                    ancestry.folder_lifecycle,
-                );
-                if live_effective_lc == Lifecycle::Purged {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                let initial_taint = auth.check_read(&live_facts)?;
-
-                let target_rev_id = live_head.head_rev_id.clone();
-                let raw_meta: Option<Vec<u8>> = {
-                    let mut rstmt = conn
-                        .prepare_cached(
-                            "SELECT metadata_msgpack FROM revisions
-                             WHERE space_id = ?1 AND rev_id = ?2 AND entity_type = 'note' AND entity_key = ?3",
-                        )
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_get_note_rev", err.to_string())
-                        })?;
-                    rstmt
-                        .query_row(
-                            params![
-                                scope.space_id.as_str(),
-                                target_rev_id.as_str(),
-                                req_note.as_str(),
-                            ],
-                            |row| row.get(0),
-                        )
-                        .optional()
-                        .map_err(|err| map_interrupt_or_internal(err, "sqlite_get_note_rev"))?
-                };
-                let Some(raw_meta) = raw_meta else {
-                    return Err(DomainError::ResourceNotFound.into());
-                };
-                let env = RevisionMetadataEnvelope::decode(&raw_meta)?;
-                let RevisionMetadataPayload::Note(nm) = env.payload else {
-                    return Err(internal_not_committed(
-                        "corrupt_note_rev_payload",
-                        "expected Note metadata payload",
-                    ));
-                };
-                if nm.lifecycle == Lifecycle::Purged {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                let digest = nm.content_digest.ok_or_else(|| {
-                    internal_not_committed("note_rev_missing_digest", "note revision lacks digest")
-                })?;
-                let provenance = ancestry.note_provenance(
-                    &req_note,
-                    &nm.slug,
-                    nm.title,
-                    live_head.last_actor_id,
-                    live_head.updated_at,
-                );
-                let parent_opt =
-                    (nm.parent_folder_id != space_rec.root_folder_id).then_some(nm.parent_folder_id);
-                let effective_lc = live_effective_lc;
-
-                let fields: BTreeMap<String, FieldObservation<FieldValue>> =
-                    if live_head.doc_class == DocClass::EncryptedNote {
-                        BTreeMap::new()
-                    } else {
-                        let cur_schema =
-                            load_current_space_schema_rusqlite(conn, &scope.space_id)?;
-                        if cur_schema.as_ref().map(|s| &s.schema_revision)
-                            == nm.schema_revision.as_ref()
-                        {
-                            nm.evaluated_fields
-                        } else {
-                            evaluate_fields_with_schema(
-                                nm.raw_fields.as_ref(),
-                                nm.diagnostics.first(),
-                                cur_schema.as_ref().map(|s| &s.fields),
-                            )
-                        }
-                    };
-
-                let (raw_size, pub_id) =
-                    load_active_blob_meta_rusqlite(conn, &scope.space_id, digest)?;
-                let fast_local_read = FastLocalBlobReadPlan::new(
-                    Arc::clone(&local_store),
-                    scope.space_id.clone(),
-                    pub_id,
-                    digest,
-                    raw_size,
-                );
-
-                Ok((
-                    target_rev_id,
-                    live_facts,
-                    effective_lc,
-                    digest,
-                    parent_opt,
-                    nm.byte_size,
-                    fields,
-                    nm.diagnostics,
-                    provenance,
-                    fast_local_read,
-                    initial_taint,
-                ))
-            },
-            move |(
-                rev_id,
-                live_facts,
-                lifecycle,
-                digest,
-                parent_opt,
-                byte_size,
-                fields,
-                diagnostics,
-                provenance,
-                fast_local_read,
-                initial_taint,
-            )| {
-                let (eager_raw, deferred) = if byte_size <= 64 * 1024 {
-                    let pub_id = fast_local_read.publication_id().to_owned();
-                    (
-                        Some((pub_id, fast_local_read.read_verified_or_not_found()?)),
-                        None,
-                    )
-                } else {
-                    (None, Some(fast_local_read))
-                };
-                Ok((
-                    rev_id,
-                    live_facts,
-                    lifecycle,
-                    digest,
-                    parent_opt,
-                    byte_size,
-                    fields,
-                    diagnostics,
-                    provenance,
-                    eager_raw,
-                    deferred,
-                    initial_taint,
-                ))
-            },
-        )
-        .await?;
+    ) = match tx_result {
+        Ok(found) => found,
+        Err(err) => {
+            if ctx.budget.cancellation.is_cancelled() {
+                boundary.discard();
+                return Err(native_read_cancelled());
+            }
+            if tokio::time::Instant::now() >= caller_deadline {
+                boundary.discard();
+                return Err(native_caller_deadline());
+            }
+            return boundary.finish_boundary(ctx.auth(), Err(err));
+        }
+    };
 
     let raw_bytes = match (eager_raw_bytes, deferred_plan) {
         (Some((pub_id, outcome)), _) => {
@@ -743,12 +771,31 @@ pub(crate) async fn get_note_sqlite_local_fast(
 
     ctx.budget.remaining = caller_deadline.saturating_duration_since(tokio::time::Instant::now());
     let (live_facts, live_lifecycle, recheck_taint) =
-        crate::domain::notes::recheck_note_read(store, &ctx, &request.note, false).await?;
-    let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
-    taint.stage(initial_taint);
-    taint.stage(recheck_taint);
+        match crate::domain::notes::recheck_note_read(store, &ctx, &request.note, false).await {
+            Ok(found) => found,
+            Err(err) => {
+                if ctx.budget.cancellation.is_cancelled() {
+                    boundary.discard();
+                    return Err(native_read_cancelled());
+                }
+                if tokio::time::Instant::now() >= caller_deadline {
+                    boundary.discard();
+                    return Err(native_caller_deadline());
+                }
+                return boundary.finish_boundary(ctx.auth(), Err(err));
+            }
+        };
+    boundary.merge(recheck_taint);
     if live_facts.class != initial_facts.class || live_facts.project != initial_facts.project {
-        return taint.finish(Err(DomainError::ResourceNotFound.into()));
+        if ctx.budget.cancellation.is_cancelled() {
+            boundary.discard();
+            return Err(native_read_cancelled());
+        }
+        if tokio::time::Instant::now() >= caller_deadline {
+            boundary.discard();
+            return Err(native_caller_deadline());
+        }
+        return boundary.finish_boundary(ctx.auth(), Err(DomainError::ResourceNotFound.into()));
     }
 
     let mut document = ClassifiedDocument::from_canonical(
@@ -771,20 +818,23 @@ pub(crate) async fn get_note_sqlite_local_fast(
     }
     drop(_active_read_permit);
     if ctx.budget.cancellation.is_cancelled() {
-        return taint.finish(Err(native_read_cancelled()));
+        boundary.discard();
+        return Err(native_read_cancelled());
     }
     if tokio::time::Instant::now() >= caller_deadline {
-        return taint.finish(Err(native_caller_deadline()));
+        boundary.discard();
+        return Err(native_caller_deadline());
     }
 
-    taint.finish(Ok(NoteSnapshot {
+    boundary.commit(ctx.auth());
+    Ok(NoteSnapshot {
         document,
         parent: parent_opt,
         byte_size,
         fields,
         diagnostics,
         provenance: Some(provenance),
-    }))
+    })
 }
 
 // ============================================================================

@@ -6,11 +6,16 @@ use notarium_core::{
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{FolderId, NoteId, SpaceSeq},
-    model::{FolderRef, Lifecycle, NoteRef, PathTarget},
+    model::{FolderRef, Lifecycle, PathTarget},
     ports::{Committed, MoveFolder, Mutation, RenameFolder, RenameProject, SpaceContext},
     receipt::MutationReceiptToken,
 };
 use sqlx::Row;
+
+#[cfg(any(test, feature = "test-support"))]
+use crate::codec::normalize_title_key;
+#[cfg(any(test, feature = "test-support"))]
+use notarium_core::model::NoteRef;
 
 use crate::{
     CanonicalStore,
@@ -18,7 +23,7 @@ use crate::{
     codec::{
         FolderRevisionMetadata, RevisionMetadataEnvelope, RevisionMetadataPayload,
         encode_timestamp_parts, internal_not_committed, new_prefixed_hex_id, new_revision_id,
-        normalize_slug_key, normalize_title_key, now_utc_timestamp,
+        normalize_slug_key, now_utc_timestamp,
     },
     domain::common::{
         FolderAncestryCache, MAX_FOLDER_DEPTH, active_note_sibling_exists_tx,
@@ -1193,6 +1198,7 @@ pub(super) async fn resolve_folder_component_tx(
     Ok(None)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn resolve_note_alias_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
@@ -1202,7 +1208,7 @@ pub(crate) async fn resolve_note_alias_impl(
     let slug_or_title = slug_or_title.to_owned();
     let auth = ctx.auth().clone();
     let scope = ctx.scope().clone();
-    let found = store
+    let (inner_res, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space_rec = load_space_record(tx, &scope.space_id).await?;
@@ -1210,16 +1216,32 @@ pub(crate) async fn resolve_note_alias_impl(
                 if space_rec.space.lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                resolve_note_alias_tx(tx, &space_rec, &auth, parent, &slug_or_title, false).await
+                let mut boundary = auth.check_space_boundary(&space_rec.space)?;
+                let inner = match resolve_note_alias_tx(
+                    tx,
+                    &space_rec,
+                    &auth,
+                    parent,
+                    &slug_or_title,
+                    false,
+                )
+                .await
+                {
+                    Ok(Some((note_ref, read_taint))) => {
+                        boundary.merge(read_taint);
+                        Ok(Some(note_ref))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(err) => Err(err),
+                };
+                Ok((inner, boundary))
             })
         })
         .await?;
-    Ok(found.map(|(note_ref, taint)| {
-        taint.commit(ctx.auth());
-        note_ref
-    }))
+    boundary.finish_boundary(ctx.auth(), inner_res)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn resolve_note_alias_tx(
     tx: &mut BackendConn<'_>,
     space_rec: &crate::SpaceRecord,

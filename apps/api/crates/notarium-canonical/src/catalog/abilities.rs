@@ -21,12 +21,12 @@ use crate::{
         RevisionMetadataPayload, doc_class_from_db, internal_not_committed, lifecycle_from_db,
     },
     domain::common::{
-        FolderAncestryCache, load_active_abilities_folders_batch_tx, load_folder_heads_batch_tx,
-        load_note_head_row_tx, load_note_heads_batch_tx,
+        FolderAncestryCache, NoteHeadRow, NoteRevisionMetaRow,
+        load_active_abilities_folders_batch_tx, load_folder_heads_batch_tx, load_note_head_row_tx,
+        load_note_heads_batch_tx, load_note_revisions_batch_tx,
     },
     runtime::{
-        load_folder_head_row, load_space_record, pg_read_error, purge_fenced_note_ids_tx,
-        read_immutable_revision_tx,
+        load_space_record, pg_read_error, purge_fenced_note_ids_tx, read_immutable_revision_tx,
     },
     sql_exec::BackendConn,
 };
@@ -98,7 +98,87 @@ async fn find_active_abilities_folder_tx(
         .transpose()
 }
 
+struct PreloadedAbilityNotes {
+    fenced: std::collections::HashSet<NoteId>,
+    heads: BTreeMap<NoteId, NoteHeadRow>,
+    revs: BTreeMap<RevisionId, NoteRevisionMetaRow>,
+}
+
+async fn preload_ability_notes_batch_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    note_ids: &[NoteId],
+    ancestry_cache: &mut FolderAncestryCache,
+) -> Result<PreloadedAbilityNotes, PortError> {
+    if note_ids.is_empty() {
+        return Ok(PreloadedAbilityNotes {
+            fenced: std::collections::HashSet::new(),
+            heads: BTreeMap::new(),
+            revs: BTreeMap::new(),
+        });
+    }
+    let mut unique: Vec<NoteId> = note_ids.to_vec();
+    unique.sort();
+    unique.dedup();
+    let fenced = purge_fenced_note_ids_tx(tx, &space.scope.space_id, &unique).await?;
+    let unfenced: Vec<NoteId> = unique
+        .into_iter()
+        .filter(|id| !fenced.contains(id))
+        .collect();
+    let heads = if unfenced.is_empty() {
+        BTreeMap::new()
+    } else {
+        load_note_heads_batch_tx(tx, &space.scope.space_id, &unfenced).await?
+    };
+    let mut rev_ids: Vec<RevisionId> = heads.values().map(|h| h.head_rev_id.clone()).collect();
+    rev_ids.sort();
+    rev_ids.dedup();
+    let revs = if rev_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        load_note_revisions_batch_tx(
+            tx,
+            &space.scope.space_id,
+            &rev_ids,
+            Some(space.scope.incarnation.as_bytes().as_slice()),
+        )
+        .await?
+    };
+    let parents: Vec<FolderId> = heads.values().map(|h| h.parent_folder_id.clone()).collect();
+    if !parents.is_empty() {
+        ancestry_cache
+            .preload_batch_tx(tx, &space.scope.space_id, &parents)
+            .await?;
+    }
+    Ok(PreloadedAbilityNotes {
+        fenced,
+        heads,
+        revs,
+    })
+}
+
 pub(super) async fn classify_ability_scope_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    parent_folder_id: &FolderId,
+    ancestry_cache: &mut FolderAncestryCache,
+) -> Result<Option<AbilityScope>, PortError> {
+    if let Some(cached) =
+        ancestry_cache.cached_ability_scope(&space.scope.space_id, parent_folder_id)
+    {
+        return Ok(cached.cloned());
+    }
+    let result =
+        classify_ability_scope_uncached_tx(tx, space, parent_folder_id, ancestry_cache).await?;
+    ancestry_cache.cache_ability_scope(
+        space.scope.space_id.clone(),
+        parent_folder_id.clone(),
+        result.clone(),
+    );
+    Ok(result)
+}
+
+async fn classify_ability_scope_uncached_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     parent_folder_id: &FolderId,
@@ -107,10 +187,11 @@ pub(super) async fn classify_ability_scope_tx(
     if parent_folder_id == &space.root_folder_id {
         return Ok(None);
     }
-    let parent = match load_folder_head_row(tx, &space.scope.space_id, parent_folder_id).await {
-        Ok(row) => row,
-        Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
-        Err(err) => return Err(err),
+    let Some(parent) = ancestry_cache
+        .get_or_load_row_opt_tx(tx, &space.scope.space_id, parent_folder_id)
+        .await?
+    else {
+        return Ok(None);
     };
     if parent.lifecycle != Lifecycle::Active
         || parent.is_project
@@ -131,10 +212,11 @@ pub(super) async fn classify_ability_scope_tx(
     if space.space.kind == SpaceKind::Instance {
         return Ok(None);
     }
-    let container = match load_folder_head_row(tx, &space.scope.space_id, container_id).await {
-        Ok(row) => row,
-        Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
-        Err(err) => return Err(err),
+    let Some(container) = ancestry_cache
+        .get_or_load_row_opt_tx(tx, &space.scope.space_id, container_id)
+        .await?
+    else {
+        return Ok(None);
     };
     if container.lifecycle != Lifecycle::Active
         || !container.is_project
@@ -142,10 +224,15 @@ pub(super) async fn classify_ability_scope_tx(
     {
         return Ok(None);
     }
-    // Confirm the full ancestry is active.
-    let _ = ancestry_cache
+    // Confirm the full ancestry is active and prime `resolved` for subsequent facts checks.
+    match ancestry_cache
         .load_ancestry_tx(tx, &space.scope.space_id, parent_folder_id, true)
-        .await?;
+        .await
+    {
+        Ok(_) => {}
+        Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
+        Err(err) => return Err(err),
+    }
     Ok(Some(AbilityScope::Project(FolderRef {
         space_id: space.scope.space_id.clone(),
         folder_id: container.folder_id,
@@ -858,7 +945,7 @@ pub(super) async fn ability_summaries(
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let mut spaces = BTreeMap::new();
-                let mut heads = BTreeMap::new();
+                let mut preloaded_by_space = BTreeMap::new();
                 let mut cache = FolderAncestryCache::default();
                 for (space_id, mut note_ids) in by_space {
                     if auth
@@ -874,22 +961,12 @@ pub(super) async fn ability_summaries(
                     }
                     note_ids.sort();
                     note_ids.dedup();
-                    let fenced = purge_fenced_note_ids_tx(tx, &space_id, &note_ids).await?;
-                    if !fenced.is_empty() {
+                    let batch =
+                        preload_ability_notes_batch_tx(tx, &space, &note_ids, &mut cache).await?;
+                    if !batch.fenced.is_empty() || batch.heads.len() != note_ids.len() {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    let loaded = load_note_heads_batch_tx(tx, &space_id, &note_ids).await?;
-                    if loaded.len() != note_ids.len() {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let parents: Vec<FolderId> = loaded
-                        .values()
-                        .map(|h| h.parent_folder_id.clone())
-                        .collect();
-                    cache.preload_batch_tx(tx, &space_id, &parents).await?;
-                    for (note_id, head) in loaded {
-                        heads.insert((space_id.clone(), note_id), head);
-                    }
+                    preloaded_by_space.insert(space_id.clone(), batch);
                     spaces.insert(space_id, space);
                 }
                 let mut out = Vec::with_capacity(notes.len());
@@ -897,9 +974,18 @@ pub(super) async fn ability_summaries(
                     let space = spaces
                         .get(&note.space_id)
                         .ok_or(DomainError::ResourceNotFound)?;
-                    let head = heads
-                        .get(&(note.space_id.clone(), note.note_id.clone()))
+                    let batch = preloaded_by_space
+                        .get(&note.space_id)
                         .ok_or(DomainError::ResourceNotFound)?;
+                    let head = batch
+                        .heads
+                        .get(&note.note_id)
+                        .ok_or(DomainError::ResourceNotFound)?;
+                    let preloaded_meta = batch
+                        .revs
+                        .get(&head.head_rev_id)
+                        .filter(|rev| rev.entity_key == note.note_id.as_str())
+                        .map(|rev| Some(rev.raw_metadata.clone()));
                     let summary = summary_from_note_tx(
                         tx,
                         &auth,
@@ -913,7 +999,7 @@ pub(super) async fn ability_summaries(
                         head.content_digest,
                         head.updated_seq,
                         None,
-                        None,
+                        preloaded_meta,
                         &mut cache,
                         false,
                     )
@@ -1062,6 +1148,32 @@ pub(super) async fn pin_schedule_checked(
                         )
                     } else {
                         if !mismatched {
+                            let mut ref_notes_by_space: BTreeMap<SpaceId, Vec<NoteId>> =
+                                BTreeMap::new();
+                            for reference in &refs {
+                                let AbilityIdentity::Note { note } = &reference.identity else {
+                                    continue;
+                                };
+                                if spaces.contains_key(&note.space_id) {
+                                    ref_notes_by_space
+                                        .entry(note.space_id.clone())
+                                        .or_default()
+                                        .push(note.note_id.clone());
+                                }
+                            }
+                            let mut preloaded_refs = BTreeMap::new();
+                            for (space_id, note_ids) in ref_notes_by_space {
+                                if let Some(space_rec) = spaces.get(&space_id) {
+                                    let batch = preload_ability_notes_batch_tx(
+                                        &mut tx,
+                                        space_rec,
+                                        &note_ids,
+                                        &mut live_ancestry,
+                                    )
+                                    .await?;
+                                    preloaded_refs.insert(space_id, batch);
+                                }
+                            }
                             for reference in &refs {
                                 let AbilityIdentity::Note { note } = &reference.identity else {
                                     continue;
@@ -1070,30 +1182,23 @@ pub(super) async fn pin_schedule_checked(
                                     mismatched = true;
                                     break;
                                 };
-                                if crate::runtime::is_note_purge_fenced_tx(
-                                    &mut tx,
-                                    &note.space_id,
-                                    note.note_id.as_str(),
-                                )
-                                .await?
-                                {
+                                let Some(batch) = preloaded_refs.get(&note.space_id) else {
+                                    mismatched = true;
+                                    break;
+                                };
+                                if batch.fenced.contains(&note.note_id) {
                                     mismatched = true;
                                     break;
                                 }
-                                let head = match load_note_head_row_tx(
-                                    &mut tx,
-                                    &note.space_id,
-                                    &note.note_id,
-                                )
-                                .await
-                                {
-                                    Ok(head) => head,
-                                    Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                                        mismatched = true;
-                                        break;
-                                    }
-                                    Err(err) => return Err(err),
+                                let Some(head) = batch.heads.get(&note.note_id) else {
+                                    mismatched = true;
+                                    break;
                                 };
+                                let preloaded_meta = batch
+                                    .revs
+                                    .get(&head.head_rev_id)
+                                    .filter(|rev| rev.entity_key == note.note_id.as_str())
+                                    .map(|rev| Some(rev.raw_metadata.clone()));
                                 let Some(current) = summary_from_note_tx(
                                     &mut tx,
                                     ctx.auth(),
@@ -1107,7 +1212,7 @@ pub(super) async fn pin_schedule_checked(
                                     head.content_digest,
                                     head.updated_seq,
                                     None,
-                                    None,
+                                    preloaded_meta,
                                     &mut live_ancestry,
                                     false,
                                 )
@@ -1233,7 +1338,9 @@ pub(super) async fn pin_schedule_checked(
                             if !mismatched {
                                 // Unqualified note-ID links prefer a skill in the role's own Space
                                 // over an Instance-Space fallback with the same `NoteId`.
-                                'note_shadow: for role in
+                                let mut shadow_by_space: BTreeMap<SpaceId, Vec<NoteId>> =
+                                    BTreeMap::new();
+                                'collect_shadow: for role in
                                     abilities.iter().filter(|a| a.kind == AbilityKind::Role)
                                 {
                                     let Some(role_note) = role.reference.note_ref() else {
@@ -1242,10 +1349,9 @@ pub(super) async fn pin_schedule_checked(
                                     if role.reference.scope == AbilityScope::Instance {
                                         continue;
                                     }
-                                    let Some(role_space_rec) = spaces.get(&role_note.space_id)
-                                    else {
+                                    if !spaces.contains_key(&role_note.space_id) {
                                         continue;
-                                    };
+                                    }
                                     for link in &role.skill_links {
                                         let AbilitySkillLink::Note {
                                             space_id: None,
@@ -1265,54 +1371,61 @@ pub(super) async fn pin_schedule_checked(
                                         }
                                         if muted.contains(&preferred_id) {
                                             mismatched = true;
-                                            break 'note_shadow;
+                                            break 'collect_shadow;
                                         }
-                                        if crate::runtime::is_note_purge_fenced_tx(
-                                            &mut tx,
-                                            &role_note.space_id,
-                                            note_id.as_str(),
-                                        )
-                                        .await?
-                                        {
+                                        shadow_by_space
+                                            .entry(role_note.space_id.clone())
+                                            .or_default()
+                                            .push(note_id.clone());
+                                    }
+                                }
+                                if !mismatched {
+                                    'note_shadow: for (space_id, note_ids) in shadow_by_space {
+                                        let Some(role_space_rec) = spaces.get(&space_id) else {
                                             continue;
-                                        }
-                                        let head = match load_note_head_row_tx(
+                                        };
+                                        let batch = preload_ability_notes_batch_tx(
                                             &mut tx,
-                                            &role_note.space_id,
-                                            note_id,
+                                            role_space_rec,
+                                            &note_ids,
+                                            &mut live_ancestry,
                                         )
-                                        .await
-                                        {
-                                            Ok(head) => head,
-                                            Err(PortError::Domain(
-                                                DomainError::ResourceNotFound,
-                                            )) => {
+                                        .await?;
+                                        for note_id in &note_ids {
+                                            if batch.fenced.contains(note_id) {
                                                 continue;
                                             }
-                                            Err(err) => return Err(err),
-                                        };
-                                        if summary_from_note_tx(
-                                            &mut tx,
-                                            ctx.auth(),
-                                            role_space_rec,
-                                            note_id,
-                                            &head.parent_folder_id,
-                                            &head.slug,
-                                            &head.head_rev_id,
-                                            head.doc_class,
-                                            head.lifecycle,
-                                            head.content_digest,
-                                            head.updated_seq,
-                                            None,
-                                            None,
-                                            &mut live_ancestry,
-                                            true,
-                                        )
-                                        .await?
-                                        .is_some()
-                                        {
-                                            mismatched = true;
-                                            break 'note_shadow;
+                                            let Some(head) = batch.heads.get(note_id) else {
+                                                continue;
+                                            };
+                                            let preloaded_meta = batch
+                                                .revs
+                                                .get(&head.head_rev_id)
+                                                .filter(|rev| rev.entity_key == note_id.as_str())
+                                                .map(|rev| Some(rev.raw_metadata.clone()));
+                                            if summary_from_note_tx(
+                                                &mut tx,
+                                                ctx.auth(),
+                                                role_space_rec,
+                                                note_id,
+                                                &head.parent_folder_id,
+                                                &head.slug,
+                                                &head.head_rev_id,
+                                                head.doc_class,
+                                                head.lifecycle,
+                                                head.content_digest,
+                                                head.updated_seq,
+                                                None,
+                                                preloaded_meta,
+                                                &mut live_ancestry,
+                                                true,
+                                            )
+                                            .await?
+                                            .is_some()
+                                            {
+                                                mismatched = true;
+                                                break 'note_shadow;
+                                            }
                                         }
                                     }
                                 }

@@ -159,9 +159,8 @@ impl ProjectionEngine {
                 .read_verified_for_projection(scope, &staged.budget)
                 .await?;
             super::read::can_view_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
-            // Reject mismatched cursor scope/note/generation, target-Space causal
-            // incarnation mismatches, and future target-Space cutoffs BEFORE
-            // checking note visibility or awaiting foreign watermarks.
+            // Phase 0 (zero taint): validate target Space access, cursor scope/note/generation,
+            // and target causal incarnation before checking any causal head or staging taint.
             if after.is_some_and(|cursor| {
                 cursor.scope != *scope
                     || &cursor.note != note
@@ -169,40 +168,27 @@ impl ProjectionEngine {
             }) {
                 return Err(DomainError::validation(ValidationReason::CursorStale).into());
             }
-            let mut target_required = SpaceSeq::ZERO;
             match &causal {
                 CausalBasis::Exact(tokens) => {
                     for token in tokens.tokens() {
                         if token.scope().space_id == scope.space_id {
                             scope.check(token.scope())?;
-                            target_required = target_required.max(token.seq());
                         }
                     }
                 }
                 CausalBasis::Await(awaiting) => {
-                    for (candidate, seq) in awaiting.scopes() {
+                    for candidate in awaiting.scopes().keys() {
                         if candidate.space_id == scope.space_id {
                             scope.check(candidate)?;
-                            target_required = target_required.max(*seq);
                         }
                     }
                 }
             }
-            if let Err(err) = check_causal_head(&permit, target_required) {
-                // Respect `SpaceKind::Instance` exemption when committing target
-                // `InvalidCutoff` taint.
-                let _ = authorize_entry(&staged, &permit);
-                ctx.commit_staged_taint(&staged);
-                return Err(err);
-            }
-            if target_required > SpaceSeq::ZERO {
-                let _ = authorize_entry(&staged, &permit);
-            }
             drop(permit);
-            // Validate all causal watermarks (including non-target incarnations
-            // and cutoffs) and await required cuts BEFORE checking target note
-            // existence, so non-target watermarks cannot form a zero-taint note
-            // existence oracle and cancelled/timed-out waits leave live taint clean.
+            // Validate all causal watermarks (Phase 0 validates every non-target
+            // incarnation with zero taint; Phase 1 stages boundary taint and checks
+            // target/foreign causal heads and awaits required cuts BEFORE checking
+            // target note existence).
             let cut_res = tokio::select! {
                 biased;
                 _ = ctx.budget.cancellation.cancelled() => {
@@ -218,18 +204,7 @@ impl ProjectionEngine {
             match cut_res {
                 Ok(cut) => cut,
                 Err(err) => {
-                    if matches!(
-                        &err,
-                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                            if matches!(
-                                diagnostic.reason,
-                                ValidationReason::InvalidCutoff
-                                    | ValidationReason::HistoryIncarnationMismatch
-                            )
-                    ) {
-                        ctx.commit_staged_taint(&staged);
-                    }
-                    return Err(err);
+                    return super::read::finish_staged_boundary(&ctx, &staged, Err(err));
                 }
             }
         };
@@ -263,23 +238,13 @@ impl ProjectionEngine {
                 authorize_entry(&staged, target)?;
                 super::read::ensure_active(target, &staged, note)?;
                 apply_delivered_taint(&staged, &verified);
-                ctx.commit_staged_taint(&staged);
                 verified.visible.truncate(usize::from(limit.get()));
                 Ok(visible_page(scope, generation, note, has_more, verified))
             }) => {
                 result.map_err(|_| deadline_not_committed("chat_backlinks", "source authority verification exceeded deadline"))?
             }
         };
-        if matches!(
-            &result,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ) {
-            // If non-zero target or foreign-Space causal cutoffs were already
-            // verified above, commit staged taint on negative target lookup so
-            // `ResourceNotFound` cannot act as a zero-taint causal-head oracle.
-            ctx.commit_staged_taint(&staged);
-        }
-        result
+        super::read::finish_staged_boundary(&ctx, &staged, result)
     }
 
     async fn visible_backlinks(
@@ -435,13 +400,10 @@ impl ProjectionEngine {
                 .read_verified_for_projection(target, &ctx.budget)
                 .await?;
             super::read::can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
-            if let Err(err) = check_causal_head(&permit, target_required) {
-                let _ = authorize_entry(ctx, &permit);
-                return Err(err);
-            }
-            if target_required > SpaceSeq::ZERO {
-                let _ = authorize_entry(ctx, &permit);
-            }
+            ctx.auth()
+                .check_space_boundary(permit.space())?
+                .commit(ctx.auth());
+            check_causal_head(&permit, target_required)?;
             target_required.max(permit.required_erasure_seq())
         };
         let remaining = ctx.budget.remaining.saturating_sub(started.elapsed());

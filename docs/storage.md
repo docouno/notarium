@@ -73,7 +73,7 @@ The store implements
 `NoteWritePort`, `ChatPort`, `ContentJobPort`,
 `ChangeBroadcast` and `BackupParticipantPort`, alongside canonical point reads
 (`get_note`, `get_note_metadata`, `get_note_metadata_batch`, `hydrate_cards`,
-`read_changes`, `recent_activity`, `resolve_note_target`,
+`read_changes`, `recent_activity`, `note_claims_authored_link`,
 `resolve_folder_path`, `list_child_folders`, `space_schema_snapshot`),
 `move_board_card`,
 `rollback_agent_run_by_id`,
@@ -548,9 +548,15 @@ recoverable.
   The committed receipt remains available within the caller's remaining budget.
   Retries share the same retirement worker for a given history, lease epoch and
   retirement ID. The store recovers outstanding work after restart or takeover.
-  The thread's audit mask records whether any branch has ever been tainted.
-  Reads and effects on a selected branch use that leaf's accumulated taint.
-  An explicit fork from a clean ancestor can start a fresh run.
+  `chat_threads.ext_space_tainted_mask` is the single monotonic thread-level
+  taint bitmask (`TAINT_EXTERNAL_SPACE = 1 << 0`, with `TAINT_SECRET_CONTENT =
+  1 << 1` reserved). Once a thread observes external Space content, every
+  subsequent read, fork, append, claim, queued-input replay and direct-write
+  gate on that thread inherits the monotonic mask; clean autonomous writes start
+  a new thread. `ChatPort::reclaim_local_abandoned_run` (gated by
+  `ServicePurpose::ChatRecovery` and current writer generation/epoch) clears a
+  local abandoned active run claim and its pending inputs atomically in one
+  canonical transaction.
 - **Paired backup (`BackupParticipantPort`).** Prepare both participants and acquire
   their holds before pausing control, then canonical. PostgreSQL uses a dedicated
   connection to fence writers across runtimes sharing the canonical schema. Pin

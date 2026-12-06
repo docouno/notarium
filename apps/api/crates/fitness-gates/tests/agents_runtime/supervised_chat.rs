@@ -2403,7 +2403,9 @@ async fn sqlite_claim_settlement_uncertain_retries_and_shutdown_dismisses_all_pe
         queued_d2.outcome,
         SubmitUserChatOutcome::Queued(_)
     ));
-    // Force a second abandoned claim, then verify `shutdown()` drains it cleanly.
+    // Force a second abandoned claim, shut down `supervisor_d`, then verify a
+    // restarted supervisor cleanly recovers via `RunOwnershipTransition::Recover`
+    // without needing any in-memory abandoned sidecar or shutdown drain.
     {
         let mut faults = fixture.projections.list_pending_faults.lock().unwrap();
         for _ in 0..14 {
@@ -2430,17 +2432,52 @@ async fn sqlite_claim_settlement_uncertain_retries_and_shutdown_dismisses_all_pe
         .lock()
         .unwrap()
         .clear();
+    let stranded_after_d2 = branch(&fixture, &personal, &thread_d, ThreadEntrySeq::ZERO).await;
     assert!(
-        branch(&fixture, &personal, &thread_d, ThreadEntrySeq::ZERO)
-            .await
-            .thread
-            .active_run
-            .is_some(),
-        "setup: second clustered run must be stranded before shutdown drain"
+        stranded_after_d2.thread.active_run.is_some(),
+        "setup: second clustered run must leave active_run_id stranded before shutdown"
     );
     supervisor_d.shutdown();
     timeout(Duration::from_secs(10), async {
         while supervisor_d.active_task_count() > 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let cluster_auth_after = Arc::new(RecordingClusterAuthority {
+        transitions: std::sync::Mutex::new(Vec::new()),
+    });
+    let supervisor_d_restarted = AgentRunSupervisor::new_clustered(
+        local.registry.clone(),
+        fixture.revocations.clone(),
+        cluster_auth_after.clone(),
+    );
+    let started_d3 = supervisor_d_restarted
+        .start(
+            owner.clone(),
+            StartChatRun {
+                scope: personal.scope().clone(),
+                thread: thread_d.clone(),
+                expected_leaf: stranded_after_d2.thread.head,
+                options: options.clone(),
+            },
+        )
+        .await
+        .expect("restarted clustered supervisor must recover stranded claim after shutdown");
+    assert!(started_d3.as_str().starts_with("run_"));
+    let (mut wire_d3, _) = timeout(Duration::from_secs(10), read_request(&listener))
+        .await
+        .unwrap();
+    send_ollama(
+        &mut wire_d3,
+        json!({"role":"assistant","content":"Done D3."}),
+        "stop",
+    )
+    .await;
+    drop(wire_d3);
+    timeout(Duration::from_secs(15), async {
+        while supervisor_d_restarted.active_task_count() > 0 {
             sleep(Duration::from_millis(20)).await;
         }
     })
@@ -2452,7 +2489,7 @@ async fn sqlite_claim_settlement_uncertain_retries_and_shutdown_dismisses_all_pe
             .thread
             .active_run
             .is_none(),
-        "shutdown() must drain accumulated abandoned claims and clear active_run_id in storage"
+        "restarted clustered supervisor must clear active_run_id after recovering abandoned run"
     );
 
     fixture.close().await;

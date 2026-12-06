@@ -80,7 +80,7 @@ struct LocalRun {
     thread: Option<(HistoryScope, ChatThreadId)>,
     thread_cut: Option<SpaceSeq>,
     run_owner: (PrincipalId, bool),
-    _leases: Vec<Box<dyn RevocationLease>>,
+    leases: Vec<Arc<dyn RevocationLease>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -314,7 +314,7 @@ impl RevocationHub {
                 thread,
                 thread_cut: None,
                 run_owner: (auth.principal().clone(), shared_group),
-                _leases: vec![reg_lease],
+                leases: vec![Arc::from(reg_lease)],
             },
         );
         Ok(RunRevocationLease {
@@ -364,14 +364,37 @@ impl RevocationHub {
         let provider_lease =
             self.registry
                 .register_sync(&ctx, selectors, lease.cancellation.clone())?;
-        let mut state = self.inner.lock();
-        state.ensure_open()?;
-        let entry = state
-            .runs
-            .get_mut(&lease.run)
-            .ok_or_else(revocation_unavailable)?;
-        entry._leases.push(provider_lease);
+        let leases = {
+            let mut state = self.inner.lock();
+            state.ensure_open()?;
+            let entry = state
+                .runs
+                .get_mut(&lease.run)
+                .ok_or_else(revocation_unavailable)?;
+            entry.leases.push(Arc::from(provider_lease));
+            entry.leases.clone()
+        };
+        for item in leases {
+            item.check()?;
+        }
+        if lease.cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
         Ok(())
+    }
+
+    /// Returns true if `run` is currently registered as live in this hub or
+    /// still active in the backing `CancellationRegistry`.
+    pub(crate) fn is_run_live(&self, space: &SpaceId, run: &AgentRunId) -> bool {
+        let local_live = {
+            let state = self.inner.lock();
+            state.runs.contains_key(run)
+        };
+        local_live
+            || self.registry.is_active(&RevocationSelector::AgentRun {
+                space: space.clone(),
+                run: run.clone(),
+            })
     }
 
     pub(crate) fn register_pending(
@@ -843,6 +866,30 @@ impl RunRevocationLease {
     }
 }
 
+impl RunRevocationLease {
+    /// Deterministically unregister this run from `RevocationHub` and release
+    /// its backing `CancellationRegistry` leases outside the hub mutex.
+    pub(crate) fn release(&self) {
+        let removed = {
+            let mut state = self.hub.inner.lock();
+            let removed = state.runs.remove(&self.run);
+            if let Some(ref entry) = removed
+                && let Some(ref key) = entry.thread
+                && state
+                    .thread_redactions
+                    .get(key)
+                    .is_some_and(|weak| weak.strong_count() == 0)
+            {
+                state.thread_redactions.remove(key);
+            }
+            removed
+        };
+        drop(removed);
+        self.cancellation.cancel();
+        self.hub.inner.notify();
+    }
+}
+
 #[cfg(test)]
 impl RunRevocationLease {
     pub(crate) fn cancellation(&self) -> &Cancellation {
@@ -852,9 +899,20 @@ impl RunRevocationLease {
 
 impl RevocationLease for RunRevocationLease {
     fn check(&self) -> Result<(), PortError> {
-        self.hub.inner.lock().ensure_open()?;
+        let leases = {
+            let state = self.hub.inner.lock();
+            state.ensure_open()?;
+            let entry = state.runs.get(&self.run).ok_or_else(cancelled)?;
+            entry.leases.clone()
+        };
         if self.hub.registry.is_closed() || self.hub.registry.is_authority_lost() {
             return Err(revocation_unavailable());
+        }
+        if leases.is_empty() {
+            return Err(revocation_unavailable());
+        }
+        for lease in leases {
+            lease.check()?;
         }
         if self.cancellation.is_cancelled() {
             return Err(cancelled());
@@ -865,20 +923,7 @@ impl RevocationLease for RunRevocationLease {
 
 impl Drop for RunRevocationLease {
     fn drop(&mut self) {
-        {
-            let mut state = self.hub.inner.lock();
-            if let Some(removed) = state.runs.remove(&self.run)
-                && let Some(key) = removed.thread
-                && state
-                    .thread_redactions
-                    .get(&key)
-                    .is_some_and(|weak| weak.strong_count() == 0)
-            {
-                state.thread_redactions.remove(&key);
-            }
-        }
-        self.cancellation.cancel();
-        self.hub.inner.notify();
+        self.release();
     }
 }
 

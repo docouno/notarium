@@ -733,7 +733,6 @@ CREATE TABLE IF NOT EXISTS chat_pending_inputs (
     status TEXT NOT NULL CHECK (status IN ('pending', 'consumed', 'cancelled')),
     enqueued_seq BIGINT NOT NULL CHECK (enqueued_seq >= 1),
     consumed_entry_seq BIGINT,
-    ext_space_tainted INTEGER NOT NULL DEFAULT 0 CHECK (ext_space_tainted IN (0, 1)),
     PRIMARY KEY (space_id, thread_id, input_id),
     CONSTRAINT chat_pending_inputs_body_check CHECK (
         (inline_text IS NOT NULL AND octet_length(inline_text) <= 32768 AND payload_blake3 IS NULL)

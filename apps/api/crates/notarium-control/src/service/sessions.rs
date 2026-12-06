@@ -231,8 +231,10 @@ impl ControlService {
         request: &RequestId,
         auth: &EngineAuthContext,
     ) -> Result<(crate::store::ReadTransaction, EngineAuthContext), PortError> {
-        self.open_revalidated_read_inner(budget, request, auth, false)
-            .await
+        let (rtx, revalidated, _) = self
+            .open_revalidated_read_inner(budget, request, auth, false)
+            .await?;
+        Ok((rtx, revalidated))
     }
     pub(super) async fn open_revalidated_read_for_search_indexing(
         &self,
@@ -240,7 +242,26 @@ impl ControlService {
         request: &RequestId,
         auth: &EngineAuthContext,
     ) -> Result<(crate::store::ReadTransaction, EngineAuthContext), PortError> {
-        self.open_revalidated_read_inner(budget, request, auth, true)
+        let (rtx, revalidated, _) = self
+            .open_revalidated_read_inner(budget, request, auth, true)
+            .await?;
+        Ok((rtx, revalidated))
+    }
+    pub(super) async fn open_revalidated_read_for_provider(
+        &self,
+        budget: &OperationBudget,
+        request: &RequestId,
+        auth: &EngineAuthContext,
+        allow_search_indexing: bool,
+    ) -> Result<
+        (
+            crate::store::ReadTransaction,
+            EngineAuthContext,
+            Option<super::schedules::PrecheckedKeeper>,
+        ),
+        PortError,
+    > {
+        self.open_revalidated_read_inner(budget, request, auth, allow_search_indexing)
             .await
     }
     async fn open_revalidated_read_inner(
@@ -249,7 +270,14 @@ impl ControlService {
         request: &RequestId,
         auth: &EngineAuthContext,
         allow_search_indexing: bool,
-    ) -> Result<(crate::store::ReadTransaction, EngineAuthContext), PortError> {
+    ) -> Result<
+        (
+            crate::store::ReadTransaction,
+            EngineAuthContext,
+            Option<super::schedules::PrecheckedKeeper>,
+        ),
+        PortError,
+    > {
         if !allow_search_indexing {
             self.reject_search_indexing(auth)?;
         }
@@ -268,7 +296,7 @@ impl ControlService {
             )
             .await
         {
-            Ok(revalidated) => Ok((rtx, revalidated)),
+            Ok(revalidated) => Ok((rtx, revalidated, keeper)),
             Err(err) => {
                 let _ = rtx.finish().await;
                 Err(err)

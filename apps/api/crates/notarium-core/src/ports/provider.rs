@@ -668,6 +668,22 @@ pub trait ProviderEgressLease: Send {
     fn verified_spaces(&self) -> &[crate::auth::Space];
     fn check(&self) -> DomainResult<()>;
 }
+pub const MAX_APPROVED_EGRESS_ABILITIES: usize = super::MAX_ATTACHED_SKILLS + 1;
+
+/// Keeper approved abilities whose live tips and `.abilities/` placements must
+/// match their approved revisions inside the same canonical egress snapshot
+/// (including query-only embedding requests that carry no instruction parts).
+#[derive(Clone, Debug)]
+pub struct ApprovedAbilitiesPin {
+    pub abilities: Vec<super::AbilityRef>,
+    /// Optional un-narrowed Keeper schedule authorization context used strictly
+    /// to authorize `abilities` when the caller's execution context was narrowed
+    /// for query or provider disclosure (for example, project-restricted
+    /// search/recall or `DocClass::Skill`-stripped consent). Must match the
+    /// caller's principal, kind, credential, grant, and keeper log.
+    pub auth: Option<crate::auth::EngineAuthContext>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProviderEgressRequest {
     pub origins: Vec<ProviderOrigin>,
@@ -675,16 +691,61 @@ pub struct ProviderEgressRequest {
     pub project: Option<FolderRef>,
     pub extra_spaces: BTreeSet<SpaceId>,
     pub project_folders: BTreeSet<FolderId>,
-    /// Optional Keeper approved abilities whose live tips must match their
-    /// approved revisions inside the same canonical egress snapshot (including
-    /// query-only embedding requests that carry no instruction parts).
-    pub approved_abilities: Vec<super::AbilityRef>,
-    /// Optional un-narrowed schedule authorization context used strictly to
-    /// authorize `approved_abilities` when the caller's execution context was
-    /// narrowed for query or provider disclosure (for example, project-restricted
-    /// search/recall or `DocClass::Skill`-stripped consent). Must match the
-    /// caller's principal, kind, and credential.
-    pub approved_abilities_auth: Option<crate::auth::EngineAuthContext>,
+    pub approved_abilities: Option<ApprovedAbilitiesPin>,
+}
+
+impl ProviderEgressRequest {
+    /// Single source of truth validating approved-ability count bounds and
+    /// verifying/resolving the authorization context for `approved_abilities`
+    /// (fail-closed on any mismatched override even when `abilities` is empty).
+    pub fn resolve_approved_abilities<'a>(
+        &'a self,
+        caller: &'a crate::auth::EngineAuthContext,
+    ) -> crate::DomainResult<Option<(&'a crate::auth::EngineAuthContext, &'a [super::AbilityRef])>>
+    {
+        let Some(pin) = &self.approved_abilities else {
+            return Ok(None);
+        };
+        if pin.abilities.len() > MAX_APPROVED_EGRESS_ABILITIES {
+            return Err(crate::DomainError::validation(
+                crate::error::ValidationReason::InvalidLimit,
+            ));
+        }
+        if !matches!(caller.kind(), crate::auth::PrincipalKind::Keeper(_))
+            || !matches!(
+                caller.credential(),
+                Some(crate::auth::AuthenticatedCredential::ScheduledRun { .. })
+            )
+        {
+            return Err(crate::DomainError::AccessDenied);
+        }
+        let auth = match &pin.auth {
+            Some(override_auth) => {
+                if override_auth.principal() != caller.principal()
+                    || override_auth.kind() != caller.kind()
+                    || override_auth.credential() != caller.credential()
+                    || override_auth.grant() != caller.grant()
+                    || override_auth.keeper_log() != caller.keeper_log()
+                {
+                    return Err(crate::DomainError::AccessDenied);
+                }
+                override_auth
+            }
+            None => caller,
+        };
+        for ability in &pin.abilities {
+            if let super::AbilityIdentity::Note { note } = &ability.identity
+                && note.space_id != self.primary.space_id
+                && !auth.is_instance_space(&note.space_id)
+            {
+                return Err(crate::DomainError::ResourceNotFound);
+            }
+        }
+        if pin.abilities.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((auth, &pin.abilities)))
+    }
 }
 pub const MAX_PROVIDER_ORIGINS: usize = 4096;
 pub const MAX_PROVIDER_SOURCE_SPACES: usize = 64;

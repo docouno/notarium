@@ -84,17 +84,6 @@ pub trait StructuralReadPort: Send + Sync {
         ctx: SpaceContext,
         causal: CausalBasis,
     ) -> PortFuture<'_, Box<dyn StructuralSnapshot>>;
-    /// Untainted snapshot acquisition used for search preflight prior to
-    /// live-visibility filtering and packing so rejected or packed-out hits do
-    /// not flip cross-space `BranchTaint`. Surviving hits commit taint on
-    /// final admission.
-    fn acquire_snapshot_preflight(
-        &self,
-        ctx: SpaceContext,
-        causal: CausalBasis,
-    ) -> PortFuture<'_, Box<dyn StructuralSnapshot>> {
-        self.acquire_snapshot(ctx, causal)
-    }
     /// Current canonical fence, including class changes; never the pinned snapshot bit.
     fn is_live_visible<'a>(
         &'a self,
@@ -115,16 +104,6 @@ pub trait StructuralReadPort: Send + Sync {
             }
             Ok(results)
         })
-    }
-    /// Untainted visibility prefilter used for search preflight prior to
-    /// packing so rejected or packed-out hits do not flip cross-space
-    /// `BranchTaint`. Surviving hits commit taint on final admission.
-    fn filter_live_visible_preflight<'a>(
-        &'a self,
-        ctx: &'a SpaceContext,
-        notes: &'a [NoteId],
-    ) -> PortFuture<'a, Vec<bool>> {
-        self.filter_live_visible(ctx, notes)
     }
     /// Preserve request ordering, including absent/hidden rows.
     fn hydrate(

@@ -158,13 +158,14 @@ impl NoteReadPort for ReadFixture {
     ) -> PortFuture<'_, ChildFolders> {
         support::RejectingPorts.list_child_folders(ctx, base, after, at_seq, limit)
     }
-    fn resolve_note_target(
+    fn note_claims_authored_link(
         &self,
         ctx: SpaceContext,
-        parent: Option<FolderId>,
-        slug_title_or_id: String,
-    ) -> PortFuture<'_, Option<NoteRef>> {
-        support::RejectingPorts.resolve_note_target(ctx, parent, slug_title_or_id)
+        note: NoteId,
+        revision: Option<RevisionId>,
+        authored_name: String,
+    ) -> PortFuture<'_, bool> {
+        support::RejectingPorts.note_claims_authored_link(ctx, note, revision, authored_name)
     }
     fn space_schema_snapshot(
         &self,

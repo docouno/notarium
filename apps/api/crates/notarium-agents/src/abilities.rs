@@ -87,11 +87,18 @@ pub fn read_system_ability(
     )?)
 }
 
-fn get_builtin(ctx: &AccountContext, name: &str) -> Result<&'static Builtin, PortError> {
+fn get_builtin_for_auth(
+    auth: &notarium_core::auth::EngineAuthContext,
+    name: &str,
+) -> Result<&'static Builtin, PortError> {
     BUILTINS
         .iter()
-        .find(|builtin| builtin.name == name && visible(ctx, builtin))
+        .find(|builtin| builtin.name == name && auth.can_view_system_ability(builtin.name))
         .ok_or_else(|| DomainError::ResourceNotFound.into())
+}
+
+fn get_builtin(ctx: &AccountContext, name: &str) -> Result<&'static Builtin, PortError> {
+    get_builtin_for_auth(ctx.auth(), name)
 }
 
 fn visible(ctx: &AccountContext, builtin: &Builtin) -> bool {
@@ -475,33 +482,28 @@ impl<C: ProviderEgressCatalogPort + ?Sized> ProviderEgressCatalogPort for System
             if request.origins.len() > MAX_PROVIDER_ORIGINS {
                 return Err(invalid(ValidationReason::InvalidLimit));
             }
-            let abilities_ctx = match &request.approved_abilities_auth {
-                Some(auth) => {
-                    if auth.principal() != ctx.auth().principal()
-                        || auth.kind() != ctx.auth().kind()
-                        || auth.credential() != ctx.auth().credential()
-                    {
-                        return Err(DomainError::AccessDenied.into());
-                    }
-                    Some(AccountContext::new(auth.clone(), ctx.budget.clone()))
-                }
-                None => None,
-            };
-            let abilities_ctx_ref = abilities_ctx.as_ref().unwrap_or(&ctx);
             let requested = std::mem::take(&mut request.origins);
-            let mut note_approved = Vec::with_capacity(request.approved_abilities.len());
-            for approved in std::mem::take(&mut request.approved_abilities) {
-                match &approved.identity {
-                    AbilityIdentity::System { name } => {
-                        let builtin = get_builtin(abilities_ctx_ref, name)?;
-                        if builtin.reference() != approved {
-                            return Err(DomainError::ResourceNotFound.into());
+            if let Some((abilities_auth, abilities)) =
+                request.resolve_approved_abilities(ctx.auth())?
+            {
+                let mut note_approved = Vec::with_capacity(abilities.len());
+                for approved in abilities {
+                    match &approved.identity {
+                        AbilityIdentity::System { name } => {
+                            let builtin = get_builtin_for_auth(abilities_auth, name)?;
+                            if builtin.reference() != *approved {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
                         }
+                        AbilityIdentity::Note { .. } => note_approved.push(approved.clone()),
                     }
-                    AbilityIdentity::Note { .. } => note_approved.push(approved),
+                }
+                if note_approved.is_empty() {
+                    request.approved_abilities = None;
+                } else if let Some(pin) = request.approved_abilities.as_mut() {
+                    pin.abilities = note_approved;
                 }
             }
-            request.approved_abilities = note_approved;
             let mut system = Vec::with_capacity(requested.len());
             for origin in requested {
                 match origin {

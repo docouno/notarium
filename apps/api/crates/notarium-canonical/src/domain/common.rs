@@ -2046,22 +2046,25 @@ impl FolderAncestryFacts {
 #[derive(Default)]
 pub(crate) struct FolderAncestryCache {
     rows: HashMap<(SpaceId, FolderId), AncestryRow>,
+    missing: HashSet<(SpaceId, FolderId)>,
     snapshot: Option<(HistoryScope, SpaceSeq)>,
     resolved: HashMap<(SpaceId, FolderId, bool), FolderAncestryFacts>,
+    ability_scopes: HashMap<(SpaceId, FolderId), Option<notarium_core::ports::AbilityScope>>,
 }
 
 #[derive(Clone)]
-struct AncestryRow {
-    folder_id: FolderId,
-    parent_folder_id: Option<FolderId>,
-    is_root: bool,
-    is_project: bool,
-    slug: String,
-    write_locked: bool,
-    lifecycle: Lifecycle,
-    cover_note: Option<NoteId>,
-    head_rev_id: RevisionId,
-    updated_seq: Option<SpaceSeq>,
+pub(crate) struct AncestryRow {
+    pub(crate) folder_id: FolderId,
+    pub(crate) parent_folder_id: Option<FolderId>,
+    pub(crate) is_root: bool,
+    pub(crate) is_project: bool,
+    pub(crate) slug: String,
+    pub(crate) slug_fold: String,
+    pub(crate) write_locked: bool,
+    pub(crate) lifecycle: Lifecycle,
+    pub(crate) cover_note: Option<NoteId>,
+    pub(crate) head_rev_id: RevisionId,
+    pub(crate) updated_seq: Option<SpaceSeq>,
 }
 
 impl From<crate::runtime::FolderHeadRow> for AncestryRow {
@@ -2072,6 +2075,7 @@ impl From<crate::runtime::FolderHeadRow> for AncestryRow {
             is_root: row.is_root,
             is_project: row.is_project,
             slug: row.slug,
+            slug_fold: row.slug_fold,
             write_locked: row.write_locked,
             lifecycle: row.lifecycle,
             cover_note: row.cover_note_id,
@@ -2144,6 +2148,7 @@ impl HistoricalFolderCache {
             is_root: row.is_root,
             is_project: row.is_project,
             slug: row.slug,
+            slug_fold: row.slug_fold,
             write_locked: row.write_locked,
             lifecycle: row.lifecycle,
             cover_note: row.cover_note_id,
@@ -2318,8 +2323,54 @@ impl FolderAncestryCache {
         space_id: SpaceId,
         row: crate::runtime::FolderHeadRow,
     ) {
-        self.rows
-            .insert((space_id, row.folder_id.clone()), row.into());
+        let key = (space_id, row.folder_id.clone());
+        self.missing.remove(&key);
+        self.rows.insert(key, row.into());
+    }
+
+    pub(crate) fn cached_ability_scope(
+        &self,
+        space_id: &SpaceId,
+        folder_id: &FolderId,
+    ) -> Option<Option<&notarium_core::ports::AbilityScope>> {
+        self.ability_scopes
+            .get(&(space_id.clone(), folder_id.clone()))
+            .map(Option::as_ref)
+    }
+
+    pub(crate) fn cache_ability_scope(
+        &mut self,
+        space_id: SpaceId,
+        folder_id: FolderId,
+        scope: Option<notarium_core::ports::AbilityScope>,
+    ) {
+        self.ability_scopes.insert((space_id, folder_id), scope);
+    }
+
+    pub(crate) async fn get_or_load_row_opt_tx(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        space_id: &SpaceId,
+        folder_id: &FolderId,
+    ) -> Result<Option<AncestryRow>, PortError> {
+        let key = (space_id.clone(), folder_id.clone());
+        if let Some(existing) = self.rows.get(&key) {
+            return Ok(Some(existing.clone()));
+        }
+        if self.missing.contains(&key) {
+            return Ok(None);
+        }
+        match self.load_row(tx, space_id, folder_id).await {
+            Ok(fetched) => {
+                self.rows.insert(key, fetched.clone());
+                Ok(Some(fetched))
+            }
+            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                self.missing.insert(key);
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) fn any_updated_after(
@@ -2351,8 +2402,10 @@ impl FolderAncestryCache {
         let mut missing: Vec<String> = Vec::new();
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         for fid in folder_ids {
+            let key = (space_id.clone(), fid.clone());
             if seen.insert(fid.as_str())
-                && !self.rows.contains_key(&(space_id.clone(), fid.clone()))
+                && !self.rows.contains_key(&key)
+                && !self.missing.contains(&key)
             {
                 missing.push(fid.as_str().to_owned());
             }
@@ -2367,6 +2420,7 @@ impl FolderAncestryCache {
             i32,
             i32,
             String,
+            String,
             Option<String>,
             String,
             Option<String>,
@@ -2380,25 +2434,25 @@ impl FolderAncestryCache {
                         .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?;
                     sqlx::query_as(
                         "WITH RECURSIVE anc(
-                             folder_id, parent_folder_id, is_root, is_project, slug,
+                             folder_id, parent_folder_id, is_root, is_project, slug, slug_fold,
                              write_lock_json, lifecycle_state, cover_note_id, head_rev_id, updated_seq
                          ) AS (
                              SELECT f.folder_id, f.parent_folder_id, CAST(f.is_root AS INTEGER),
-                                    CAST(f.is_project AS INTEGER), f.slug, f.write_lock_json,
+                                    CAST(f.is_project AS INTEGER), f.slug, f.slug_fold, f.write_lock_json,
                                     f.lifecycle_state, f.cover_note_id, f.head_rev_id, f.updated_seq
                              FROM json_each(?2) s
                              CROSS JOIN folder_heads f
                              WHERE f.space_id = ?1 AND f.folder_id = s.value
                              UNION
                              SELECT p.folder_id, p.parent_folder_id, CAST(p.is_root AS INTEGER),
-                                    CAST(p.is_project AS INTEGER), p.slug, p.write_lock_json,
+                                    CAST(p.is_project AS INTEGER), p.slug, p.slug_fold, p.write_lock_json,
                                     p.lifecycle_state, p.cover_note_id, p.head_rev_id, p.updated_seq
                              FROM anc a
                              CROSS JOIN folder_heads p
                              WHERE p.space_id = ?1 AND p.folder_id = a.parent_folder_id
                                AND a.parent_folder_id IS NOT NULL AND a.is_root = 0
                          )
-                         SELECT folder_id, parent_folder_id, is_root, is_project, slug,
+                         SELECT folder_id, parent_folder_id, is_root, is_project, slug, slug_fold,
                                 write_lock_json, lifecycle_state, cover_note_id, head_rev_id, updated_seq
                          FROM anc",
                     )
@@ -2412,24 +2466,24 @@ impl FolderAncestryCache {
                 }
                 BackendConn::Postgres(conn) => sqlx::query_as(
                     "WITH RECURSIVE anc(
-                         folder_id, parent_folder_id, is_root, is_project, slug,
+                         folder_id, parent_folder_id, is_root, is_project, slug, slug_fold,
                          write_lock_json, lifecycle_state, cover_note_id, head_rev_id, updated_seq
                      ) AS (
                          SELECT f.folder_id, f.parent_folder_id, CAST(f.is_root AS INTEGER),
-                                CAST(f.is_project AS INTEGER), f.slug, f.write_lock_json,
+                                CAST(f.is_project AS INTEGER), f.slug, f.slug_fold, f.write_lock_json,
                                 f.lifecycle_state, f.cover_note_id, f.head_rev_id, f.updated_seq
                          FROM folder_heads f
                          WHERE f.space_id = $1 AND f.folder_id = ANY($2::text[])
                          UNION
                          SELECT p.folder_id, p.parent_folder_id, CAST(p.is_root AS INTEGER),
-                                CAST(p.is_project AS INTEGER), p.slug, p.write_lock_json,
+                                CAST(p.is_project AS INTEGER), p.slug, p.slug_fold, p.write_lock_json,
                                 p.lifecycle_state, p.cover_note_id, p.head_rev_id, p.updated_seq
                          FROM anc a
                          JOIN folder_heads p
                            ON p.space_id = $1 AND p.folder_id = a.parent_folder_id
                          WHERE a.parent_folder_id IS NOT NULL AND a.is_root = 0
                      )
-                     SELECT folder_id, parent_folder_id, is_root, is_project, slug,
+                     SELECT folder_id, parent_folder_id, is_root, is_project, slug, slug_fold,
                             write_lock_json, lifecycle_state, cover_note_id, head_rev_id, updated_seq
                      FROM anc",
                 )
@@ -2445,6 +2499,7 @@ impl FolderAncestryCache {
                 is_root_raw,
                 is_project_raw,
                 slug,
+                slug_fold,
                 write_lock_json,
                 lc_raw,
                 cover_raw,
@@ -2480,14 +2535,17 @@ impl FolderAncestryCache {
                 })?;
                 let lifecycle = crate::codec::lifecycle_from_db(&lc_raw)?;
                 let updated_seq = Some(crate::codec::i64_to_space_seq(updated_seq_raw)?);
+                let key = (space_id.clone(), folder_id.clone());
+                self.missing.remove(&key);
                 self.rows.insert(
-                    (space_id.clone(), folder_id.clone()),
+                    key,
                     AncestryRow {
                         folder_id,
                         parent_folder_id,
                         is_root: is_root_raw != 0,
                         is_project: is_project_raw != 0,
                         slug,
+                        slug_fold,
                         write_locked: write_lock_json.is_some(),
                         lifecycle,
                         cover_note,
@@ -2495,6 +2553,14 @@ impl FolderAncestryCache {
                         updated_seq,
                     },
                 );
+            }
+            for raw_id in chunk {
+                if let Ok(fid) = FolderId::parse(raw_id) {
+                    let key = (space_id.clone(), fid);
+                    if !self.rows.contains_key(&key) {
+                        self.missing.insert(key);
+                    }
+                }
             }
         }
         Ok(())
@@ -2548,6 +2614,7 @@ impl FolderAncestryCache {
             is_root: row.is_root,
             is_project: row.is_project,
             slug: row.slug,
+            slug_fold: row.slug_fold,
             write_locked: row.write_locked,
             lifecycle: row.lifecycle,
             cover_note: row.cover_note_id,
@@ -2599,13 +2666,8 @@ impl FolderAncestryCache {
                 ));
             }
 
-            let row = if let Some(existing) = self.rows.get(&(space_id.clone(), current.clone())) {
-                existing.clone()
-            } else {
-                let fetched = self.load_row(tx, space_id, &current).await?;
-                self.rows
-                    .insert((space_id.clone(), current.clone()), fetched.clone());
-                fetched
+            let Some(row) = self.get_or_load_row_opt_tx(tx, space_id, &current).await? else {
+                return Err(DomainError::ResourceNotFound.into());
             };
 
             if require_all_active && row.lifecycle != Lifecycle::Active {

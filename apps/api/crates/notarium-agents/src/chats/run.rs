@@ -96,76 +96,17 @@ impl AgentRunSupervisor {
                             {
                                 drop(admission);
                             }
-                            ClaimSettlement::Changed => {
-                                self.clear_abandoned_claim(&run.scope, &run.thread, Some(&run.id));
-                                if let Some(prev) = fallback_predecessor.take() {
-                                    self.finish_and_remove_run(
-                                        &run,
-                                        result.as_ref().err().cloned().or(Some(error)),
-                                    );
-                                    self.restore_predecessor(
-                                        (prev.scope.space_id.clone(), prev.thread.clone()),
-                                        Some(Arc::clone(&prev)),
-                                    );
-                                    *tracked_run = Arc::clone(&prev);
-                                    run = prev;
-                                    result = Ok(());
-                                    unsettled = None;
-                                    pending_stalls = 0;
-                                    internal_retries = 0;
-                                    ran_shutdown_dismiss = false;
-                                    delay = Duration::from_millis(25);
-                                    drop(admission);
-                                    continue;
-                                }
-                                if !self.inner.shutdown.is_cancelled() {
-                                    let _ = self.refresh_head(&run, None, true).await;
-                                }
-                                self.finish_and_remove_run(&run, result.err().or(Some(error)));
-                                drop(admission);
-                                return;
-                            }
-                            ClaimSettlement::StaleAuthority => {
-                                self.clear_abandoned_claim(&run.scope, &run.thread, Some(&run.id));
-                                if let Some(prev) = fallback_predecessor.take()
-                                    && prev.owner.check().is_ok()
-                                {
-                                    self.finish_and_remove_run(
-                                        &run,
-                                        result.as_ref().err().cloned().or(Some(error)),
-                                    );
-                                    self.restore_predecessor(
-                                        (prev.scope.space_id.clone(), prev.thread.clone()),
-                                        Some(Arc::clone(&prev)),
-                                    );
-                                    *tracked_run = Arc::clone(&prev);
-                                    run = prev;
-                                    result = Ok(());
-                                    unsettled = None;
-                                    pending_stalls = 0;
-                                    internal_retries = 0;
-                                    ran_shutdown_dismiss = false;
-                                    delay = Duration::from_millis(25);
-                                    drop(admission);
-                                    continue;
-                                }
-                                if !self.inner.shutdown.is_cancelled() {
-                                    let _ = self.refresh_head(&run, None, true).await;
-                                }
-                                self.finish_and_remove_run(&run, result.err().or(Some(error)));
-                                drop(admission);
-                                return;
-                            }
-                            ClaimSettlement::Abandoned
+                            settlement @ (ClaimSettlement::Changed
+                            | ClaimSettlement::Abandoned
                             | ClaimSettlement::Uncertain
-                            | ClaimSettlement::Pending => {
-                                // Record any live-generation abandoned claim before restoring
-                                // `fallback_predecessor` so if `run` won storage and `prev`
-                                // subsequently observes `Changed`, a future `enqueue_input` /
-                                // `start` still clears `run.id` cleanly instead of wedging.
-                                self.record_abandoned_claim(&run);
-                                if let Some(prev) = fallback_predecessor.take()
-                                    && prev.owner.check().is_ok()
+                            | ClaimSettlement::Pending) => {
+                                let restore_if_live = |prev: &ActiveRun| {
+                                    matches!(settlement, ClaimSettlement::Changed)
+                                        || prev.owner.check().is_ok()
+                                };
+                                if let Some(prev) = fallback_predecessor
+                                    .take()
+                                    .filter(|prev| restore_if_live(prev))
                                 {
                                     self.finish_and_remove_run(
                                         &run,
@@ -194,7 +135,6 @@ impl AgentRunSupervisor {
                                 return;
                             }
                             ClaimSettlement::Cleared => {
-                                self.clear_abandoned_claim(&run.scope, &run.thread, Some(&run.id));
                                 if !self.inner.shutdown.is_cancelled() {
                                     let _ = self.refresh_head(&run, None, true).await;
                                 }

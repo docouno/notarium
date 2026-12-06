@@ -6,7 +6,7 @@ use notarium_core::{
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
-    model::{FolderRef, Lifecycle, NoteRef, PathTarget},
+    model::{FolderRef, Lifecycle, PathTarget},
     ports::{
         ChildFolders, CommandSeqRange, ConfirmedChatStep, EnsureFolderPath, FolderSnapshot,
         Mutation, PageLimit, SpaceContext,
@@ -101,6 +101,11 @@ async fn resolve_with_components(
                     )
                     .await?;
                 }
+                let Ok(boundary) = auth.check_space_boundary(&space.space) else {
+                    return Ok((None, notarium_core::auth::PendingTaint::CLEAN));
+                };
+                let mut taint = notarium_core::auth::TaintScope::new(&auth);
+                taint.stage(boundary);
                 let mut folders = FolderAncestryCache::default();
                 let base = base.unwrap_or_else(|| space.root_folder_id.clone());
                 let ancestry = if_visible(
@@ -109,14 +114,13 @@ async fn resolve_with_components(
                         .await,
                 )?;
                 let Some(ancestry) = ancestry else {
-                    return Ok((None, notarium_core::auth::PendingTaint::CLEAN));
+                    return Ok((None, taint.into_pending()));
                 };
                 let Ok(base_taint) =
                     auth.check_folder_read(&space.space, &base, &ancestry.ancestors)
                 else {
-                    return Ok((None, notarium_core::auth::PendingTaint::CLEAN));
+                    return Ok((None, taint.into_pending()));
                 };
-                let mut taint = notarium_core::auth::TaintScope::new(&auth);
                 taint.stage(base_taint);
                 let mut parent = base.clone();
                 let mut idx = 0usize;
@@ -201,16 +205,25 @@ pub(super) async fn list_children(
 ) -> Result<ChildFolders, PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
-    let (children, pending_taint) = store
+    let (tx_result, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
-                let base = base.unwrap_or_else(|| space.root_folder_id.clone());
-                let mut folders = FolderAncestryCache::default();
+                let boundary = auth.check_space_boundary(&space.space)?;
                 let mut taint = notarium_core::auth::TaintScope::new(&auth);
-                let ancestry = folders.load_ancestry_tx(tx, &scope.space_id, &base, true).await?;
-                taint.stage(auth.check_folder_read(&space.space, &base, &ancestry.ancestors)?);
+                taint.stage(boundary);
+                let inner = async {
+                    let base = base.unwrap_or_else(|| space.root_folder_id.clone());
+                    let mut folders = FolderAncestryCache::default();
+                    let ancestry = folders
+                        .load_ancestry_tx(tx, &scope.space_id, &base, true)
+                        .await?;
+                    taint.stage(auth.check_folder_read(
+                        &space.space,
+                        &base,
+                        &ancestry.ancestors,
+                    )?);
 
                 let cut_seq = if let Some(cut) = at_seq {
                     if space.last_seq < cut {
@@ -431,12 +444,18 @@ pub(super) async fn list_children(
                 } else {
                     None
                 };
-                Ok((ChildFolders { items, next, cut_seq }, taint.into_pending()))
+                    Ok(ChildFolders {
+                        items,
+                        next,
+                        cut_seq,
+                    })
+                }
+                .await;
+                Ok((inner, taint.into_pending()))
             })
         })
         .await?;
-    pending_taint.commit(ctx.auth());
-    Ok(children)
+    boundary.finish_boundary(ctx.auth(), tx_result)
 }
 
 async fn batch_readable_cover_notes_tx(
@@ -791,88 +810,6 @@ async fn snapshot(
     ))
 }
 
-pub(super) async fn resolve_note(
-    store: &CanonicalStore,
-    ctx: SpaceContext,
-    parent: Option<FolderId>,
-    target: String,
-) -> Result<Option<NoteRef>, PortError> {
-    let scope = ctx.scope().clone();
-    let auth = ctx.auth().clone();
-    let found = store
-        .with_read_tx_budget(Some(&ctx.budget), |tx| {
-            Box::pin(async move {
-                let space = load_space_record(tx, &scope.space_id).await?;
-                space.scope.check(&scope)?;
-                if space.space.lifecycle != SpaceLifecycle::Active {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                // Mirror projection wikilink classification:
-                // - v1 `NoteId` (`note_...`): stable ID lookup only.
-                // - legacy `NoteId` (raw 32-hex): try ID lookup first, then alias/slug fallback.
-                // - other authored targets (including `.md`-suffixed legacy-ID-shaped names):
-                //   normalize leaf (stripping `.md` when no `/` is present) and resolve strictly
-                //   by alias/slug/title, never by `NoteId`.
-                if let Ok(note_id) = NoteId::parse_v1(&target) {
-                    let Some(read_taint) = super::folders::is_note_live_readable_filtered_tx(
-                        tx,
-                        &space.space,
-                        &auth,
-                        &note_id,
-                        true,
-                    )
-                    .await?
-                    else {
-                        return Ok(None);
-                    };
-                    Ok(Some((
-                        NoteRef {
-                            space_id: scope.space_id,
-                            note_id,
-                        },
-                        read_taint,
-                    )))
-                } else if let Ok(note_id) = NoteId::parse(&target) {
-                    if let Some(read_taint) = super::folders::is_note_live_readable_filtered_tx(
-                        tx,
-                        &space.space,
-                        &auth,
-                        &note_id,
-                        true,
-                    )
-                    .await?
-                    {
-                        return Ok(Some((
-                            NoteRef {
-                                space_id: scope.space_id,
-                                note_id,
-                            },
-                            read_taint,
-                        )));
-                    }
-                    super::folders::resolve_note_alias_tx(tx, &space, &auth, parent, &target, true)
-                        .await
-                } else {
-                    let lookup = if target.contains('/') {
-                        target
-                    } else {
-                        match notarium_syntax::extract::normalize_wikilink_leaf(&target) {
-                            Some(normalized) => normalized,
-                            None => return Ok(None),
-                        }
-                    };
-                    super::folders::resolve_note_alias_tx(tx, &space, &auth, parent, &lookup, true)
-                        .await
-                }
-            })
-        })
-        .await?;
-    Ok(found.map(|(note_ref, taint)| {
-        taint.commit(ctx.auth());
-        note_ref
-    }))
-}
-
 pub(super) async fn space_schema_snapshot(
     store: &CanonicalStore,
     ctx: SpaceContext,
@@ -880,53 +817,50 @@ pub(super) async fn space_schema_snapshot(
 ) -> Result<notarium_core::ports::SpaceSchemaSnapshot, PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
-    let (schema, pending_taint) = store
+    let (tx_result, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
-                let grant = auth
-                    .spaces()
-                    .get(&scope.space_id)
-                    .ok_or(DomainError::ResourceNotFound)?;
-                let base = grant.project_root.as_ref().unwrap_or(&space.root_folder_id);
-                let require_all_active = revision.is_none();
-                let facts = FolderAncestryCache::default()
-                    .load_ancestry_tx(tx, &scope.space_id, base, require_all_active)
-                    .await?;
-                if !require_all_active && facts.folder_lifecycle == Lifecycle::Purged {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                let mut taint = notarium_core::auth::TaintScope::new(&auth);
-                taint.stage(auth.check_folder_read(&space.space, base, &facts.ancestors)?);
-                let loaded = match revision {
-                    Some(rev) => {
-                        super::common::load_space_schema_revision_tx(tx, &scope.space_id, &rev)
-                            .await?
-                            .ok_or(DomainError::ResourceNotFound)?
+                let mut boundary = auth.check_space_boundary(&space.space)?;
+                let inner = async {
+                    let grant = auth
+                        .spaces()
+                        .get(&scope.space_id)
+                        .ok_or(DomainError::ResourceNotFound)?;
+                    let base = grant.project_root.as_ref().unwrap_or(&space.root_folder_id);
+                    let require_all_active = revision.is_none();
+                    let facts = FolderAncestryCache::default()
+                        .load_ancestry_tx(tx, &scope.space_id, base, require_all_active)
+                        .await?;
+                    if !require_all_active && facts.folder_lifecycle == Lifecycle::Purged {
+                        return Err(DomainError::ResourceNotFound.into());
                     }
-                    None => match load_current_space_schema_tx(tx, &scope.space_id).await? {
-                        Some(schema) => schema,
-                        None => {
-                            return Ok((
-                                notarium_core::ports::SpaceSchemaSnapshot::default(),
-                                taint.into_pending(),
-                            ));
+                    boundary.merge(auth.check_folder_read(&space.space, base, &facts.ancestors)?);
+                    let loaded = match revision {
+                        Some(rev) => {
+                            super::common::load_space_schema_revision_tx(tx, &scope.space_id, &rev)
+                                .await?
+                                .ok_or(DomainError::ResourceNotFound)?
                         }
-                    },
-                };
-                Ok((
-                    notarium_core::ports::SpaceSchemaSnapshot {
+                        None => match load_current_space_schema_tx(tx, &scope.space_id).await? {
+                            Some(schema) => schema,
+                            None => {
+                                return Ok(notarium_core::ports::SpaceSchemaSnapshot::default());
+                            }
+                        },
+                    };
+                    Ok(notarium_core::ports::SpaceSchemaSnapshot {
                         revision: Some(loaded.schema_revision),
                         fields: loaded.fields,
-                    },
-                    taint.into_pending(),
-                ))
+                    })
+                }
+                .await;
+                Ok((inner, boundary))
             })
         })
         .await?;
-    pending_taint.commit(ctx.auth());
-    Ok(schema)
+    boundary.finish_boundary(ctx.auth(), tx_result)
 }
 
 pub(super) async fn ensure(

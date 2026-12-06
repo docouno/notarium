@@ -1,4 +1,4 @@
-use super::{PortFuture, SpaceContext, types::*};
+use super::{PortFuture, ServiceAuthority, SpaceContext, types::*};
 use crate::{DomainError, ids::*, model::*, query::*, receipt::CausalBasis};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -24,12 +24,16 @@ pub trait NoteReadPort: Send + Sync {
         at_seq: Option<SpaceSeq>,
         limit: PageLimit,
     ) -> PortFuture<'_, ChildFolders>;
-    fn resolve_note_target(
+    /// Returns `true` when `authored_name` matches any of `note`'s own wikilink
+    /// keys (live filename slug, live title, frontmatter `slug`/`aliases`, or
+    /// `note`'s own historical `note_aliases`), without inspecting other notes.
+    fn note_claims_authored_link(
         &self,
         ctx: SpaceContext,
-        parent: Option<FolderId>,
-        slug_title_or_id: String,
-    ) -> PortFuture<'_, Option<NoteRef>>;
+        note: NoteId,
+        revision: Option<RevisionId>,
+        authored_name: String,
+    ) -> PortFuture<'_, bool>;
     fn space_schema(&self, ctx: SpaceContext) -> PortFuture<'_, BTreeMap<String, FieldSchema>> {
         Box::pin(async move { Ok(self.space_schema_snapshot(ctx, None).await?.fields) })
     }
@@ -257,6 +261,14 @@ pub trait ChatPort: Send + Sync {
     ) -> PortFuture<'_, FinishChatRunOutcome>;
     fn recover_active_run(
         &self,
+        ctx: SpaceContext,
+        request: ChatRunRequest,
+    ) -> PortFuture<'_, FinishChatRunOutcome>;
+    /// Reclaim a same-generation claim abandoned by the local supervisor after
+    /// verifying no live run owns `request.expected_run` in this process.
+    fn reclaim_local_abandoned_run(
+        &self,
+        authority: ServiceAuthority,
         ctx: SpaceContext,
         request: ChatRunRequest,
     ) -> PortFuture<'_, FinishChatRunOutcome>;

@@ -201,9 +201,6 @@ pub struct AgentRunSupervisor {
 
 type ThreadKey = (SpaceId, ChatThreadId);
 
-const MAX_ABANDONED_CLAIMS: usize = 512;
-const MAX_ABANDONED_PER_THREAD: usize = 4;
-
 struct SupervisorState {
     registry: Arc<ToolRegistry>,
     revocations: Arc<RevocationHub>,
@@ -213,28 +210,6 @@ struct SupervisorState {
     shutdown: Cancellation,
     #[cfg(feature = "test-support")]
     active_tasks: std::sync::atomic::AtomicUsize,
-}
-
-#[derive(Clone)]
-pub(super) struct ClaimTarget {
-    id: AgentRunId,
-    scope: HistoryScope,
-    thread: ChatThreadId,
-    auth: EngineAuthContext,
-    request: RequestId,
-    owner: Arc<OwnerLease>,
-}
-
-impl ClaimTarget {
-    fn settlement_context_bounded(&self, remaining: Duration) -> Result<SpaceContext, PortError> {
-        let mut budget = cleanup_budget(&self.request);
-        budget.remaining = budget.remaining.min(remaining);
-        Ok(SpaceContext::new(
-            self.auth.clone(),
-            self.scope.clone(),
-            budget,
-        )?)
-    }
 }
 
 pub(super) struct ThreadGateEntry {
@@ -276,20 +251,6 @@ struct ThreadRuns {
     gate_waiters: BTreeMap<ThreadKey, usize>,
     admitting: BTreeMap<AgentRunId, Cancellation>,
     active: BTreeMap<ThreadKey, Arc<ActiveRun>>,
-    abandoned: BTreeMap<ThreadKey, BTreeMap<AgentRunId, ClaimTarget>>,
-}
-
-impl ThreadRuns {
-    fn abandoned_len(&self) -> usize {
-        self.abandoned.values().map(BTreeMap::len).sum()
-    }
-
-    fn prune_dead_abandoned(&mut self) {
-        self.abandoned.retain(|_, runs| {
-            runs.retain(|_, claim| claim.owner.check().is_ok());
-            !runs.is_empty()
-        });
-    }
 }
 
 #[cfg(feature = "test-support")]
@@ -350,19 +311,6 @@ struct ActiveRun {
     admitted: AtomicBool,
 }
 
-impl ActiveRun {
-    pub(super) fn claim_target(&self) -> ClaimTarget {
-        ClaimTarget {
-            id: self.id.clone(),
-            scope: self.scope.clone(),
-            thread: self.thread.clone(),
-            auth: self.auth.clone(),
-            request: self.request.clone(),
-            owner: Arc::clone(&self.owner),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum SettlementMode {
     /// Called inline from `launch()` while no detached worker owns the claim yet.
@@ -386,14 +334,15 @@ enum ClaimSettlement {
     Pending,
     Uncertain,
     Abandoned,
-    StaleAuthority,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum ReclaimOutcome {
-    NotTracked,
-    Cleared,
-    Changed,
+pub(super) enum OrphanRecovery {
+    /// Same-process local abandoned claim whose `RunRevocationLease` is no
+    /// longer live in this hub/registry.
+    LocalAbandoned,
+    /// Prior writer generation or epoch orphan fenced by cluster coordination.
+    PriorOwner,
 }
 
 pub(super) enum DrainOutcome {
@@ -1004,75 +953,17 @@ impl AgentRunSupervisor {
 
     pub fn shutdown(&self) {
         self.inner.shutdown.cancel();
-        let abandoned: Vec<ClaimTarget> = {
-            let mut state = self
-                .inner
-                .threads
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            for cancellation in state.admitting.values() {
-                cancellation.cancel();
-            }
-            for run in state.active.values() {
-                run.cancellation.cancel();
-            }
-            std::mem::take(&mut state.abandoned)
-                .into_values()
-                .flat_map(BTreeMap::into_values)
-                .collect()
-        };
-        if abandoned.is_empty() {
-            return;
+        let state = self
+            .inner
+            .threads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for cancellation in state.admitting.values() {
+            cancellation.cancel();
         }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        #[cfg(feature = "test-support")]
-        self.inner
-            .active_tasks
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let supervisor = self.clone();
-        struct ShutdownDrainGuard {
-            #[cfg(feature = "test-support")]
-            inner: Arc<SupervisorState>,
+        for run in state.active.values() {
+            run.cancellation.cancel();
         }
-        impl Drop for ShutdownDrainGuard {
-            fn drop(&mut self) {
-                #[cfg(feature = "test-support")]
-                self.inner
-                    .active_tasks
-                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            }
-        }
-        let guard = ShutdownDrainGuard {
-            #[cfg(feature = "test-support")]
-            inner: Arc::clone(&self.inner),
-        };
-        handle.spawn(async move {
-            let _guard = guard;
-            let deadline = deadline_from(MAINTENANCE_BUDGET);
-            for claim in abandoned {
-                if claim.owner.check().is_err() {
-                    continue;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let per_claim_deadline =
-                    deadline.min(deadline_from(remaining.min(Duration::from_secs(2))));
-                let mut retries = 0u8;
-                let _ = supervisor
-                    .settle_claim_target(
-                        &claim,
-                        per_claim_deadline,
-                        SettlementPolicy::DismissBlockingPending,
-                        SettlementMode::InlineLaunch,
-                        &mut retries,
-                    )
-                    .await;
-            }
-        });
     }
 
     #[cfg(feature = "test-support")]
@@ -1284,151 +1175,6 @@ impl AgentRunSupervisor {
         entry
     }
 
-    fn record_abandoned_claim(&self, run: &ActiveRun) {
-        if self.inner.shutdown.is_cancelled() || run.owner.check().is_err() {
-            return;
-        }
-        let key = (run.scope.space_id.clone(), run.thread.clone());
-        let mut state = self
-            .inner
-            .threads
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if self.inner.shutdown.is_cancelled() {
-            return;
-        }
-        let already_tracked = state
-            .abandoned
-            .get(&key)
-            .is_some_and(|runs| runs.contains_key(&run.id));
-        if !already_tracked
-            && (state.abandoned_len() >= MAX_ABANDONED_CLAIMS
-                || state.abandoned.get(&key).map_or(0, BTreeMap::len) >= MAX_ABANDONED_PER_THREAD)
-        {
-            state.prune_dead_abandoned();
-        }
-        let target = run.claim_target();
-        let total = state.abandoned_len();
-        if let Some(runs) = state.abandoned.get_mut(&key) {
-            let mut total = total;
-            if !runs.contains_key(&run.id) {
-                while runs.len() >= MAX_ABANDONED_PER_THREAD {
-                    if runs.pop_first().is_some() {
-                        total = total.saturating_sub(1);
-                    }
-                }
-            }
-            if runs.contains_key(&run.id) || total < MAX_ABANDONED_CLAIMS {
-                runs.insert(run.id.clone(), target);
-            } else if !runs.is_empty() {
-                let _ = runs.pop_first();
-                runs.insert(run.id.clone(), target);
-            }
-        } else if total < MAX_ABANDONED_CLAIMS {
-            state
-                .abandoned
-                .entry(key)
-                .or_default()
-                .insert(run.id.clone(), target);
-        }
-    }
-
-    pub(super) fn clear_abandoned_claim(
-        &self,
-        scope: &HistoryScope,
-        thread: &ChatThreadId,
-        run_id: Option<&AgentRunId>,
-    ) {
-        let key = (scope.space_id.clone(), thread.clone());
-        let mut state = self
-            .inner
-            .threads
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        match run_id {
-            Some(id) => {
-                if let Some(runs) = state.abandoned.get_mut(&key) {
-                    runs.remove(id);
-                    if runs.is_empty() {
-                        state.abandoned.remove(&key);
-                    }
-                }
-            }
-            None => {
-                state.abandoned.remove(&key);
-            }
-        }
-    }
-
-    /// Reclaims a same-generation claim previously abandoned by this supervisor
-    /// after transient `Internal` cleanup exhaustion so the thread cannot wedge
-    /// waiting for a writer generation turnover.
-    pub(super) async fn reclaim_abandoned_claim(
-        &self,
-        scope: &HistoryScope,
-        thread: &ChatThreadId,
-        orphaned: &AgentRunId,
-        deadline: Instant,
-    ) -> Result<ReclaimOutcome, PortError> {
-        let key = (scope.space_id.clone(), thread.clone());
-        let claim = {
-            let mut state = self
-                .inner
-                .threads
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let Some(runs) = state.abandoned.get_mut(&key) else {
-                return Ok(ReclaimOutcome::NotTracked);
-            };
-            let Some(existing) = runs.get(orphaned) else {
-                return Ok(ReclaimOutcome::NotTracked);
-            };
-            if existing.scope != *scope {
-                return Ok(ReclaimOutcome::NotTracked);
-            }
-            if existing.owner.check().is_err() {
-                runs.remove(orphaned);
-                if runs.is_empty() {
-                    state.abandoned.remove(&key);
-                }
-                return Ok(ReclaimOutcome::NotTracked);
-            }
-            existing.clone()
-        };
-        let mut retries = 0u8;
-        match self
-            .settle_claim_target(
-                &claim,
-                deadline,
-                SettlementPolicy::DismissBlockingPending,
-                SettlementMode::InlineLaunch,
-                &mut retries,
-            )
-            .await
-        {
-            ClaimSettlement::Cleared => {
-                self.clear_abandoned_claim(scope, thread, None);
-                Ok(ReclaimOutcome::Cleared)
-            }
-            ClaimSettlement::Changed => {
-                self.clear_abandoned_claim(scope, thread, Some(orphaned));
-                Ok(ReclaimOutcome::Changed)
-            }
-            ClaimSettlement::StaleAuthority => {
-                self.clear_abandoned_claim(scope, thread, Some(orphaned));
-                Ok(ReclaimOutcome::NotTracked)
-            }
-            ClaimSettlement::Pending | ClaimSettlement::Uncertain | ClaimSettlement::Abandoned => {
-                if claim.owner.check().is_err() {
-                    self.clear_abandoned_claim(scope, thread, Some(orphaned));
-                    Ok(ReclaimOutcome::NotTracked)
-                } else {
-                    Err(owner_unavailable())
-                }
-            }
-        }
-    }
-
     #[cfg(feature = "test-support")]
     pub fn thread_gate_waiters(&self, scope: &HistoryScope, thread: &ChatThreadId) -> usize {
         self.inner
@@ -1596,71 +1342,60 @@ impl AgentRunSupervisor {
             if self.inner.shutdown.is_cancelled() {
                 return Ok(LaunchOutcome::Settled(owner_unavailable()));
             }
-            let thread_abandoned = threads.abandoned.get(&key).map_or(0, BTreeMap::len);
-            if threads.abandoned_len() >= MAX_ABANDONED_CLAIMS
-                || thread_abandoned >= MAX_ABANDONED_PER_THREAD
-            {
-                threads.prune_dead_abandoned();
-                let thread_abandoned = threads.abandoned.get(&key).map_or(0, BTreeMap::len);
-                let will_reclaim_tracked = predecessor_id.is_none()
-                    && thread.active_run.as_ref().is_some_and(|previous| {
-                        threads
-                            .abandoned
-                            .get(&key)
-                            .is_some_and(|runs| runs.contains_key(previous))
-                    });
-                if !will_reclaim_tracked
-                    && predecessor_id.is_none()
-                    && (threads.abandoned_len() >= MAX_ABANDONED_CLAIMS
-                        || thread_abandoned >= MAX_ABANDONED_PER_THREAD)
-                {
-                    return Ok(LaunchOutcome::Settled(owner_unavailable()));
-                }
-            }
             threads.admitting.insert(run.clone(), cancellation.clone());
             RunAdmission {
                 threads: &self.inner.threads,
                 run: &run,
             }
         };
+        let mut prior_owner_candidate: Option<AgentRunId> = None;
         if predecessor_id.is_none()
             && let Some(previous) = thread.active_run.clone()
+            && !self
+                .inner
+                .revocations
+                .is_run_live(&request.scope.space_id, &previous)
         {
+            // Verify cluster route ownership before mutating storage so a fenced
+            // clustered node never attempts a local-abandoned reclaim.
+            let mut route = self
+                .admit_chat_route(
+                    &request.scope,
+                    &request.thread,
+                    &refresh_budget(&admission, launch_deadline)?,
+                )
+                .await?;
+            refresh_account(&mut account, launch_deadline)?;
             match self
-                .reclaim_abandoned_claim(
+                .recover_active_claim(
+                    &account,
                     &request.scope,
                     &request.thread,
                     &previous,
-                    launch_deadline,
-                )
-                .await?
-            {
-                ReclaimOutcome::Cleared => {
-                    thread.active_run = None;
-                    let saturated = {
-                        let mut threads = self
-                            .inner
-                            .threads
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
-                        if threads.abandoned_len() >= MAX_ABANDONED_CLAIMS
-                            || threads.abandoned.get(&key).map_or(0, BTreeMap::len)
-                                >= MAX_ABANDONED_PER_THREAD
-                        {
-                            threads.prune_dead_abandoned();
+                    OrphanRecovery::LocalAbandoned,
+                    || {
+                        if let Some(route_lease) = route.as_mut() {
+                            route_lease.check()?;
                         }
-                        threads.abandoned_len() >= MAX_ABANDONED_CLAIMS
-                            || threads.abandoned.get(&key).map_or(0, BTreeMap::len)
-                                >= MAX_ABANDONED_PER_THREAD
-                    };
-                    if saturated {
-                        return Ok(LaunchOutcome::Settled(owner_unavailable()));
-                    }
+                        lease.check()
+                    },
+                )
+                .await
+            {
+                Ok(FinishChatRunOutcome::Cleared) => {
+                    thread.active_run = None;
                 }
-                ReclaimOutcome::Changed => {
+                Ok(FinishChatRunOutcome::Changed | FinishChatRunOutcome::Pending) => {
                     return Ok(LaunchOutcome::Settled(owner_unavailable()));
                 }
-                ReclaimOutcome::NotTracked => {}
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidAuthority =>
+                {
+                    // The claim belongs to a prior writer generation/epoch; keep
+                    // `thread.active_run` so `register_owner` transitions via `Recover`.
+                    prior_owner_candidate = Some(previous);
+                }
+                Err(error) => return Err(error),
             }
             lease.check()?;
         }
@@ -1714,35 +1449,63 @@ impl AgentRunSupervisor {
         if let Some(previous) = leaf.thread.active_run.as_ref()
             && predecessor_id.is_none()
         {
-            match self
-                .reclaim_abandoned_claim(&request.scope, &request.thread, previous, launch_deadline)
-                .await?
+            if self
+                .inner
+                .revocations
+                .is_run_live(&request.scope.space_id, previous)
             {
-                ReclaimOutcome::Cleared => {}
-                ReclaimOutcome::Changed => {
-                    return Ok(LaunchOutcome::Settled(owner_unavailable()));
-                }
-                ReclaimOutcome::NotTracked => {
-                    if thread.active_run.as_ref() != Some(previous) || !owner.can_recover(previous)
-                    {
+                return Ok(LaunchOutcome::Settled(owner_unavailable()));
+            }
+            let try_local = prior_owner_candidate.as_ref() != Some(previous);
+            let mut needs_prior_owner = !try_local;
+            if try_local {
+                refresh_account(&mut account, launch_deadline)?;
+                match self
+                    .recover_active_claim(
+                        &account,
+                        &request.scope,
+                        &request.thread,
+                        previous,
+                        OrphanRecovery::LocalAbandoned,
+                        || {
+                            owner.check()?;
+                            lease.check()
+                        },
+                    )
+                    .await
+                {
+                    Ok(FinishChatRunOutcome::Cleared) => {}
+                    Ok(FinishChatRunOutcome::Changed | FinishChatRunOutcome::Pending) => {
                         return Ok(LaunchOutcome::Settled(owner_unavailable()));
                     }
-                    refresh_account(&mut account, launch_deadline)?;
-                    let recovered = self
-                        .recover_orphaned_run(
-                            &account,
-                            &request.scope,
-                            &request.thread,
-                            previous,
-                            || {
-                                owner.check()?;
-                                lease.check()
-                            },
-                        )
-                        .await?;
-                    if recovered != FinishChatRunOutcome::Cleared {
-                        return Err(owner_unavailable());
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == ValidationReason::InvalidAuthority =>
+                    {
+                        needs_prior_owner = true;
                     }
+                    Err(error) => return Err(error),
+                }
+            }
+            if needs_prior_owner {
+                if thread.active_run.as_ref() != Some(previous) || !owner.can_recover(previous) {
+                    return Ok(LaunchOutcome::Settled(owner_unavailable()));
+                }
+                refresh_account(&mut account, launch_deadline)?;
+                let recovered = self
+                    .recover_active_claim(
+                        &account,
+                        &request.scope,
+                        &request.thread,
+                        previous,
+                        OrphanRecovery::PriorOwner,
+                        || {
+                            owner.check()?;
+                            lease.check()
+                        },
+                    )
+                    .await?;
+                if recovered != FinishChatRunOutcome::Cleared {
+                    return Err(owner_unavailable());
                 }
             }
             owner.check()?;
@@ -1854,7 +1617,6 @@ impl AgentRunSupervisor {
         };
         let error = match claim {
             Ok(ClaimChatRunOutcome::Claimed) => {
-                self.clear_abandoned_claim(&state.scope, &state.thread, None);
                 if let Err(error) = state.owner.check().and_then(|_| state.lease.check()) {
                     error
                 } else {
@@ -1929,19 +1691,9 @@ impl AgentRunSupervisor {
             }
             ClaimSettlement::Abandoned => {
                 candidate_guard.disarmed = true;
-                self.record_abandoned_claim(&state);
                 if let Some(previous) = candidate_guard.previous.take() {
                     self.restore_predecessor(key, Some(previous));
-                } else {
-                    self.remove_run(&state);
-                }
-                Ok(LaunchOutcome::Settled(error))
-            }
-            ClaimSettlement::StaleAuthority => {
-                candidate_guard.disarmed = true;
-                self.clear_abandoned_claim(&state.scope, &state.thread, Some(&state.id));
-                if let Some(previous) = candidate_guard.previous.take() {
-                    self.restore_predecessor(key, Some(previous));
+                    state.lease.release();
                 } else {
                     self.remove_run(&state);
                 }
@@ -1991,27 +1743,7 @@ impl AgentRunSupervisor {
         mode: SettlementMode,
         internal_retries: &mut u8,
     ) -> ClaimSettlement {
-        let target = run.claim_target();
-        self.settle_claim_target(&target, deadline, policy, mode, internal_retries)
-            .await
-    }
-
-    async fn settle_claim_target(
-        &self,
-        run: &ClaimTarget,
-        deadline: Instant,
-        policy: SettlementPolicy,
-        mode: SettlementMode,
-        internal_retries: &mut u8,
-    ) -> ClaimSettlement {
         const MAX_DRAIN_INTERNAL_RETRIES: u8 = 8;
-        fn is_invalid_authority(error: &PortError) -> bool {
-            matches!(
-                error,
-                PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                    if diagnostic.reason == ValidationReason::InvalidAuthority
-            )
-        }
         fn should_retry_cleanup(error: &PortError, internal_retries: &mut u8) -> bool {
             if !queue::retry_cleanup(error) {
                 return false;
@@ -2079,9 +1811,6 @@ impl AgentRunSupervisor {
                     {
                         Ok(items) => (items, true),
                         Err(error) => {
-                            if is_invalid_authority(&error) {
-                                return ClaimSettlement::StaleAuthority;
-                            }
                             if should_retry_cleanup(&error, internal_retries)
                                 && run.owner.check().is_ok()
                             {
@@ -2155,9 +1884,6 @@ impl AgentRunSupervisor {
                                     self.inner.revocations.finish_pending(&key);
                                     dismissed_any = true;
                                 }
-                                Err(err) if is_invalid_authority(&err) => {
-                                    return ClaimSettlement::StaleAuthority;
-                                }
                                 Err(err) if should_retry_cleanup(&err, internal_retries) => {
                                     saw_retryable_err = true;
                                 }
@@ -2184,9 +1910,6 @@ impl AgentRunSupervisor {
                     } else {
                         ClaimSettlement::Pending
                     };
-                }
-                Err(error) if is_invalid_authority(&error) => {
-                    return ClaimSettlement::StaleAuthority;
                 }
                 Err(error) if !should_retry_cleanup(&error, internal_retries) || !owner_live => {
                     return ClaimSettlement::Abandoned;
@@ -2221,12 +1944,13 @@ impl AgentRunSupervisor {
         }
     }
 
-    pub(super) async fn recover_orphaned_run(
+    pub(super) async fn recover_active_claim(
         &self,
         account: &AccountContext,
         scope: &HistoryScope,
         thread: &ChatThreadId,
         previous: &AgentRunId,
+        mode: OrphanRecovery,
         mut check_live: impl FnMut() -> Result<(), PortError>,
     ) -> Result<FinishChatRunOutcome, PortError> {
         let op_deadline = deadline_from(account.budget.remaining);
@@ -2240,10 +1964,22 @@ impl AgentRunSupervisor {
             thread: thread.clone(),
             expected_run: previous.clone(),
         };
+        let dispatch = |ctx: SpaceContext, req: ChatRunRequest| async move {
+            match mode {
+                OrphanRecovery::PriorOwner => engine.recover_active_run(ctx, req).await,
+                OrphanRecovery::LocalAbandoned => {
+                    engine
+                        .reclaim_local_abandoned_run(
+                            ServiceAuthority::admit(ServicePurpose::ChatRecovery),
+                            ctx,
+                            req,
+                        )
+                        .await
+                }
+            }
+        };
         human.budget = refresh_budget(&human.budget, op_deadline)?;
-        let first = engine
-            .recover_active_run(human.clone(), recovery.clone())
-            .await;
+        let first = dispatch(human.clone(), recovery.clone()).await;
         match first {
             Err(error) if queue::unknown_commit(&error) => {
                 let retry: Result<FinishChatRunOutcome, PortError> = async {
@@ -2252,7 +1988,7 @@ impl AgentRunSupervisor {
                         effect.check()?;
                     }
                     human.budget = refresh_budget(&human.budget, op_deadline)?;
-                    engine.recover_active_run(human, recovery).await
+                    dispatch(human, recovery).await
                 }
                 .await;
                 match retry {
@@ -2321,19 +2057,22 @@ impl AgentRunSupervisor {
     }
 
     fn remove_run(&self, run: &ActiveRun) {
-        let key = (run.scope.space_id.clone(), run.thread.clone());
-        let mut state = self
-            .inner
-            .threads
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if state
-            .active
-            .get(&key)
-            .is_some_and(|active| active.id == run.id)
         {
-            state.active.remove(&key);
+            let key = (run.scope.space_id.clone(), run.thread.clone());
+            let mut state = self
+                .inner
+                .threads
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if state
+                .active
+                .get(&key)
+                .is_some_and(|active| active.id == run.id)
+            {
+                state.active.remove(&key);
+            }
         }
+        run.lease.release();
     }
 }
 
@@ -2719,79 +2458,5 @@ mod gate_tests {
             "remaining budget must subtract mutex wait time: {:?}",
             wait_budget.remaining
         );
-    }
-
-    #[test]
-    fn thread_runs_abandoned_keeps_multiple_runs_per_thread_and_prunes_dead_owners() {
-        struct ToggleOwner(std::sync::atomic::AtomicBool);
-        impl LiveRunOwner for ToggleOwner {
-            fn is_current(&self) -> bool {
-                self.0.load(Ordering::Acquire)
-            }
-            fn prior_owner_fenced(&self, _: &AgentRunId) -> bool {
-                false
-            }
-        }
-        let scope = HistoryScope {
-            space_id: SpaceId::from_bytes([0x41; 16]),
-            incarnation: HistoryIncarnation::from_bytes([0x42; 16]),
-        };
-        let thread = ChatThreadId::from_bytes([0x43; 16]);
-        let key = (scope.space_id.clone(), thread.clone());
-        let auth = EngineAuthContext::for_human(notarium_core::auth::VerifiedHuman::attest(
-            PrincipalId::from_bytes([0x44; 16]),
-            GrantId::from_bytes([0x45; 16]),
-            std::collections::BTreeMap::new(),
-            false,
-        ));
-        let owner_r2 = Arc::new(ToggleOwner(std::sync::atomic::AtomicBool::new(true)));
-        let owner_p = Arc::new(ToggleOwner(std::sync::atomic::AtomicBool::new(true)));
-        struct SharedOwner(Arc<ToggleOwner>);
-        impl LiveRunOwner for SharedOwner {
-            fn is_current(&self) -> bool {
-                self.0.is_current()
-            }
-            fn prior_owner_fenced(&self, run: &AgentRunId) -> bool {
-                self.0.prior_owner_fenced(run)
-            }
-        }
-        let r2 = AgentRunId::from_bytes([0x46; 16]);
-        let pred = AgentRunId::from_bytes([0x47; 16]);
-        let mut runs = ThreadRuns::default();
-        runs.abandoned.entry(key.clone()).or_default().insert(
-            r2.clone(),
-            ClaimTarget {
-                id: r2.clone(),
-                scope: scope.clone(),
-                thread: thread.clone(),
-                auth: auth.clone(),
-                request: RequestId::from_bytes([0x48; 16]),
-                owner: Arc::new(OwnerLease::Clustered(Box::new(SharedOwner(Arc::clone(
-                    &owner_r2,
-                ))))),
-            },
-        );
-        runs.abandoned.entry(key.clone()).or_default().insert(
-            pred.clone(),
-            ClaimTarget {
-                id: pred.clone(),
-                scope,
-                thread,
-                auth,
-                request: RequestId::from_bytes([0x49; 16]),
-                owner: Arc::new(OwnerLease::Clustered(Box::new(SharedOwner(Arc::clone(
-                    &owner_p,
-                ))))),
-            },
-        );
-        assert_eq!(runs.abandoned_len(), 2);
-        assert!(runs.abandoned[&key].contains_key(&r2));
-        assert!(runs.abandoned[&key].contains_key(&pred));
-
-        owner_p.0.store(false, Ordering::Release);
-        runs.prune_dead_abandoned();
-        assert_eq!(runs.abandoned_len(), 1);
-        assert!(runs.abandoned[&key].contains_key(&r2));
-        assert!(!runs.abandoned[&key].contains_key(&pred));
     }
 }

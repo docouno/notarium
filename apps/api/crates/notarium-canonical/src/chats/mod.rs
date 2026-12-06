@@ -301,10 +301,6 @@ struct StoredCommittedChatEntryV1 {
 }
 
 impl StoredCommittedChatEntryV1 {
-    fn into_committed(self) -> Committed<ChatEntry> {
-        self.into_committed_with_replay(false)
-    }
-
     fn into_committed_with_replay(self, replayed: bool) -> Committed<ChatEntry> {
         Committed {
             value: self.value.into(),
@@ -336,29 +332,15 @@ struct PendingChatInput {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum StoredConsumedPendingV1 {
-    AlreadyConsumed {
-        #[serde(default)]
-        tainted: bool,
-    },
+    AlreadyConsumed,
     BranchChanged {
         queued: ThreadEntrySeq,
         current: ThreadEntrySeq,
-        #[serde(default)]
-        tainted: bool,
     },
     AppendedWithIntervention {
         entry: Box<StoredChatEntryV1>,
         intervening_human: bool,
     },
-}
-
-impl StoredConsumedPendingV1 {
-    fn is_tainted(&self) -> bool {
-        match self {
-            Self::AlreadyConsumed { tainted } | Self::BranchChanged { tainted, .. } => *tainted,
-            Self::AppendedWithIntervention { entry, .. } => entry.tainted,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -377,10 +359,10 @@ impl StoredCommittedConsumedPendingV1 {
                 entry: Box::new((*entry).into()),
                 intervening_human,
             },
-            StoredConsumedPendingV1::AlreadyConsumed { .. } => ConsumedPending::AlreadyConsumed,
-            StoredConsumedPendingV1::BranchChanged {
-                queued, current, ..
-            } => ConsumedPending::BranchChanged { queued, current },
+            StoredConsumedPendingV1::AlreadyConsumed => ConsumedPending::AlreadyConsumed,
+            StoredConsumedPendingV1::BranchChanged { queued, current } => {
+                ConsumedPending::BranchChanged { queued, current }
+            }
         };
         Committed {
             value: val,
@@ -570,7 +552,13 @@ impl ChatPort for CanonicalStore {
         ctx: SpaceContext,
         request: ChatRunRequest,
     ) -> PortFuture<'_, FinishChatRunOutcome> {
-        Box::pin(queue::finish(self, ctx, request, false))
+        Box::pin(queue::finish(
+            self,
+            ctx,
+            request,
+            queue::FinishMode::ActiveOwner,
+            None,
+        ))
     }
 
     fn recover_active_run(
@@ -578,7 +566,28 @@ impl ChatPort for CanonicalStore {
         ctx: SpaceContext,
         request: ChatRunRequest,
     ) -> PortFuture<'_, FinishChatRunOutcome> {
-        Box::pin(queue::finish(self, ctx, request, true))
+        Box::pin(queue::finish(
+            self,
+            ctx,
+            request,
+            queue::FinishMode::RecoverPriorOwner,
+            None,
+        ))
+    }
+
+    fn reclaim_local_abandoned_run(
+        &self,
+        authority: notarium_core::ports::ServiceAuthority,
+        ctx: SpaceContext,
+        request: ChatRunRequest,
+    ) -> PortFuture<'_, FinishChatRunOutcome> {
+        Box::pin(queue::finish(
+            self,
+            ctx,
+            request,
+            queue::FinishMode::ReclaimLocalAbandoned,
+            Some(authority),
+        ))
     }
 
     fn redact_chat_entry(
@@ -665,55 +674,80 @@ pub(crate) async fn can_view_live_thread_tx(
     Ok(head.tainted_mask != 0)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ThreadAccessMode<'a> {
+    Mutate,
+    ClaimLifecycle,
+    ClosingClaimRelease {
+        expected_run: &'a AgentRunId,
+        valid_claim: bool,
+    },
+}
+
 pub(crate) async fn authorize_chat_replay_tx(
     tx: &mut BackendConn<'_>,
     space: &Space,
     auth: &EngineAuthContext,
     thread: &ChatThreadId,
-    leaf: Option<ThreadEntrySeq>,
+    _leaf: Option<ThreadEntrySeq>,
 ) -> Result<notarium_core::auth::PendingTaint, PortError> {
     authorize_chat_write_on_space(auth, space)?;
     let th = load_thread_head_opt_tx(tx, &space.id, thread)
         .await?
         .ok_or(DomainError::ResourceNotFound)?;
-    let tainted = match leaf {
-        Some(leaf) => read_leaf_taint(tx, &space.id, thread, leaf).await?,
-        None => th.tainted_mask != 0,
+    admit_thread(auth, space, &th, ThreadAccessMode::Mutate)
+}
+
+/// Single SSOT thread-level admission gate driven strictly by the monotonic
+/// `chat_threads.ext_space_tainted_mask` bitmask.
+pub(super) fn admit_thread(
+    auth: &EngineAuthContext,
+    space: &Space,
+    th: &ThreadHeadRow,
+    mode: ThreadAccessMode<'_>,
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
+    let tainted_bits = if th.tainted_mask != 0 {
+        u32::try_from(th.tainted_mask).unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
+    } else {
+        0
     };
-    authorize_thread_mutation(auth, space, &th, tainted)
-}
+    let tainted = tainted_bits != 0;
 
-fn authorize_thread_mutation(
-    auth: &EngineAuthContext,
-    space: &Space,
-    th: &ThreadHeadRow,
-    tainted: bool,
-) -> Result<notarium_core::auth::PendingTaint, PortError> {
-    authorize_thread_mutation_inner(auth, space, th, tainted, true)
-}
+    if let ThreadAccessMode::ClosingClaimRelease {
+        expected_run,
+        valid_claim,
+    } = mode
+    {
+        // Only the current active claim owner with live write authority may
+        // cancel queued inputs and clear its own claim after archival.
+        let Some(grant) = auth.spaces().get(&space.id) else {
+            return Err(DomainError::ResourceNotFound.into());
+        };
+        let project_matches = grant
+            .project_root
+            .as_ref()
+            .is_none_or(|root| th.project_folder.as_ref() == Some(root));
+        let audience_ok = !(th.kind == ChatThreadKind::Personal
+            && auth.chat_audience() == Some(notarium_core::auth::ChatAudience::Shared));
+        let writable_grant = grant.role != notarium_core::auth::SpaceRole::Viewer
+            && auth.bearer_scope() != Some(notarium_core::ports::BearerScope::Read);
+        if !writable_grant
+            || auth.pinned_write_space() != Some(&space.id)
+            || th.kind == ChatThreadKind::KeeperLog
+            || !project_matches
+            || !audience_ok
+            || (th.kind != ChatThreadKind::SpaceGroup && &th.owner != auth.principal())
+            || th.active_run_id.as_ref() != Some(expected_run)
+            || !valid_claim
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        if tainted && (th.kind == ChatThreadKind::SpaceGroup || space.kind == SpaceKind::Shared) {
+            return Err(DomainError::CrossSpaceTainted.into());
+        }
+        return Ok(notarium_core::auth::PendingTaint::from_bits(tainted_bits));
+    }
 
-/// Active-run claim lifecycle check (`finish_run_if_queue_empty`,
-/// `list_pending_chat_inputs`, `dismiss_chat_input` by the live claim owner):
-/// enforces all space/thread/grant/project/audience/ownership/leaf-taint gates
-/// without rejecting a run whose own `auth.taint()` flipped cross-space during
-/// a turn, so a tainted Personal chat in a Shared Space can still release its
-/// `active_run_id` claim cleanly instead of wedging the thread.
-fn authorize_thread_claim_lifecycle(
-    auth: &EngineAuthContext,
-    space: &Space,
-    th: &ThreadHeadRow,
-    tainted: bool,
-) -> Result<notarium_core::auth::PendingTaint, PortError> {
-    authorize_thread_mutation_inner(auth, space, th, tainted, false)
-}
-
-fn authorize_thread_mutation_inner(
-    auth: &EngineAuthContext,
-    space: &Space,
-    th: &ThreadHeadRow,
-    tainted: bool,
-    enforce_caller_taint: bool,
-) -> Result<notarium_core::auth::PendingTaint, PortError> {
     if space.lifecycle != SpaceLifecycle::Active || !auth.spaces().contains_key(&space.id) {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -749,7 +783,7 @@ fn authorize_thread_mutation_inner(
     {
         return Err(DomainError::SpaceReadOnly.into());
     }
-    let pending_taint = auth.check_chat_thread_read(
+    let mut pending_taint = auth.check_chat_thread_read(
         space,
         &th.thread_id,
         th.kind,
@@ -757,6 +791,10 @@ fn authorize_thread_mutation_inner(
         th.project_folder.as_ref(),
         tainted,
     )?;
+    if tainted_bits != 0 {
+        pending_taint.merge(notarium_core::auth::PendingTaint::from_bits(tainted_bits));
+    }
+    let enforce_caller_taint = matches!(mode, ThreadAccessMode::Mutate);
     if ((enforce_caller_taint && auth.taint().is_tainted()) || tainted)
         && (th.kind == ChatThreadKind::SpaceGroup || space.kind == SpaceKind::Shared)
     {
@@ -766,23 +804,26 @@ fn authorize_thread_mutation_inner(
     Ok(pending_taint)
 }
 
-async fn read_leaf_taint(
+async fn require_leaf_exists_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceId,
     thread: &ChatThreadId,
     leaf: ThreadEntrySeq,
-) -> Result<bool, PortError> {
+) -> Result<(), PortError> {
     if leaf == ThreadEntrySeq::ZERO {
-        return Ok(false);
+        return Ok(());
     }
-    load_entry_depth_and_taint_tx(tx, space, thread, leaf)
+    if load_entry_depth_and_taint_tx(tx, space, thread, leaf)
         .await?
-        .map(|(_, tainted)| tainted)
-        .ok_or_else(|| DomainError::ResourceNotFound.into())
+        .is_none()
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
-struct ThreadHeadRow {
+pub(super) struct ThreadHeadRow {
     thread_id: ChatThreadId,
     kind: ChatThreadKind,
     owner: PrincipalId,
@@ -1486,8 +1527,13 @@ async fn create_chat_impl(
                 if let Some(existing) =
                     load_thread_head_opt_tx(tx, &scope.space_id, &input.thread).await?
                 {
-                    authorize_thread_mutation(&auth, &live_space.space, &existing, false)?
-                        .discard();
+                    admit_thread(
+                        &auth,
+                        &live_space.space,
+                        &existing,
+                        ThreadAccessMode::Mutate,
+                    )?
+                    .discard();
                     return Err(DomainError::validation(ValidationReason::DuplicateKey).into());
                 }
 
@@ -1708,43 +1754,38 @@ async fn fork_chat_impl(
                 forbid_project_agent_run(&auth, &live_space.space)?;
 
                 let th = load_thread_head_tx(tx, &scope.space_id, &input.thread).await?;
-                authorize_thread_mutation(&auth, &live_space.space, &th, false)?.discard();
+                let fork_taint =
+                    admit_thread(&auth, &live_space.space, &th, ThreadAccessMode::Mutate)?;
                 if th.kind == ChatThreadKind::KeeperLog
                     && !matches!(auth.kind(), PrincipalKind::Keeper(_))
                 {
+                    fork_taint.discard();
                     return Err(DomainError::SpaceReadOnly.into());
                 }
                 if th.active_run_id.is_some() || auth.taint().is_tainted() {
+                    fork_taint.discard();
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
                 }
-                let parent_tainted = if input.parent == ThreadEntrySeq::ZERO {
-                    false
-                } else {
-                    let Some((_, pt)) = load_entry_depth_and_taint_tx(
-                        tx,
-                        &scope.space_id,
-                        &input.thread,
-                        input.parent,
-                    )
-                    .await?
-                    else {
-                        return Err(DomainError::ResourceNotFound.into());
-                    };
-                    pt
-                };
+                if let Err(err) =
+                    require_leaf_exists_tx(tx, &scope.space_id, &input.thread, input.parent).await
+                {
+                    fork_taint.discard();
+                    return Err(err);
+                }
 
-                let new_tainted = parent_tainted;
-                let ever_tainted = th.tainted_mask != 0 || new_tainted;
-                if new_tainted
+                let ever_tainted = th.tainted_mask != 0;
+                if ever_tainted
                     && (th.kind == ChatThreadKind::SpaceGroup
                         || live_space.space.kind == SpaceKind::Shared)
                 {
+                    fork_taint.discard();
                     return Err(DomainError::CrossSpaceTainted.into());
                 }
 
                 if let Some(expected_rev) = &preconditions.revision
                     && *expected_rev != th.head_rev_id
                 {
+                    fork_taint.discard();
                     return Err(DomainError::RevisionConflict {
                         current: th.head_rev_id,
                         lineage: None,
@@ -1758,7 +1799,7 @@ async fn fork_chat_impl(
                 let (sec, nsec) = encode_timestamp_parts(now_ts);
                 let seq_i64 = seq.get() as i64;
                 let leaf_i64 = input.parent.get() as i64;
-                let taint_mask: i64 = i64::from(u8::from(ever_tainted));
+                let taint_mask: i64 = th.tainted_mask;
 
                 match tx {
                     BackendConn::Sqlite(conn) => {
@@ -1846,8 +1887,9 @@ async fn fork_chat_impl(
                     head: input.parent,
                     revision: new_rev.clone(),
                     updated_seq: seq,
-                    tainted: new_tainted,
+                    tainted: ever_tainted,
                 };
+                item_ctx.record_delivery_taint(auth.clone(), fork_taint);
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
                 let stored_resp = StoredCommittedChatThreadV1 {
                     value: (&thread_val).into(),
@@ -2481,12 +2523,16 @@ async fn append_chat_tx(
     authorize_chat_write_on_space(&auth, &live_space.space)?;
 
     let th = load_thread_head_tx(tx, &scope.space_id, &input.thread).await?;
-    authorize_thread_mutation(&auth, &live_space.space, &th, false)?.discard();
+    let thread_taint = admit_thread(&auth, &live_space.space, &th, ThreadAccessMode::Mutate)?;
     if th.kind == ChatThreadKind::KeeperLog && !matches!(auth.kind(), PrincipalKind::Keeper(_)) {
+        thread_taint.discard();
         return Err(DomainError::SpaceReadOnly.into());
     }
-    if let PrincipalKind::AgentRun(run) = auth.kind() {
-        queue::authorize_run_claim(store, &live_space, &th, run)?;
+    if let PrincipalKind::AgentRun(run) = auth.kind()
+        && let Err(err) = queue::authorize_run_claim(store, &live_space, &th, run)
+    {
+        thread_taint.discard();
+        return Err(err);
     }
     // Non-run callers are already restricted to interactive `DirectHuman`
     // `ChatEntryKind::Human` messages in `append_chat_impl`. Allowing a
@@ -2494,6 +2540,7 @@ async fn append_chat_tx(
     // leaf so an in-flight `AgentRun` fails CAS cleanly rather than replying
     // to stale context, while branching off an older `parent` stays rejected.
     if th.active_run_id.is_some() && input.parent != th.head_leaf_seq {
+        thread_taint.discard();
         return Err(DomainError::RevisionConflict {
             current: th.head_rev_id,
             lineage: None,
@@ -2505,14 +2552,37 @@ async fn append_chat_tx(
             || live_space.space.kind != SpaceKind::Personal
             || !matches!(auth.kind(), PrincipalKind::AgentRun(_)))
     {
+        thread_taint.discard();
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
+    // Check `preconditions.revision` BEFORE touching any foreign Space's
+    // `referenced_notes` so a stale expected revision cannot act as a
+    // zero-taint foreign note existence oracle.
+    if let Some(expected_rev) = &preconditions.revision
+        && *expected_rev != th.head_rev_id
+    {
+        thread_taint.discard();
+        return Err(DomainError::RevisionConflict {
+            current: th.head_rev_id,
+            lineage: None,
+        }
+        .into());
+    }
     let skip =
-        compute_skip_pointers_for_parent_tx(tx, &scope.space_id, &input.thread, input.parent)
-            .await?;
+        match compute_skip_pointers_for_parent_tx(tx, &scope.space_id, &input.thread, input.parent)
+            .await
+        {
+            Ok(skip) => skip,
+            Err(err) => {
+                thread_taint.discard();
+                return Err(err);
+            }
+        };
 
     let mut ref_taint = notarium_core::auth::TaintScope::new(&auth);
-    let mut effective_tainted = auth.taint().is_tainted() || input.tainted || skip.parent_tainted;
+    ref_taint.stage(thread_taint);
+    let mut effective_tainted =
+        th.tainted_mask != 0 || auth.taint().is_tainted() || input.tainted || skip.parent_tainted;
     if let Some(delta) = &input.egress_delta {
         let delta_taint = content::authorize_recorded_egress_delta(&scope.space_id, &auth, delta)?;
         if delta_taint.will_taint() {
@@ -2592,16 +2662,6 @@ async fn append_chat_tx(
         && (th.kind == ChatThreadKind::SpaceGroup || live_space.space.kind == SpaceKind::Shared)
     {
         return Err(DomainError::CrossSpaceTainted.into());
-    }
-
-    if let Some(expected_rev) = &preconditions.revision
-        && *expected_rev != th.head_rev_id
-    {
-        return Err(DomainError::RevisionConflict {
-            current: th.head_rev_id,
-            lineage: None,
-        }
-        .into());
     }
 
     let run_opt = extract_agent_run_from_auth(&auth);
@@ -3104,7 +3164,8 @@ async fn enqueue_chat_tx(
     tx: &mut BackendConn<'_>,
     item_ctx: &mut ItemExecCtx,
     input: PendingChatInput,
-    tainted: bool,
+    head: &ThreadHeadRow,
+    taint_bits: u32,
     staged: Option<StagedBlobTicket>,
 ) -> Result<ItemCommitArtifacts, PortError> {
     let scope = item_ctx.scope.clone();
@@ -3166,8 +3227,8 @@ async fn enqueue_chat_tx(
                 "INSERT INTO chat_pending_inputs (
                     space_id, thread_id, input_id, ordinal, author_id,
                     inline_text, payload_blake3, queued_base_leaf_seq,
-                    in_flight_run_id, mentions_agent, status, enqueued_seq, consumed_entry_seq, ext_space_tainted
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, ?)",
+                    in_flight_run_id, mentions_agent, status, enqueued_seq, consumed_entry_seq
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)",
             )
             .bind(scope.space_id.as_str())
             .bind(input.thread.as_str())
@@ -3180,18 +3241,32 @@ async fn enqueue_chat_tx(
             .bind(input.in_flight_run.as_str())
             .bind(mentions_i32)
             .bind(seq_i64)
-            .bind(i32::from(tainted))
             .execute(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("sqlite_ins_pending", err.to_string()))?;
+            let new_mask = head.tainted_mask | i64::from(taint_bits);
+            if new_mask != head.tainted_mask {
+                sqlx::query(
+                    "UPDATE chat_threads SET ext_space_tainted_mask = ?
+                     WHERE space_id = ? AND thread_id = ?",
+                )
+                .bind(new_mask)
+                .bind(scope.space_id.as_str())
+                .bind(input.thread.as_str())
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_taint_thread_pending", err.to_string())
+                })?;
+            }
         }
         BackendConn::Postgres(conn) => {
             sqlx::query(
                 "INSERT INTO chat_pending_inputs (
                     space_id, thread_id, input_id, ordinal, author_id,
                     inline_text, payload_blake3, queued_base_leaf_seq,
-                    in_flight_run_id, mentions_agent, status, enqueued_seq, consumed_entry_seq, ext_space_tainted
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', $11, NULL, $12)",
+                    in_flight_run_id, mentions_agent, status, enqueued_seq, consumed_entry_seq
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', $11, NULL)",
             )
             .bind(scope.space_id.as_str())
             .bind(input.thread.as_str())
@@ -3204,10 +3279,24 @@ async fn enqueue_chat_tx(
             .bind(input.in_flight_run.as_str())
             .bind(i16::try_from(mentions_i32).unwrap_or(0))
             .bind(seq_i64)
-            .bind(i32::from(tainted))
             .execute(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("pg_ins_pending", err.to_string()))?;
+            let new_mask = head.tainted_mask | i64::from(taint_bits);
+            if new_mask != head.tainted_mask {
+                sqlx::query(
+                    "UPDATE chat_threads SET ext_space_tainted_mask = $1
+                     WHERE space_id = $2 AND thread_id = $3",
+                )
+                .bind(new_mask)
+                .bind(scope.space_id.as_str())
+                .bind(input.thread.as_str())
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("pg_taint_thread_pending", err.to_string())
+                })?;
+            }
         }
     }
 
@@ -3305,12 +3394,7 @@ async fn consume_chat_input_impl(
         .await?
     {
         replay_taint.commit(ctx.auth());
-        let tainted = replayed.value.is_tainted();
-        let committed = replayed.into_committed_with_replay(true);
-        if tainted {
-            ctx.auth().taint().mark_external_read();
-        }
-        return Ok(committed);
+        return Ok(replayed.into_committed_with_replay(true));
     }
 
     let scope = space_rec.scope.clone();
@@ -3319,6 +3403,8 @@ async fn consume_chat_input_impl(
     let preconditions = request.preconditions;
     let input = request.input;
     let owner_store = store.clone();
+    let conflict_taint_bits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let observe_conflict_taint = std::sync::Arc::clone(&conflict_taint_bits);
 
     let intent = PreparedWriteIntent {
         scope: scope.clone(),
@@ -3333,25 +3419,36 @@ async fn consume_chat_input_impl(
                 authorize_chat_write_on_space(&auth, &live_space.space)?;
 
                 let th = load_thread_head_tx(tx, &scope.space_id, &input.thread).await?;
-                authorize_thread_mutation(&auth, &live_space.space, &th, false)?.discard();
+                let consume_taint =
+                    admit_thread(&auth, &live_space.space, &th, ThreadAccessMode::Mutate)?;
                 if th.kind == ChatThreadKind::KeeperLog
                     && !matches!(auth.kind(), PrincipalKind::Keeper(_))
                 {
+                    consume_taint.discard();
                     return Err(DomainError::SpaceReadOnly.into());
                 }
-                let current_tainted =
-                    read_leaf_taint(tx, &scope.space_id, &input.thread, input.current_leaf).await?;
-                let mut consume_taint =
-                    authorize_thread_mutation(&auth, &live_space.space, &th, current_tainted)?;
-                queue::authorize_run_claim(
+                if let Err(err) =
+                    require_leaf_exists_tx(tx, &scope.space_id, &input.thread, input.current_leaf)
+                        .await
+                {
+                    consume_taint.discard();
+                    return Err(err);
+                }
+                if let Err(err) = queue::authorize_run_claim(
                     &owner_store,
                     &live_space,
                     &th,
                     &input.expected_active_run,
-                )?;
+                ) {
+                    consume_taint.discard();
+                    return Err(err);
+                }
                 if let Some(expected_rev) = &preconditions.revision
                     && *expected_rev != th.head_rev_id
                 {
+                    observe_conflict_taint
+                        .fetch_or(consume_taint.bits(), std::sync::atomic::Ordering::Release);
+                    consume_taint.discard();
                     return Err(DomainError::RevisionConflict {
                         current: th.head_rev_id,
                         lineage: None,
@@ -3367,12 +3464,11 @@ async fn consume_chat_input_impl(
                     i64,
                     String,
                     String,
-                    i32,
                 )> = match tx {
                     BackendConn::Sqlite(conn) => {
                         let r = sqlx::query(
                             "SELECT author_id, inline_text, payload_blake3, queued_base_leaf_seq,
-                                    in_flight_run_id, status, ext_space_tainted
+                                    in_flight_run_id, status
                              FROM chat_pending_inputs
                              WHERE space_id = ? AND thread_id = ? AND input_id = ?",
                         )
@@ -3392,14 +3488,13 @@ async fn consume_chat_input_impl(
                                 row.get("queued_base_leaf_seq"),
                                 row.get("in_flight_run_id"),
                                 row.get("status"),
-                                row.get("ext_space_tainted"),
                             )
                         })
                     }
                     BackendConn::Postgres(conn) => {
                         let r = sqlx::query(
                             "SELECT author_id, inline_text, payload_blake3, queued_base_leaf_seq,
-                                    in_flight_run_id, status, ext_space_tainted
+                                    in_flight_run_id, status
                              FROM chat_pending_inputs
                              WHERE space_id = $1 AND thread_id = $2 AND input_id = $3",
                         )
@@ -3419,66 +3514,28 @@ async fn consume_chat_input_impl(
                                 row.get("queued_base_leaf_seq"),
                                 row.get("in_flight_run_id"),
                                 row.get("status"),
-                                row.get("ext_space_tainted"),
                             )
                         })
                     }
                 };
 
-                let Some((
-                    author_raw,
-                    inline_opt,
-                    blob_opt,
-                    queued_raw,
-                    run_raw,
-                    status,
-                    queued_taint,
-                )) = pending_row
+                let Some((author_raw, inline_opt, blob_opt, queued_raw, run_raw, status)) =
+                    pending_row
                 else {
+                    consume_taint.discard();
                     return Err(DomainError::ResourceNotFound.into());
                 };
 
                 if author_raw != auth.principal().as_str() {
+                    consume_taint.discard();
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 if status == "consumed" {
-                    let queued_leaf =
-                        ThreadEntrySeq::new(u64::try_from(queued_raw).map_err(|_| {
-                            internal_not_committed(
-                                "corrupt_queued_leaf",
-                                "negative queued_base_leaf_seq",
-                            )
-                        })?)?;
-                    let queued_leaf_tainted = if queued_leaf == input.current_leaf {
-                        current_tainted
-                    } else {
-                        read_leaf_taint(tx, &scope.space_id, &input.thread, queued_leaf).await?
-                    };
-                    let head_tainted = if th.head_leaf_seq == input.current_leaf {
-                        current_tainted
-                    } else if th.head_leaf_seq == queued_leaf {
-                        queued_leaf_tainted
-                    } else {
-                        read_leaf_taint(tx, &scope.space_id, &input.thread, th.head_leaf_seq)
-                            .await?
-                    };
-                    let source_tainted =
-                        current_tainted || queued_taint != 0 || queued_leaf_tainted || head_tainted;
-                    if queued_taint != 0 || queued_leaf_tainted || head_tainted {
-                        consume_taint.merge(authorize_thread_mutation(
-                            &auth,
-                            &live_space.space,
-                            &th,
-                            true,
-                        )?);
-                    }
                     let seq = item_ctx.alloc_next_seq()?;
                     let ev_rev = new_revision_id()?;
                     let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
                     let stored = StoredCommittedConsumedPendingV1 {
-                        value: StoredConsumedPendingV1::AlreadyConsumed {
-                            tainted: source_tainted,
-                        },
+                        value: StoredConsumedPendingV1::AlreadyConsumed,
                         receipt,
                     };
                     let resp_bytes = CanonicalStore::encode_command_outcome(&stored)?;
@@ -3504,20 +3561,30 @@ async fn consume_chat_input_impl(
                     });
                 }
                 if status != "pending" {
+                    consume_taint.discard();
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
                 }
                 if run_raw != input.expected_run.as_str() {
+                    consume_taint.discard();
                     return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
                 }
                 if input.current_leaf != th.head_leaf_seq {
+                    observe_conflict_taint
+                        .fetch_or(consume_taint.bits(), std::sync::atomic::Ordering::Release);
+                    consume_taint.discard();
                     return Err(DomainError::RevisionConflict {
                         current: th.head_rev_id,
                         lineage: None,
                     }
                     .into());
                 }
-                queue::require_oldest_pending(tx, &scope.space_id, &input.thread, &input.input)
-                    .await?;
+                if let Err(err) =
+                    queue::require_oldest_pending(tx, &scope.space_id, &input.thread, &input.input)
+                        .await
+                {
+                    consume_taint.discard();
+                    return Err(err);
+                }
 
                 let queued_leaf =
                     ThreadEntrySeq::new(u64::try_from(queued_raw).map_err(|_| {
@@ -3528,7 +3595,6 @@ async fn consume_chat_input_impl(
                     })?)?;
 
                 // Verify continuation ancestry: `queued_leaf` must be an ancestor of (or equal to) `current_leaf`.
-                let mut queued_tainted = false;
                 let branch_matches = if queued_leaf == ThreadEntrySeq::ZERO {
                     if input.current_leaf == ThreadEntrySeq::ZERO {
                         true
@@ -3543,8 +3609,6 @@ async fn consume_chat_input_impl(
                         .is_some()
                     }
                 } else if input.current_leaf == ThreadEntrySeq::ZERO {
-                    queued_tainted =
-                        read_leaf_taint(tx, &scope.space_id, &input.thread, queued_leaf).await?;
                     false
                 } else {
                     let Some((cur_depth, _)) = load_entry_depth_and_taint_tx(
@@ -3555,9 +3619,10 @@ async fn consume_chat_input_impl(
                     )
                     .await?
                     else {
+                        consume_taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
                     };
-                    let Some((queued_depth, q_tainted)) = load_entry_depth_and_taint_tx(
+                    let Some((queued_depth, _)) = load_entry_depth_and_taint_tx(
                         tx,
                         &scope.space_id,
                         &input.thread,
@@ -3565,9 +3630,9 @@ async fn consume_chat_input_impl(
                     )
                     .await?
                     else {
+                        consume_taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
                     };
-                    queued_tainted = q_tainted;
                     if cur_depth < queued_depth {
                         false
                     } else if cur_depth == queued_depth {
@@ -3584,15 +3649,6 @@ async fn consume_chat_input_impl(
                             == Some(queued_leaf)
                     }
                 };
-                let source_tainted = current_tainted || queued_tainted || queued_taint != 0;
-                if queued_tainted || queued_taint != 0 {
-                    consume_taint.merge(authorize_thread_mutation(
-                        &auth,
-                        &live_space.space,
-                        &th,
-                        true,
-                    )?);
-                }
 
                 if !branch_matches {
                     // Leave `chat_pending_inputs` untouched in `status = 'pending'` so caller can decide explicitly!
@@ -3603,7 +3659,6 @@ async fn consume_chat_input_impl(
                         value: StoredConsumedPendingV1::BranchChanged {
                             queued: queued_leaf,
                             current: input.current_leaf,
-                            tainted: source_tainted,
                         },
                         receipt,
                     };
@@ -3648,11 +3703,12 @@ async fn consume_chat_input_impl(
                 .await?;
 
                 let effective_tainted =
-                    queued_taint != 0 || auth.taint().is_tainted() || skip.parent_tainted;
+                    th.tainted_mask != 0 || auth.taint().is_tainted() || skip.parent_tainted;
                 if effective_tainted
                     && (th.kind == ChatThreadKind::SpaceGroup
                         || live_space.space.kind == SpaceKind::Shared)
                 {
+                    consume_taint.discard();
                     return Err(DomainError::CrossSpaceTainted.into());
                 }
 
@@ -3890,15 +3946,18 @@ async fn consume_chat_input_impl(
         }),
     };
 
-    let (stored, replayed): (StoredCommittedConsumedPendingV1, bool) = deadline
+    let result: Result<(StoredCommittedConsumedPendingV1, bool), PortError> = deadline
         .submit_with_replay(store, &ctx.budget, intent)
-        .await?;
-    let tainted = stored.value.is_tainted();
-    let committed = stored.into_committed_with_replay(replayed);
-    if tainted {
-        ctx.auth().taint().mark_external_read();
+        .await;
+    match result {
+        Ok((stored, replayed)) => Ok(stored.into_committed_with_replay(replayed)),
+        Err(err @ PortError::Domain(DomainError::RevisionConflict { .. })) => {
+            let bits = conflict_taint_bits.load(std::sync::atomic::Ordering::Acquire);
+            ctx.auth().taint().mark_bits(bits);
+            Err(err)
+        }
+        Err(other) => Err(other),
     }
-    Ok(committed)
 }
 
 /// Give a healthy store a short opportunity to reclaim bytes inline. Once the
@@ -3997,7 +4056,7 @@ async fn redact_chat_entry_impl(
 
                 let th = load_thread_head_tx(tx, &scope.space_id, &input.thread).await?;
                 let redact_taint =
-                    authorize_thread_mutation(&auth, &live_space.space, &th, th.tainted_mask != 0)?;
+                    admit_thread(&auth, &live_space.space, &th, ThreadAccessMode::Mutate)?;
                 if input.expected_thread_revision != th.head_rev_id {
                     return Err(DomainError::RevisionConflict {
                         current: th.head_rev_id,

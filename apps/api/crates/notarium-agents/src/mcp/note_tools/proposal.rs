@@ -1358,21 +1358,14 @@ pub(in crate::mcp) async fn preflight_proposal(
     if tool != ToolName::MoveNote {
         return Ok(());
     }
-    let collapse = |error: PortError| {
-        if corpus::hidden(&error) {
-            DomainError::ResourceNotFound.into()
-        } else {
-            error
-        }
-    };
     let input: MoveInput = decode(args.clone())?;
     let raw_path = clean_path(&input.to_folder)?;
     let (provider_scope, note) = corpus::locate_note_preflight(provider, &input.target.note)
         .await
-        .map_err(collapse)?;
+        .map_err(|err| provider.collapse_hidden(err))?;
     corpus::admit_provider_note_read(provider, &provider_scope, &note)
         .await
-        .map_err(collapse)?;
+        .map_err(|err| provider.collapse_hidden(err))?;
     let owner_scope = owner.space(provider_scope.scope().clone())?;
     let base = provider_scope
         .auth()
@@ -1394,10 +1387,10 @@ pub(in crate::mcp) async fn preflight_proposal(
         note.facts.class,
     )
     .await
-    .map_err(collapse)?;
+    .map_err(|err| provider.collapse_hidden(err))?;
     corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
         .await
-        .map_err(collapse)?;
+        .map_err(|err| provider.collapse_hidden(err))?;
     super::authorize_proposal_note_class(note.facts.class)?;
     let _ = corpus::authorize_folder_direct_write(
         owner,
@@ -1425,18 +1418,13 @@ async fn observe_note_for_proposal(
     ),
     PortError,
 > {
-    let collapse = |error: PortError| {
-        if corpus::hidden(&error) {
-            DomainError::ResourceNotFound.into()
-        } else {
-            error
-        }
-    };
     let (scope, catalog) = corpus::locate_note_preflight(owner, note).await?;
-    let provider_scope = provider.space(scope.scope().clone()).map_err(collapse)?;
+    let provider_scope = provider
+        .space(scope.scope().clone())
+        .map_err(|err| provider.collapse_hidden(err))?;
     corpus::admit_provider_note_read(provider, &provider_scope, &catalog)
         .await
-        .map_err(collapse)?;
+        .map_err(|err| provider.collapse_hidden(err))?;
     let (revision, doc_snap, meta_snap) = if read_document {
         let before = snapshot(
             owner,
@@ -1452,7 +1440,7 @@ async fn observe_note_for_proposal(
         }
         let _ = corpus::note_document(provider, &provider_scope, &before.document)
             .await
-            .map_err(collapse)?;
+            .map_err(|err| provider.collapse_hidden(err))?;
         let revision = metadata.revision().clone();
         (revision, Some(before), None)
     } else {
@@ -1469,10 +1457,10 @@ async fn observe_note_for_proposal(
         }
         corpus::admit_note_metadata_write(provider, &provider_scope, &before.metadata)
             .await
-            .map_err(collapse)?;
+            .map_err(|err| provider.collapse_hidden(err))?;
         corpus::record_note_origin_by_id(provider, &provider_scope, note)
             .await
-            .map_err(collapse)?;
+            .map_err(|err| provider.collapse_hidden(err))?;
         let revision = before.metadata.revision().clone();
         (revision, None, Some(before))
     };
@@ -1510,13 +1498,6 @@ pub(in crate::mcp) async fn plan_proposal(
     tool: ToolName,
     arguments: Value,
 ) -> Result<PreparedNoteAction, PortError> {
-    let collapse = |error: PortError| {
-        if corpus::hidden(&error) {
-            DomainError::ResourceNotFound.into()
-        } else {
-            error
-        }
-    };
     Ok(match tool {
         ToolName::CreateNote | ToolName::CreateNotes => PreparedNoteAction::Create(
             create::proposal::prepare(owner, provider, tool, arguments).await?,
@@ -1560,7 +1541,9 @@ pub(in crate::mcp) async fn plan_proposal(
             let before = before.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             let slug = note_slug(before.provenance.as_ref())?;
             let class = before.metadata.class();
-            let provider_scope = provider.space(route.scope.clone()).map_err(collapse)?;
+            let provider_scope = provider
+                .space(route.scope.clone())
+                .map_err(|err| provider.collapse_hidden(err))?;
             let base = provider_scope
                 .auth()
                 .spaces()
@@ -1583,10 +1566,10 @@ pub(in crate::mcp) async fn plan_proposal(
                 class,
             )
             .await
-            .map_err(collapse)?;
+            .map_err(|err| provider.collapse_hidden(err))?;
             corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| provider.collapse_hidden(err))?;
             super::authorize_proposal_note_class(class)?;
             let _ = corpus::authorize_folder_direct_write(
                 owner,

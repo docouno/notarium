@@ -743,3 +743,83 @@ async fn run_lease_fails_closed_on_authority_lost_and_weak_subscribers_prune_on_
         .unwrap();
     assert!(dropped_hubs.iter().all(|w| w.upgrade().is_none()));
 }
+
+#[tokio::test]
+async fn run_lease_check_enforces_backing_leases_and_release_clears_is_run_live() {
+    let registry = notarium_control::CancellationRegistry::new();
+    let hub = RevocationHub::from_registry(registry.clone());
+    let space = SpaceId::from_bytes([0x7A; 16]);
+    let human = caller(0x7B, &space, AuthenticatedCredential::TrustedNone);
+    let run = AgentRunId::from_bytes([0x7C; 16]);
+    let run_auth = human
+        .for_agent_run(
+            run.clone(),
+            space.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            human.spaces().clone(),
+        )
+        .unwrap();
+    let run_cancel = Cancellation::default();
+    let run_lease = hub
+        .register_run(context(20), &run_auth, None, run_cancel.clone())
+        .unwrap();
+    assert!(hub.is_run_live(&space, &run));
+    assert!(run_lease.check().is_ok());
+
+    // Attach a backing lease whose cancellation token is independent from
+    // `run_cancel`, proving `RunRevocationLease::check()` directly checks every
+    // backing `RevocationLease` even while `run_cancel.is_cancelled() == false`.
+    let provider = ProviderResourceId::from_bytes([0x7D; 16]);
+    let independent_cancel = Cancellation::default();
+    let provider_lease = registry
+        .register(
+            context(21),
+            vec![VersionedSelector::new(
+                RevocationSelector::ProviderResource(provider.clone()),
+                0,
+            )],
+            independent_cancel,
+        )
+        .await
+        .unwrap();
+    {
+        let mut inner = hub.inner.lock();
+        inner
+            .runs
+            .get_mut(&run)
+            .expect("registered run entry")
+            .leases
+            .push(Arc::from(provider_lease));
+    }
+    assert!(run_lease.check().is_ok());
+
+    registry
+        .revoke(
+            context(22),
+            RevocationSelector::ProviderResource(provider),
+            1,
+            RevocationReason::PermissionChanged,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !run_cancel.is_cancelled(),
+        "setup: independent backing lease revocation must not cancel run_cancel"
+    );
+    assert!(
+        run_lease.check().is_err(),
+        "RunRevocationLease::check() must fail closed when any backing lease is revoked"
+    );
+
+    // Explicit `release()` must clear `is_run_live` immediately before drop.
+    run_lease.release();
+    assert!(
+        !hub.is_run_live(&space, &run),
+        "RunRevocationLease::release() must clear is_run_live immediately"
+    );
+    assert!(
+        run_lease.check().is_err(),
+        "released RunRevocationLease::check() must fail closed"
+    );
+    drop(run_lease);
+}

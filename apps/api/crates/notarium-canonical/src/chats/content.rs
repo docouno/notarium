@@ -397,7 +397,7 @@ fn transcript(
         space.clone(),
         thread.thread_id.clone(),
         row.seq()?,
-        row.ext_space_tainted != 0,
+        thread.tainted_mask != 0 || row.ext_space_tainted != 0,
         text,
         row.digest()?,
         thread.project_folder.clone(),
@@ -457,13 +457,14 @@ pub(crate) async fn load_current_chats_for_egress_batch_tx(
         if row.is_redacted() {
             return Err(DomainError::ResourceNotFound.into());
         }
+        let entry_tainted = thread.tainted_mask != 0 || row.ext_space_tainted != 0;
         taint.stage(auth.check_chat_thread_read(
             &space.space,
             thread_id,
             thread.kind,
             &thread.owner,
             thread.project_folder.as_ref(),
-            row.ext_space_tainted != 0,
+            entry_tainted,
         )?);
         let seq = row.seq()?;
         let egress_scope = row.resolve_egress_scope(&anchors, &empty_scope)?;
@@ -481,7 +482,7 @@ pub(crate) async fn load_current_chats_for_egress_batch_tx(
             digest: row.digest()?,
             project: thread.project_folder.clone(),
             lifecycle: Lifecycle::Active,
-            tainted: row.ext_space_tainted != 0,
+            tainted: entry_tainted,
             group_author: row.group_author(auth, &thread)?,
             egress_scope,
         };
@@ -589,53 +590,70 @@ pub(super) async fn read_chat_contents(
     let auth = ctx.auth().clone();
     let uses_s3 = store.uses_s3_blobs();
     let deadline = CommandDeadline::start(&budget, "hydrate_chat_proof");
-    let (space, thread, payloads, egress_scopes, blob_reads, read_taint) = store
+    let (tx_result, boundary) = store
         .with_read_tx_budget(Some(&budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
-                let thread = load_thread_head_tx(tx, &scope.space_id, &request.thread).await?;
-                auth.can_view_chat_thread(
-                    &space.space,
-                    &request.thread,
-                    thread.kind,
-                    &thread.owner,
-                    thread.project_folder.as_ref(),
-                    false,
-                )?;
-                let tainted =
-                    read_leaf_taint(tx, &scope.space_id, &request.thread, request.leaf).await?;
-                let read_taint = auth.check_chat_thread_read(
-                    &space.space,
-                    &request.thread,
-                    thread.kind,
-                    &thread.owner,
-                    thread.project_folder.as_ref(),
-                    tainted,
-                )?;
-                let payloads = load_branch_payloads(tx, &scope.space_id, &request).await?;
-                let egress_scopes =
-                    load_egress_scopes_for_rows_tx(tx, &scope.space_id, &request.thread, &payloads)
+                if auth.is_search_indexing() || space.space.kind == SpaceKind::Instance {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                let mut boundary = auth.check_space_boundary(&space.space)?;
+                let inner = async {
+                    let thread = load_thread_head_tx(tx, &scope.space_id, &request.thread).await?;
+                    auth.can_view_chat_thread(
+                        &space.space,
+                        &request.thread,
+                        thread.kind,
+                        &thread.owner,
+                        thread.project_folder.as_ref(),
+                        false,
+                    )?;
+                    require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
                         .await?;
-                let digests = collect_payload_digests(&payloads)?;
-                let blob_reads = crate::blobs::load_active_blob_reads_batch_tx(
-                    tx,
-                    &scope.space_id,
-                    &digests,
-                    uses_s3,
-                )
-                .await?;
-                Ok((
-                    space,
-                    thread,
-                    payloads,
-                    egress_scopes,
-                    blob_reads,
-                    read_taint,
-                ))
+                    let tainted = thread.tainted_mask != 0;
+                    boundary.merge(auth.check_chat_thread_read(
+                        &space.space,
+                        &request.thread,
+                        thread.kind,
+                        &thread.owner,
+                        thread.project_folder.as_ref(),
+                        tainted,
+                    )?);
+                    let payloads = load_branch_payloads(tx, &scope.space_id, &request).await?;
+                    let egress_scopes = load_egress_scopes_for_rows_tx(
+                        tx,
+                        &scope.space_id,
+                        &request.thread,
+                        &payloads,
+                    )
+                    .await?;
+                    let digests = collect_payload_digests(&payloads)?;
+                    let blob_reads = crate::blobs::load_active_blob_reads_batch_tx(
+                        tx,
+                        &scope.space_id,
+                        &digests,
+                        uses_s3,
+                    )
+                    .await?;
+                    Ok((space, thread, payloads, egress_scopes, blob_reads))
+                }
+                .await;
+                Ok((inner, boundary))
             })
         })
         .await?;
+    let (space, thread, payloads, egress_scopes, blob_reads) = match tx_result {
+        Ok(found) => found,
+        Err(err) => {
+            if let Err(deadline_err) = deadline.remaining(&budget) {
+                boundary.discard();
+                return Err(deadline_err);
+            }
+            return boundary.finish_boundary(ctx.auth(), Err(err));
+        }
+    };
+    let read_taint = boundary;
     let hydrated = hydrate_payloads(
         store,
         ctx.auth(),
@@ -1250,74 +1268,78 @@ pub(super) async fn read_chat_proposal(
     let started = tokio::time::Instant::now();
     let scope = ctx.scope().clone();
     let writer_auth = auth.clone();
-    let (space, thread, proposal, tool, model, anchors, proposal_taint) = store
+    let (tx_result, boundary) = store
         .with_read_tx_budget(Some(&budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
-                let thread = load_thread_head_tx(tx, &scope.space_id, &request.thread).await?;
-                if thread.kind != ChatThreadKind::Personal
-                    || space.space.kind != SpaceKind::Personal
+                if space.space.kind != SpaceKind::Personal
                     || space.owner != *writer_auth.principal()
                 {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let proposal_taint = writer_auth.check_chat_thread_read(
-                    &space.space,
-                    &request.thread,
-                    thread.kind,
-                    &thread.owner,
-                    thread.project_folder.as_ref(),
-                    true,
-                )?;
-                let proposal =
-                    load_proposal_row_tx(tx, &scope.space_id, &request.thread, request.entry)
-                        .await?;
-                let tool =
-                    load_payload(tx, &scope.space_id, &request.thread, request.entry).await?;
-                let model = load_payload(
-                    tx,
-                    &scope.space_id,
-                    &request.thread,
-                    proposal.meta.model_entry_seq,
-                )
-                .await?;
-                if tool.kind != "tool"
-                    || tool.body_format != BodyFormat::Plain.db()
-                    || tool.tool_call_id.as_deref() != Some(proposal.meta.call_id.as_str())
-                    || tool.ext_space_tainted == 0
-                    || tool.agent_run_id.is_none()
-                    || tool.author_id != thread.owner.as_str()
-                    || model.kind != "model"
-                    || model.body_format != BodyFormat::Model.db()
-                    || model.author_id != tool.author_id
-                    || model.agent_run_id != tool.agent_run_id
-                {
-                    return Err(DomainError::ResourceNotFound.into());
+                let mut boundary = writer_auth.check_space_boundary(&space.space)?;
+                let inner = async {
+                    let thread = load_thread_head_tx(tx, &scope.space_id, &request.thread).await?;
+                    if thread.kind != ChatThreadKind::Personal {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    boundary.merge(writer_auth.check_chat_thread_read(
+                        &space.space,
+                        &request.thread,
+                        thread.kind,
+                        &thread.owner,
+                        thread.project_folder.as_ref(),
+                        true,
+                    )?);
+                    let proposal =
+                        load_proposal_row_tx(tx, &scope.space_id, &request.thread, request.entry)
+                            .await?;
+                    let tool =
+                        load_payload(tx, &scope.space_id, &request.thread, request.entry).await?;
+                    let model = load_payload(
+                        tx,
+                        &scope.space_id,
+                        &request.thread,
+                        proposal.meta.model_entry_seq,
+                    )
+                    .await?;
+                    if tool.kind != "tool"
+                        || tool.body_format != BodyFormat::Plain.db()
+                        || tool.tool_call_id.as_deref() != Some(proposal.meta.call_id.as_str())
+                        || tool.ext_space_tainted == 0
+                        || tool.agent_run_id.is_none()
+                        || tool.author_id != thread.owner.as_str()
+                        || model.kind != "model"
+                        || model.body_format != BodyFormat::Model.db()
+                        || model.author_id != tool.author_id
+                        || model.agent_run_id != tool.agent_run_id
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let mut anchor_seqs = BTreeSet::new();
+                    if let Some(anchor) = tool.egress_anchor_seq {
+                        anchor_seqs.insert(anchor);
+                    }
+                    let anchors = load_egress_anchors_by_seq_tx(
+                        tx,
+                        &scope.space_id,
+                        &request.thread,
+                        &anchor_seqs,
+                    )
+                    .await?;
+                    Ok((space, thread, proposal, tool, model, anchors))
                 }
-                let mut anchor_seqs = BTreeSet::new();
-                if let Some(anchor) = tool.egress_anchor_seq {
-                    anchor_seqs.insert(anchor);
-                }
-                let anchors = load_egress_anchors_by_seq_tx(
-                    tx,
-                    &scope.space_id,
-                    &request.thread,
-                    &anchor_seqs,
-                )
-                .await?;
-                Ok((
-                    space,
-                    thread,
-                    proposal,
-                    tool,
-                    model,
-                    anchors,
-                    proposal_taint,
-                ))
+                .await;
+                Ok((inner, boundary))
             })
         })
         .await?;
+    let (space, thread, proposal, tool, model, anchors) = match tx_result {
+        Ok(found) => found,
+        Err(err) => return boundary.finish_boundary(ctx.auth(), Err(err)),
+    };
+    let proposal_taint = boundary;
 
     let computed_digest =
         ContentDigest::from_bytes(*blake3::hash(proposal.envelope_json.as_bytes()).as_bytes());

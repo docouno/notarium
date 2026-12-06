@@ -813,10 +813,13 @@ fn authorize_subscription(
     seq: SpaceSeq,
 ) -> Result<(), PortError> {
     can_view_entry(ctx, permit)?;
-    if seq > permit.head() {
-        return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
-    }
-    authorize_entry(ctx, permit)
+    let boundary = ctx.auth().check_space_boundary(permit.space())?;
+    let outcome = if seq > permit.head() {
+        Err(DomainError::validation(ValidationReason::InvalidCutoff).into())
+    } else {
+        Ok(())
+    };
+    boundary.finish_boundary(ctx.auth(), outcome)
 }
 
 pub(super) fn authorize_entry(

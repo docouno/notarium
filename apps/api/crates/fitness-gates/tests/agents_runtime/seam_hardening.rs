@@ -2273,7 +2273,7 @@ async fn remote_embedding_search_and_probes(
         )
     })
     .await;
-    let (space_udoc, user_doc_note) = box_step(|| {
+    let (space_udoc, user_doc_note, udoc_proj_handle) = box_step(|| {
         real_search_preflight_setup_and_class_exclusion_probes(
             fixture,
             personal,
@@ -2297,6 +2297,7 @@ async fn remote_embedding_search_and_probes(
             chat_narrow_model,
             &space_udoc,
             &user_doc_note,
+            &udoc_proj_handle,
         )
     })
     .await;
@@ -7925,7 +7926,7 @@ async fn real_search_preflight_setup_and_class_exclusion_probes(
     emb_registry: &ToolRegistry,
     chat_narrow_res: &ProviderResourceId,
     chat_narrow_model: &ModelProfileId,
-) -> (AccessibleSpace, NoteId) {
+) -> (AccessibleSpace, NoteId, String) {
     let owner = fresh_owner(fixture).await;
     let actor = owner.auth().principal().clone();
     let space_udoc = fixture
@@ -8024,12 +8025,29 @@ async fn real_search_preflight_setup_and_class_exclusion_probes(
     search.start_space(space_udoc.history.clone()).unwrap();
     let udoc_ctx =
         SpaceContext::new(owner.auth().clone(), space_udoc.history.clone(), budget()).unwrap();
-    let udoc_root = fixture
+    let udoc_space_rec = fixture
         .canonical
         .read_space(&space_udoc.history.space_id)
         .await
-        .unwrap()
-        .root_folder_id;
+        .unwrap();
+    let udoc_proj_id = FolderId::from_bytes([0x3C, 0xAA, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: space_udoc.history.clone(),
+            active_epoch: udoc_space_rec.active_epoch,
+            folder_id: udoc_proj_id.clone(),
+            parent: Some(udoc_space_rec.root_folder_id),
+            slug: "udoc-proj".into(),
+            display_name: "UserDoc Project".into(),
+            is_project: true,
+            project_slug: Some("udoc-proj".into()),
+            actor: actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let udoc_proj_handle = format!("{}/udoc-proj", space_udoc.slug);
     let agent_mem_note = NoteId::from_bytes([0x3C, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let user_doc_note = NoteId::from_bytes([0x3C, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
     fixture
@@ -8048,7 +8066,7 @@ async fn real_search_preflight_setup_and_class_exclusion_probes(
                 preconditions: Preconditions::default(),
                 input: CreateNote {
                     note: agent_mem_note.clone(),
-                    parent: Some(udoc_root.clone()),
+                    parent: Some(udoc_proj_id.clone()),
                     slug: "agent-memory-only".into(),
                     class: DocClass::AgentMemory,
                     carrier: "# Agent Mem\n\nquartz-agentmem-only-token\n".into(),
@@ -8074,7 +8092,7 @@ async fn real_search_preflight_setup_and_class_exclusion_probes(
                 preconditions: Preconditions::default(),
                 input: CreateNote {
                     note: user_doc_note.clone(),
-                    parent: Some(udoc_root),
+                    parent: Some(udoc_proj_id),
                     slug: "userdoc-allowed".into(),
                     class: DocClass::UserDoc,
                     carrier: "# User Doc\n\nquartz-userdoc-allowed-token\n".into(),
@@ -8098,9 +8116,11 @@ async fn real_search_preflight_setup_and_class_exclusion_probes(
     .await
     .expect("space_udoc lexical index must catch up");
 
-    // 1. MCP `search` & `recall` with `class: "agent-memory"` on a UserDoc-only
-    //    consented Shared Space must skip that Space (0 hits, degraded == [],
-    //    and BranchTaint stays false).
+    // 1. Unscoped MCP `search` & `recall` stay strictly on the primary Space
+    //    (0 hits from foreign `space_udoc`, degraded == [], BranchTaint == false),
+    //    while explicitly targeting `udoc_proj_handle` with `class: "agent-memory"`
+    //    excludes unconsented AgentMemory (0 hits, degraded == []) AND commits
+    //    cross-Space taint because the consented foreign project was targeted.
     let probe_auth = owner
         .auth()
         .for_agent_run(
@@ -8161,18 +8181,53 @@ async fn real_search_preflight_setup_and_class_exclusion_probes(
             "{tool} must not return AgentMemory hits from UserDoc-only consented Space"
         );
         if tool == "search" {
-            // `search` explicitly requested `class: "agent-memory"`, which is
-            // disjoint from `space_udoc`'s `UserDoc`-only policy, so `space_udoc`
-            // must be skipped completely without leaking vector degradation.
             assert_eq!(res.structured_content["degraded"], json!([]));
         }
         assert!(
             !probe_auth.taint().is_tainted(),
-            "{tool} class-excluded on UserDoc-only Shared Space must not flip BranchTaint"
+            "unscoped {tool} stays on primary Space and must not flip BranchTaint"
         );
     }
 
-    (space_udoc, user_doc_note)
+    let targeted_excluded_auth = owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0x3C, 0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            owner.auth().spaces().clone(),
+        )
+        .unwrap();
+    let targeted_excluded = emb_registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(targeted_excluded_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: chat_narrow_res.clone(),
+                    model: chat_narrow_model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0x3C, 0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                ]),
+            },
+            "search",
+            json!({
+                "query": "quartz-agentmem-only-token",
+                "class": "agent-memory",
+                "project": udoc_proj_handle,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(targeted_excluded.structured_content["results"], json!([]));
+    assert_eq!(targeted_excluded.structured_content["degraded"], json!([]));
+    assert!(
+        targeted_excluded_auth.taint().is_tainted(),
+        "explicitly targeting consented foreign project must commit BranchTaint even when class filter excludes all classes"
+    );
+
+    (space_udoc, user_doc_note, udoc_proj_handle)
 }
 
 #[inline(never)]
@@ -8187,6 +8242,7 @@ async fn real_search_preflight_taint_limit_and_engine_probes(
     chat_narrow_model: &ModelProfileId,
     space_udoc: &AccessibleSpace,
     user_doc_note: &NoteId,
+    udoc_proj_handle: &str,
 ) {
     let owner = fresh_owner(fixture).await;
     let actor = owner.auth().principal().clone();
@@ -8201,8 +8257,10 @@ async fn real_search_preflight_taint_limit_and_engine_probes(
         .unwrap();
     let probe_account = AccountContext::new(probe_auth.clone(), budget());
 
-    // 2. Multi-space search limit cut & recall maxPerSource packing MUST NOT
-    //    flip cross-space BranchTaint when zero hits from `space_udoc` are delivered!
+    // 2. Unscoped MCP `search` / `recall` stay strictly on the primary Space
+    //    (never touching `space_udoc` and never flipping BranchTaint), while
+    //    explicitly targeting `udoc_proj_handle` crosses the foreign Space boundary
+    //    and commits BranchTaint even when packed out by `maxPerSource`!
     let personal_root = fixture
         .canonical
         .read_space(&personal.scope().space_id)
@@ -8274,23 +8332,35 @@ async fn real_search_preflight_taint_limit_and_engine_probes(
                 ]),
             },
             "search",
-            json!({ "query": "quartz-userdoc-allowed-token", "limit": 1 }),
+            json!({ "query": "quartz-userdoc-allowed-token", "limit": 5 }),
         )
         .await
         .unwrap();
     let limit_results = limit_cut.structured_content["results"].as_array().unwrap();
-    assert_eq!(limit_results.len(), 1);
+    assert!(
+        !limit_results.is_empty()
+            && limit_results
+                .iter()
+                .all(|item| item["spaceId"] == json!(personal.scope().space_id)),
+        "unscoped search must return only primary Space hits: {limit_results:?}"
+    );
     assert_eq!(
         limit_results[0]["noteId"],
         json!(personal_quartz),
-        "personal higher-scoring hit must win limit: 1"
+        "personal higher-scoring hit must rank first in unscoped search"
+    );
+    assert!(
+        !limit_results
+            .iter()
+            .any(|item| item["noteId"] == json!(user_doc_note)),
+        "unscoped search must never return foreign space_udoc hits"
     );
     assert!(
         !limit_probe_auth.taint().is_tainted(),
-        "cross-Space search hit dropped by multi-space limit cut must not flip BranchTaint"
+        "unscoped primary-Space search must not flip BranchTaint"
     );
 
-    let pack_dropped = emb_registry
+    let pack_dropped_unscoped = emb_registry
         .call_tool(
             McpInvocationContext {
                 account: limit_probe_acc.clone(),
@@ -8312,12 +8382,17 @@ async fn real_search_preflight_taint_limit_and_engine_probes(
         )
         .await
         .unwrap();
-    assert_eq!(pack_dropped.structured_content["sources"], json!([]));
+    assert_eq!(
+        pack_dropped_unscoped.structured_content["sources"],
+        json!([])
+    );
     assert!(
         !limit_probe_auth.taint().is_tainted(),
-        "recall hit dropped by maxPerSource packing must not flip BranchTaint"
+        "unscoped primary-Space recall must not flip BranchTaint"
     );
-    // Positive MCP recall control: widening maxPerSource returns `user_doc_note` AND flips BranchTaint.
+
+    // Positive MCP recall control: explicitly targeting `udoc_proj_handle` returns
+    // `user_doc_note` AND flips BranchTaint.
     let mcp_recall_pos = emb_registry
         .call_tool(
             McpInvocationContext {
@@ -8334,6 +8409,7 @@ async fn real_search_preflight_taint_limit_and_engine_probes(
             "recall",
             json!({
                 "query": "quartz-userdoc-allowed-token",
+                "project": udoc_proj_handle,
                 "budgetTokens": 2000,
                 "maxPerSource": 500,
             }),
@@ -8349,14 +8425,13 @@ async fn real_search_preflight_taint_limit_and_engine_probes(
     );
     assert!(
         limit_probe_auth.taint().is_tainted(),
-        "positive MCP recall delivering cross-Space source MUST flip BranchTaint"
+        "positive MCP recall targeting foreign project MUST flip BranchTaint"
     );
 
-    // 3. Direct real SearchEngine + ProjectionEngine preflight test (un-detached
-    //    auth): zero-match non-recipient search, rejected recipient search, AND
-    //    max_per_source-packed-out direct recall_for MUST all keep BranchTaint false,
-    //    while positive admitted search_for & recall_for MUST return `user_doc_note`
-    //    AND flip BranchTaint == true!
+    // 3. Direct real SearchEngine boundary-taint checks: crossing into foreign
+    //    `space_udoc` commits BranchTaint on zero-hit search, rejected recipient,
+    //    AND max_per_source-packed-out recall (no search existence oracles),
+    //    while primary-Space direct search keeps BranchTaint == false!
     let make_query = |text: &str| SearchQuery {
         text: text.into(),
         filter: notarium_core::query::FieldFilterAstV1 {
@@ -8370,23 +8445,61 @@ async fn real_search_preflight_taint_limit_and_engine_probes(
         top_k: PageLimit::new(10).unwrap(),
         model: None,
     };
+    let fresh_probe = |tag: u8| {
+        owner
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([0x3C, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, tag]),
+                personal.scope().space_id.clone(),
+                ChatAudience::Personal,
+                owner.auth().spaces().clone(),
+            )
+            .unwrap()
+    };
+    let primary_ctrl_auth = fresh_probe(0x50);
+    let primary_ctrl = search
+        .search(
+            SpaceContext::new(
+                primary_ctrl_auth.clone(),
+                personal.scope().clone(),
+                budget(),
+            )
+            .unwrap(),
+            make_query("zzznonexistentmissxyz999"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        primary_ctrl
+            .hits
+            .iter()
+            .all(|h| h.card.document.provenance().reference().space_id == personal.scope().space_id),
+        "primary-Space direct search must stay inside personal Space"
+    );
+    assert!(
+        !primary_ctrl_auth.taint().is_tainted(),
+        "primary-Space direct search must keep BranchTaint false"
+    );
+
+    let zero_auth = fresh_probe(0x51);
     let non_recip_zero = search
         .search(
-            SpaceContext::new(probe_auth.clone(), space_udoc.history.clone(), budget()).unwrap(),
-            make_query("nonexistent-quartz-miss-xyz"),
+            SpaceContext::new(zero_auth.clone(), space_udoc.history.clone(), budget()).unwrap(),
+            make_query("zzznonexistentmissxyz999"),
         )
         .await
         .unwrap();
     assert!(non_recip_zero.hits.is_empty());
     assert!(
-        !probe_auth.taint().is_tainted(),
-        "direct non-recipient SearchEngine zero-hit query must not flip cross-Space BranchTaint"
+        zero_auth.taint().is_tainted(),
+        "direct non-recipient SearchEngine zero-hit query on foreign Space MUST commit boundary BranchTaint"
     );
 
+    let reject_auth = fresh_probe(0x52);
     let reject_all = PreflightProbeRecipient { admit_all: false };
     let rejected = search
         .search_for(
-            SpaceContext::new(probe_auth.clone(), space_udoc.history.clone(), budget()).unwrap(),
+            SpaceContext::new(reject_auth.clone(), space_udoc.history.clone(), budget()).unwrap(),
             make_query("quartz-userdoc-allowed-token"),
             Some(&reject_all),
         )
@@ -8394,14 +8507,15 @@ async fn real_search_preflight_taint_limit_and_engine_probes(
         .unwrap();
     assert!(rejected.hits.is_empty());
     assert!(
-        !probe_auth.taint().is_tainted(),
-        "real SearchEngine + ProjectionEngine preflight with rejected hits must not flip BranchTaint"
+        reject_auth.taint().is_tainted(),
+        "real SearchEngine search_for with rejected hits on foreign Space MUST commit boundary BranchTaint"
     );
 
+    let packed_auth = fresh_probe(0x53);
     let admit_all = PreflightProbeRecipient { admit_all: true };
     let direct_recall_packed = search
         .recall_for(
-            SpaceContext::new(probe_auth.clone(), space_udoc.history.clone(), budget()).unwrap(),
+            SpaceContext::new(packed_auth.clone(), space_udoc.history.clone(), budget()).unwrap(),
             RecallQuery {
                 query: make_query("quartz-userdoc-allowed-token"),
                 graph_depth: 1,
@@ -8414,8 +8528,8 @@ async fn real_search_preflight_taint_limit_and_engine_probes(
         .unwrap();
     assert!(direct_recall_packed.hits.is_empty());
     assert!(
-        !probe_auth.taint().is_tainted(),
-        "direct SearchEngine::recall_for packed out by max_per_source must not flip BranchTaint"
+        packed_auth.taint().is_tainted(),
+        "direct SearchEngine::recall_for packed out by max_per_source on foreign Space MUST commit boundary BranchTaint"
     );
 
     // Positive direct SearchEngine::recall_for control: sufficient max_per_source
@@ -8480,9 +8594,8 @@ async fn real_search_preflight_taint_limit_and_engine_probes(
         "positive control admitted cross-space hit MUST flip BranchTaint"
     );
 
-    // 4. Positive MCP control: `search` for the consented `UserDoc` note in
-    //    `space_udoc` MUST return it, proving `space_udoc` was genuinely
-    //    consented for UserDoc (non-vacuous class-exclusion proof).
+    // 4. Positive MCP control: `search` explicitly targeting `udoc_proj_handle`
+    //    MUST return the consented `UserDoc` note in `space_udoc`.
     let mcp_udoc_hit = emb_registry
         .call_tool(
             McpInvocationContext {
@@ -8497,7 +8610,7 @@ async fn real_search_preflight_taint_limit_and_engine_probes(
                 ]),
             },
             "search",
-            json!({ "query": "quartz-userdoc-allowed-token" }),
+            json!({ "query": "quartz-userdoc-allowed-token", "project": udoc_proj_handle }),
         )
         .await
         .unwrap();
@@ -21815,7 +21928,7 @@ async fn verify_part_i_locks_and_rollback(
         .folder_id;
     let ab_entry_note = fixture
         .canonical
-        .resolve_note_target(personal_sc, Some(ab_folder), "link-guard-skill".to_owned())
+        .resolve_note_alias(personal_sc, Some(ab_folder), "link-guard-skill")
         .await
         .unwrap()
         .expect("published ability entrypoint note must exist")
@@ -24221,10 +24334,10 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
         .expect(".abilities folder exists from first ability");
     let ab_note_id = fixture
         .canonical
-        .resolve_note_target(
+        .resolve_note_alias(
             s2_sc.clone(),
             Some(abilities_dir.reference.folder_id.clone()),
-            "orphan-guard-role".into(),
+            "orphan-guard-role",
         )
         .await
         .unwrap()
@@ -24306,10 +24419,10 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
     );
     let resolved_in_abilities = fixture
         .canonical
-        .resolve_note_target(
+        .resolve_note_alias(
             s2_sc.clone(),
             Some(abilities_dir.reference.folder_id),
-            "orphan-guard-role".into(),
+            "orphan-guard-role",
         )
         .await
         .unwrap();
@@ -25087,8 +25200,7 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
                 project: None,
                 extra_spaces: Default::default(),
                 project_folders: Default::default(),
-                approved_abilities: Default::default(),
-                approved_abilities_auth: None,
+                approved_abilities: None,
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -25133,8 +25245,7 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
                 project: None,
                 extra_spaces: Default::default(),
                 project_folders: Default::default(),
-                approved_abilities: Default::default(),
-                approved_abilities_auth: None,
+                approved_abilities: None,
             },
             notarium_core::ports::Cancellation::default(),
         )

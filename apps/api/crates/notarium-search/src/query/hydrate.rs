@@ -111,9 +111,7 @@ impl NoteAdmission<'_> {
             let ids: Vec<_> = batch.iter().map(&note).cloned().collect();
             let mut check_ctx = self.context.clone();
             check_ctx.budget = self.clock.remaining()?;
-            let flags = structural
-                .filter_live_visible_preflight(&check_ctx, &ids)
-                .await?;
+            let flags = structural.filter_live_visible(&check_ctx, &ids).await?;
             if flags.len() != ids.len() {
                 return Err(internal("projection_live_batch"));
             }
@@ -223,7 +221,7 @@ impl SearchEngine {
             .filter(|candidate| !overlay.contains_key(&candidate.note))
             .map(|candidate| candidate.note.clone())
             .collect();
-        let mut ctx = context.with_preflight_taint();
+        let mut ctx = context.clone();
         let hydrate_auth = ctx.auth().clone();
         let mut cards: BTreeMap<NoteId, NoteCard> = BTreeMap::new();
         if !projected.is_empty() {
@@ -464,7 +462,7 @@ impl SearchEngine {
             .iter()
             .map(|chat| (chat.thread.clone(), chat.entry))
             .collect();
-        let mut check_ctx = ctx.with_preflight_taint();
+        let mut check_ctx = ctx.clone();
         let canonical = &self.services.deps.canonical;
         let (flags, chat_admission) = loop {
             check_ctx.budget = clock.remaining()?;
@@ -474,7 +472,7 @@ impl SearchEngine {
                 self.services
                     .deps
                     .structural
-                    .filter_live_visible_preflight(&check_ctx, &ids)
+                    .filter_live_visible(&check_ctx, &ids)
                     .await?
             };
             check_ctx.budget = clock.remaining()?;

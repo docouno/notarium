@@ -410,27 +410,14 @@ impl ProviderService {
         };
         let hash = job.fingerprint()?;
         let scope_key = job.scope_key()?;
-        let (mut tx, auth) = runtime
+        let (mut tx, auth, keeper) = runtime
             .run(
-                async {
-                    if allow_search_indexing {
-                        self.control
-                            .open_revalidated_read_for_search_indexing(
-                                &runtime.budget,
-                                &job.ctx.budget.request,
-                                job.ctx.auth(),
-                            )
-                            .await
-                    } else {
-                        self.control
-                            .open_revalidated_read(
-                                &runtime.budget,
-                                &job.ctx.budget.request,
-                                job.ctx.auth(),
-                            )
-                            .await
-                    }
-                },
+                self.control.open_revalidated_read_for_provider(
+                    &runtime.budget,
+                    &job.ctx.budget.request,
+                    job.ctx.auth(),
+                    allow_search_indexing,
+                ),
                 CommitEffect::NotCommitted,
             )
             .await?;
@@ -494,29 +481,15 @@ impl ProviderService {
         } else {
             None
         };
-        // Run Keeper catalog prechecks before acquiring the pinned canonical
-        // egress lease so a single-connection canonical pool cannot deadlock
-        // trying to borrow a second connection while holding the lease.
-        let keeper = runtime
-            .run(
-                self.control.precheck_keeper_catalog(
-                    job.ctx.auth(),
-                    &runtime.budget,
-                    &job.ctx.budget.request,
-                ),
-                CommitEffect::NotCommitted,
-            )
-            .await?;
         let parts = job.parts();
         let (current, verified_spaces) = if primary.is_some() {
             if parts.len() > MAX_PROVIDER_ORIGINS {
                 return Err(invalid(ValidationReason::InvalidLimit));
             }
             let mut egress = job.egress(&parts)?;
-            if let Some(keeper) = &keeper {
-                egress.approved_abilities = keeper.approved().cloned().collect();
-                egress.approved_abilities_auth = Some(keeper.probe_auth().clone());
-            }
+            egress.approved_abilities = keeper
+                .as_ref()
+                .and_then(crate::service::schedules::PrecheckedKeeper::egress_pin);
             let extra_spaces = egress.extra_spaces.clone();
             let project_folders = egress.project_folders.clone();
             let lease = runtime

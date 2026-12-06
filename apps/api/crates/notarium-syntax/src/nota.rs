@@ -36,6 +36,9 @@ pub struct ViewBlockPatch {
 /// Effective view identity shared between pre-commit patching (`edit_note.view`)
 /// and derived view compilation (`compile_views` / `notarium-projections`).
 pub fn effective_view_id(block: &ViewBlock) -> Option<ViewKey> {
+    if block.config.is_some() {
+        return block.id.clone();
+    }
     block
         .id
         .clone()
@@ -409,254 +412,12 @@ pub fn analyze(
     })
 }
 /// Best-effort identity recovery in incomplete or malformed nota YAML.
-/// Only a unique top-level scalar identity is accepted, and this never
-/// certifies the rest of the authored block as parseable.
+/// Streams semantic events from the real YAML 1.2 parser (`saphyr-parser`)
+/// up to the first syntax error or document end; only a unique top-level
+/// scalar identity is accepted, and this never certifies the rest of the
+/// authored block as parseable.
 pub fn recover_top_level_id(raw: &str) -> Option<ViewKey> {
-    let mut root: Option<usize> = None;
-    let mut found: Option<ViewKey> = None;
-    let mut block_scalar_indent: Option<usize> = None;
-    let mut open_quote: Option<char> = None;
-    let mut flow_depth: usize = 0;
-
-    for raw_line in crate::lines::with_endings(raw) {
-        let line = crate::lines::strip_ending(raw_line);
-        let trimmed_spaces = line.trim_start_matches(' ');
-        let indent = line.len() - trimmed_spaces.len();
-        let trimmed = trimmed_spaces.trim_end_matches([' ', '\t']);
-
-        // Stop at YAML document end or a subsequent document header once content started.
-        if open_quote.is_none() && block_scalar_indent.is_none() && flow_depth == 0 {
-            if trimmed == "..." {
-                break;
-            }
-            if trimmed == "---" {
-                if root.is_some() {
-                    break;
-                }
-                continue;
-            }
-        }
-
-        if let Some(parent_indent) = block_scalar_indent {
-            if trimmed.is_empty() || indent > parent_indent {
-                continue;
-            }
-            block_scalar_indent = None;
-            // Re-check document boundary after exiting a block scalar.
-            if trimmed == "..." || trimmed == "---" {
-                break;
-            }
-        }
-
-        if open_quote.is_some() || flow_depth > 0 {
-            advance_yaml_inline_state(line, &mut open_quote, &mut flow_depth);
-            continue;
-        }
-
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        let root_indent = match root {
-            Some(r) => r,
-            None => {
-                if trimmed_spaces.starts_with(['[', '{', '|', '>'])
-                    || trimmed_spaces.starts_with("- ")
-                    || trimmed == "-"
-                {
-                    return None;
-                }
-                root = Some(indent);
-                indent
-            }
-        };
-
-        // Lines indented deeper than root belong to a nested value; still track
-        // multiline quotes/flow/block scalars so an inner `id:` cannot masquerade
-        // as a top-level key when its continuation starts at column `root_indent`.
-        if indent != root_indent
-            || !line
-                .as_bytes()
-                .get(..root_indent)
-                .is_some_and(|prefix| prefix.iter().all(|&byte| byte == b' '))
-        {
-            if let Some((_, rest)) = split_yaml_mapping_colon(trimmed_spaces) {
-                if starts_block_scalar(rest) {
-                    block_scalar_indent = Some(indent);
-                } else {
-                    advance_yaml_inline_state(rest, &mut open_quote, &mut flow_depth);
-                }
-            } else {
-                advance_yaml_inline_state(trimmed_spaces, &mut open_quote, &mut flow_depth);
-            }
-            continue;
-        }
-
-        let Some(at_root) = line.get(root_indent..) else {
-            continue;
-        };
-        if at_root.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let Some((key, rest)) = split_yaml_mapping_colon(at_root) else {
-            advance_yaml_inline_state(at_root, &mut open_quote, &mut flow_depth);
-            continue;
-        };
-
-        let is_id_key = matches!(key.trim_end(), "id" | "\"id\"" | "'id'");
-        if starts_block_scalar(rest) {
-            if is_id_key {
-                // Multiline block-scalar `id:` is not recovered as a simple scalar.
-                return None;
-            }
-            block_scalar_indent = Some(root_indent);
-            continue;
-        }
-        advance_yaml_inline_state(rest, &mut open_quote, &mut flow_depth);
-        if !is_id_key {
-            continue;
-        }
-        if open_quote.is_some() || flow_depth > 0 || found.is_some() {
-            return None;
-        }
-        let YamlValue::Mapping(fields) = yaml::parse(at_root).ok()? else {
-            return None;
-        };
-        let YamlValue::String(value) = fields.get("id")? else {
-            return None;
-        };
-        found = Some(ViewKey::parse(value).ok()?);
-    }
-    found
-}
-
-fn starts_block_scalar(rest: &str) -> bool {
-    let trimmed = rest.trim_start_matches([' ', '\t']);
-    let Some(indicator) = trimmed.chars().next() else {
-        return false;
-    };
-    if indicator != '|' && indicator != '>' {
-        return false;
-    }
-    let after = &trimmed[1..];
-    let after = after
-        .split_once('#')
-        .map_or(after, |(before, _)| before)
-        .trim();
-    after
-        .bytes()
-        .all(|b| matches!(b, b'+' | b'-' | b'1'..=b'9'))
-}
-
-fn split_yaml_mapping_colon(text: &str) -> Option<(&str, &str)> {
-    let mut quote: Option<char> = None;
-    let mut prev: Option<char> = None;
-    let mut chars = text.char_indices().peekable();
-    while let Some((idx, ch)) = chars.next() {
-        if let Some(q) = quote {
-            if q == '"' {
-                if ch == '\\' {
-                    prev = chars.next().map(|(_, c)| c).or(Some(ch));
-                    continue;
-                } else if ch == '"' {
-                    quote = None;
-                }
-            } else if ch == '\'' {
-                if chars.peek().is_some_and(|(_, next)| *next == '\'') {
-                    let _ = chars.next();
-                    prev = Some('\'');
-                    continue;
-                } else {
-                    quote = None;
-                }
-            }
-            prev = Some(ch);
-            continue;
-        }
-        match ch {
-            '"' | '\'' if prev.is_none() => quote = Some(ch),
-            '#' if prev.is_none_or(|c| c == ' ' || c == '\t') => return None,
-            ':' => return Some((&text[..idx], &text[idx + 1..])),
-            _ => {}
-        }
-        prev = Some(ch);
-    }
-    None
-}
-
-fn advance_yaml_inline_state(text: &str, open_quote: &mut Option<char>, flow_depth: &mut usize) {
-    let mut prev: Option<char> = None;
-    let mut at_node_start = open_quote.is_none();
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if let Some(quote) = *open_quote {
-            if quote == '"' {
-                if ch == '\\' {
-                    prev = chars.next().or(Some(ch));
-                    continue;
-                } else if ch == '"' {
-                    *open_quote = None;
-                    at_node_start = false;
-                }
-            } else if ch == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    let _ = chars.next();
-                    prev = Some('\'');
-                    continue;
-                } else {
-                    *open_quote = None;
-                    at_node_start = false;
-                }
-            }
-            prev = Some(ch);
-            continue;
-        }
-        if ch == '#' && prev.is_none_or(|c| c == ' ' || c == '\t') {
-            break;
-        }
-        if *flow_depth == 0 {
-            if at_node_start {
-                match ch {
-                    ' ' | '\t' => {}
-                    '-' if chars.peek().is_none_or(|&next| next == ' ' || next == '\t') => {}
-                    '"' | '\'' => {
-                        *open_quote = Some(ch);
-                        at_node_start = false;
-                    }
-                    '[' | '{' => {
-                        *flow_depth = flow_depth.saturating_add(1);
-                        at_node_start = true;
-                    }
-                    _ => at_node_start = false,
-                }
-            }
-        } else {
-            match ch {
-                ' ' | '\t' => {}
-                ',' => at_node_start = true,
-                ':' if chars.peek().is_none_or(|&next| {
-                    matches!(next, ' ' | '\t' | ',' | '[' | '{' | ']' | '}' | '"' | '\'')
-                }) =>
-                {
-                    at_node_start = true;
-                }
-                '"' | '\'' if at_node_start => {
-                    *open_quote = Some(ch);
-                    at_node_start = false;
-                }
-                '[' | '{' if at_node_start => {
-                    *flow_depth = flow_depth.saturating_add(1);
-                    at_node_start = true;
-                }
-                ']' | '}' => {
-                    *flow_depth = flow_depth.saturating_sub(1);
-                    at_node_start = false;
-                }
-                _ => at_node_start = false,
-            }
-        }
-        prev = Some(ch);
-    }
+    yaml::recover_top_level_string(raw, "id").and_then(|value| ViewKey::parse(&value).ok())
 }
 
 fn map_insertion(
@@ -1054,11 +815,85 @@ mod tests {
                 "apostrophe in plain mapping key before block scalar",
                 format!("don't: |\n  note: \"unclosed\nid: {}\nbad: [", key.as_str()),
             ),
+            (
+                "plain mapping key with interior colon before block scalar",
+                format!(
+                    "ns:key: |\n  note: \"unclosed\nid: {}\nbad: [",
+                    key.as_str()
+                ),
+            ),
+            (
+                "sequence block scalar containing unclosed quote",
+                format!(
+                    "items:\n  - |\n    note: \"unclosed\nid: {}\nbad: [",
+                    key.as_str()
+                ),
+            ),
+            (
+                "multiline flow sequence with apostrophe continuation line",
+                format!(
+                    "items: [\n  Back to the\n  '90s\n]\nid: {}\nbad: [",
+                    key.as_str()
+                ),
+            ),
+            (
+                "multiline flow mapping with quote continuation line",
+                format!(
+                    "opts: {{\n  title: Say\n  \"hi\n}}\nid: {}\nbad: [",
+                    key.as_str()
+                ),
+            ),
+            (
+                "flow root mapping before syntax break",
+                format!("{{id: {}, bad: [", key.as_str()),
+            ),
         ] {
             assert_eq!(
                 recover_top_level_id(&malformed),
                 Some(key.clone()),
                 "recover_top_level_id failed for {label}"
+            );
+        }
+
+        // Negative cases: `id:` inside sequence-prefixed quoted strings, inside
+        // plain-key-with-colon quoted strings, multiline plain `id:` continuation,
+        // duplicate `id:`, or excessively deep nesting must NOT falsely recover.
+        for (label, malformed) in [
+            (
+                "sequence-prefixed multiline quoted string containing id:",
+                format!(
+                    "items:\n- \"hello: world\nid: {}\nend\"\nbad: [",
+                    key.as_str()
+                ),
+            ),
+            (
+                "sequence-prefixed quoted key with colon",
+                format!(
+                    "items:\n  - \"title: x\": \"hello\nid: {}\nend\"\nbad: [",
+                    key.as_str()
+                ),
+            ),
+            (
+                "plain key with interior colon and multiline quoted value",
+                format!("ns:key: \"hello\nid: {}\nend\"\nbad: [", key.as_str()),
+            ),
+            (
+                "multiline plain scalar continuation on id:",
+                format!("id: {}\n  extra_garbage\nbad: [", key.as_str()),
+            ),
+            (
+                "duplicate top-level id:",
+                format!("id: {}\nid: {}\nbad: [", key.as_str(), key.as_str()),
+            ),
+            (
+                "deeply nested adversarial flow brackets (O(1) stack)",
+                format!("{}id: {}", "[".repeat(5_000), key.as_str()),
+            ),
+        ] {
+            assert_eq!(
+                recover_top_level_id(&malformed),
+                None,
+                "recover_top_level_id must return None for {label}"
             );
         }
 

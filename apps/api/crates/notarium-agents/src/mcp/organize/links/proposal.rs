@@ -163,27 +163,20 @@ pub(in crate::mcp) async fn plan_links(
         let attempted = async {
             let source = NoteId::parse(&link.source)?;
             super::validate_single_link(&source, &link.edge)?;
-            let collapse = |error: PortError| {
-                if corpus::hidden(&error) {
-                    DomainError::ResourceNotFound.into()
-                } else {
-                    error
-                }
-            };
             let (provider_scope, provider_note) = corpus::locate_note(provider, &source)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| provider.collapse_hidden(err))?;
             corpus::admit_provider_note_read(provider, &provider_scope, &provider_note)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| provider.collapse_hidden(err))?;
             corpus::record_note_origin_by_id(provider, &provider_scope, &source)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| provider.collapse_hidden(err))?;
             let scope = call.space(provider_scope.scope().clone())?;
             let source_note = corpus::note_in_space(call, &scope, &source).await?;
             corpus::admit_provider_note_read(provider, &provider_scope, &source_note)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| provider.collapse_hidden(err))?;
             super::super::super::note_tools::authorize_proposal_note_class(
                 source_note.facts.class,
             )?;

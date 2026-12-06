@@ -82,16 +82,9 @@ async fn precheck_project_proposal_space(
     handle: &str,
     required_class: Option<notarium_core::classes::DocClass>,
 ) -> Result<(SpaceContext, bool), PortError> {
-    let collapse = |error: PortError| {
-        if corpus::hidden(&error) {
-            DomainError::ResourceNotFound.into()
-        } else {
-            error
-        }
-    };
     let (space_slug, _) = session::project_handle(handle)?;
     let scope = session::space_by_slug(call, space_slug).await?;
-    let is_foreign = matches!(call.target, EgressTarget::InAppProvider { .. })
+    let is_foreign = call.is_in_app()
         && !scope.auth().is_instance_space(&scope.scope().space_id)
         && scope
             .auth()
@@ -109,7 +102,10 @@ async fn precheck_project_proposal_space(
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let selection = call.provider_selection(&scope).await.map_err(collapse)?;
+        let selection = call
+            .provider_selection(&scope)
+            .await
+            .map_err(|err| call.collapse_hidden(err))?;
         if let Some(sel) = selection {
             if sel.project_only.is_some() {
                 return Err(DomainError::ResourceNotFound.into());
@@ -135,25 +131,18 @@ async fn admit_proposal_targets(
     planning: &ToolCallContext<'_>,
     args: &Value,
 ) -> Result<(), PortError> {
-    let collapse = |error: PortError| {
-        if corpus::hidden(&error) {
-            DomainError::ResourceNotFound.into()
-        } else {
-            error
-        }
-    };
     match call.tool {
         ToolName::EditNote | ToolName::DeleteNote | ToolName::MoveNote | ToolName::RenameNote => {
             let note_id = reference(args, "ref")?;
             let (scope, note) = corpus::locate_note_preflight(call, &note_id)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| call.collapse_hidden(err))?;
             corpus::admit_provider_note_read(call, &scope, &note)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| call.collapse_hidden(err))?;
             corpus::record_note_origin_by_id(call, &scope, &note_id)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| call.collapse_hidden(err))?;
             let owner_scope = planning.space(scope.scope().clone())?;
             let owner_note =
                 corpus::note_in_space_preflight(planning, &owner_scope, &note_id).await?;
@@ -177,11 +166,11 @@ async fn admit_proposal_targets(
             .await?;
             let project = session::resolve_project(call, handle)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| call.collapse_hidden(err))?;
             let post_resolve = async {
                 let scope = session::space(call, &project.folder.space_id)
                     .await
-                    .map_err(collapse)?;
+                    .map_err(|err| call.collapse_hidden(err))?;
                 let folder = call
                     .registry
                     .catalog
@@ -190,7 +179,7 @@ async fn admit_proposal_targets(
                         project.folder.clone(),
                     )
                     .await
-                    .map_err(collapse)?;
+                    .map_err(|err| call.collapse_hidden(err))?;
                 corpus::admit_folder_write(
                     call,
                     &scope,
@@ -199,10 +188,10 @@ async fn admit_proposal_targets(
                     notarium_core::classes::DocClass::UserDoc,
                 )
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| call.collapse_hidden(err))?;
                 corpus::record_folder_origin(call, &scope, &project.folder)
                     .await
-                    .map_err(collapse)?;
+                    .map_err(|err| call.collapse_hidden(err))?;
                 let owner_scope = planning.space(scope.scope().clone())?;
                 let owner_write_scope = owner_scope.clone().restrict_to_project(&project.folder)?;
                 let _ = corpus::authorize_folder_direct_write(
@@ -229,13 +218,13 @@ async fn admit_proposal_targets(
             let note_id = reference(args, "from")?;
             let (scope, note) = corpus::locate_note_preflight(call, &note_id)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| call.collapse_hidden(err))?;
             corpus::admit_provider_note_read(call, &scope, &note)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| call.collapse_hidden(err))?;
             corpus::record_note_origin_by_id(call, &scope, &note_id)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| call.collapse_hidden(err))?;
             let owner_scope = planning.space(scope.scope().clone())?;
             let owner_note =
                 corpus::note_in_space_preflight(planning, &owner_scope, &note_id).await?;
@@ -254,7 +243,7 @@ async fn admit_proposal_targets(
                 .control
                 .inspect_memory_target(planning.account(), target, parsed.category().to_owned())
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| call.collapse_hidden(err))?;
             if call
                 .auth
                 .spaces()
@@ -263,7 +252,9 @@ async fn admit_proposal_targets(
             {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            let scope = call.space(snapshot.scope).map_err(collapse)?;
+            let scope = call
+                .space(snapshot.scope)
+                .map_err(|err| call.collapse_hidden(err))?;
             let folder_ref = notarium_core::model::FolderRef {
                 space_id: scope.scope().space_id.clone(),
                 folder_id: snapshot.parent,
@@ -273,14 +264,14 @@ async fn admit_proposal_targets(
                 .then_some(notarium_core::classes::DocClass::AgentMemory);
             corpus::admit_folder_boundary(call, &scope, &folder_ref, &[], required_class)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| call.collapse_hidden(err))?;
             corpus::record_folder_origin(call, &scope, &folder_ref)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| call.collapse_hidden(err))?;
             if parsed.has_version_token() && snapshot.revision.is_some() {
                 corpus::record_note_origin_by_id(call, &scope, &snapshot.resolved.note.note_id)
                     .await
-                    .map_err(collapse)?;
+                    .map_err(|err| call.collapse_hidden(err))?;
             }
             Ok(())
         }
@@ -300,7 +291,7 @@ async fn admit_proposal_targets(
             let target = parsed
                 .resolve_target(call, ToolName::RememberAboutProject)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| call.collapse_hidden(err))?;
             let MemoryTarget::Project { folder } = &target else {
                 return Err(invalid(ValidationReason::InvalidQuery));
             };
@@ -308,7 +299,7 @@ async fn admit_proposal_targets(
                 let scope =
                     super::memory::admit_project_boundary(call, folder, parsed.has_version_token())
                         .await
-                        .map_err(collapse)?;
+                        .map_err(|err| call.collapse_hidden(err))?;
                 let owner_scope = planning.space(scope.scope().clone())?;
                 let _ = corpus::authorize_folder_direct_write(
                     planning,
@@ -997,13 +988,6 @@ async fn plan_memory(
     let args = MemoryArgs::parse(args)?;
     let target = args.resolve_target(owner, tool).await?;
     let input = args.into_input(target);
-    let collapse = |error: PortError| {
-        if corpus::hidden(&error) {
-            DomainError::ResourceNotFound.into()
-        } else {
-            error
-        }
-    };
     let pre_admitted_project_scope = match &input.target {
         MemoryTarget::Project { folder } => {
             let scope = super::memory::admit_project_boundary(
@@ -1012,7 +996,7 @@ async fn plan_memory(
                 input.version_token.is_some(),
             )
             .await
-            .map_err(collapse)?;
+            .map_err(|err| provider.collapse_hidden(err))?;
             Some(scope)
         }
         MemoryTarget::User { .. } => None,
@@ -1025,7 +1009,7 @@ async fn plan_memory(
             scope
                 .scope()
                 .check(&current.scope)
-                .map_err(|e| collapse(e.into()))?;
+                .map_err(|e| provider.collapse_hidden(e.into()))?;
             scope
         }
         None => {
@@ -1037,7 +1021,9 @@ async fn plan_memory(
             {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            let scope = provider.space(current.scope.clone()).map_err(collapse)?;
+            let scope = provider
+                .space(current.scope.clone())
+                .map_err(|err| provider.collapse_hidden(err))?;
             let folder_ref = notarium_core::model::FolderRef {
                 space_id: current.scope.space_id.clone(),
                 folder_id: current.parent.clone(),
@@ -1048,17 +1034,17 @@ async fn plan_memory(
                 .then_some(notarium_core::classes::DocClass::AgentMemory);
             corpus::admit_folder_boundary(provider, &scope, &folder_ref, &[], required_class)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| provider.collapse_hidden(err))?;
             corpus::record_folder_origin(provider, &scope, &folder_ref)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| provider.collapse_hidden(err))?;
             scope
         }
     };
     if input.version_token.is_some() && current.revision.is_some() {
         corpus::record_note_origin_by_id(provider, &provider_scope, &current.resolved.note.note_id)
             .await
-            .map_err(collapse)?;
+            .map_err(|err| provider.collapse_hidden(err))?;
     }
     if let Some(expected) = &input.version_token
         && current.revision.as_ref() != Some(expected)

@@ -3,7 +3,14 @@ use notarium_core::auth::SpaceRole;
 use super::*;
 use crate::runtime::{SpaceRecord, load_space_record_for_update_opt};
 
-type PendingRow = (String, String, i64, String, i32, i32);
+type PendingRow = (String, String, i64, String, i32);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum FinishMode {
+    ActiveOwner,
+    RecoverPriorOwner,
+    ReclaimLocalAbandoned,
+}
 
 fn use_current_claim(thread: &ThreadHeadRow, store: &CanonicalStore, space: &SpaceRecord) -> bool {
     thread.active_run_epoch == Some(space.active_epoch)
@@ -20,38 +27,6 @@ pub(super) fn authorize_run_claim(
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
     Ok(())
-}
-
-async fn authorize_current_leaf(
-    tx: &mut BackendConn<'_>,
-    auth: &EngineAuthContext,
-    space: &SpaceRecord,
-    thread: &ThreadHeadRow,
-) -> Result<notarium_core::auth::PendingTaint, PortError> {
-    let tainted = read_leaf_taint(
-        tx,
-        &space.scope.space_id,
-        &thread.thread_id,
-        thread.head_leaf_seq,
-    )
-    .await?;
-    authorize_thread_mutation(auth, &space.space, thread, tainted)
-}
-
-async fn authorize_claim_lifecycle_leaf(
-    tx: &mut BackendConn<'_>,
-    auth: &EngineAuthContext,
-    space: &SpaceRecord,
-    thread: &ThreadHeadRow,
-) -> Result<notarium_core::auth::PendingTaint, PortError> {
-    let tainted = read_leaf_taint(
-        tx,
-        &space.scope.space_id,
-        &thread.thread_id,
-        thread.head_leaf_seq,
-    )
-    .await?;
-    authorize_thread_claim_lifecycle(auth, &space.space, thread, tainted)
 }
 
 async fn lock_space(
@@ -139,40 +114,29 @@ pub(super) async fn claim(
                     authorize_chat_write_on_space(ctx.auth(), &space.space)?;
                     let thread =
                         load_thread_head_tx(tx, &space.scope.space_id, &request.thread).await?;
-                    authorize_thread_mutation(ctx.auth(), &space.space, &thread, false)?.discard();
+                    let taint =
+                        admit_thread(ctx.auth(), &space.space, &thread, ThreadAccessMode::Mutate)?;
                     let current = thread.active_run_id.as_ref();
                     let valid_owner = use_current_claim(&thread, &owned, &space);
                     if current == Some(&request.run) && valid_owner {
-                        let taint = authorize_current_leaf(tx, ctx.auth(), &space, &thread).await?;
                         return Ok((ClaimChatRunOutcome::Claimed, taint));
                     }
                     if let Some(current) = current
                         && (Some(current) != request.previous_run.as_ref() || !valid_owner)
                     {
-                        return Ok((
-                            ClaimChatRunOutcome::Busy(current.clone()),
-                            notarium_core::auth::PendingTaint::CLEAN,
-                        ));
+                        return Ok((ClaimChatRunOutcome::Busy(current.clone()), taint));
                     }
                     if current != request.previous_run.as_ref()
                         || thread.head_leaf_seq != request.expected_leaf
                     {
-                        return Ok((
-                            ClaimChatRunOutcome::Changed,
-                            notarium_core::auth::PendingTaint::CLEAN,
-                        ));
+                        return Ok((ClaimChatRunOutcome::Changed, taint));
                     }
-                    let taint = authorize_current_leaf(tx, ctx.auth(), &space, &thread).await?;
                     if request.previous_run.is_some() {
                         let author = ctx.auth().principal();
                         let Some((base, mentions)) =
                             queued_human_leaf(tx, &space, &request, author).await?
                         else {
-                            taint.discard();
-                            return Ok((
-                                ClaimChatRunOutcome::Changed,
-                                notarium_core::auth::PendingTaint::CLEAN,
-                            ));
+                            return Ok((ClaimChatRunOutcome::Changed, taint));
                         };
                         if thread.kind == ChatThreadKind::SpaceGroup
                             && (mentions == 0
@@ -186,11 +150,7 @@ pub(super) async fn claim(
                                 )
                                 .await?)
                         {
-                            taint.discard();
-                            return Ok((
-                                ClaimChatRunOutcome::Changed,
-                                notarium_core::auth::PendingTaint::CLEAN,
-                            ));
+                            return Ok((ClaimChatRunOutcome::Changed, taint));
                         }
                     }
                     set_active(
@@ -256,16 +216,25 @@ pub(super) async fn finish(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: ChatRunRequest,
-    recover: bool,
+    mode: FinishMode,
+    authority: Option<notarium_core::ports::ServiceAuthority>,
 ) -> Result<FinishChatRunOutcome, PortError> {
+    if mode == FinishMode::ReclaimLocalAbandoned {
+        let authz =
+            authority.ok_or_else(|| DomainError::validation(ValidationReason::InvalidAuthority))?;
+        authz.require(notarium_core::ports::ServicePurpose::ChatRecovery)?;
+    }
     if ctx.confirmed_chat_step().is_some() {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
     forbid_keeper_chat_mutation(ctx.auth())?;
-    let authenticated = if recover {
-        ctx.auth().is_interactive_direct_human()
-    } else {
-        ctx.auth().kind() == &PrincipalKind::AgentRun(request.expected_run.clone())
+    let authenticated = match mode {
+        FinishMode::ActiveOwner => {
+            ctx.auth().kind() == &PrincipalKind::AgentRun(request.expected_run.clone())
+        }
+        FinishMode::RecoverPriorOwner | FinishMode::ReclaimLocalAbandoned => {
+            ctx.auth().is_interactive_direct_human()
+        }
     };
     if !authenticated {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
@@ -291,45 +260,33 @@ pub(super) async fn finish(
                     if let Some(guard) = &effect {
                         guard.check()?;
                     }
-                    let closing = !recover && space.space.lifecycle != SpaceLifecycle::Active;
+                    let closing = mode == FinishMode::ActiveOwner
+                        && space.space.lifecycle != SpaceLifecycle::Active;
                     if !closing {
                         authorize_chat_write_on_space(ctx.auth(), &space.space)?;
                     }
                     let thread =
                         load_thread_head_tx(tx, &space.scope.space_id, &request.thread).await?;
+                    let valid_owner = use_current_claim(&thread, &owned, &space);
                     let pending_taint = if closing {
-                        // Only the current active claim owner with live write authority may
-                        // cancel queued inputs and clear its own claim after archival.
-                        let Some(grant) = ctx.auth().spaces().get(&space.space.id) else {
-                            return Err(DomainError::ResourceNotFound.into());
-                        };
-                        let project_matches = grant
-                            .project_root
-                            .as_ref()
-                            .is_none_or(|root| thread.project_folder.as_ref() == Some(root));
-                        let audience_ok = !(thread.kind == ChatThreadKind::Personal
-                            && ctx.auth().chat_audience()
-                                == Some(notarium_core::auth::ChatAudience::Shared));
-                        let writable_grant = grant.role != notarium_core::auth::SpaceRole::Viewer
-                            && ctx.auth().bearer_scope()
-                                != Some(notarium_core::ports::BearerScope::Read);
-                        if !writable_grant
-                            || ctx.auth().pinned_write_space() != Some(&space.space.id)
-                            || thread.kind == ChatThreadKind::KeeperLog
-                            || !project_matches
-                            || !audience_ok
-                            || (thread.kind != ChatThreadKind::SpaceGroup
-                                && &thread.owner != ctx.auth().principal())
-                            || thread.active_run_id.as_ref() != Some(&request.expected_run)
-                            || !use_current_claim(&thread, &owned, &space)
-                        {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        notarium_core::auth::PendingTaint::CLEAN
-                    } else if !recover {
-                        authorize_claim_lifecycle_leaf(tx, ctx.auth(), &space, &thread).await?
+                        admit_thread(
+                            ctx.auth(),
+                            &space.space,
+                            &thread,
+                            ThreadAccessMode::ClosingClaimRelease {
+                                expected_run: &request.expected_run,
+                                valid_claim: valid_owner,
+                            },
+                        )?
+                    } else if mode == FinishMode::ActiveOwner {
+                        admit_thread(
+                            ctx.auth(),
+                            &space.space,
+                            &thread,
+                            ThreadAccessMode::ClaimLifecycle,
+                        )?
                     } else {
-                        authorize_current_leaf(tx, ctx.auth(), &space, &thread).await?
+                        admit_thread(ctx.auth(), &space.space, &thread, ThreadAccessMode::Mutate)?
                     };
                     if thread.active_run_id.is_none() {
                         return Ok((FinishChatRunOutcome::Cleared, None, pending_taint));
@@ -337,16 +294,19 @@ pub(super) async fn finish(
                     if thread.active_run_id.as_ref() != Some(&request.expected_run) {
                         return Ok((FinishChatRunOutcome::Changed, None, pending_taint));
                     }
-                    let valid_owner = use_current_claim(&thread, &owned, &space);
-                    if recover == valid_owner {
+                    let expect_current_owner = matches!(
+                        mode,
+                        FinishMode::ActiveOwner | FinishMode::ReclaimLocalAbandoned
+                    );
+                    if valid_owner != expect_current_owner {
                         pending_taint.discard();
                         return Err(
                             DomainError::validation(ValidationReason::InvalidAuthority).into()
                         );
                     }
-                    // PostgreSQL takeover requires a newer writer epoch. Distinct local
-                    // generations are sufficient after SQLite's exclusive DataRoot open.
-                    if recover
+                    // PostgreSQL takeover of a prior node requires a strictly newer writer epoch.
+                    // Distinct local generations are sufficient after SQLite's exclusive DataRoot open.
+                    if mode == FinishMode::RecoverPriorOwner
                         && owned.is_postgres()
                         && thread
                             .active_run_epoch
@@ -357,21 +317,12 @@ pub(super) async fn finish(
                             DomainError::validation(ValidationReason::InvalidAuthority).into()
                         );
                     }
-                    let mut pending_taint = pending_taint;
                     let rows = pending_rows(tx, &space.scope.space_id, &request.thread).await?;
-                    if rows.iter().any(|row| row.5 != 0) {
-                        pending_taint.merge(authorize_thread_claim_lifecycle(
-                            ctx.auth(),
-                            &space.space,
-                            &thread,
-                            true,
-                        )?);
-                    }
-                    if !recover && !closing && !rows.is_empty() {
+                    if mode == FinishMode::ActiveOwner && !closing && !rows.is_empty() {
                         return Ok((FinishChatRunOutcome::Pending, None, pending_taint));
                     }
                     let mut zero_refs = Vec::new();
-                    for (id, _, _, _, _, _) in rows {
+                    for (id, _, _, _, _) in rows {
                         zero_refs.extend(
                             cancel_input(tx, &space.scope.space_id, &request.thread, &id).await?,
                         );
@@ -419,25 +370,24 @@ pub(super) async fn list_pending(
                     .check_writer_epoch(&scope.space_id, space.active_epoch)?;
                 authorize_chat_write_on_space(&auth, &space.space)?;
                 let thread = load_thread_head_tx(tx, &scope.space_id, &thread_id).await?;
-                let mut leaf_taint =
-                    authorize_claim_lifecycle_leaf(tx, &auth, &space, &thread).await?;
-                authorize_run_claim(&owned, &space, &thread, &run)?;
-                let rows = pending_rows(tx, &scope.space_id, &thread_id).await?;
-                if rows.iter().any(|row| row.5 != 0) {
-                    leaf_taint.merge(authorize_thread_claim_lifecycle(
-                        &auth,
-                        &space.space,
-                        &thread,
-                        true,
-                    )?);
+                let thread_taint = admit_thread(
+                    &auth,
+                    &space.space,
+                    &thread,
+                    ThreadAccessMode::ClaimLifecycle,
+                )?;
+                if let Err(err) = authorize_run_claim(&owned, &space, &thread, &run) {
+                    thread_taint.discard();
+                    return Err(err);
                 }
-                Ok((rows, leaf_taint))
+                let rows = pending_rows(tx, &scope.space_id, &thread_id).await?;
+                Ok((rows, thread_taint))
             })
         })
         .await?;
     let queued = rows
         .into_iter()
-        .map(|(id, author, leaf, run, mentions, _)| {
+        .map(|(id, author, leaf, run, mentions)| {
             Ok(QueuedChatInput {
                 id: PendingInputId::parse(&id)?,
                 sender: PrincipalId::parse(&author)?,
@@ -490,18 +440,21 @@ pub(super) async fn dismiss_pending(
                     let thread =
                         load_thread_head_tx(tx, &space.scope.space_id, &request.thread).await?;
                     let pending_taint = if let PrincipalKind::AgentRun(id) = ctx.auth().kind() {
-                        let taint =
-                            authorize_claim_lifecycle_leaf(tx, ctx.auth(), &space, &thread).await?;
+                        let taint = admit_thread(
+                            ctx.auth(),
+                            &space.space,
+                            &thread,
+                            ThreadAccessMode::ClaimLifecycle,
+                        )?;
                         if let Err(err) = authorize_run_claim(&owned, &space, &thread, id) {
                             taint.discard();
                             return Err(err);
                         }
                         taint
                     } else {
-                        authorize_current_leaf(tx, ctx.auth(), &space, &thread).await?
+                        admit_thread(ctx.auth(), &space.space, &thread, ThreadAccessMode::Mutate)?
                     };
-                    let mut pending_taint = pending_taint;
-                    let Some((_, author, _, run, _, row_tainted)) =
+                    let Some((_, author, _, run, _)) =
                         pending_rows(tx, &space.scope.space_id, &request.thread)
                             .await?
                             .into_iter()
@@ -534,19 +487,6 @@ pub(super) async fn dismiss_pending(
                     if !allowed {
                         pending_taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
-                    }
-                    if row_tainted != 0 {
-                        let extra = if matches!(ctx.auth().kind(), PrincipalKind::AgentRun(_)) {
-                            authorize_thread_claim_lifecycle(
-                                ctx.auth(),
-                                &space.space,
-                                &thread,
-                                true,
-                            )?
-                        } else {
-                            authorize_thread_mutation(ctx.auth(), &space.space, &thread, true)?
-                        };
-                        pending_taint.merge(extra);
                     }
                     let zero_refs = cancel_input(
                         tx,
@@ -603,7 +543,7 @@ async fn pending_rows(
     space: &SpaceId,
     thread: &ChatThreadId,
 ) -> Result<Vec<PendingRow>, PortError> {
-    const SELECT: &str = "SELECT input_id, author_id, queued_base_leaf_seq, in_flight_run_id, CAST(mentions_agent AS INTEGER), CAST(ext_space_tainted AS INTEGER)
+    const SELECT: &str = "SELECT input_id, author_id, queued_base_leaf_seq, in_flight_run_id, CAST(mentions_agent AS INTEGER)
         FROM chat_pending_inputs
         WHERE space_id = $1 AND thread_id = $2 AND status = 'pending'
         ORDER BY ordinal LIMIT $3";

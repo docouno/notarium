@@ -416,8 +416,9 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
         SpaceContext::new(auth, scope_b.clone(), budget()).unwrap()
     };
 
-    // 1. StructuralReadPort::is_live_visible must not taint on Ok(false),
-    // and must taint cross-space reads on Ok(true).
+    // 1. StructuralReadPort::is_live_visible and filter_live_visible enforce
+    // Space-boundary taint on any admitted foreign Active Space (even on false
+    // results, eliminating 1-bit note existence oracles).
     let ctx_miss = cross_ctx();
     let absent_note = NoteId::from_bytes(rand16());
     assert!(!ctx_miss.auth().taint().is_tainted());
@@ -428,19 +429,21 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
             .unwrap()
     );
     assert!(
-        !ctx_miss.auth().taint().is_tainted(),
-        "is_live_visible returning false must not taint cross-space branches"
+        ctx_miss.auth().taint().is_tainted(),
+        "is_live_visible on foreign Space must commit boundary taint even on Ok(false)"
     );
+    let ctx_filter_miss = cross_ctx();
+    assert!(!ctx_filter_miss.auth().taint().is_tainted());
     assert_eq!(
         engine
-            .filter_live_visible(&ctx_miss, std::slice::from_ref(&absent_note))
+            .filter_live_visible(&ctx_filter_miss, std::slice::from_ref(&absent_note))
             .await
             .unwrap(),
         vec![false]
     );
     assert!(
-        !ctx_miss.auth().taint().is_tainted(),
-        "filter_live_visible with all-false results must not taint cross-space branches"
+        ctx_filter_miss.auth().taint().is_tainted(),
+        "filter_live_visible on foreign Space must commit boundary taint even on all-false results"
     );
 
     let ctx1 = cross_ctx();
@@ -641,7 +644,8 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
                 PortError::Domain(expected),
                 "mode={mode:?}, key={key}, allowed={allowed}: planner must authorize before schema validation"
             );
-            assert_eq!(ctx.auth().taint().is_tainted(), allowed);
+            let expected_taint = allowed || !matches!(mode, PlannerMode::GraphSuperclusters);
+            assert_eq!(ctx.auth().taint().is_tainted(), expected_taint);
         }
     }
 
@@ -4469,7 +4473,7 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
     };
 
     // 1. Admitted cross-Space `event_bus().subscribe` ahead of head must fail
-    //    `InvalidCutoff` and keep `BranchTaint` clean.
+    //    `InvalidCutoff` and commit `BranchTaint` (no zero-taint head oracle).
     let (auth_sub, ctx_b_sub) = make_cross_agent();
     let sub_err = runtime
         .engine()
@@ -4492,8 +4496,8 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
         sub_err.err()
     );
     assert!(
-        !auth_sub.taint().is_tainted(),
-        "ahead-of-head subscribe InvalidCutoff must not taint BranchTaint"
+        auth_sub.taint().is_tainted(),
+        "ahead-of-head subscribe InvalidCutoff on foreign Space must commit BranchTaint"
     );
 
     // 2. Cross-Space `query_view(Open)` with `InvalidQuery` and `InvalidView` must
@@ -5022,16 +5026,10 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
         "query_graph Lens ResourceNotFound on foreign Space must commit BranchTaint"
     );
 
-    // 7. `StructuralSnapshot::filter_notes` preflight taint: pure syntax error (`__proto__`)
-    //    must fail `InvalidQuery` with ZERO taint; valid syntax commits taint.
+    // 7. Pure caller-side filter syntax (`__proto__`) fails in Phase 0 with ZERO
+    //    taint on `list_notes(Open)`, while `acquire_snapshot` + `filter_notes`
+    //    on a foreign Space commits boundary taint.
     let (auth_fb_bad, ctx_b_fb_bad) = make_cross_agent();
-    let snap_bad = notarium_core::ports::StructuralReadPort::acquire_snapshot_preflight(
-        runtime.engine().as_ref(),
-        ctx_b_fb_bad,
-        CausalBasis::Await(AwaitWatermarks::default()),
-    )
-    .await
-    .unwrap();
     let bad_filter = FieldFilterAstV1 {
         version: 1,
         predicate: Predicate::Eq {
@@ -5039,28 +5037,50 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
             value: ScalarValue::String("x".to_owned()),
         },
     };
-    let fb_bad_err = snap_bad.filter_notes(&bad_filter).await;
+    let ln_bad_err = runtime
+        .engine()
+        .list_notes(
+            ctx_b_fb_bad,
+            ReadRequest::Open {
+                query: NoteQuery {
+                    folder: None,
+                    recursive: true,
+                    classes: DocClass::all(),
+                    lifecycle: LifecycleMask::Active,
+                    tag: None,
+                    filter: bad_filter,
+                    sort: SortSpec::default(),
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await;
     assert!(
         matches!(
-            fb_bad_err,
+            ln_bad_err,
             Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                 if diagnostic.reason == notarium_core::error::ValidationReason::InvalidQuery
         ),
-        "filter_notes with __proto__ must fail InvalidQuery, got {:?}",
-        fb_bad_err.err()
+        "list_notes with __proto__ must fail InvalidQuery in Phase 0, got {:?}",
+        ln_bad_err.err()
     );
     assert!(
         !auth_fb_bad.taint().is_tainted(),
-        "filter_notes pure syntax failure must not taint BranchTaint"
+        "Phase 0 pure syntax failure must not taint BranchTaint"
     );
     let (auth_fb_schema, ctx_b_fb_schema) = make_cross_agent();
-    let snap_schema = notarium_core::ports::StructuralReadPort::acquire_snapshot_preflight(
+    let snap_schema = notarium_core::ports::StructuralReadPort::acquire_snapshot(
         runtime.engine().as_ref(),
         ctx_b_fb_schema,
         CausalBasis::Await(AwaitWatermarks::default()),
     )
     .await
     .unwrap();
+    assert!(
+        auth_fb_schema.taint().is_tainted(),
+        "acquire_snapshot on foreign Space must commit boundary taint"
+    );
     let schema_filter = FieldFilterAstV1 {
         version: 1,
         predicate: Predicate::Eq {
@@ -5080,7 +5100,7 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
     );
     assert!(
         auth_fb_schema.taint().is_tainted(),
-        "schema-disclosing filter_notes InvalidQuery on foreign Space must commit BranchTaint even in preflight mode"
+        "schema-disclosing filter_notes InvalidQuery on foreign Space must commit BranchTaint"
     );
 
     // 8. `chat_backlinks_page` with non-target causal incarnation mismatch must fail
@@ -5147,16 +5167,61 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
         "chat_backlinks_page non-zero cutoff + ResourceNotFound on foreign Space must commit BranchTaint"
     );
 
-    let (auth_cb_interleaved, ctx_b_cb_interleaved) = make_cross_agent();
+    // Two distinct foreign Spaces (`scope_b` and `scope_c`), ordered so the
+    // valid foreign watermark is visited FIRST in BTreeMap order and the bad
+    // foreign incarnation SECOND. Target is `scope_a` (caller's primary Space)
+    // so only foreign watermarks can introduce taint:
+    // - Interleaved [valid foreign 1, bad incarnation foreign 2] fails
+    //   `HistoryIncarnationMismatch` in Phase 0 with ZERO taint.
+    // - Paired positive control [valid foreign 1 ahead-of-head, valid foreign 2]
+    //   passes Phase 0 and fails `InvalidCutoff` in Phase 1 WITH taint committed.
+    let (scope_c, _owner_c) = open_space(&store, SpaceKind::Shared).await;
+    sync(&store, &runtime, &scope_c).await;
+    let make_three_space_agent_on_a = || {
+        let principal = owner_a.auth().principal().clone();
+        let grant = SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        };
+        let grants = BTreeMap::from([
+            (scope_a.space_id.clone(), grant.clone()),
+            (scope_b.space_id.clone(), grant.clone()),
+            (scope_c.space_id.clone(), grant),
+        ]);
+        let human = EngineAuthContext::for_human(VerifiedHuman::attest(
+            principal,
+            GrantId::from_bytes(rand16()),
+            grants.clone(),
+            true,
+        ));
+        let auth = human
+            .for_agent_run(
+                AgentRunId::from_bytes(rand16()),
+                scope_a.space_id.clone(),
+                ChatAudience::Personal,
+                grants,
+            )
+            .unwrap();
+        let ctx_a = SpaceContext::new(auth.clone(), scope_a.clone(), budget()).unwrap();
+        (auth, ctx_a)
+    };
+    let (first_foreign, second_foreign) = if scope_b.space_id < scope_c.space_id {
+        (scope_b.clone(), scope_c.clone())
+    } else {
+        (scope_c.clone(), scope_b.clone())
+    };
+    let (auth_cb_interleaved, ctx_a_cb_interleaved) = make_three_space_agent_on_a();
     let interleaved_wm = AwaitWatermarks::from_receipts([
         notarium_core::receipt::MutationReceiptToken::new(
-            scope_a.clone(),
+            first_foreign.clone(),
             SpaceSeq::new(1).unwrap(),
         )
         .unwrap(),
         notarium_core::receipt::MutationReceiptToken::new(
             HistoryScope {
-                space_id: scope_a.space_id.clone(),
+                space_id: second_foreign.space_id.clone(),
                 incarnation: HistoryIncarnation::from_bytes(rand16()),
             },
             SpaceSeq::new(1).unwrap(),
@@ -5166,7 +5231,7 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
     let cb_il_err = runtime
         .engine()
         .chat_backlinks_page(
-            ctx_b_cb_interleaved,
+            ctx_a_cb_interleaved,
             &absent_note,
             CausalBasis::Await(interleaved_wm),
             None,
@@ -5179,12 +5244,49 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
             Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                 if diagnostic.reason == notarium_core::error::ValidationReason::HistoryIncarnationMismatch
         ),
-        "interleaved duplicate foreign space incarnations must fail HistoryIncarnationMismatch, got {:?}",
+        "interleaved distinct foreign space incarnations must fail HistoryIncarnationMismatch, got {:?}",
         cb_il_err.err()
     );
     assert!(
         !auth_cb_interleaved.taint().is_tainted(),
-        "interleaved bad incarnation rejected in Phase 1 must leave BranchTaint untainted"
+        "interleaved bad incarnation across distinct foreign Spaces must leave BranchTaint untainted"
+    );
+
+    let (auth_cb_positive, ctx_a_cb_positive) = make_three_space_agent_on_a();
+    let positive_wm = AwaitWatermarks::from_receipts([
+        notarium_core::receipt::MutationReceiptToken::new(
+            first_foreign,
+            SpaceSeq::new(999).unwrap(),
+        )
+        .unwrap(),
+        notarium_core::receipt::MutationReceiptToken::new(
+            second_foreign,
+            SpaceSeq::new(1).unwrap(),
+        )
+        .unwrap(),
+    ]);
+    let cb_pos_err = runtime
+        .engine()
+        .chat_backlinks_page(
+            ctx_a_cb_positive,
+            &absent_note,
+            CausalBasis::Await(positive_wm),
+            None,
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            cb_pos_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidCutoff
+        ),
+        "paired positive control with valid foreign incarnations and ahead-of-head cutoff must fail InvalidCutoff, got {:?}",
+        cb_pos_err.err()
+    );
+    assert!(
+        auth_cb_positive.taint().is_tainted(),
+        "paired positive control InvalidCutoff on foreign Space watermark must commit BranchTaint"
     );
 
     // 10. `project_note_counts` positive-side causal cutoff (`required > 0 && required <= head`)

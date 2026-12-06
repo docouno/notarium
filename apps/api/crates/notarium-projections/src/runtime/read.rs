@@ -336,6 +336,15 @@ fn registration_gap(error: &PortError) -> bool {
             | ValidationReason::NotReady | ValidationReason::GenerationMismatch))
 }
 
+pub(super) fn finish_staged_boundary<T>(
+    ctx: &SpaceContext,
+    staged: &SpaceContext,
+    result: Result<T, PortError>,
+) -> Result<T, PortError> {
+    notarium_core::auth::PendingTaint::from_bits(staged.auth().taint().bits())
+        .finish_boundary(ctx.auth(), result)
+}
+
 impl ProjectionEngine {
     /// Unified pre-projection canonical authorization across projection entrypoints.
     /// Waits within `ctx.budget` across brief writer holds instead of skipping
@@ -376,15 +385,14 @@ impl ProjectionEngine {
             Some(RetainedQuery::Notes(notes)) => matches!(notes.lifecycle, LifecycleMask::Active),
             Some(RetainedQuery::View(_)) | None => true,
         };
-        // Fail closed on unauthorized Space callers first, then validate pure
-        // caller-side query syntax (`filter`, `sort`, `group_by`) and target-Space
-        // causal incarnation unconditionally (even during registration gaps)
-        // BEFORE waiting for cuts or checking target folder/view visibility so
-        // none of those paths can act as a zero-taint existence or timing oracle.
-        self.preauthorize_projection_read(ctx, |permit| {
-            can_view_space_entry(permit, ctx, permit.root_folder_id(), active_only)
-        })
-        .await?;
+        // Phase 0 (zero taint): fail closed on unauthorized Space callers first,
+        // then validate pure caller-side query syntax (`filter`, `sort`, `group_by`)
+        // and target-Space causal incarnation before crossing the Space boundary.
+        let pre_permit = self
+            .preauthorize_projection_read(ctx, |permit| {
+                can_view_space_entry(permit, ctx, permit.root_folder_id(), active_only)
+            })
+            .await?;
         let validate_pure_sort = |sort: &notarium_core::query::SortSpec| -> Result<(), PortError> {
             for key in sort.keys() {
                 if let notarium_core::query::SortColumn::Field { key, .. } = &key.column
@@ -422,6 +430,13 @@ impl ProjectionEngine {
             CausalBasis::Exact(receipts) => {
                 receipts.for_scope(scope)?;
             }
+        }
+        // Phase 1 (boundary taint): stage foreign-Space taint onto the caller's
+        // staged context once Phase 0 checks pass.
+        if let Some(permit) = pre_permit {
+            ctx.auth()
+                .check_space_boundary(permit.space())?
+                .commit(ctx.auth());
         }
         let mut apply_overlay = query.is_some();
         loop {
@@ -985,10 +1000,11 @@ impl ProjectionEngine {
             if let Some(permit) = pre_permit
                 && required > permit.head()
             {
-                let staged = ctx.with_staged_taint();
-                authorize_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
-                ctx.commit_staged_taint(&staged);
-                return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
+                let boundary = ctx.auth().check_space_boundary(permit.space())?;
+                return boundary.finish_boundary(
+                    ctx.auth(),
+                    Err(DomainError::validation(ValidationReason::InvalidCutoff).into()),
+                );
             }
             let grace_wait = (ctx.budget.remaining / 4).min(PROJECT_COUNTS_WAIT_CAP);
             for attempt in 0..3 {
@@ -1014,16 +1030,15 @@ impl ProjectionEngine {
                     let head = {
                         let permit = initial.live.read(&staged.budget).await?;
                         can_view_space_entry(&permit, &staged, &initial.root_folder_id, true)?;
+                        staged
+                            .auth()
+                            .check_space_boundary(permit.space())?
+                            .commit(staged.auth());
                         let head = permit.head();
                         if required > head {
-                            authorize_space_entry(&permit, &staged, &initial.root_folder_id, true)?;
-                            ctx.commit_staged_taint(&staged);
                             return Err(
                                 DomainError::validation(ValidationReason::InvalidCutoff).into()
                             );
-                        }
-                        if required > SpaceSeq::ZERO {
-                            authorize_space_entry(&permit, &staged, &initial.root_folder_id, true)?;
                         }
                         head
                     };
@@ -1143,7 +1158,6 @@ impl ProjectionEngine {
                     ensure_active_head(&permit, seq)?;
                     let _generation = self.current_admission(cut.cut.generation)?;
                     authorize_entry(&permit, &staged, &project.folder_id)?;
-                    ctx.commit_staged_taint(&staged);
                     Ok(ProjectNoteCounts {
                         project: project.clone(),
                         cut: SnapshotCut {
@@ -1167,15 +1181,7 @@ impl ProjectionEngine {
                     {
                         continue;
                     }
-                    Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                        // If a non-zero causal cutoff was verified against this
-                        // Space's live head before the negative folder lookup,
-                        // commit staged taint so `ResourceNotFound` cannot act
-                        // as a zero-taint foreign `head()` oracle.
-                        ctx.commit_staged_taint(&staged);
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    result => return result,
+                    result => return finish_staged_boundary(&ctx, &staged, result),
                 }
             }
             Err(stale())
@@ -2065,29 +2071,7 @@ impl ViewGraphPort for ProjectionEngine {
                             .await;
                             match attempt_result {
                                 Err(error) if attempt < 2 && registration_gap(&error) => continue,
-                                Err(error) => {
-                                    // `staged` is only tainted after live view/note authorization
-                                    // succeeds; commit staged taint on any post-auth domain
-                                    // diagnostic (except transient cut/cursor races) and on
-                                    // post-auth `ResourceNotFound` (missing view key on visible note).
-                                    let should_commit = match &error {
-                                        PortError::Domain(DomainError::ResourceNotFound) => true,
-                                        PortError::Domain(DomainError::ValidationFailed {
-                                            diagnostic,
-                                        }) => !matches!(
-                                            diagnostic.reason,
-                                            ValidationReason::CursorStale
-                                                | ValidationReason::NotReady
-                                                | ValidationReason::GenerationMismatch
-                                        ),
-                                        _ => false,
-                                    };
-                                    if should_commit {
-                                        ctx.commit_staged_taint(&staged);
-                                    }
-                                    return Err(error);
-                                }
-                                Ok(result) => return Ok(result),
+                                result => return finish_staged_boundary(&ctx, &staged, result),
                             }
                         }
                         Err(stale())
@@ -2166,23 +2150,7 @@ impl ProjectionEngine {
                             .await;
                             match attempt_result {
                                 Err(error) if attempt < 2 && registration_gap(&error) => continue,
-                                Err(error) => {
-                                    if matches!(
-                                        error,
-                                        PortError::Domain(DomainError::ValidationFailed {
-                                            ref diagnostic
-                                        }) if !matches!(
-                                            diagnostic.reason,
-                                            ValidationReason::CursorStale
-                                                | ValidationReason::NotReady
-                                                | ValidationReason::GenerationMismatch
-                                        )
-                                    ) {
-                                        ctx.commit_staged_taint(&staged);
-                                    }
-                                    return Err(error);
-                                }
-                                Ok(result) => return Ok(result),
+                                result => return finish_staged_boundary(&ctx, &staged, result),
                             }
                         }
                         Err(stale())
@@ -2249,13 +2217,18 @@ impl NoteReadPort for ProjectedNoteReadPort {
         )
     }
 
-    fn resolve_note_target(
+    fn note_claims_authored_link(
         &self,
         ctx: SpaceContext,
-        parent: Option<FolderId>,
-        target: String,
-    ) -> PortFuture<'_, Option<NoteRef>> {
-        Box::pin(self.0.canonical.resolve_note_target(ctx, parent, target))
+        note: NoteId,
+        revision: Option<RevisionId>,
+        authored_name: String,
+    ) -> PortFuture<'_, bool> {
+        Box::pin(
+            self.0
+                .canonical
+                .note_claims_authored_link(ctx, note, revision, authored_name),
+        )
     }
 
     fn space_schema_snapshot(
@@ -2354,16 +2327,11 @@ struct Snapshot {
     ctx: SpaceContext,
     live: LiveSpaceHandle,
     expires: Instant,
-    mark_taint: bool,
 }
 
 impl Snapshot {
     fn check_entry(&self, permit: &LiveReadPermit, folder: &FolderId) -> Result<(), PortError> {
-        if self.mark_taint {
-            authorize_entry(permit, &self.ctx, folder)
-        } else {
-            can_view_entry(permit, &self.ctx, folder)
-        }
+        authorize_entry(permit, &self.ctx, folder)
     }
 
     fn remaining(&self) -> Result<Duration, PortError> {
@@ -2608,16 +2576,7 @@ impl Snapshot {
         self.index
             .note_id(self.index.dense(id))
             .ok()
-            .is_some_and(|note| {
-                if self.mark_taint {
-                    ensure_active(permit, &self.ctx, &note).is_ok()
-                } else {
-                    matches!(
-                        permit.classify(&self.ctx, &note, true),
-                        Ok(LiveNoteStatus::ActiveVisible(_))
-                    )
-                }
-            })
+            .is_some_and(|note| ensure_active(permit, &self.ctx, &note).is_ok())
     }
 
     fn live_edges<'a>(
@@ -3133,128 +3092,66 @@ impl StructuralSnapshot for Snapshot {
     }
 }
 
-impl ProjectionEngine {
-    fn acquire_snapshot_inner(
-        &self,
-        ctx: SpaceContext,
-        causal: CausalBasis,
-        mark_taint: bool,
-    ) -> PortFuture<'_, Box<dyn StructuralSnapshot>> {
-        Box::pin(async move {
-            within_budget(&ctx, async {
-                let staged = ctx.with_staged_taint();
-                let request_deadline = Instant::now()
-                    .checked_add(staged.budget.remaining)
-                    .ok_or_else(not_ready)?;
-                let cut = self.choose_read(&staged, &causal, None).await?.cut;
-                let index = self.open_index_async(&cut).await?;
-                let permit = cut.live.read(&staged.budget).await?;
-                can_view_space_entry(&permit, &staged, &cut.root_folder_id, true)?;
-                let universe = query::structural_universe(&index, permit.space(), staged.auth())?;
-                let (visible, permit) = current_bitmap(
-                    &index,
-                    &cut,
-                    &staged,
-                    permit,
-                    universe,
-                    LifecycleMask::Active,
-                    true,
-                )
-                .await?;
-                let _admission = self.current_admission(cut.cut.generation)?;
-                let mut snapshot_cut = cut.cut.clone();
-                snapshot_cut.canonical_seq = permit.head();
-                let expires = Instant::now()
-                    .checked_add(self.reads.lifetime)
-                    .ok_or_else(not_ready)?;
-                if mark_taint {
-                    authorize_space_entry(&permit, &staged, &cut.root_folder_id, true)?;
-                    ctx.commit_staged_taint(&staged);
-                }
-                let live = cut.live.clone();
-                let snapshot: Box<dyn StructuralSnapshot> = Box::new(Snapshot {
-                    cut: snapshot_cut,
-                    published: cut,
-                    canonical: self.canonical.clone(),
-                    authority: self.projection_context.authority.clone(),
-                    request_deadline,
-                    index,
-                    visible,
-                    ctx: ctx.clone(),
-                    live,
-                    expires,
-                    mark_taint,
-                });
-                Ok(snapshot)
-            })
-            .await
-        })
-    }
-
-    fn filter_live_visible_inner<'a>(
-        &'a self,
-        ctx: &'a SpaceContext,
-        notes: &'a [NoteId],
-        mark_taint: bool,
-    ) -> PortFuture<'a, Vec<bool>> {
-        Box::pin(async move {
-            within_budget(ctx, async {
-                if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                drop(self.current_admission(self.active_generation())?);
-                let handle = self.live_handle_async(ctx.scope(), &ctx.budget).await?;
-                let mut results = Vec::with_capacity(notes.len());
-                let mut checked_head = None;
-                let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
-                loop {
-                    {
-                        let permit = handle.read(&ctx.budget).await?;
-                        let _admission = self.current_admission(self.active_generation())?;
-                        can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
-                        if checked_head != Some(permit.head()) {
-                            results.clear();
-                            taint = notarium_core::auth::TaintScope::new(ctx.auth());
-                            checked_head = Some(permit.head());
-                        }
-                        for note in notes[results.len()..].iter().take(VISIBILITY_BATCH) {
-                            match permit.classify(ctx, note, true)? {
-                                LiveNoteStatus::ActiveVisible(facts) => {
-                                    if mark_taint {
-                                        taint.stage(ctx.auth().check_read(&facts)?);
-                                    }
-                                    results.push(true);
-                                }
-                                _ => results.push(false),
-                            }
-                        }
-                        if results.len() == notes.len() {
-                            return taint.finish(Ok(results));
-                        }
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-        })
-    }
-}
-
 impl StructuralReadPort for ProjectionEngine {
     fn acquire_snapshot(
         &self,
         ctx: SpaceContext,
         causal: CausalBasis,
     ) -> PortFuture<'_, Box<dyn StructuralSnapshot>> {
-        self.acquire_snapshot_inner(ctx, causal, true)
-    }
-
-    fn acquire_snapshot_preflight(
-        &self,
-        ctx: SpaceContext,
-        causal: CausalBasis,
-    ) -> PortFuture<'_, Box<dyn StructuralSnapshot>> {
-        self.acquire_snapshot_inner(ctx, causal, false)
+        Box::pin(async move {
+            within_budget(&ctx, async {
+                let staged = ctx.with_staged_taint();
+                let res: Result<Box<dyn StructuralSnapshot>, PortError> = async {
+                    let request_deadline = Instant::now()
+                        .checked_add(staged.budget.remaining)
+                        .ok_or_else(not_ready)?;
+                    let cut = self.choose_read(&staged, &causal, None).await?.cut;
+                    let index = self.open_index_async(&cut).await?;
+                    let permit = cut.live.read(&staged.budget).await?;
+                    can_view_space_entry(&permit, &staged, &cut.root_folder_id, true)?;
+                    staged
+                        .auth()
+                        .check_space_boundary(permit.space())?
+                        .commit(staged.auth());
+                    let universe =
+                        query::structural_universe(&index, permit.space(), staged.auth())?;
+                    let (visible, permit) = current_bitmap(
+                        &index,
+                        &cut,
+                        &staged,
+                        permit,
+                        universe,
+                        LifecycleMask::Active,
+                        true,
+                    )
+                    .await?;
+                    let _admission = self.current_admission(cut.cut.generation)?;
+                    let mut snapshot_cut = cut.cut.clone();
+                    snapshot_cut.canonical_seq = permit.head();
+                    let expires = Instant::now()
+                        .checked_add(self.reads.lifetime)
+                        .ok_or_else(not_ready)?;
+                    authorize_space_entry(&permit, &staged, &cut.root_folder_id, true)?;
+                    let live = cut.live.clone();
+                    let snapshot: Box<dyn StructuralSnapshot> = Box::new(Snapshot {
+                        cut: snapshot_cut,
+                        published: cut,
+                        canonical: self.canonical.clone(),
+                        authority: self.projection_context.authority.clone(),
+                        request_deadline,
+                        index,
+                        visible,
+                        ctx: ctx.clone(),
+                        live,
+                        expires,
+                    });
+                    Ok(snapshot)
+                }
+                .await;
+                finish_staged_boundary(&ctx, &staged, res)
+            })
+            .await
+        })
     }
 
     fn is_live_visible<'a>(
@@ -3272,12 +3169,17 @@ impl StructuralReadPort for ProjectionEngine {
                 let permit = handle.read(&ctx.budget).await?;
                 let _admission = self.current_admission(self.active_generation())?;
                 can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
+                let mut boundary = ctx.auth().check_space_boundary(permit.space())?;
                 match permit.classify(ctx, note, true)? {
                     LiveNoteStatus::ActiveVisible(facts) => {
-                        ctx.auth().check_read(&facts)?.commit(ctx.auth());
+                        boundary.merge(ctx.auth().check_read(&facts)?);
+                        boundary.commit(ctx.auth());
                         Ok(true)
                     }
-                    _ => Ok(false),
+                    _ => {
+                        boundary.commit(ctx.auth());
+                        Ok(false)
+                    }
                 }
             })
             .await
@@ -3289,15 +3191,46 @@ impl StructuralReadPort for ProjectionEngine {
         ctx: &'a SpaceContext,
         notes: &'a [NoteId],
     ) -> PortFuture<'a, Vec<bool>> {
-        self.filter_live_visible_inner(ctx, notes, true)
-    }
-
-    fn filter_live_visible_preflight<'a>(
-        &'a self,
-        ctx: &'a SpaceContext,
-        notes: &'a [NoteId],
-    ) -> PortFuture<'a, Vec<bool>> {
-        self.filter_live_visible_inner(ctx, notes, false)
+        Box::pin(async move {
+            within_budget(ctx, async {
+                if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                drop(self.current_admission(self.active_generation())?);
+                let handle = self.live_handle_async(ctx.scope(), &ctx.budget).await?;
+                let mut results = Vec::with_capacity(notes.len());
+                let mut checked_head = None;
+                let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
+                loop {
+                    {
+                        let permit = handle.read(&ctx.budget).await?;
+                        let _admission = self.current_admission(self.active_generation())?;
+                        can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
+                        let boundary = ctx.auth().check_space_boundary(permit.space())?;
+                        if checked_head != Some(permit.head()) {
+                            results.clear();
+                            taint = notarium_core::auth::TaintScope::new(ctx.auth());
+                            checked_head = Some(permit.head());
+                        }
+                        taint.stage(boundary);
+                        for note in notes[results.len()..].iter().take(VISIBILITY_BATCH) {
+                            match permit.classify(ctx, note, true)? {
+                                LiveNoteStatus::ActiveVisible(facts) => {
+                                    taint.stage(ctx.auth().check_read(&facts)?);
+                                    results.push(true);
+                                }
+                                _ => results.push(false),
+                            }
+                        }
+                        if results.len() == notes.len() {
+                            return taint.finish(Ok(results));
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+        })
     }
 
     fn hydrate(

@@ -4,7 +4,7 @@ use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
     ids::{AgentRunId, FolderId, NoteId, SpaceSeq},
-    model::{FolderRef, NoteRef, SnapshotCut},
+    model::{FolderRef, SnapshotCut},
     ports::{
         AcceptBatch, AppendMemory, BatchResult, BoardMoveResult, BoardMutationFactsProvider,
         BoardPlannerAuthority, ChangeRead, ChangeReadResult, ChildFolders, Committed, CreateNote,
@@ -222,13 +222,14 @@ impl CanonicalStore {
         folder_paths::list_children(self, ctx, base, after, at_seq, limit).await
     }
 
-    pub async fn resolve_note_target(
+    pub async fn note_claims_authored_link(
         &self,
         ctx: SpaceContext,
-        parent: Option<FolderId>,
-        target: String,
-    ) -> Result<Option<NoteRef>, PortError> {
-        folder_paths::resolve_note(self, ctx, parent, target).await
+        note: NoteId,
+        revision: Option<notarium_core::ids::RevisionId>,
+        authored_name: String,
+    ) -> Result<bool, PortError> {
+        notes::note_claims_authored_link_impl(self, ctx, note, revision, authored_name).await
     }
 
     pub async fn space_schema_snapshot(
@@ -426,12 +427,13 @@ impl CanonicalStore {
         Ok(cards)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn resolve_note_alias(
         &self,
         ctx: SpaceContext,
         parent: Option<FolderId>,
         slug_or_title: &str,
-    ) -> Result<Option<NoteRef>, PortError> {
+    ) -> Result<Option<notarium_core::model::NoteRef>, PortError> {
         folders::resolve_note_alias_impl(self, ctx, parent, slug_or_title).await
     }
 

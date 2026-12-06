@@ -26,7 +26,6 @@ pub(super) struct Aligned {
 }
 
 impl SearchEngine {
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn align(
         &self,
         ctx: &SpaceContext,
@@ -35,7 +34,6 @@ impl SearchEngine {
         mut snapshot: Arc<dyn StructuralSnapshot>,
         handle: &SpaceHandle,
         clock: &Clock,
-        preflight: bool,
     ) -> Result<Aligned, PortError> {
         let mut state = current(handle, ctx.scope());
         // Exact queries skip initial grace so receipt overlays run immediately
@@ -72,7 +70,7 @@ impl SearchEngine {
                 let cause = CausalBasis::Await(AwaitWatermarks::from_receipts(waiting));
                 // Release the old structural snapshot before awaiting a newer cut.
                 drop(snapshot);
-                snapshot = self.projection(ctx, cause, clock, preflight).await?;
+                snapshot = self.projection(ctx, cause, clock).await?;
                 if snapshot.cut().projected_seq < indexed {
                     return Err(unavailable("projection_behind_search"));
                 }
@@ -182,23 +180,15 @@ impl SearchEngine {
         ctx: &SpaceContext,
         causal: CausalBasis,
         clock: &Clock,
-        preflight: bool,
     ) -> Result<Arc<dyn StructuralSnapshot>, PortError> {
         let mut context = ctx.clone();
         context.budget = clock.remaining()?;
-        let snapshot = if preflight {
-            self.services
-                .deps
-                .structural
-                .acquire_snapshot_preflight(context, causal)
-                .await?
-        } else {
-            self.services
-                .deps
-                .structural
-                .acquire_snapshot(context, causal)
-                .await?
-        };
+        let snapshot = self
+            .services
+            .deps
+            .structural
+            .acquire_snapshot(context, causal)
+            .await?;
         ctx.check_current(&snapshot.cut().scope)?;
         Ok(Arc::from(snapshot))
     }

@@ -233,25 +233,20 @@ async fn resolve(
         }),
         (Some(id), None) => {
             let note = NoteId::parse(id)?;
-            let collapse = |error: PortError| {
-                if corpus::hidden(&error) {
-                    DomainError::ResourceNotFound.into()
-                } else {
-                    error
-                }
-            };
             let check = provider.unwrap_or(call);
             let check_scope = if provider.is_some() {
-                check.space(scope.scope().clone()).map_err(collapse)?
+                check
+                    .space(scope.scope().clone())
+                    .map_err(|err| check.collapse_hidden(err))?
             } else {
                 scope.clone()
             };
             let target_note = corpus::note_in_space(check, &check_scope, &note)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| check.collapse_hidden(err))?;
             corpus::admit_provider_note_read(check, &check_scope, &target_note)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| check.collapse_hidden(err))?;
             if provider.is_some() {
                 corpus::note_in_space(call, scope, &note).await?;
             }
@@ -259,7 +254,7 @@ async fn resolve(
                 metadata_snapshot(call, scope, &note, None, ReceiptSet::default(), false).await?;
             corpus::note_metadata(check, &check_scope, &current.metadata)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| check.collapse_hidden(err))?;
             let allow_alias = target_note.facts.class == source_class
                 && target_note.facts.project.as_ref() == source_project;
             let alias = if allow_alias {
@@ -372,20 +367,15 @@ async fn plan_link_located(
         )
         .await?;
         if let Some(provider) = provider {
-            let collapse = |error: PortError| {
-                if corpus::hidden(&error) {
-                    DomainError::ResourceNotFound.into()
-                } else {
-                    error
-                }
-            };
-            let provider_scope = provider.space(scope.scope().clone()).map_err(collapse)?;
+            let provider_scope = provider
+                .space(scope.scope().clone())
+                .map_err(|err| provider.collapse_hidden(err))?;
             corpus::admit_note_metadata_write(provider, &provider_scope, &snap.metadata)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| provider.collapse_hidden(err))?;
             corpus::record_note_origin_by_id(provider, &provider_scope, &source)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| provider.collapse_hidden(err))?;
         }
         Some(snap)
     } else {
@@ -396,144 +386,30 @@ async fn plan_link_located(
             return Err(invalid(ValidationReason::InvalidQuery));
         }
         Target::Authored { name } => {
-            // `validate_authored_link_name` already forbids `/`, `#`, path
-            // traversal, and `NoteId`/`FolderId` tokens, so authored targets
-            // resolve in the source note's parent folder. Evaluate under the
-            // caller's own provider-confined authority (`provider.unwrap_or(call)`)
-            // so unconsented classes/projects can never form an existence oracle.
+            // Reject self-claiming authored wikilinks strictly against `source`
+            // alone (never inspecting other notes, eliminating cross-note
+            // existence oracles and egress witness pollution). Canonical `link`
+            // / `link_many` re-enforces this check atomically on commit.
             let check = provider.unwrap_or(call);
-            let check_scope = check.space(scope.scope().clone()).map_err(|error| {
-                if corpus::hidden(&error) {
-                    DomainError::ResourceNotFound.into()
-                } else {
-                    error
-                }
-            })?;
-            let parent = source_snapshot
+            let check_scope = check
+                .space(scope.scope().clone())
+                .map_err(|err| check.collapse_hidden(err))?;
+            let pinned_rev = source_snapshot
                 .as_ref()
-                .and_then(|snapshot| snapshot.parent.clone());
-            if let Some(norm) = notarium_syntax::extract::normalize_wikilink_leaf(name) {
-                let resolved = match check
-                    .registry
-                    .engine
-                    .resolve_note_target(
-                        check.refresh_space(&check_scope)?,
-                        parent.clone(),
-                        name.clone(),
-                    )
-                    .await
-                {
-                    Ok(found) => found,
-                    Err(err) if provider.is_some() && corpus::hidden(&err) => {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    Err(err) => return Err(err),
-                };
-                if resolved.as_ref().is_some_and(|found| {
-                    found.space_id == scope.scope().space_id && found.note_id == source
-                }) {
-                    return Err(invalid(ValidationReason::InvalidQuery));
-                }
-                let mut visible_other: Option<NoteMetadataSnapshot> = None;
-                if let Some(found) = &resolved
-                    && found.space_id == scope.scope().space_id
-                {
-                    let provider_visible =
-                        if !matches!(check.target, super::super::EgressTarget::ExternalMcp) {
-                            match corpus::note_in_space_preflight(
-                                check,
-                                &check_scope,
-                                &found.note_id,
-                            )
-                            .await
-                            {
-                                Ok(_) => true,
-                                Err(err) if corpus::hidden(&err) => false,
-                                Err(err) => return Err(err),
-                            }
-                        } else {
-                            true
-                        };
-                    if provider_visible {
-                        match metadata_snapshot(
-                            check,
-                            &check_scope,
-                            &found.note_id,
-                            None,
-                            ReceiptSet::default(),
-                            false,
-                        )
-                        .await
-                        {
-                            Ok(meta) => {
-                                match corpus::note_metadata(check, &check_scope, &meta.metadata)
-                                    .await
-                                {
-                                    Ok(()) => visible_other = Some(meta),
-                                    Err(err) if corpus::hidden(&err) => {}
-                                    Err(err) => return Err(err),
-                                }
-                            }
-                            Err(err) if corpus::hidden(&err) => {}
-                            Err(err) => return Err(err),
-                        }
-                    }
-                }
-                let provenance_matches = |snap: &NoteMetadataSnapshot| -> bool {
-                    snap.provenance.as_ref().is_some_and(|prov| {
-                        let slug_match = prov
-                            .path
-                            .rsplit('/')
-                            .next()
-                            .and_then(notarium_syntax::extract::normalize_wikilink_leaf)
-                            .is_some_and(|leaf| leaf == norm);
-                        let title_match = notarium_syntax::unicode::lookup_key(&prov.title) == norm;
-                        slug_match || title_match
-                    })
-                };
-                // If an unconsented note hid `source` from `resolve_note_target`,
-                // reject when `source`'s own live filename or title matches `norm`.
-                if visible_other.is_none()
-                    && source_snapshot.as_ref().is_some_and(provenance_matches)
-                {
-                    return Err(invalid(ValidationReason::InvalidQuery));
-                }
-                // Match `notarium-projections`'s tier hierarchy:
-                // - frontmatter `slug` (Tier 12 PATH_SLUG / Tier 40 GLOBAL_SLUG)
-                //   beats global titles and historical `note_aliases` (Tier 60),
-                //   yielding only to an active same-folder sibling filename/title (Tier 10/11);
-                // - frontmatter `aliases` (Tier 50 AUTHORED_ALIAS) beats historical
-                //   `note_aliases` (Tier 60), yielding only to an active filename/title (Tier 10-30).
-                let other_active = visible_other.as_ref().filter(|meta| {
-                    meta.metadata.lifecycle() == notarium_core::model::Lifecycle::Active
-                        && provenance_matches(meta)
-                });
-                let other_beats_slug = other_active.is_some_and(|meta| meta.parent == parent);
-                let other_beats_alias = other_active.is_some();
-                if !other_beats_slug || !other_beats_alias {
-                    let pinned_rev = source_snapshot
-                        .as_ref()
-                        .map(|snapshot| snapshot.metadata.revision().clone());
-                    let (matches_slug, matches_alias) = match source_frontmatter_matches_wikilink(
-                        check,
-                        &check_scope,
-                        &source,
-                        pinned_rev,
-                        &norm,
-                    )
-                    .await
-                    {
-                        Ok(matched) => matched,
-                        Err(err) if provider.is_some() && corpus::hidden(&err) => {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    if (matches_slug && !other_beats_slug) || (matches_alias && !other_beats_alias)
-                    {
-                        return Err(invalid(ValidationReason::InvalidQuery));
-                    }
-                }
+                .map(|snapshot| snapshot.metadata.revision().clone());
+            let self_claimed = check
+                .registry
+                .engine
+                .note_claims_authored_link(
+                    check.refresh_space(&check_scope)?,
+                    source.clone(),
+                    pinned_rev,
+                    name.clone(),
+                )
+                .await
+                .map_err(|err| check.collapse_hidden(err))?;
+            if self_claimed {
+                return Err(invalid(ValidationReason::InvalidQuery));
             }
         }
         Target::Stable { .. } => (),
@@ -551,45 +427,6 @@ async fn plan_link_located(
         relation: edge.relation.trim().to_owned(),
         target,
     })
-}
-
-/// Checks whether `norm` (normalized wikilink leaf) matches the source note's
-/// own frontmatter `slug` or `aliases` (first 64 strings), using the shared
-/// `notarium-syntax` extractor on the pinned source revision behind
-/// `ClassEgressFence`.
-async fn source_frontmatter_matches_wikilink(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    source: &NoteId,
-    revision: Option<RevisionId>,
-    norm: &str,
-) -> Result<(bool, bool), PortError> {
-    let snap = call
-        .registry
-        .engine
-        .get_note(
-            call.refresh_space(scope)?,
-            GetNote {
-                note: source.clone(),
-                revision,
-                causal: CausalBasis::Await(Default::default()),
-            },
-        )
-        .await?;
-    if super::super::note_tools::is_note_metadata_hidden(&snap.document.metadata(), false) {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    let raw = corpus::note_document(call, scope, &snap.document).await?;
-    let Ok(analyzed) = notarium_syntax::frontmatter::analyze(&raw, snap.document.class()) else {
-        return Ok((false, false));
-    };
-    let Some(fields) = analyzed.fields else {
-        return Ok((false, false));
-    };
-    let (slug, aliases) = notarium_syntax::extract::authored_frontmatter_link_keys(&fields);
-    let matches_slug = slug.as_deref() == Some(norm);
-    let matches_alias = aliases.iter().any(|alias| alias == norm);
-    Ok((matches_slug, matches_alias))
 }
 
 async fn authorize_trashed_replay_source(

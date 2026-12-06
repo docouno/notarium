@@ -703,7 +703,6 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("status", Text, false),
             col("enqueued_seq", Int, false),
             col("consumed_entry_seq", Int, true),
-            col("ext_space_tainted", Int, false),
         ],
         indexes: &[
             "uq_chat_pending_inputs_ordinal",

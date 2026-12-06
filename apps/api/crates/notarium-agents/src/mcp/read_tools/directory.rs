@@ -145,11 +145,10 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         args.project.as_deref(),
         args.session.as_ref(),
         preloaded_episode.as_ref(),
-        false,
     )
     .await?;
     let targeted_project = resolved.targeted_project;
-    let Some(target) = resolved.targets.into_iter().next() else {
+    let Some(target) = resolved.target else {
         if previous.is_some() {
             return Err(invalid(ValidationReason::CursorStale));
         }
@@ -229,16 +228,6 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             }
         };
     }
-    let preflight_scope = if external {
-        scope.clone()
-    } else {
-        scope.with_preflight_taint()
-    };
-    let alias_preflight_scope = if external {
-        alias_base_scope
-    } else {
-        alias_base_scope.with_preflight_taint()
-    };
     if let Some(previous) = &previous
         && let Err(error) = scope.scope().check(&previous.scope)
     {
@@ -269,15 +258,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         }
     }
     let has_previous = previous.is_some();
-    let folder = match directory(
-        call,
-        &target,
-        &preflight_scope,
-        &alias_preflight_scope,
-        &cleaned_path,
-    )
-    .await
-    {
+    let folder = match directory(call, &target, &scope, &alias_base_scope, &cleaned_path).await {
         Ok(Some(folder)) => folder,
         Ok(None) => {
             if foreign_space && (args.path.is_some() || (targeted_project && has_previous)) {
@@ -390,7 +371,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             let schema = call
                 .registry
                 .engine
-                .space_schema(call.refresh_space(&preflight_scope)?)
+                .space_schema(call.refresh_space(&scope)?)
                 .await?;
             args.fields.compile(&schema)?
         };
@@ -417,7 +398,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         None
     };
     if allow_user_doc && let Some(request) = request {
-        let refreshed_scope = match call.refresh_space(&preflight_scope) {
+        let refreshed_scope = match call.refresh_space(&scope) {
             Ok(s) => s,
             Err(error) => {
                 commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
@@ -485,7 +466,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             let mut admitted_next = None;
             let mut reached_end = false;
             for _ in 0..MAX_OVERFLOW_PEEK_PAGES {
-                let refreshed_scope = match call.refresh_space(&preflight_scope) {
+                let refreshed_scope = match call.refresh_space(&scope) {
                     Ok(s) => s,
                     Err(error) => {
                         commit_post_target_err(
@@ -601,7 +582,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             Some(cursor) => (cursor.folders, cursor.folders_cut),
             None => (None, None),
         };
-        let refreshed_scope = match call.refresh_space(&preflight_scope) {
+        let refreshed_scope = match call.refresh_space(&scope) {
             Ok(s) => s,
             Err(error) => {
                 commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
@@ -657,7 +638,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         if !external && let Some(peek_after) = next_folders.clone() {
             const MAX_OVERFLOW_PEEK_FOLDERS: usize = 64;
             let peek_limit = PageLimit::new(MAX_OVERFLOW_PEEK_FOLDERS as u16)?;
-            let refreshed_scope = match call.refresh_space(&preflight_scope) {
+            let refreshed_scope = match call.refresh_space(&scope) {
                 Ok(s) => s,
                 Err(error) => {
                     commit_post_target_err(
@@ -818,7 +799,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     let page = match folder_page(
         call,
         &scope,
-        &preflight_scope,
+        &scope,
         allow_user_doc,
         &folder,
         &folder_info,

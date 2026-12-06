@@ -104,15 +104,24 @@ Space-root `.abilities/`, unscoped `list_abilities` and bare-name or bare-ID
 lookups stay local to the primary Space, `Instance`, and `System`, and explicit
 foreign `space`, `project`, or `note:<space>:<id>` targets require Space-wide
 `Skill` consent and commit taint and egress witness upfront before probing the
-foreign catalog. Directory browsing uses canonical folder paths and cover notes. Search, recall and detailed note views
+foreign catalog. Directory browsing uses canonical folder paths and cover notes.
+Unscoped `search` and `recall` (without `project` or an episode `project_hint`)
+stay scoped to the caller's single current Space (pinned Space for runs/Keepers,
+personal Space for external callers), matching `list_notes` and `list_abilities`;
+explicitly targeting a consented foreign `project` crosses the Space boundary
+and commits branch taint. Search, recall and detailed note views
 delegate to the injected ports. Recall budgets apply to approved chunks, with
 a per-source token cap that defaults to half the requested budget.
 External results use the current class and read fences and revalidate live
 credential and Space visibility before returning results. Provider results also
 require consent for the actual source and its project placement; reading
 instance-level abilities from `SpaceKind::Instance` is exempt from cross-space
-branch taint while still enforcing `DocClass::Skill` egress consent. Encrypted
-notes are excluded from both surfaces.
+branch taint while still enforcing `DocClass::Skill` egress consent. Under
+`InAppProvider`, read and egress helpers in `corpus.rs` uniformly collapse
+hidden disclosure/consent failures (`ClassEgressForbidden`,
+`ProviderConsentRequired`, `AccessDenied`, `SpaceReadOnly`,
+`Provider::Unavailable`) to `ResourceNotFound` to eliminate existence oracles.
+Encrypted notes are excluded from both surfaces.
 
 Search and recall use the configured embedding provider for clean query text
 within a run's pinned Space under the same provider, project and class consent
@@ -124,12 +133,14 @@ active completion provider, and a project-only remote embedder also requires
 that every prior non-query disclosure in the run (and its active completion
 provider) stayed confined to that same project; otherwise remote query embedding
 degrades cleanly to lexical search with `provider_unavailable` (and direct
-embedding calls fail with `ClassEgressForbidden`). `SearchEngine` keeps
-projection and candidate preflight untainted until a surviving hit is delivered
-(after live visibility and recall packing), while remote query embedding remains
-confined to the run's pinned Space (`authorize_remote_embedding_query`); direct
-projection opens (`StructuralReadPort::acquire_snapshot` / `hydrate`) still
-taint on open. An unavailable remote embedding leaves
+embedding calls fail with `ClassEgressForbidden`). Direct `SearchEngine`,
+projection and canonical reads enforce the unified Two-Phase Space Boundary
+Gate: Space membership, active lifecycle, history incarnation and pure filter
+syntax are validated before tainting, and entering a foreign Active Space
+commits branch taint regardless of hit count, recipient filtering, recall
+packing or post-boundary domain errors (`InvalidCutoff`, `ResourceNotFound`),
+while remote query embedding remains confined to the run's pinned Space
+(`authorize_remote_embedding_query`). An unavailable remote embedding leaves
 full-text matches available and reports `provider_unavailable`. A scheduled
 Keeper's approved role and skills must still be current at dispatch. The
 embedding request carries only the query text.
@@ -138,9 +149,10 @@ embedding request carries only the query text.
 
 `AgentRunSupervisor` drives completion and tool calls for a canonical branch.
 A Personal run pins writes to its thread's Space (Personal or Shared). External
-content reads from other Spaces taint that branch and its descendants. In a
+content reads from other Spaces taint the thread monotonically
+(`chat_threads.ext_space_tainted_mask`). In a
 Personal chat anchored in a Personal Space (`SpaceKind::Personal`), a
-reversible note or memory action with a tainted branch or an out-of-Space
+reversible note or memory action with a tainted thread or an out-of-Space
 target can produce a proposal when the interactive owner has permission on the
 target; Personal threads anchored in a Shared Space reject tainted or
 out-of-Space writes directly rather than emitting proposals. The tool entry
@@ -250,7 +262,13 @@ for control's post-commit revocations.
 `register_owner`. When human chat input arrives for an orphaned `active_run`,
 `ClusterRunAuthority::fence_orphan` returns positive ownership evidence and
 blocks replacement ownership while the orphan is cleared before recording the
-input. Losing the writer lease cancels the run and closes the writer's viewer
+input. When a local run exits without clearing its canonical claim (for example
+after a transient queue-check failure), the supervisor keeps no in-memory
+abandoned sidecar: the next `start` or `enqueue_input` detects that the claim
+is no longer live in `RevocationHub` and atomically reclaims it through
+`ChatPort::reclaim_local_abandoned_run` (guarded by
+`ServicePurpose::ChatRecovery` and current writer generation/epoch, falling back
+to `Recover` for prior-writer orphans). Losing the writer lease cancels the run and closes the writer's viewer
 subscriptions. `ClusterRunAuthority::admit_chat_write` checks the active run
 owner or the idle Space writer before looking up an existing input receipt or
 committing human chat input (`ChatInput`) or redaction (`ChatRedaction`), and

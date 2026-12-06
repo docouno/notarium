@@ -237,8 +237,20 @@ impl PrecheckedKeeper {
     pub(super) fn approved(&self) -> impl Iterator<Item = &AbilityRef> {
         self.summaries.iter().map(|item| &item.reference)
     }
-    pub(super) fn probe_auth(&self) -> &EngineAuthContext {
-        &self.probe_auth
+    pub(super) fn egress_pin(&self) -> Option<notarium_core::ports::ApprovedAbilitiesPin> {
+        let abilities: Vec<_> = self
+            .summaries
+            .iter()
+            .map(|item| item.reference.clone())
+            .collect();
+        if abilities.is_empty() {
+            None
+        } else {
+            Some(notarium_core::ports::ApprovedAbilitiesPin {
+                abilities,
+                auth: Some(self.probe_auth.clone()),
+            })
+        }
     }
 }
 impl ControlService {

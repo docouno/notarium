@@ -165,14 +165,9 @@ pub(in crate::mcp::note_tools) async fn prepare(
     if project.scope.space_id != project.reference.space_id {
         return Err(invalid(ValidationReason::ScopeMismatch));
     }
-    let collapse = |error: PortError| {
-        if corpus::hidden(&error) {
-            notarium_core::DomainError::ResourceNotFound.into()
-        } else {
-            error
-        }
-    };
-    let provider_scope = provider.space(project.scope.clone()).map_err(collapse)?;
+    let provider_scope = provider
+        .space(project.scope.clone())
+        .map_err(|err| provider.collapse_hidden(err))?;
     let project_info = owner
         .registry
         .catalog
@@ -192,10 +187,10 @@ pub(in crate::mcp::note_tools) async fn prepare(
         DocClass::UserDoc,
     )
     .await
-    .map_err(collapse)?;
+    .map_err(|err| provider.collapse_hidden(err))?;
     corpus::record_folder_origin(provider, &provider_scope, &project.reference)
         .await
-        .map_err(collapse)?;
+        .map_err(|err| provider.collapse_hidden(err))?;
     let place = project_placement(owner, project, false).await?;
     let mut draft_plans = Vec::with_capacity(drafts.len());
     for (index, draft) in drafts.into_iter().enumerate() {
@@ -217,10 +212,10 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 DocClass::UserDoc,
             )
             .await
-            .map_err(collapse)?;
+            .map_err(|err| provider.collapse_hidden(err))?;
             corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
                 .await
-                .map_err(collapse)?;
+                .map_err(|err| provider.collapse_hidden(err))?;
             let _ = corpus::authorize_folder_direct_write(
                 owner,
                 &place.write_scope,

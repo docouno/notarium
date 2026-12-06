@@ -17,7 +17,7 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
 };
 
@@ -243,43 +243,94 @@ impl VerifiedBearer {
     }
 }
 
+/// Monotonic taint bitflags shared across clones and forks of an execution
+/// branch. Additional sensitivity classes (such as future password-locked
+/// secret notes) occupy distinct bits without changing call-site signatures.
+pub const TAINT_EXTERNAL_SPACE: u32 = 1 << 0;
+pub const TAINT_SECRET_CONTENT: u32 = 1 << 1;
+
 /// Linear token produced by pure read-authorization checks. Callers must
-/// explicitly commit it on successful delivery (`commit` / `TaintScope::finish`)
-/// or discard it when a candidate is dropped, making premature ambient taint
-/// mutation inside multi-item loops impossible.
+/// explicitly commit it on successful delivery (`commit` / `TaintScope::finish`
+/// / `finish_boundary`) or discard it when a candidate is dropped, making
+/// premature ambient taint mutation inside multi-item loops impossible.
 #[must_use = "commit pending taint on Ok delivery via TaintScope::finish or PendingTaint::commit"]
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct PendingTaint {
-    external_read: bool,
+    bits: u32,
 }
 
 impl PendingTaint {
-    pub const CLEAN: Self = Self {
-        external_read: false,
-    };
+    pub const CLEAN: Self = Self { bits: 0 };
 
     pub const fn external() -> Self {
         Self {
-            external_read: true,
+            bits: TAINT_EXTERNAL_SPACE,
         }
     }
 
     pub const fn from_external(external_read: bool) -> Self {
-        Self { external_read }
+        Self {
+            bits: if external_read {
+                TAINT_EXTERNAL_SPACE
+            } else {
+                0
+            },
+        }
+    }
+
+    pub const fn from_bits(bits: u32) -> Self {
+        Self { bits }
+    }
+
+    pub const fn bits(&self) -> u32 {
+        self.bits
     }
 
     pub const fn will_taint(&self) -> bool {
-        self.external_read
+        self.bits != 0
     }
 
     pub fn merge(&mut self, other: Self) {
-        self.external_read |= other.external_read;
+        self.bits |= other.bits;
     }
 
     pub fn commit(self, auth: &EngineAuthContext) {
-        if self.external_read {
-            auth.taint.mark_external_read();
+        if self.bits != 0 {
+            auth.taint.mark_bits(self.bits);
         }
+    }
+
+    /// Commits Space-boundary taint on `Ok` or any post-boundary `DomainError`
+    /// that depends on mutable Space state, discarding only on transient
+    /// operational/concurrency/resync errors that do not disclose live state.
+    pub fn finish_boundary<T>(
+        self,
+        auth: &EngineAuthContext,
+        result: Result<T, crate::error::PortError>,
+    ) -> Result<T, crate::error::PortError> {
+        let should_commit = match &result {
+            Ok(_) => true,
+            Err(crate::error::PortError::Domain(err)) => !matches!(
+                err,
+                DomainError::ValidationFailed {
+                    diagnostic: crate::error::Diagnostic {
+                        reason: ValidationReason::HistoryIncarnationMismatch
+                            | ValidationReason::CursorScopeMismatch
+                            | ValidationReason::CursorStale
+                            | ValidationReason::NotReady
+                            | ValidationReason::GenerationMismatch,
+                        ..
+                    }
+                }
+            ),
+            Err(_) => false,
+        };
+        if should_commit {
+            self.commit(auth);
+        } else {
+            self.discard();
+        }
+        result
     }
 
     /// Explicitly discards staged taint for a verified preflight or dropped candidate.
@@ -322,18 +373,27 @@ impl<'a> TaintScope<'a> {
 
 /// Clones and forks share a monotonic fence; no handle can restore write access.
 #[derive(Clone, Debug, Default)]
-pub struct BranchTaint(Arc<AtomicBool>);
+pub struct BranchTaint(Arc<AtomicU32>);
 impl BranchTaint {
-    pub fn is_tainted(&self) -> bool {
+    pub fn bits(&self) -> u32 {
         self.0.load(Ordering::SeqCst)
     }
+    pub fn is_tainted(&self) -> bool {
+        self.bits() != 0
+    }
+    pub fn has_external_read(&self) -> bool {
+        (self.bits() & TAINT_EXTERNAL_SPACE) != 0
+    }
     pub fn mark_external_read(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.mark_bits(TAINT_EXTERNAL_SPACE);
+    }
+    pub fn mark_bits(&self, bits: u32) {
+        if bits != 0 {
+            self.0.fetch_or(bits, Ordering::SeqCst);
+        }
     }
     pub fn merge(&self, other: &Self) {
-        if other.is_tainted() {
-            self.mark_external_read();
-        }
+        self.mark_bits(other.bits());
     }
     pub fn fork(&self) -> Self {
         self.clone()
@@ -814,7 +874,7 @@ impl EngineAuthContext {
             .get(space)
             .map_or(0, |&(_, revision)| revision)
     }
-    fn is_search_indexing(&self) -> bool {
+    pub fn is_search_indexing(&self) -> bool {
         self.kind == PrincipalKind::SearchIndexing
             || matches!(
                 self.credential,
@@ -2447,6 +2507,17 @@ impl EngineAuthContext {
             }
         }
         true
+    }
+    /// Pure Space-boundary read check: returns `Err(ResourceNotFound)` if the
+    /// caller lacks membership or the Space is inactive (zero taint), `CLEAN`
+    /// for `SpaceKind::Instance` or the caller's own `pinned_write_space` (or
+    /// unpinned callers), and `PendingTaint::external()` for any foreign
+    /// non-Instance Active admitted Space.
+    pub fn check_space_boundary(&self, space: &Space) -> DomainResult<PendingTaint> {
+        self.can_view_space_metadata(space)?;
+        let external = space.kind != SpaceKind::Instance
+            && self.write_space.as_ref().is_some_and(|id| id != &space.id);
+        Ok(PendingTaint::from_external(external))
     }
     /// Folder metadata has no document class. It still requires a nonempty read
     /// grant and current ancestry, and returns a linear `PendingTaint` so callers

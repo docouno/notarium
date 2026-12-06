@@ -2806,7 +2806,15 @@ mod tests {
         pending_revoke_guard.attach_hub_registration(Arc::downgrade(&hub.0), 204);
         let affected_pending = hub
             .0
-            .evict_matching(&RevocationSelector::Space(scope.space_id.clone()), 1);
+            .evict_matching(&RevocationSelector::Space(scope.space_id.clone()), 2);
+        assert!(
+            pending_revoke_guard.policy_closed(),
+            "evict_matching at authority_version=2 must actually close the matching PendingPeer guard"
+        );
+        assert!(
+            !hub.0.peers.lock().unwrap().contains_key(&204),
+            "evict_matching must remove the evicted PendingPeer registration from HubInner::peers"
+        );
         assert!(
             affected_pending.is_empty(),
             "evict_matching on unadmitted PendingPeer must not report affected rooms"

@@ -228,10 +228,11 @@ token limits. Dispatch compares both resolved runtime generations and checks
 the shared taint. Chat runs and Keepers can disclose a query only in their
 pinned Space: `authorize_remote_embedding_query` blocks remote query embedding
 in any non-pinned Space locally so the lexical path serves cross-Space queries
-without disclosing query text, while `SearchEngine` defers cross-Space branch
-taint during snapshot, candidate, and recall-packing preflight until a
-surviving hit is delivered (direct `StructuralReadPort` opens still taint on
-open). A scheduled Keeper
+without disclosing query text. Cross-Space queries commit branch taint at the
+unified Two-Phase Space Boundary Gate (after Space membership, active
+lifecycle, history incarnation and pure filter syntax validation, and before
+query execution, hit hydration or recall packing), closing zero-hit,
+recipient-filter and packing existence oracles. A scheduled Keeper
 also needs a live lease and current approval of its role and skills. Query
 embedding sends the query text alone. Remote indexing excludes descendants of
 trashed folders. Chat transcript indexing stays lexical.
