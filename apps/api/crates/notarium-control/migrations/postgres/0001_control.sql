@@ -490,7 +490,8 @@ CREATE TABLE v1_control.revocation_events (
     authority_version BIGINT NOT NULL CHECK (authority_version>=0), committed_at BIGINT NOT NULL,
     delivered_at BIGINT, attempts BIGINT NOT NULL DEFAULT 0 CHECK (attempts>=0),
     CHECK (coalesce(octet_length(event_id),0) <= 2048),
-    CHECK (8 + 8 + coalesce(octet_length(event_id),0) <= 2048)
+    CHECK (8 + 8 + coalesce(octet_length(event_id),0) <= 2048),
+    CHECK (delivered_at IS NOT NULL OR coalesce(octet_length(selector),0) + coalesce(octet_length(event_id),0) <= 2048)
 );
 CREATE INDEX revocation_pending ON v1_control.revocation_events(delivered_at,committed_at,event_id);
 CREATE INDEX revocation_pending_selector ON v1_control.revocation_events(selector,event_id) WHERE delivered_at IS NULL;

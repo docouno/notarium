@@ -279,7 +279,12 @@ async fn authorize_input_thread_tx(
         return Err(DomainError::SpaceReadOnly.into());
     }
     let tainted = read_leaf_taint(tx, &space.scope.space_id, thread, leaf).await?;
-    let leaf_taint = authorize_thread_mutation(auth, &space.space, &head, tainted)?;
+    let head_tainted = if head.head_leaf_seq == leaf {
+        tainted
+    } else {
+        read_leaf_taint(tx, &space.scope.space_id, thread, head.head_leaf_seq).await?
+    };
+    let leaf_taint = authorize_thread_mutation(auth, &space.space, &head, tainted || head_tainted)?;
     Ok((head, leaf_taint))
 }
 
@@ -334,23 +339,13 @@ async fn submit_tx(
             in_flight_run: run.clone(),
             mentions_agent: request.mentions_agent,
         };
-        let artifacts =
-            enqueue_chat_tx(tx, item_ctx, input, auth.taint().is_tainted(), staged).await?;
-        if leaf_taint.will_taint() {
-            let auth_commit = auth.clone();
-            item_ctx.on_commit(move || leaf_taint.commit(&auth_commit));
-        } else {
-            leaf_taint.discard();
-        }
+        let persisted_taint = auth.taint().is_tainted() || leaf_taint.will_taint();
+        let artifacts = enqueue_chat_tx(tx, item_ctx, input, persisted_taint, staged).await?;
+        item_ctx.record_delivery_taint(auth.clone(), leaf_taint);
         return Ok(artifacts);
     }
 
-    if leaf_taint.will_taint() {
-        let auth_commit = auth.clone();
-        item_ctx.on_commit(move || leaf_taint.commit(&auth_commit));
-    } else {
-        leaf_taint.discard();
-    }
+    item_ctx.record_delivery_taint(auth.clone(), leaf_taint);
 
     append_chat_tx(
         store,

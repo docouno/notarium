@@ -146,6 +146,12 @@ impl SearchEngine {
             }
             // 3. Space-schema filter validation (taints on foreign schema mismatch).
             let _ = snapshot.filter_notes(&request.filter).await?;
+            // 4. Explicit folder-targeted search observes target folder existence
+            //    even on zero-hit / empty / encrypted-only results; commit foreign
+            //    Space taint (respecting `SpaceKind::Instance` exemption).
+            if request.folder.is_some() {
+                self.mark_foreign_folder_observation(&ctx, None).await?;
+            }
             return Ok(SearchResult {
                 hits: Vec::new(),
                 chat_hits: Vec::new(),
@@ -524,6 +530,13 @@ impl SearchEngine {
                 aligned.cut.canonical_seq,
             )
             .await?;
+        if request.folder.is_some() {
+            self.mark_foreign_folder_observation(
+                &ctx,
+                chat_record.as_ref().map(|record| record.space.kind),
+            )
+            .await?;
+        }
         Ok(SearchResult {
             hits,
             chat_hits,
@@ -535,6 +548,38 @@ impl SearchEngine {
                 || chat_truncated
                 || packing_truncated,
         })
+    }
+
+    async fn mark_foreign_folder_observation(
+        &self,
+        ctx: &SpaceContext,
+        known_kind: Option<notarium_core::auth::SpaceKind>,
+    ) -> Result<(), PortError> {
+        let space_id = &ctx.scope().space_id;
+        if ctx.auth().is_instance_space(space_id)
+            || !ctx
+                .auth()
+                .pinned_write_space()
+                .is_some_and(|write_space| write_space != space_id)
+        {
+            return Ok(());
+        }
+        let kind = match known_kind {
+            Some(kind) => kind,
+            None => {
+                self.services
+                    .deps
+                    .canonical
+                    .read_space(space_id)
+                    .await?
+                    .space
+                    .kind
+            }
+        };
+        if kind != notarium_core::auth::SpaceKind::Instance {
+            ctx.auth().taint().mark_external_read();
+        }
+        Ok(())
     }
 
     async fn vector_candidates(

@@ -336,15 +336,29 @@ struct PendingChatInput {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum StoredConsumedPendingV1 {
-    AlreadyConsumed,
+    AlreadyConsumed {
+        #[serde(default)]
+        tainted: bool,
+    },
     BranchChanged {
         queued: ThreadEntrySeq,
         current: ThreadEntrySeq,
+        #[serde(default)]
+        tainted: bool,
     },
     AppendedWithIntervention {
         entry: Box<StoredChatEntryV1>,
         intervening_human: bool,
     },
+}
+
+impl StoredConsumedPendingV1 {
+    fn is_tainted(&self) -> bool {
+        match self {
+            Self::AlreadyConsumed { tainted } | Self::BranchChanged { tainted, .. } => *tainted,
+            Self::AppendedWithIntervention { entry, .. } => entry.tainted,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -354,7 +368,7 @@ struct StoredCommittedConsumedPendingV1 {
 }
 
 impl StoredCommittedConsumedPendingV1 {
-    fn into_committed(self) -> Committed<ConsumedPending> {
+    fn into_committed_with_replay(self, replayed: bool) -> Committed<ConsumedPending> {
         let val = match self.value {
             StoredConsumedPendingV1::AppendedWithIntervention {
                 entry,
@@ -363,15 +377,15 @@ impl StoredCommittedConsumedPendingV1 {
                 entry: Box::new((*entry).into()),
                 intervening_human,
             },
-            StoredConsumedPendingV1::AlreadyConsumed => ConsumedPending::AlreadyConsumed,
-            StoredConsumedPendingV1::BranchChanged { queued, current } => {
-                ConsumedPending::BranchChanged { queued, current }
-            }
+            StoredConsumedPendingV1::AlreadyConsumed { .. } => ConsumedPending::AlreadyConsumed,
+            StoredConsumedPendingV1::BranchChanged {
+                queued, current, ..
+            } => ConsumedPending::BranchChanged { queued, current },
         };
         Committed {
             value: val,
             receipt: self.receipt,
-            replayed: false,
+            replayed,
         }
     }
 
@@ -2664,12 +2678,7 @@ async fn append_chat_tx(
         input.egress_delta.as_ref(),
     )
     .await?;
-    if collapse_taint.will_taint() {
-        let auth_commit = auth.clone();
-        item_ctx.on_commit(move || collapse_taint.commit(&auth_commit));
-    } else {
-        collapse_taint.discard();
-    }
+    item_ctx.record_delivery_taint(auth.clone(), collapse_taint);
 
     let proposal_model_seq = if proposal.is_some() {
         Some(
@@ -3296,8 +3305,9 @@ async fn consume_chat_input_impl(
         .await?
     {
         replay_taint.commit(ctx.auth());
-        let committed = replayed.into_committed();
-        if matches!(&committed.value, ConsumedPending::Appended { entry, .. } if entry.tainted) {
+        let tainted = replayed.value.is_tainted();
+        let committed = replayed.into_committed_with_replay(true);
+        if tainted {
             ctx.auth().taint().mark_external_read();
         }
         return Ok(committed);
@@ -3432,21 +3442,48 @@ async fn consume_chat_input_impl(
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 if status == "consumed" {
+                    let queued_leaf =
+                        ThreadEntrySeq::new(u64::try_from(queued_raw).map_err(|_| {
+                            internal_not_committed(
+                                "corrupt_queued_leaf",
+                                "negative queued_base_leaf_seq",
+                            )
+                        })?)?;
+                    let queued_leaf_tainted = if queued_leaf == input.current_leaf {
+                        current_tainted
+                    } else {
+                        read_leaf_taint(tx, &scope.space_id, &input.thread, queued_leaf).await?
+                    };
+                    let head_tainted = if th.head_leaf_seq == input.current_leaf {
+                        current_tainted
+                    } else if th.head_leaf_seq == queued_leaf {
+                        queued_leaf_tainted
+                    } else {
+                        read_leaf_taint(tx, &scope.space_id, &input.thread, th.head_leaf_seq)
+                            .await?
+                    };
+                    let source_tainted =
+                        current_tainted || queued_taint != 0 || queued_leaf_tainted || head_tainted;
+                    if queued_taint != 0 || queued_leaf_tainted || head_tainted {
+                        consume_taint.merge(authorize_thread_mutation(
+                            &auth,
+                            &live_space.space,
+                            &th,
+                            true,
+                        )?);
+                    }
                     let seq = item_ctx.alloc_next_seq()?;
                     let ev_rev = new_revision_id()?;
                     let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
                     let stored = StoredCommittedConsumedPendingV1 {
-                        value: StoredConsumedPendingV1::AlreadyConsumed,
+                        value: StoredConsumedPendingV1::AlreadyConsumed {
+                            tainted: source_tainted,
+                        },
                         receipt,
                     };
                     let resp_bytes = CanonicalStore::encode_command_outcome(&stored)?;
                     let cmd_id = new_prefixed_hex_id("cmd_")?;
-                    if consume_taint.will_taint() {
-                        let auth_commit = auth.clone();
-                        item_ctx.on_commit(move || consume_taint.commit(&auth_commit));
-                    } else {
-                        consume_taint.discard();
-                    }
+                    item_ctx.record_delivery_taint(auth.clone(), consume_taint);
                     return Ok(ItemCommitArtifacts {
                         command_id: cmd_id,
                         command_kind: "consume_chat_input".to_owned(),
@@ -3547,7 +3584,8 @@ async fn consume_chat_input_impl(
                             == Some(queued_leaf)
                     }
                 };
-                if queued_tainted {
+                let source_tainted = current_tainted || queued_tainted || queued_taint != 0;
+                if queued_tainted || queued_taint != 0 {
                     consume_taint.merge(authorize_thread_mutation(
                         &auth,
                         &live_space.space,
@@ -3565,17 +3603,13 @@ async fn consume_chat_input_impl(
                         value: StoredConsumedPendingV1::BranchChanged {
                             queued: queued_leaf,
                             current: input.current_leaf,
+                            tainted: source_tainted,
                         },
                         receipt,
                     };
                     let resp_bytes = CanonicalStore::encode_command_outcome(&stored)?;
                     let cmd_id = new_prefixed_hex_id("cmd_")?;
-                    if consume_taint.will_taint() {
-                        let auth_commit = auth.clone();
-                        item_ctx.on_commit(move || consume_taint.commit(&auth_commit));
-                    } else {
-                        consume_taint.discard();
-                    }
+                    item_ctx.record_delivery_taint(auth.clone(), consume_taint);
                     return Ok(ItemCommitArtifacts {
                         command_id: cmd_id,
                         command_kind: "consume_chat_input".to_owned(),
@@ -3833,12 +3867,7 @@ async fn consume_chat_input_impl(
                     Vec::new(),
                 )?;
 
-                if consume_taint.will_taint() {
-                    let auth_commit = auth.clone();
-                    item_ctx.on_commit(move || consume_taint.commit(&auth_commit));
-                } else {
-                    consume_taint.discard();
-                }
+                item_ctx.record_delivery_taint(auth.clone(), consume_taint);
                 Ok(ItemCommitArtifacts {
                     command_id: cmd_id,
                     command_kind: "consume_chat_input".to_owned(),
@@ -3861,10 +3890,12 @@ async fn consume_chat_input_impl(
         }),
     };
 
-    let stored: StoredCommittedConsumedPendingV1 =
-        deadline.submit(store, &ctx.budget, intent).await?;
-    let committed = stored.into_committed();
-    if matches!(&committed.value, ConsumedPending::Appended { entry, .. } if entry.tainted) {
+    let (stored, replayed): (StoredCommittedConsumedPendingV1, bool) = deadline
+        .submit_with_replay(store, &ctx.budget, intent)
+        .await?;
+    let tainted = stored.value.is_tainted();
+    let committed = stored.into_committed_with_replay(replayed);
+    if tainted {
         ctx.auth().taint().mark_external_read();
     }
     Ok(committed)
@@ -4272,12 +4303,7 @@ async fn redact_chat_entry_impl(
                 )?;
 
                 item_ctx.on_commit(move || observe_commit.store(true, Ordering::Release));
-                if redact_taint.will_taint() {
-                    let auth_commit = auth.clone();
-                    item_ctx.on_commit(move || redact_taint.commit(&auth_commit));
-                } else {
-                    redact_taint.discard();
-                }
+                item_ctx.record_delivery_taint(auth.clone(), redact_taint);
                 Ok(ItemCommitArtifacts {
                     command_id: cmd_id,
                     command_kind: "redact_chat_entry".to_owned(),

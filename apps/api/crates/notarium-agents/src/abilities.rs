@@ -475,13 +475,26 @@ impl<C: ProviderEgressCatalogPort + ?Sized> ProviderEgressCatalogPort for System
             if request.origins.len() > MAX_PROVIDER_ORIGINS {
                 return Err(invalid(ValidationReason::InvalidLimit));
             }
+            let abilities_ctx = match &request.approved_abilities_auth {
+                Some(auth) => {
+                    if auth.principal() != ctx.auth().principal()
+                        || auth.kind() != ctx.auth().kind()
+                        || auth.credential() != ctx.auth().credential()
+                    {
+                        return Err(DomainError::AccessDenied.into());
+                    }
+                    Some(AccountContext::new(auth.clone(), ctx.budget.clone()))
+                }
+                None => None,
+            };
+            let abilities_ctx_ref = abilities_ctx.as_ref().unwrap_or(&ctx);
             let requested = std::mem::take(&mut request.origins);
             let mut note_approved = Vec::with_capacity(request.approved_abilities.len());
             for approved in std::mem::take(&mut request.approved_abilities) {
                 match &approved.identity {
                     AbilityIdentity::System { name } => {
-                        let builtin = get_builtin(&ctx, name)?;
-                        if builtin.revision() != approved.revision {
+                        let builtin = get_builtin(abilities_ctx_ref, name)?;
+                        if builtin.reference() != approved {
                             return Err(DomainError::ResourceNotFound.into());
                         }
                     }

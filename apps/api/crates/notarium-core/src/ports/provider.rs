@@ -679,6 +679,12 @@ pub struct ProviderEgressRequest {
     /// approved revisions inside the same canonical egress snapshot (including
     /// query-only embedding requests that carry no instruction parts).
     pub approved_abilities: Vec<super::AbilityRef>,
+    /// Optional un-narrowed schedule authorization context used strictly to
+    /// authorize `approved_abilities` when the caller's execution context was
+    /// narrowed for query or provider disclosure (for example, project-restricted
+    /// search/recall or `DocClass::Skill`-stripped consent). Must match the
+    /// caller's principal, kind, and credential.
+    pub approved_abilities_auth: Option<crate::auth::EngineAuthContext>,
 }
 pub const MAX_PROVIDER_ORIGINS: usize = 4096;
 pub const MAX_PROVIDER_SOURCE_SPACES: usize = 64;

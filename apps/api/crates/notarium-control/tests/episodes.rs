@@ -911,7 +911,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                         name: Some("atomic-ro-pat".into()),
                     },
                     project_hint: None,
-                    active_role: Some(live_role),
+                    active_role: Some(live_role.clone()),
                     expected_project_hint: Default::default(),
                 },
             },
@@ -922,6 +922,71 @@ async fn exercise_shared_isolation_and_revoked_space(
         "BearerScope::Read PAT must not persist active_role in StartEpisode, got {ro_err:?}"
     );
     not_found(service.get_episode(amb_ctx.clone(), ro_ep_id).await);
+
+    // Concurrent `start_or_resume_episode` with `EpisodeSelector::Name` + `project_hint` + `active_role`:
+    // both callers must succeed (one `New`, one `Resumed`) rather than the second failing `ResourceNotFound`.
+    let race_name = "concurrent-name-proj-role".to_owned();
+    let req_a = AccountMutation {
+        identity: identity(service, amb_ctx, 63).await,
+        input: StartEpisode {
+            selector: EpisodeSelector::Name(race_name.clone()),
+            project_hint: Some(amb_proj.clone()),
+            active_role: Some(live_role.clone()),
+            expected_project_hint: ExpectedEpisodeProject::Any,
+        },
+    };
+    let req_b = AccountMutation {
+        identity: identity(service, amb_ctx, 64).await,
+        input: StartEpisode {
+            selector: EpisodeSelector::Name(race_name),
+            project_hint: Some(amb_proj.clone()),
+            active_role: Some(live_role.clone()),
+            expected_project_hint: ExpectedEpisodeProject::Any,
+        },
+    };
+    let (res_a, res_b) = tokio::join!(
+        service.start_or_resume_episode(amb_ctx.clone(), req_a),
+        service.start_or_resume_episode(amb_ctx.clone(), req_b),
+    );
+    let ep_a = result(
+        res_a
+            .expect("first concurrent named StartEpisode must succeed")
+            .value,
+    );
+    let ep_b = result(
+        res_b
+            .expect("second concurrent named StartEpisode must succeed")
+            .value,
+    );
+    assert_eq!(ep_a.id, ep_b.id);
+    assert_eq!(ep_b.project_hint.as_ref(), Some(amb_proj));
+    assert_eq!(ep_b.active_role.as_ref(), Some(&live_role));
+
+    // `ExpectedEpisodeProject::Unavailable` must reject a session whose `project_hint` is live
+    // with `ScopeMismatch` (preventing a space-override clear from clobbering a live project).
+    let unavail_err = service
+        .update_episode(
+            amb_ctx.clone(),
+            AccountMutation {
+                identity: identity(service, amb_ctx, 65).await,
+                input: EpisodeMutation::BindRole(BindEpisodeRole {
+                    episode: ep_a.id.clone(),
+                    active_role: live_role,
+                    project_hint: None,
+                    clear_project_hint: true,
+                    expected_project_hint: ExpectedEpisodeProject::Unavailable,
+                }),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            unavail_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::ScopeMismatch
+        ),
+        "ExpectedEpisodeProject::Unavailable must reject a live project with ScopeMismatch, got {unavail_err:?}"
+    );
 }
 #[tokio::test]
 async fn sqlite_episode_state_and_authority() {

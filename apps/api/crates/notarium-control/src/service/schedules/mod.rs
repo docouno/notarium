@@ -229,12 +229,16 @@ pub(super) struct PrecheckedKeeper {
     pub(super) project: Option<FolderId>,
     config_revision: i64,
     budget: CallBudget,
+    probe_auth: EngineAuthContext,
     summaries: Vec<AbilitySummary>,
     mutes: Option<BTreeSet<AbilityIdentity>>,
 }
 impl PrecheckedKeeper {
     pub(super) fn approved(&self) -> impl Iterator<Item = &AbilityRef> {
         self.summaries.iter().map(|item| &item.reference)
+    }
+    pub(super) fn probe_auth(&self) -> &EngineAuthContext {
+        &self.probe_auth
     }
 }
 impl ControlService {
@@ -363,7 +367,7 @@ impl ControlService {
                         )?
                         .with_verified_keeper_log(expected_log)?
                         .with_schedule_version(observed.config_revision as u64);
-                    let ctx = AccountContext::new(probe_auth, budget.context(request.clone()));
+                    let ctx = AccountContext::new(probe_auth.clone(), budget.context(request.clone()));
                     let history = self.schedule_history(&ctx, scope).await?;
                     let (summaries, has_slug_links) = self
                         .probe_schedule_approval(
@@ -380,6 +384,7 @@ impl ControlService {
                         project: schedule_project.cloned(),
                         config_revision: observed.config_revision,
                         budget: ctx.budget,
+                        probe_auth,
                         summaries,
                         mutes: has_slug_links.then_some(mutes),
                     }))

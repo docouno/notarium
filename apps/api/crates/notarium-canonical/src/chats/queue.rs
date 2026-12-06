@@ -3,7 +3,7 @@ use notarium_core::auth::SpaceRole;
 use super::*;
 use crate::runtime::{SpaceRecord, load_space_record_for_update_opt};
 
-type PendingRow = (String, String, i64, String, i32);
+type PendingRow = (String, String, i64, String, i32, i32);
 
 fn use_current_claim(thread: &ThreadHeadRow, store: &CanonicalStore, space: &SpaceRecord) -> bool {
     thread.active_run_epoch == Some(space.active_epoch)
@@ -357,12 +357,21 @@ pub(super) async fn finish(
                             DomainError::validation(ValidationReason::InvalidAuthority).into()
                         );
                     }
+                    let mut pending_taint = pending_taint;
                     let rows = pending_rows(tx, &space.scope.space_id, &request.thread).await?;
+                    if rows.iter().any(|row| row.5 != 0) {
+                        pending_taint.merge(authorize_thread_claim_lifecycle(
+                            ctx.auth(),
+                            &space.space,
+                            &thread,
+                            true,
+                        )?);
+                    }
                     if !recover && !closing && !rows.is_empty() {
                         return Ok((FinishChatRunOutcome::Pending, None, pending_taint));
                     }
                     let mut zero_refs = Vec::new();
-                    for (id, _, _, _, _) in rows {
+                    for (id, _, _, _, _, _) in rows {
                         zero_refs.extend(
                             cancel_input(tx, &space.scope.space_id, &request.thread, &id).await?,
                         );
@@ -410,16 +419,25 @@ pub(super) async fn list_pending(
                     .check_writer_epoch(&scope.space_id, space.active_epoch)?;
                 authorize_chat_write_on_space(&auth, &space.space)?;
                 let thread = load_thread_head_tx(tx, &scope.space_id, &thread_id).await?;
-                let leaf_taint = authorize_claim_lifecycle_leaf(tx, &auth, &space, &thread).await?;
+                let mut leaf_taint =
+                    authorize_claim_lifecycle_leaf(tx, &auth, &space, &thread).await?;
                 authorize_run_claim(&owned, &space, &thread, &run)?;
                 let rows = pending_rows(tx, &scope.space_id, &thread_id).await?;
+                if rows.iter().any(|row| row.5 != 0) {
+                    leaf_taint.merge(authorize_thread_claim_lifecycle(
+                        &auth,
+                        &space.space,
+                        &thread,
+                        true,
+                    )?);
+                }
                 Ok((rows, leaf_taint))
             })
         })
         .await?;
     let queued = rows
         .into_iter()
-        .map(|(id, author, leaf, run, mentions)| {
+        .map(|(id, author, leaf, run, mentions, _)| {
             Ok(QueuedChatInput {
                 id: PendingInputId::parse(&id)?,
                 sender: PrincipalId::parse(&author)?,
@@ -482,7 +500,8 @@ pub(super) async fn dismiss_pending(
                     } else {
                         authorize_current_leaf(tx, ctx.auth(), &space, &thread).await?
                     };
-                    let Some((_, author, _, run, _)) =
+                    let mut pending_taint = pending_taint;
+                    let Some((_, author, _, run, _, row_tainted)) =
                         pending_rows(tx, &space.scope.space_id, &request.thread)
                             .await?
                             .into_iter()
@@ -515,6 +534,19 @@ pub(super) async fn dismiss_pending(
                     if !allowed {
                         pending_taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
+                    }
+                    if row_tainted != 0 {
+                        let extra = if matches!(ctx.auth().kind(), PrincipalKind::AgentRun(_)) {
+                            authorize_thread_claim_lifecycle(
+                                ctx.auth(),
+                                &space.space,
+                                &thread,
+                                true,
+                            )?
+                        } else {
+                            authorize_thread_mutation(ctx.auth(), &space.space, &thread, true)?
+                        };
+                        pending_taint.merge(extra);
                     }
                     let zero_refs = cancel_input(
                         tx,
@@ -571,7 +603,7 @@ async fn pending_rows(
     space: &SpaceId,
     thread: &ChatThreadId,
 ) -> Result<Vec<PendingRow>, PortError> {
-    const SELECT: &str = "SELECT input_id, author_id, queued_base_leaf_seq, in_flight_run_id, CAST(mentions_agent AS INTEGER)
+    const SELECT: &str = "SELECT input_id, author_id, queued_base_leaf_seq, in_flight_run_id, CAST(mentions_agent AS INTEGER), CAST(ext_space_tainted AS INTEGER)
         FROM chat_pending_inputs
         WHERE space_id = $1 AND thread_id = $2 AND status = 'pending'
         ORDER BY ordinal LIMIT $3";

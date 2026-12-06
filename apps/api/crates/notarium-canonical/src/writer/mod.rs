@@ -153,6 +153,12 @@ pub struct ItemExecCtx {
     retained_tickets: Vec<StagedBlobTicket>,
     retained_guards: Vec<Box<dyn Send>>,
     after_commit: Vec<CommitAction>,
+    delivery_taint: Option<
+        Box<(
+            notarium_core::auth::EngineAuthContext,
+            notarium_core::auth::PendingTaint,
+        )>,
+    >,
 }
 
 impl ItemExecCtx {
@@ -220,6 +226,24 @@ impl ItemExecCtx {
     pub(crate) fn on_commit_or_unknown(&mut self, action: impl FnOnce() + Send + 'static) {
         self.after_commit
             .push(CommitAction::ConfirmedOrUnknown(Box::new(action)));
+    }
+
+    /// Records caller `BranchTaint` to be committed strictly on the caller side
+    /// AFTER reply receipt and full response decoding (never asynchronously from
+    /// the writer task after a caller-side timeout or `UnknownCommitOutcome`).
+    pub(crate) fn record_delivery_taint(
+        &mut self,
+        auth: notarium_core::auth::EngineAuthContext,
+        taint: notarium_core::auth::PendingTaint,
+    ) {
+        if !taint.will_taint() {
+            taint.discard();
+            return;
+        }
+        match &mut self.delivery_taint {
+            Some(existing) => existing.1.merge(taint),
+            None => self.delivery_taint = Some(Box::new((auth, taint))),
+        }
     }
 }
 
@@ -289,7 +313,7 @@ impl BatchWriteIntent {
 pub(crate) struct RawWriteOutcome {
     pub(crate) bytes: Vec<u8>,
     pub(crate) replayed: bool,
-    pub(crate) replay_taint: Option<
+    pub(crate) delivery_taint: Option<
         Box<(
             notarium_core::auth::EngineAuthContext,
             notarium_core::auth::PendingTaint,
@@ -1352,7 +1376,7 @@ impl crate::CanonicalStore {
                 unknown_commit_non_idempotent("decode_writer_command_outcome", err.to_string())
             }
         })?;
-        if let Some(boxed) = outcome.replay_taint {
+        if let Some(boxed) = outcome.delivery_taint {
             let (auth, pending_taint) = *boxed;
             pending_taint.commit(&auth);
         }
@@ -1392,13 +1416,18 @@ impl crate::CanonicalStore {
                 None,
             )
             .await?;
-        rmp_serde::from_slice(&raw.bytes).map_err(|error| {
+        let decoded = rmp_serde::from_slice(&raw.bytes).map_err(|error| {
             if replay_safe {
                 unknown_commit_outcome("decode_room_wal_outcome", error.to_string())
             } else {
                 unknown_commit_non_idempotent("decode_room_wal_outcome", error.to_string())
             }
-        })
+        })?;
+        if let Some(boxed) = raw.delivery_taint {
+            let (auth, pending_taint) = *boxed;
+            pending_taint.commit(&auth);
+        }
+        Ok(decoded)
     }
 
     pub(crate) async fn with_standalone_command<T, R, F>(
@@ -1514,20 +1543,24 @@ impl crate::CanonicalStore {
             .submit_batch_raw(&self.inner, budget, space_id, intents)
             .await?;
         let mut decoded = Vec::with_capacity(raw_items.len());
+        let mut pending_taints = Vec::new();
         for raw_res in raw_items {
             match raw_res {
                 Ok(outcome) => {
                     let val = rmp_serde::from_slice(&outcome.bytes).map_err(|err| {
                         unknown_commit_outcome("decode_writer_batch_item_outcome", err.to_string())
                     })?;
-                    if let Some(boxed) = outcome.replay_taint {
-                        let (auth, pending_taint) = *boxed;
-                        pending_taint.commit(&auth);
+                    if let Some(boxed) = outcome.delivery_taint {
+                        pending_taints.push(boxed);
                     }
                     decoded.push(Ok(val));
                 }
                 Err(err) => decoded.push(Err(err)),
             }
+        }
+        for boxed in pending_taints {
+            let (auth, pending_taint) = *boxed;
+            pending_taint.commit(&auth);
         }
         Ok((decoded, effective_cut))
     }
@@ -2307,7 +2340,7 @@ pub(crate) enum ItemOutcomeSlot {
         response_bytes: Vec<u8>,
         has_idempotency: bool,
         replayed: bool,
-        replay_taint: Option<
+        delivery_taint: Option<
             Box<(
                 notarium_core::auth::EngineAuthContext,
                 notarium_core::auth::PendingTaint,
@@ -2559,12 +2592,12 @@ async fn flush_single_batch(
                                 ItemOutcomeSlot::Succeeded {
                                     response_bytes,
                                     replayed,
-                                    replay_taint,
+                                    delivery_taint,
                                     ..
                                 } => Ok(RawWriteOutcome {
                                     bytes: response_bytes,
                                     replayed,
-                                    replay_taint,
+                                    delivery_taint,
                                 }),
                                 ItemOutcomeSlot::Failed(err) => Err(err),
                             };
@@ -2586,12 +2619,12 @@ async fn flush_single_batch(
                                             ItemOutcomeSlot::Succeeded {
                                                 response_bytes,
                                                 replayed,
-                                                replay_taint,
+                                                delivery_taint,
                                                 ..
                                             } => Ok(RawWriteOutcome {
                                                 bytes: response_bytes,
                                                 replayed,
-                                                replay_taint,
+                                                delivery_taint,
                                             }),
                                             ItemOutcomeSlot::Failed(err) => Err(err),
                                         };
@@ -2848,7 +2881,7 @@ async fn execute_batch_on_conn(
             Ok(SingleItemSuccess {
                 response_bytes,
                 replayed,
-                replay_taint,
+                delivery_taint,
                 new_effective_cut,
                 item_purge_seq,
                 committed_events,
@@ -2890,7 +2923,7 @@ async fn execute_batch_on_conn(
                     response_bytes,
                     has_idempotency: has_idemp,
                     replayed,
-                    replay_taint,
+                    delivery_taint,
                 });
             }
             Err(item_err) => {
@@ -3158,7 +3191,7 @@ async fn execute_batch_on_conn(
 struct SingleItemSuccess {
     response_bytes: Vec<u8>,
     replayed: bool,
-    replay_taint: Option<
+    delivery_taint: Option<
         Box<(
             notarium_core::auth::EngineAuthContext,
             notarium_core::auth::PendingTaint,
@@ -3242,7 +3275,7 @@ async fn execute_single_item_in_savepoint(
                 // Deliver replay taint with the reply so it only mutates the
                 // caller's live taint latch after the caller receives and
                 // decodes the replay (never after a caller-side timeout).
-                let replay_taint = if existing.pending_taint.will_taint()
+                let delivery_taint = if existing.pending_taint.will_taint()
                     && let Some(auth) = idemp.authority_auth().cloned()
                 {
                     Some(Box::new((auth, existing.pending_taint)))
@@ -3253,7 +3286,7 @@ async fn execute_single_item_in_savepoint(
                 Ok(SingleItemSuccess {
                     response_bytes: existing.response_blob,
                     replayed: true,
-                    replay_taint,
+                    delivery_taint,
                     // Replay consumes ZERO new sequence numbers!
                     new_effective_cut: current_effective_cut,
                     item_purge_seq: None,
@@ -3310,6 +3343,7 @@ async fn execute_single_item_in_savepoint(
         retained_tickets: Vec::new(),
         retained_guards: Vec::new(),
         after_commit: Vec::new(),
+        delivery_taint: None,
     };
 
     let artifacts = (intent.execute)(tx, &mut item_ctx).await?;
@@ -3328,7 +3362,7 @@ async fn execute_single_item_in_savepoint(
         return Ok(SingleItemSuccess {
             response_bytes: artifacts.response_bytes,
             replayed: false,
-            replay_taint: None,
+            delivery_taint: item_ctx.delivery_taint,
             new_effective_cut: current_effective_cut,
             item_purge_seq: None,
             committed_events: Vec::new(),
@@ -3417,7 +3451,7 @@ async fn execute_single_item_in_savepoint(
     Ok(SingleItemSuccess {
         response_bytes: artifacts.response_bytes,
         replayed: false,
-        replay_taint: None,
+        delivery_taint: item_ctx.delivery_taint,
         new_effective_cut: last_seq,
         item_purge_seq,
         committed_events: artifacts.events,

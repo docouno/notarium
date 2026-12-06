@@ -1284,7 +1284,6 @@ pub(super) async fn resolve_note_alias_tx(
                     taint,
                 )));
             }
-            return Ok(None);
         }
     }
 

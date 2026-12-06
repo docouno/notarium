@@ -1331,6 +1331,9 @@ target_tables! {
         indexes(|r| {
             validate_index(r.event_id.len())?;
             validate_index(8 + 8 + r.event_id.len())?;
+            if r.delivered_at.is_none() {
+                validate_index(r.selector.len() + r.event_id.len())?;
+            }
         })
     },
 }

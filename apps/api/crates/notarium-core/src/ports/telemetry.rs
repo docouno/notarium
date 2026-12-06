@@ -195,15 +195,7 @@ pub trait AgentTelemetryPort: Send + Sync {
         account: AccountContext,
         maintenance: MaintenanceContext,
         request: FinishExternalAgentCall,
-    ) -> PortFuture<'_, Result<(), PortError>> {
-        Box::pin(async move {
-            if let Some(retrieval) = request.retrieval {
-                self.record_agent_retrieval(account, retrieval).await?;
-            }
-            self.finish_agent_call(maintenance, request.finish).await?;
-            Ok(Ok(()))
-        })
-    }
+    ) -> PortFuture<'_, Result<(), PortError>>;
     fn record_agent_retrieval(
         &self,
         ctx: AccountContext,

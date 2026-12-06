@@ -664,6 +664,7 @@ async fn empty_folder_disclosure(
         extra_spaces: Default::default(),
         project_folders: Default::default(),
         approved_abilities: Default::default(),
+        approved_abilities_auth: None,
     };
     let mut lease = canonical
         .acquire_egress(account.clone(), request.clone(), Cancellation::default())
@@ -875,6 +876,7 @@ async fn builtins_after_owned_page(
         extra_spaces: Default::default(),
         project_folders: Default::default(),
         approved_abilities: Default::default(),
+        approved_abilities_auth: None,
     };
     let lease = catalog
         .acquire_egress(

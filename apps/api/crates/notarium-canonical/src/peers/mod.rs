@@ -1167,12 +1167,7 @@ async fn create_job_impl(
                 if let ContentJobKind::Export { notes, .. } = &input {
                     let taint =
                         authorize_export_notes_tx(tx, &live_space.space, &auth, notes).await?;
-                    if taint.will_taint() {
-                        let auth_commit = auth.clone();
-                        item_ctx.on_commit(move || taint.commit(&auth_commit));
-                    } else {
-                        taint.discard();
-                    }
+                    item_ctx.record_delivery_taint(auth.clone(), taint);
                     let mut seen = BTreeSet::new();
                     owner_notes.extend(notes.iter().filter(|note| seen.insert(*note)).cloned());
                     total_units = Some(notes.len() as u64);
@@ -1925,12 +1920,7 @@ async fn cancel_job_impl(
 
                 let taint =
                     authorize_job_payload_tx(tx, &live_space.space, &auth, &cur_job).await?;
-                if taint.will_taint() {
-                    let auth_commit = auth.clone();
-                    item_ctx.on_commit(move || taint.commit(&auth_commit));
-                } else {
-                    taint.discard();
-                }
+                item_ctx.record_delivery_taint(auth.clone(), taint);
                 authorize_job_write_on_space(&auth, &live_space.space, Some(&cur_job.kind))?;
 
                 if cur_job.lease != input.expected_lease {

@@ -195,6 +195,9 @@ impl ProjectionEngine {
                 ctx.commit_staged_taint(&staged);
                 return Err(err);
             }
+            if target_required > SpaceSeq::ZERO {
+                let _ = authorize_entry(&staged, &permit);
+            }
             drop(permit);
             // Validate all causal watermarks (including non-target incarnations
             // and cutoffs) and await required cuts BEFORE checking target note
@@ -218,7 +221,11 @@ impl ProjectionEngine {
                     if matches!(
                         &err,
                         PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                            if diagnostic.reason == ValidationReason::InvalidCutoff
+                            if matches!(
+                                diagnostic.reason,
+                                ValidationReason::InvalidCutoff
+                                    | ValidationReason::HistoryIncarnationMismatch
+                            )
                     ) {
                         ctx.commit_staged_taint(&staged);
                     }
@@ -234,7 +241,7 @@ impl ProjectionEngine {
             .remaining
             .saturating_sub(started.elapsed())
             .min(Duration::from_millis(240));
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = ctx.budget.cancellation.cancelled() => {
                 Err(cancelled_not_committed("chat_backlinks", "caller cancelled"))
@@ -262,7 +269,17 @@ impl ProjectionEngine {
             }) => {
                 result.map_err(|_| deadline_not_committed("chat_backlinks", "source authority verification exceeded deadline"))?
             }
+        };
+        if matches!(
+            &result,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ) {
+            // If non-zero target or foreign-Space causal cutoffs were already
+            // verified above, commit staged taint on negative target lookup so
+            // `ResourceNotFound` cannot act as a zero-taint causal-head oracle.
+            ctx.commit_staged_taint(&staged);
         }
+        result
     }
 
     async fn visible_backlinks(
@@ -340,19 +357,27 @@ impl ProjectionEngine {
         started: Instant,
     ) -> Result<Arc<PublishedCut>, PortError> {
         let target = ctx.scope();
-        let mut watermarks = BTreeMap::from([(target.clone(), SpaceSeq::ZERO)]);
+        let mut target_required = SpaceSeq::ZERO;
+        let mut foreign_watermarks: BTreeMap<SpaceId, (HistoryScope, SpaceSeq)> = BTreeMap::new();
         let mut add = |scope: &HistoryScope, required: SpaceSeq| -> Result<(), PortError> {
             if scope.space_id == target.space_id {
                 target.check(scope)?;
-                let slot = watermarks.entry(scope.clone()).or_insert(SpaceSeq::ZERO);
-                *slot = (*slot).max(required);
+                target_required = target_required.max(required);
                 return Ok(());
             }
             if !can_probe_foreign_backlink_space(ctx.auth(), &scope.space_id) {
                 return Ok(());
             }
-            let slot = watermarks.entry(scope.clone()).or_insert(SpaceSeq::ZERO);
-            *slot = (*slot).max(required);
+            match foreign_watermarks.entry(scope.space_id.clone()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((scope.clone(), required));
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    slot.get().0.check(scope)?;
+                    let seq = &mut slot.get_mut().1;
+                    *seq = (*seq).max(required);
+                }
+            }
             Ok(())
         };
         match causal {
@@ -367,6 +392,42 @@ impl ProjectionEngine {
                 }
             }
         }
+        // Phase 1: Validate every non-target Space's live owner and incarnation
+        // BEFORE checking any target/foreign causal head or staging foreign
+        // taint, so an interleaved `HistoryIncarnationMismatch` on a later
+        // watermark cannot discard earlier foreign-Space causal observations.
+        let mut validated_foreign = Vec::with_capacity(foreign_watermarks.len());
+        for (_, (scope, seq)) in foreign_watermarks {
+            let mut projection = self.projection_context_for(ctx);
+            projection.budget.remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
+            let owner = self.backlink_owner(&projection, &scope).await?;
+            let read = owner.admit(self, &scope)?;
+            if matches!(
+                ctx.auth().kind(),
+                notarium_core::auth::PrincipalKind::SearchIndexing
+            ) || read.permit.space().kind == SpaceKind::Instance
+                || read.permit.space().lifecycle != SpaceLifecycle::Active
+            {
+                continue;
+            }
+            let Ok(source_ctx) =
+                SpaceContext::new(ctx.auth().clone(), scope.clone(), ctx.budget.clone())
+            else {
+                continue;
+            };
+            if super::read::can_view_space_entry(
+                &read.permit,
+                &source_ctx,
+                read.permit.root_folder_id(),
+                true,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            drop(read);
+            validated_foreign.push((scope, seq, owner));
+        }
         let required = {
             let permit = self
                 .canonical
@@ -374,12 +435,14 @@ impl ProjectionEngine {
                 .read_verified_for_projection(target, &ctx.budget)
                 .await?;
             super::read::can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
-            let required = watermarks.remove(target).unwrap_or(SpaceSeq::ZERO);
-            if let Err(err) = check_causal_head(&permit, required) {
+            if let Err(err) = check_causal_head(&permit, target_required) {
                 let _ = authorize_entry(ctx, &permit);
                 return Err(err);
             }
-            required.max(permit.required_erasure_seq())
+            if target_required > SpaceSeq::ZERO {
+                let _ = authorize_entry(ctx, &permit);
+            }
+            target_required.max(permit.required_erasure_seq())
         };
         let remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
         let target_cut = self
@@ -388,10 +451,9 @@ impl ProjectionEngine {
         if after.is_some_and(|cursor| cursor.generation != target_cut.cut.generation) {
             return Err(DomainError::validation(ValidationReason::CursorStale).into());
         }
-        for (scope, seq) in watermarks {
-            let mut projection = self.projection_context_for(ctx);
-            projection.budget.remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
-            let owner = self.backlink_owner(&projection, &scope).await?;
+        // Phase 2: Enforce causal cutoffs and await source cuts across all
+        // incarnation-validated foreign Spaces.
+        for (scope, seq, owner) in validated_foreign {
             let source_required = {
                 let read = owner.admit(self, &scope)?;
                 if matches!(
@@ -418,8 +480,8 @@ impl ProjectionEngine {
                     continue;
                 }
                 // Stage taint on observing a foreign Space's causal state so
-                // `InvalidCutoff` or final delivery commits it while cancelled
-                // waits leave the caller's live taint latch untouched.
+                // `InvalidCutoff`, negative target lookup, or final delivery
+                // commits it while cancelled waits leave live taint untouched.
                 let _ = authorize_entry(&source_ctx, &read.permit);
                 check_causal_head(&read.permit, seq)?;
                 seq.max(read.permit.required_erasure_seq())
@@ -438,6 +500,7 @@ impl ProjectionEngine {
             {
                 continue;
             }
+            let mut projection = self.projection_context_for(ctx);
             projection.budget.remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
             let source = owner
                 .wait_for_projected(self, &scope, source_required, &projection.budget)

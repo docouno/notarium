@@ -5119,6 +5119,105 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
         "chat_backlinks_page non-target incarnation mismatch must leave BranchTaint untainted"
     );
 
+    // 9. `chat_backlinks_page` with non-zero target cutoff (`required <= head`) + absent note
+    //    commits staged taint on `ResourceNotFound`; and interleaved valid + bad foreign
+    //    watermarks reject `HistoryIncarnationMismatch` in Phase 1 with ZERO taint.
+    let (auth_cb_neg, ctx_b_cb_neg) = make_cross_agent();
+    let neg_wm = AwaitWatermarks::at(scope_b.clone(), SpaceSeq::new(1).unwrap());
+    let cb_neg_err = runtime
+        .engine()
+        .chat_backlinks_page(
+            ctx_b_cb_neg,
+            &absent_note,
+            CausalBasis::Await(neg_wm),
+            None,
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            cb_neg_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "chat_backlinks_page with non-zero cutoff and absent note must fail ResourceNotFound, got {:?}",
+        cb_neg_err.err()
+    );
+    assert!(
+        auth_cb_neg.taint().is_tainted(),
+        "chat_backlinks_page non-zero cutoff + ResourceNotFound on foreign Space must commit BranchTaint"
+    );
+
+    let (auth_cb_interleaved, ctx_b_cb_interleaved) = make_cross_agent();
+    let interleaved_wm = AwaitWatermarks::from_receipts([
+        notarium_core::receipt::MutationReceiptToken::new(
+            scope_a.clone(),
+            SpaceSeq::new(1).unwrap(),
+        )
+        .unwrap(),
+        notarium_core::receipt::MutationReceiptToken::new(
+            HistoryScope {
+                space_id: scope_a.space_id.clone(),
+                incarnation: HistoryIncarnation::from_bytes(rand16()),
+            },
+            SpaceSeq::new(1).unwrap(),
+        )
+        .unwrap(),
+    ]);
+    let cb_il_err = runtime
+        .engine()
+        .chat_backlinks_page(
+            ctx_b_cb_interleaved,
+            &absent_note,
+            CausalBasis::Await(interleaved_wm),
+            None,
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            cb_il_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::HistoryIncarnationMismatch
+        ),
+        "interleaved duplicate foreign space incarnations must fail HistoryIncarnationMismatch, got {:?}",
+        cb_il_err.err()
+    );
+    assert!(
+        !auth_cb_interleaved.taint().is_tainted(),
+        "interleaved bad incarnation rejected in Phase 1 must leave BranchTaint untainted"
+    );
+
+    // 10. `project_note_counts` positive-side causal cutoff (`required > 0 && required <= head`)
+    //     + absent project folder must commit staged taint on `ResourceNotFound`.
+    let (auth_pc_neg, ctx_b_pc_neg) = make_cross_agent();
+    let pc_neg_err = runtime
+        .engine()
+        .note_reads()
+        .project_note_counts(
+            ctx_b_pc_neg,
+            notarium_core::model::FolderRef {
+                space_id: scope_b.space_id.clone(),
+                folder_id: FolderId::from_bytes(rand16()),
+            },
+            CausalBasis::Await(AwaitWatermarks::at(
+                scope_b.clone(),
+                SpaceSeq::new(1).unwrap(),
+            )),
+        )
+        .await;
+    assert!(
+        matches!(
+            pc_neg_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "project_note_counts on absent folder must fail ResourceNotFound, got {:?}",
+        pc_neg_err.err()
+    );
+    assert!(
+        auth_pc_neg.taint().is_tainted(),
+        "project_note_counts non-zero cutoff + ResourceNotFound on foreign Space must commit BranchTaint"
+    );
+
     runtime.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();
 }

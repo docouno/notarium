@@ -1679,5 +1679,34 @@ mod tests {
                 .all(|entry| entry.revoked),
             "apply_local_revocation must set Entry::revoked = true under self.inner"
         );
+
+        // Mutation-sensitive check: `RegistryLease::check()` must fail when
+        // `Entry::revoked == true` even BEFORE `cancellation.cancel()` fires.
+        let cancel2 = Cancellation::default();
+        let lease2 = registry
+            .register_sync(
+                &ctx(12),
+                vec![VersionedSelector {
+                    selector: RevocationSelector::Space(SpaceId::from_bytes([0x58; 16])),
+                    observed_version: 0,
+                }],
+                cancel2.clone(),
+            )
+            .unwrap();
+        assert!(lease2.check().is_ok());
+        {
+            let mut state = registry.inner.lock();
+            for entry in state.entries.values_mut() {
+                entry.revoked = true;
+            }
+        }
+        assert!(
+            !cancel2.is_cancelled(),
+            "test setup requires cancel2 to remain uncancelled"
+        );
+        assert!(
+            lease2.check().is_err(),
+            "RegistryLease::check must reject Entry::revoked == true even before Cancellation fires"
+        );
     }
 }

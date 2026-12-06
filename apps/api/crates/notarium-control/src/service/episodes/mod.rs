@@ -239,6 +239,37 @@ enum LoadedStartedDb {
     Resumed(LoadedEpisodeDb),
 }
 
+enum PrecheckedOldProject {
+    Live(FolderRef),
+    Unavailable(FolderRef),
+    Error(PortError),
+}
+
+fn check_expected_episode_project(
+    expected: &ExpectedEpisodeProject,
+    old_project: Option<&FolderRef>,
+    prechecked: Option<&PrecheckedOldProject>,
+) -> Result<(), PortError> {
+    match expected {
+        ExpectedEpisodeProject::Unavailable => {
+            let Some(stored) = old_project else {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            };
+            match prechecked {
+                Some(PrecheckedOldProject::Unavailable(checked)) if checked == stored => Ok(()),
+                Some(PrecheckedOldProject::Error(err)) => Err(err.clone()),
+                _ => Err(invalid(ValidationReason::ScopeMismatch)),
+            }
+        }
+        other => {
+            if !other.matches(old_project) {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+            Ok(())
+        }
+    }
+}
+
 impl ControlService {
     pub(in super::super) async fn load_episode_db(
         &self,
@@ -523,12 +554,14 @@ impl ControlService {
         let command = Command::new(request.identity, "start-episode", &request.input)?;
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
-        let needs_project_precheck = matches!(
-            request.input.selector,
-            EpisodeSelector::New { .. } | EpisodeSelector::Name(_)
-        ) && request.input.project_hint.is_some();
+        let needs_project_precheck = request.input.project_hint.is_some();
+        let needs_preserved_precheck = request.input.active_role.is_some()
+            || matches!(
+                request.input.expected_project_hint,
+                ExpectedEpisodeProject::Unavailable
+            );
         let (prechecked_project, prechecked_role, prechecked_preserved) =
-            if needs_project_precheck || request.input.active_role.is_some() {
+            if needs_project_precheck || needs_preserved_precheck {
                 let current_pre = self.current_account(&ctx, &budget).await?;
                 let project_check =
                     if needs_project_precheck && let Some(project) = &request.input.project_hint {
@@ -542,7 +575,7 @@ impl ControlService {
                     } else {
                         Ok(())
                     };
-                let preserved = if request.input.active_role.is_some() {
+                let preserved = if needs_preserved_precheck {
                     let existing_row = match &request.input.selector {
                         EpisodeSelector::Id(id) => {
                             let mut rtx = self.store.read(budget.clone()).await?;
@@ -579,23 +612,35 @@ impl ControlService {
                     match existing_row {
                         Some(row) => match stored_project_ref(&row) {
                             Ok(Some(reference)) => {
-                                let checked = match budget
-                                    .run(
-                                        self.catalog_project(&current_pre, &reference),
-                                        CommitEffect::NotCommitted,
-                                    )
-                                    .await
+                                let checked = if needs_project_precheck
+                                    && request.input.project_hint.as_ref() == Some(&reference)
                                 {
-                                    Ok(_) => Ok(reference),
-                                    Err(error) if hidden(&error) => {
-                                        Err(DomainError::ResourceNotFound.into())
+                                    match &project_check {
+                                        Ok(()) => PrecheckedOldProject::Live(reference),
+                                        Err(error) if hidden(error) => {
+                                            PrecheckedOldProject::Unavailable(reference)
+                                        }
+                                        Err(error) => PrecheckedOldProject::Error(error.clone()),
                                     }
-                                    Err(error) => Err(error),
+                                } else {
+                                    match budget
+                                        .run(
+                                            self.catalog_project(&current_pre, &reference),
+                                            CommitEffect::NotCommitted,
+                                        )
+                                        .await
+                                    {
+                                        Ok(_) => PrecheckedOldProject::Live(reference),
+                                        Err(error) if hidden(&error) => {
+                                            PrecheckedOldProject::Unavailable(reference)
+                                        }
+                                        Err(error) => PrecheckedOldProject::Error(error),
+                                    }
                                 };
                                 Some(checked)
                             }
                             Ok(None) => None,
-                            Err(error) => Some(Err(error)),
+                            Err(error) => Some(PrecheckedOldProject::Error(error)),
                         },
                         None => None,
                     }
@@ -695,21 +740,28 @@ impl ControlService {
                         {
                             return Err(invalid(ValidationReason::ScopeMismatch));
                         }
-                        if !request
-                            .input
-                            .expected_project_hint
-                            .matches(old_project.as_ref())
-                        {
-                            return Err(invalid(ValidationReason::ScopeMismatch));
-                        }
+                        check_expected_episode_project(
+                            &request.input.expected_project_hint,
+                            old_project.as_ref(),
+                            prechecked_preserved.as_ref(),
+                        )?;
                         if let Some(summary) = prechecked_role? {
                             if let Some(preserved) = &old_project {
-                                match prechecked_preserved {
-                                    Some(Ok(checked)) if checked == *preserved => {}
-                                    Some(Ok(_)) | None => {
-                                        return Err(DomainError::ResourceNotFound.into());
+                                if needs_project_precheck
+                                    && request.input.project_hint.as_ref() == Some(preserved)
+                                {
+                                    prechecked_project?;
+                                } else {
+                                    match prechecked_preserved {
+                                        Some(PrecheckedOldProject::Live(checked))
+                                            if checked == *preserved => {}
+                                        Some(PrecheckedOldProject::Error(error)) => {
+                                            return Err(error);
+                                        }
+                                        _ => {
+                                            return Err(DomainError::ResourceNotFound.into());
+                                        }
                                     }
-                                    Some(Err(error)) => return Err(error),
                                 }
                             }
                             if !super::abilities::role_admitted_by_auth(
@@ -951,43 +1003,45 @@ impl ControlService {
             } else {
                 Ok(())
             };
-            let preserved = if full_name.is_none() && project_hint.is_none() && !clear_project_hint
-            {
-                let mut rtx = self.store.read(budget.clone()).await?;
-                let existing = budget
-                    .run(
-                        episode(rtx.inner_mut(), current.auth().principal(), &episode_id),
-                        CommitEffect::NotCommitted,
-                    )
-                    .await;
-                budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-                match existing {
-                    Ok(row) => match stored_project_ref(&row) {
-                        Ok(Some(reference)) => {
-                            let checked = match budget
-                                .run(
-                                    self.catalog_project(&current, &reference),
-                                    CommitEffect::NotCommitted,
-                                )
-                                .await
-                            {
-                                Ok(_) => Ok(reference),
-                                Err(error) if hidden(&error) => {
-                                    Err(DomainError::ResourceNotFound.into())
-                                }
-                                Err(error) => Err(error),
-                            };
-                            Some(checked)
-                        }
-                        Ok(None) => None,
-                        Err(error) => Some(Err(error)),
-                    },
-                    Err(PortError::Domain(DomainError::ResourceNotFound)) => None,
-                    Err(error) => return Err(error),
-                }
-            } else {
-                None
-            };
+            let preserved =
+                if (full_name.is_none() && project_hint.is_none() && !clear_project_hint)
+                    || matches!(expected_project_hint, ExpectedEpisodeProject::Unavailable)
+                {
+                    let mut rtx = self.store.read(budget.clone()).await?;
+                    let existing = budget
+                        .run(
+                            episode(rtx.inner_mut(), current.auth().principal(), &episode_id),
+                            CommitEffect::NotCommitted,
+                        )
+                        .await;
+                    budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
+                    match existing {
+                        Ok(row) => match stored_project_ref(&row) {
+                            Ok(Some(reference)) => {
+                                let checked = match budget
+                                    .run(
+                                        self.catalog_project(&current, &reference),
+                                        CommitEffect::NotCommitted,
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => PrecheckedOldProject::Live(reference),
+                                    Err(error) if hidden(&error) => {
+                                        PrecheckedOldProject::Unavailable(reference)
+                                    }
+                                    Err(error) => PrecheckedOldProject::Error(error),
+                                };
+                                Some(checked)
+                            }
+                            Ok(None) => None,
+                            Err(error) => Some(PrecheckedOldProject::Error(error)),
+                        },
+                        Err(PortError::Domain(DomainError::ResourceNotFound)) => None,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    None
+                };
             let role = if project_check.is_ok()
                 && let Some(role) = &active_role
             {
@@ -1068,9 +1122,11 @@ impl ControlService {
                     ) {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    if !expected_project_hint.matches(old_project.as_ref()) {
-                        return Err(invalid(ValidationReason::ScopeMismatch));
-                    }
+                    check_expected_episode_project(
+                        &expected_project_hint,
+                        old_project.as_ref(),
+                        prechecked_preserved.as_ref(),
+                    )?;
                     let is_full = full_name.is_some();
                     let effective_project = if !is_full
                         && project_hint.is_none()
@@ -1078,11 +1134,15 @@ impl ControlService {
                     {
                         match old_project {
                             Some(preserved) => match prechecked_preserved {
-                                Some(Ok(checked)) if checked == preserved => Some(preserved),
-                                Some(Ok(_)) | None => {
+                                Some(PrecheckedOldProject::Live(checked))
+                                    if checked == preserved =>
+                                {
+                                    Some(preserved)
+                                }
+                                Some(PrecheckedOldProject::Error(error)) => return Err(error),
+                                _ => {
                                     return Err(DomainError::ResourceNotFound.into());
                                 }
-                                Some(Err(error)) => return Err(error),
                             },
                             None => None,
                         }

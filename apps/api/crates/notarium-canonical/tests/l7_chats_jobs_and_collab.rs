@@ -6065,6 +6065,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
             extra_spaces: BTreeSet::new(),
             project_folders: BTreeSet::new(),
             approved_abilities: Vec::new(),
+            approved_abilities_auth: None,
         };
         store.acquire_egress(account, req, Cancellation::default())
     };
@@ -6683,6 +6684,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
             extra_spaces: BTreeSet::from([foreign_scope.space_id.clone()]),
             project_folders: BTreeSet::new(),
             approved_abilities: Vec::new(),
+            approved_abilities_auth: None,
         };
         store.acquire_egress(account, req, Cancellation::default())
     };
@@ -7071,6 +7073,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
                 approved_abilities: Vec::new(),
+                approved_abilities_auth: None,
             },
             Cancellation::default(),
         )
@@ -7306,6 +7309,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
                 approved_abilities: Vec::new(),
+                approved_abilities_auth: None,
             },
             Cancellation::default(),
         )
@@ -7325,6 +7329,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
                 approved_abilities: Vec::new(),
+                approved_abilities_auth: None,
             },
             Cancellation::default(),
         )
@@ -7350,6 +7355,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
                 approved_abilities: Vec::new(),
+                approved_abilities_auth: None,
             },
             Cancellation::default(),
         )
@@ -7738,9 +7744,9 @@ async fn postgres_title_aliases_recorded_on_collab_observation_and_schema() {
 ///   `read_chat_context`, and `read_chat_compaction_prefix`, including
 ///   `before + after` combinations and untainted `InvalidRange` rejection.
 /// - Adaptive redaction checkpoint invalidation marks ONLY on-branch descendant
-///   compactions stale across both multi-hop Align-then-Spine (`<= 256`
-///   compactions, depth >= 512) and downward CTE (`> 256` compactions) paths,
-///   preserving off-branch sibling compactions.
+///   compactions stale across both multi-hop Align-then-Spine (`<= 4096`
+///   raw compactions, depth >= 512) and downward CTE (`> 4096` raw compactions)
+///   paths, preserving off-branch sibling compactions.
 async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg: bool) {
     let scope = HistoryScope {
         space_id: sample_space_id(0x9A),
@@ -8394,9 +8400,10 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
         redacted_downward.value.invalidated_contexts
     );
 
-    // Verify the exact 4096 (Align-then-Spine upper bound) vs 4097 (downward CTE
-    // fallback) redaction boundary using deterministic bulk-seeded compaction chains.
-    for count in [4096u64, 4097u64] {
+    // Verify the exact 4096 (Align-then-Spine upper bound: 4095 on-branch + 1 off-branch
+    // = 4096 total raw compactions) vs 4097 (downward CTE fallback: 4096 on-branch + 1
+    // off-branch = 4097 total raw compactions) redaction boundary.
+    for (raw_total, count) in [(4096u64, 4095u64), (4097u64, 4096u64)] {
         let th_id = ChatThreadId::from_bytes(random_bytes_16());
         store
             .create_chat(
@@ -8472,7 +8479,7 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
         // entry_seq = count + 3 descending directly from `seed_root` (entry_seq=1).
         let max_on = count + 2;
         let off_seq = count + 3;
-        let rev_tag = if count == 4096 { "a4096" } else { "b4097" };
+        let rev_tag = if raw_total == 4096 { "a4096" } else { "b4097" };
         let (seed_on_sql, seed_off_sql) = if is_pg {
             (
                 format!(
@@ -8676,10 +8683,14 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
         tainted_leaf,
     )
     .await;
-    // Submit while a run is active -> `Queued` must taint the caller's BranchTaint!
-    let queued_auth = ctx.auth().with_staged_taint();
-    let queued_ctx =
-        SpaceContext::new(queued_auth.clone(), scope.clone(), ctx.budget.clone()).unwrap();
+    // Submit while a run is active -> `Queued` must taint a genuinely clean caller's
+    // BranchTaint AND persist `ext_space_tainted = 1` on `chat_pending_inputs`.
+    let queued_ctx = owner_ctx(&scope, owner.clone());
+    assert!(
+        !queued_ctx.auth().taint().is_tainted(),
+        "test setup requires queued_ctx to start untainted"
+    );
+    let queued_auth = queued_ctx.auth().clone();
     let queued_input_id = PendingInputId::from_bytes(random_bytes_16());
     let queued_out = store
         .submit_user_chat_input(
@@ -8705,10 +8716,41 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
         queued_auth.taint().is_tainted(),
         "submit_user_chat_input Queued on tainted leaf must taint BranchTaint"
     );
-    // Submit with stale expected_leaf -> `Changed` must ALSO taint BranchTaint!
-    let changed_auth = ctx.auth().with_staged_taint();
-    let changed_ctx =
-        SpaceContext::new(changed_auth.clone(), scope.clone(), ctx.budget.clone()).unwrap();
+    // Verify `list_pending_chat_inputs` sees the persisted row cleanly and taints a clean run.
+    let list_agent_ctx = SpaceContext::new(
+        owner_ctx(&scope, owner.clone())
+            .auth()
+            .for_agent_run(
+                run_taint.clone(),
+                scope.space_id.clone(),
+                ChatAudience::Personal,
+                owner_ctx(&scope, owner.clone()).auth().spaces().clone(),
+            )
+            .unwrap(),
+        scope.clone(),
+        ctx.budget.clone(),
+    )
+    .unwrap();
+    assert!(!list_agent_ctx.auth().taint().is_tainted());
+    let list_agent_auth = list_agent_ctx.auth().clone();
+    let listed_pending = store
+        .list_pending_chat_inputs(list_agent_ctx, taint_thread.clone())
+        .await
+        .unwrap();
+    assert_eq!(listed_pending.len(), 1);
+    assert!(
+        list_agent_auth.taint().is_tainted(),
+        "list_pending_chat_inputs on tainted thread/row must taint BranchTaint"
+    );
+
+    // Submit with stale UNTAINTED `expected_leaf: ZERO` when live `head_leaf_seq` is tainted ->
+    // `Changed` must STILL taint a genuinely clean caller's BranchTaint!
+    let changed_ctx = owner_ctx(&scope, owner.clone());
+    assert!(
+        !changed_ctx.auth().taint().is_tainted(),
+        "test setup requires changed_ctx to start untainted"
+    );
+    let changed_auth = changed_ctx.auth().clone();
     let changed_out = store
         .submit_user_chat_input(
             changed_ctx,
@@ -8731,14 +8773,16 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
     assert!(matches!(changed_out, SubmitUserChatOutcome::Changed));
     assert!(
         changed_auth.taint().is_tainted(),
-        "submit_user_chat_input Changed on tainted leaf must taint BranchTaint"
+        "submit_user_chat_input Changed against tainted live head must taint BranchTaint"
     );
-    // Consume the queued input once, then re-consume with a fresh untainted auth ->
-    // `AlreadyConsumed` must STILL taint BranchTaint!
+
+    // Consume the queued input once, then re-consume with a genuinely clean auth AND
+    // untainted `current_leaf: ZERO` -> `AlreadyConsumed` and its idempotent replay
+    // must BOTH taint BranchTaint!
     let _ = agent_taint;
     let first_consume = store
         .consume_chat_input(
-            ctx.clone(),
+            owner_ctx(&scope, owner.clone()),
             next_mutation(
                 &scope,
                 &owner,
@@ -8755,32 +8799,277 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
         .unwrap();
     assert!(matches!(
         first_consume.value,
-        ConsumedPending::Appended { .. }
+        ConsumedPending::Appended { ref entry, .. } if entry.tainted
     ));
-    let recon_auth = ctx.auth().with_staged_taint();
-    let recon_ctx =
-        SpaceContext::new(recon_auth.clone(), scope.clone(), ctx.budget.clone()).unwrap();
+    let recon_ctx = owner_ctx(&scope, owner.clone());
+    assert!(
+        !recon_ctx.auth().taint().is_tainted(),
+        "test setup requires recon_ctx to start untainted"
+    );
+    let recon_auth = recon_ctx.auth().clone();
+    let already_mut = next_mutation(
+        &scope,
+        &owner,
+        ConsumePending {
+            thread: taint_thread.clone(),
+            input: queued_input_id,
+            expected_active_run: run_taint.clone(),
+            expected_run: run_taint.clone(),
+            current_leaf: ThreadEntrySeq::ZERO,
+        },
+    );
     let already = store
-        .consume_chat_input(
-            recon_ctx,
-            next_mutation(
-                &scope,
-                &owner,
-                ConsumePending {
-                    thread: taint_thread.clone(),
-                    input: queued_input_id,
-                    expected_active_run: run_taint.clone(),
-                    expected_run: run_taint,
-                    current_leaf: tainted_leaf,
-                },
-            ),
-        )
+        .consume_chat_input(recon_ctx, already_mut.clone())
         .await
         .unwrap();
     assert!(matches!(already.value, ConsumedPending::AlreadyConsumed));
     assert!(
         recon_auth.taint().is_tainted(),
-        "consume_chat_input AlreadyConsumed on tainted thread must taint BranchTaint"
+        "consume_chat_input AlreadyConsumed with untainted current_leaf must taint BranchTaint"
+    );
+    let recon_replay_ctx = owner_ctx(&scope, owner.clone());
+    assert!(!recon_replay_ctx.auth().taint().is_tainted());
+    let recon_replay_auth = recon_replay_ctx.auth().clone();
+    let already_replayed = store
+        .consume_chat_input(recon_replay_ctx, already_mut)
+        .await
+        .unwrap();
+    assert!(already_replayed.replayed);
+    assert!(matches!(
+        already_replayed.value,
+        ConsumedPending::AlreadyConsumed
+    ));
+    assert!(
+        recon_replay_auth.taint().is_tainted(),
+        "idempotent replay of tainted AlreadyConsumed must taint BranchTaint"
+    );
+
+    // `BranchChanged` with tainted pending input (`ext_space_tainted = 1`) queued on an
+    // untainted branch and consumed against a different untainted sibling branch:
+    // both the initial `BranchChanged` and its idempotent replay must taint a clean caller!
+    let bc_thread = ChatThreadId::from_bytes(random_bytes_16());
+    store
+        .create_chat(
+            owner_ctx(&scope, owner.clone()),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateChat {
+                    thread: bc_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner.clone(),
+                    project_folder: None,
+                    title: "BranchChanged Taint".to_owned(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let clean_root = store
+        .append_chat(
+            owner_ctx(&scope, owner.clone()),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: bc_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("clean-root".to_owned()),
+                    tainted: false,
+                    referenced_notes: Vec::new(),
+                    compacts_through: None,
+                    tool_calls: Vec::new(),
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value
+        .seq;
+    let clean_branch_a = store
+        .append_chat(
+            owner_ctx(&scope, owner.clone()),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: bc_thread.clone(),
+                    parent: clean_root,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("clean-branch-a".to_owned()),
+                    tainted: false,
+                    referenced_notes: Vec::new(),
+                    compacts_through: None,
+                    tool_calls: Vec::new(),
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value
+        .seq;
+    store
+        .fork_chat(
+            owner_ctx(&scope, owner.clone()),
+            next_mutation(
+                &scope,
+                &owner,
+                ForkChat {
+                    thread: bc_thread.clone(),
+                    parent: clean_root,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let clean_branch_b = store
+        .append_chat(
+            owner_ctx(&scope, owner.clone()),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: bc_thread.clone(),
+                    parent: clean_root,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("clean-branch-b".to_owned()),
+                    tainted: false,
+                    referenced_notes: Vec::new(),
+                    compacts_through: None,
+                    tool_calls: Vec::new(),
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value
+        .seq;
+    let run_bc = AgentRunId::from_bytes(random_bytes_16());
+    let _agent_bc = claim_run(
+        store,
+        owner_ctx(&scope, owner.clone()),
+        ChatAudience::Personal,
+        &bc_thread,
+        &run_bc,
+        clean_branch_b,
+    )
+    .await;
+    let tainted_submitter = owner_ctx(&scope, owner.clone());
+    tainted_submitter.auth().taint().mark_external_read();
+    let bc_input_id = PendingInputId::from_bytes(random_bytes_16());
+    let bc_queued = store
+        .submit_user_chat_input(
+            tainted_submitter,
+            SubmitUserChatInput {
+                identity: CommandIdentity {
+                    scope: scope.clone(),
+                    actor: owner.clone(),
+                    key: CommandKey::from_bytes(random_bytes_16()),
+                    hash: ContentDigest::from_bytes([0x9E; 32]),
+                },
+                id: bc_input_id.clone(),
+                thread: bc_thread.clone(),
+                expected_leaf: clean_branch_b,
+                body: "tainted-pending-on-clean-leaf".to_owned(),
+                mentions_agent: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(bc_queued, SubmitUserChatOutcome::Queued(_)));
+    store
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE chat_pending_inputs SET queued_base_leaf_seq = {} WHERE space_id = '{}' AND thread_id = '{}' AND input_id = '{}'",
+            clean_branch_a.get(),
+            scope.space_id.as_str(),
+            bc_thread.as_str(),
+            bc_input_id.as_str(),
+        ))
+        .await
+        .unwrap();
+    // Also verify `list_pending_chat_inputs` taints a clean AgentRun when the thread's
+    // head_leaf_seq (`clean_branch_b`) is untainted but a pending row has `ext_space_tainted = 1`.
+    let list_bc_ctx = SpaceContext::new(
+        owner_ctx(&scope, owner.clone())
+            .auth()
+            .for_agent_run(
+                run_bc.clone(),
+                scope.space_id.clone(),
+                ChatAudience::Personal,
+                owner_ctx(&scope, owner.clone()).auth().spaces().clone(),
+            )
+            .unwrap(),
+        scope.clone(),
+        ctx.budget.clone(),
+    )
+    .unwrap();
+    assert!(!list_bc_ctx.auth().taint().is_tainted());
+    let list_bc_auth = list_bc_ctx.auth().clone();
+    let listed_bc = store
+        .list_pending_chat_inputs(list_bc_ctx, bc_thread.clone())
+        .await
+        .unwrap();
+    assert_eq!(listed_bc.len(), 1);
+    assert!(
+        list_bc_auth.taint().is_tainted(),
+        "list_pending_chat_inputs must taint when a pending row has ext_space_tainted = 1 on an untainted head"
+    );
+    let bc_ctx = owner_ctx(&scope, owner.clone());
+    assert!(!bc_ctx.auth().taint().is_tainted());
+    let bc_auth = bc_ctx.auth().clone();
+    let bc_mut = next_mutation(
+        &scope,
+        &owner,
+        ConsumePending {
+            thread: bc_thread,
+            input: bc_input_id,
+            expected_active_run: run_bc.clone(),
+            expected_run: run_bc,
+            current_leaf: clean_branch_b,
+        },
+    );
+    let bc_out = store
+        .consume_chat_input(bc_ctx, bc_mut.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        bc_out.value,
+        ConsumedPending::BranchChanged { queued, current }
+            if queued == clean_branch_a && current == clean_branch_b
+    ));
+    assert!(
+        bc_auth.taint().is_tainted(),
+        "consume_chat_input BranchChanged for tainted pending row must taint BranchTaint"
+    );
+    let bc_replay_ctx = owner_ctx(&scope, owner.clone());
+    assert!(!bc_replay_ctx.auth().taint().is_tainted());
+    let bc_replay_auth = bc_replay_ctx.auth().clone();
+    let bc_replayed = store
+        .consume_chat_input(bc_replay_ctx, bc_mut)
+        .await
+        .unwrap();
+    assert!(bc_replayed.replayed);
+    assert!(matches!(
+        bc_replayed.value,
+        ConsumedPending::BranchChanged { queued, current }
+            if queued == clean_branch_a && current == clean_branch_b
+    ));
+    assert!(
+        bc_replay_auth.taint().is_tainted(),
+        "idempotent replay of tainted BranchChanged must taint BranchTaint"
     );
 }
 

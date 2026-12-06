@@ -574,7 +574,7 @@ fn split_yaml_mapping_colon(text: &str) -> Option<(&str, &str)> {
             continue;
         }
         match ch {
-            '"' | '\'' => quote = Some(ch),
+            '"' | '\'' if prev.is_none() => quote = Some(ch),
             '#' if prev.is_none_or(|c| c == ' ' || c == '\t') => return None,
             ':' => return Some((&text[..idx], &text[idx + 1..])),
             _ => {}
@@ -586,6 +586,7 @@ fn split_yaml_mapping_colon(text: &str) -> Option<(&str, &str)> {
 
 fn advance_yaml_inline_state(text: &str, open_quote: &mut Option<char>, flow_depth: &mut usize) {
     let mut prev: Option<char> = None;
+    let mut at_node_start = open_quote.is_none();
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         if let Some(quote) = *open_quote {
@@ -595,6 +596,7 @@ fn advance_yaml_inline_state(text: &str, open_quote: &mut Option<char>, flow_dep
                     continue;
                 } else if ch == '"' {
                     *open_quote = None;
+                    at_node_start = false;
                 }
             } else if ch == '\'' {
                 if chars.peek() == Some(&'\'') {
@@ -603,21 +605,55 @@ fn advance_yaml_inline_state(text: &str, open_quote: &mut Option<char>, flow_dep
                     continue;
                 } else {
                     *open_quote = None;
+                    at_node_start = false;
                 }
             }
             prev = Some(ch);
             continue;
         }
-        match ch {
-            '#' if prev.is_none_or(|c| c == ' ' || c == '\t') => break,
-            '"' | '\''
-                if prev.is_none_or(|c| matches!(c, ' ' | '\t' | ':' | ',' | '[' | '{' | '-')) =>
-            {
-                *open_quote = Some(ch);
+        if ch == '#' && prev.is_none_or(|c| c == ' ' || c == '\t') {
+            break;
+        }
+        if *flow_depth == 0 {
+            if at_node_start {
+                match ch {
+                    ' ' | '\t' => {}
+                    '-' if chars.peek().is_none_or(|&next| next == ' ' || next == '\t') => {}
+                    '"' | '\'' => {
+                        *open_quote = Some(ch);
+                        at_node_start = false;
+                    }
+                    '[' | '{' => {
+                        *flow_depth = flow_depth.saturating_add(1);
+                        at_node_start = true;
+                    }
+                    _ => at_node_start = false,
+                }
             }
-            '[' | '{' => *flow_depth = flow_depth.saturating_add(1),
-            ']' | '}' => *flow_depth = flow_depth.saturating_sub(1),
-            _ => {}
+        } else {
+            match ch {
+                ' ' | '\t' => {}
+                ',' => at_node_start = true,
+                ':' if chars.peek().is_none_or(|&next| {
+                    matches!(next, ' ' | '\t' | ',' | '[' | '{' | ']' | '}' | '"' | '\'')
+                }) =>
+                {
+                    at_node_start = true;
+                }
+                '"' | '\'' if at_node_start => {
+                    *open_quote = Some(ch);
+                    at_node_start = false;
+                }
+                '[' | '{' if at_node_start => {
+                    *flow_depth = flow_depth.saturating_add(1);
+                    at_node_start = true;
+                }
+                ']' | '}' => {
+                    *flow_depth = flow_depth.saturating_sub(1);
+                    at_node_start = false;
+                }
+                _ => at_node_start = false,
+            }
         }
         prev = Some(ch);
     }
@@ -997,6 +1033,34 @@ mod tests {
             Some(key.clone()),
             "recover_top_level_id must split bare-CR lines cleanly"
         );
+
+        // Quotes and flow brackets inside YAML plain scalars, as well as apostrophes
+        // inside plain mapping keys preceding a block scalar, must NOT trap the
+        // scanner in an open quote/flow state and swallow a subsequent top-level `id:`.
+        for (label, malformed) in [
+            (
+                "space-preceded apostrophe in plain scalar",
+                format!("title: Back to the '90s\nid: {}\nbad: [", key.as_str()),
+            ),
+            (
+                "space-preceded double-quote in plain scalar",
+                format!("title: Say \"hi\nid: {}\nbad: [", key.as_str()),
+            ),
+            (
+                "mid-plain-scalar flow bracket",
+                format!("title: Draft [v1\nid: {}\nbad: [", key.as_str()),
+            ),
+            (
+                "apostrophe in plain mapping key before block scalar",
+                format!("don't: |\n  note: \"unclosed\nid: {}\nbad: [", key.as_str()),
+            ),
+        ] {
+            assert_eq!(
+                recover_top_level_id(&malformed),
+                Some(key.clone()),
+                "recover_top_level_id failed for {label}"
+            );
+        }
 
         // Bare-`\r` interior YAML and CRLF `nota` blocks must both parse and patch cleanly.
         for (label, doc) in [

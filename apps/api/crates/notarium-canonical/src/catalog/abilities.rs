@@ -98,7 +98,7 @@ async fn find_active_abilities_folder_tx(
         .transpose()
 }
 
-async fn classify_ability_scope_tx(
+pub(super) async fn classify_ability_scope_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     parent_folder_id: &FolderId,

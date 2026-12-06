@@ -275,6 +275,44 @@ async fn both_dialects_have_the_same_schema_and_constraints() {
             .is_err(),
         "PostgreSQL must enforce 2048B composite index bound on provider_call_log(run_id, call_id)"
     );
+    let rev_pending_sql = "INSERT INTO revocation_events(event_id,selector,reason,authority_version,committed_at,delivered_at,attempts) VALUES ($1,$2,'test',1,10,NULL,0)";
+    assert!(
+        sqlx::query(rev_pending_sql)
+            .bind(&long_id)
+            .bind(&long_proj)
+            .execute(&mut local)
+            .await
+            .is_err(),
+        "SQLite must enforce 2048B composite index bound on pending revocation_events(selector, event_id)"
+    );
+    assert!(
+        sqlx::query(rev_pending_sql)
+            .bind(&long_id)
+            .bind(&long_proj)
+            .execute(&mut cloud)
+            .await
+            .is_err(),
+        "PostgreSQL must enforce 2048B composite index bound on pending revocation_events(selector, event_id)"
+    );
+    let rev_delivered_sql = "INSERT INTO revocation_events(event_id,selector,reason,authority_version,committed_at,delivered_at,attempts) VALUES ($1,$2,'test',1,10,20,1)";
+    assert!(
+        sqlx::query(rev_delivered_sql)
+            .bind(&long_id)
+            .bind(&long_proj)
+            .execute(&mut local)
+            .await
+            .is_ok(),
+        "SQLite must allow delivered revocation_events outside partial index revocation_pending_selector"
+    );
+    assert!(
+        sqlx::query(rev_delivered_sql)
+            .bind(&long_id)
+            .bind(&long_proj)
+            .execute(&mut cloud)
+            .await
+            .is_ok(),
+        "PostgreSQL must allow delivered revocation_events outside partial index revocation_pending_selector"
+    );
     let bad_pat_sql = "INSERT INTO pats(token_id,secret_hash,user_id,name,scope,created_at,ability_write) VALUES ('pat_12345678',$1,'principal_A','bad-read','read',0,1)";
     assert!(
         sqlx::query(bad_pat_sql)

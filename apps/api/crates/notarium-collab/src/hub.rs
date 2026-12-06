@@ -870,13 +870,18 @@ impl HubInner {
     }
 
     /// Marks `id` as having entered a room join attempt so subsequent policy
-    /// eviction records settlement against that room; rejects already-stopped
-    /// or revoked peers under `self.peers`.
+    /// eviction records settlement against that room. Acquires `PeerGuard::state`
+    /// via `guard.hold_admission()` before locking `self.peers` to preserve the
+    /// acyclic lock order `PeerGuard::state -> HubInner::peers -> HubInner::active`
+    /// and prevent self-deadlock if credential validation triggers `close_locked`.
     fn mark_peer_admitted(&self, id: u64, guard: &PeerGuard) -> bool {
-        let mut peers = self.peers.lock().expect("peer registry");
-        if guard.stopped().is_cancelled() || guard.check().is_err() {
+        let Ok(_admission) = guard.hold_admission() else {
+            return false;
+        };
+        if guard.stopped().is_cancelled() {
             return false;
         }
+        let mut peers = self.peers.lock().expect("peer registry");
         if let Some(peer) = peers.get_mut(&id) {
             peer.admitted = true;
             true
@@ -2778,6 +2783,71 @@ mod tests {
             active_room.tracked_policy_eviction_len(),
             0,
             "unadmitted PendingPeer closing with POLICY must not pollute active room evictions"
+        );
+
+        // Unadmitted `PendingPeer` evicted via `evict_matching` (`CollabHub::revoke`)
+        // must also leave `affected` empty and avoid polluting active room evictions.
+        let pending_revoke_cancel = Cancellation::default();
+        let pending_revoke_guard = PeerGuard::new(CollabSessionAuth::new(
+            Box::new(NoopLease),
+            pending_revoke_cancel,
+            None,
+        ));
+        hub.0.peers.lock().unwrap().insert(
+            204,
+            PeerRegistration {
+                scope: scope.clone(),
+                note: note.clone(),
+                evicted_scope: scope_a.clone(),
+                guard: Arc::downgrade(&pending_revoke_guard),
+                admitted: false,
+            },
+        );
+        pending_revoke_guard.attach_hub_registration(Arc::downgrade(&hub.0), 204);
+        let affected_pending = hub
+            .0
+            .evict_matching(&RevocationSelector::Space(scope.space_id.clone()), 1);
+        assert!(
+            affected_pending.is_empty(),
+            "evict_matching on unadmitted PendingPeer must not report affected rooms"
+        );
+        assert_eq!(
+            active_room.tracked_policy_eviction_len(),
+            0,
+            "evict_matching on unadmitted PendingPeer must not pollute active room evictions"
+        );
+
+        // `mark_peer_admitted` on an already-expired guard (where `hold_admission()`
+        // invokes `close_locked -> unregister_peer`) must return `false` without
+        // self-deadlocking on `HubInner::peers` and without recording a policy eviction.
+        let stale_admit_guard = PeerGuard::new(CollabSessionAuth::new(
+            Box::new(NoopLease),
+            Cancellation::default(),
+            Some(tokio::time::Instant::now() - Duration::from_secs(1)),
+        ));
+        hub.0.peers.lock().unwrap().insert(
+            205,
+            PeerRegistration {
+                scope: scope.clone(),
+                note: note.clone(),
+                evicted_scope: scope_a.clone(),
+                guard: Arc::downgrade(&stale_admit_guard),
+                admitted: false,
+            },
+        );
+        stale_admit_guard.attach_hub_registration(Arc::downgrade(&hub.0), 205);
+        assert!(
+            !hub.0.mark_peer_admitted(205, &stale_admit_guard),
+            "mark_peer_admitted must reject expired guard without deadlocking"
+        );
+        assert!(
+            !hub.0.peers.lock().unwrap().contains_key(&205),
+            "expired guard rejected in mark_peer_admitted must be unregistered cleanly"
+        );
+        assert_eq!(
+            active_room.tracked_policy_eviction_len(),
+            0,
+            "unadmitted expired peer rejected during mark_peer_admitted must not record policy eviction"
         );
 
         let expired_cancel = Cancellation::default();

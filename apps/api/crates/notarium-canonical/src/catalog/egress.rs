@@ -535,7 +535,19 @@ impl ProviderEgressCatalogPort for CanonicalStore {
             {
                 return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
             }
-            let mut spaces = request
+            let abilities_auth = match &request.approved_abilities_auth {
+                Some(auth) => {
+                    if auth.principal() != ctx.auth().principal()
+                        || auth.kind() != ctx.auth().kind()
+                        || auth.credential() != ctx.auth().credential()
+                    {
+                        return Err(DomainError::AccessDenied.into());
+                    }
+                    auth.clone()
+                }
+                None => ctx.auth().clone(),
+            };
+            let mut disclosure_spaces = request
                 .origins
                 .iter()
                 .map(|origin| {
@@ -546,10 +558,20 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 })
                 .chain(std::iter::once(Ok(request.primary.space_id.clone())))
                 .collect::<Result<BTreeSet<_>, _>>()?;
-            spaces.extend(request.extra_spaces.iter().cloned());
+            disclosure_spaces.extend(request.extra_spaces.iter().cloned());
+            if disclosure_spaces
+                .iter()
+                .any(|space| !ctx.auth().spaces().contains_key(space))
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let mut spaces = disclosure_spaces.clone();
             for approved in &request.approved_abilities {
                 match &approved.identity {
                     notarium_core::ports::AbilityIdentity::Note { note } => {
+                        if !abilities_auth.spaces().contains_key(&note.space_id) {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
                         spaces.insert(note.space_id.clone());
                     }
                     notarium_core::ports::AbilityIdentity::System { .. } => {
@@ -559,12 +581,6 @@ impl ProviderEgressCatalogPort for CanonicalStore {
             }
             if spaces.len() > MAX_PROVIDER_SOURCE_SPACES {
                 return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-            }
-            if spaces
-                .iter()
-                .any(|space| !ctx.auth().spaces().contains_key(space))
-            {
-                return Err(DomainError::ResourceNotFound.into());
             }
             if request
                 .project
@@ -590,7 +606,7 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                     _ = cancellation.cancelled() => Err(cancelled()),
                     _ = ctx.budget.cancellation.cancelled() => Err(cancelled()),
                     _ = tokio::time::sleep_until(deadline) => Err(expired()),
-                    rows = snapshot(&mut connection, &ctx, &request, spaces) => rows,
+                    rows = snapshot(&mut connection, &ctx, &abilities_auth, &request, spaces, &disclosure_spaces) => rows,
                 }
             };
             let (current, verified_spaces, pending_taint) = match snapshot_result {
@@ -618,8 +634,10 @@ impl ProviderEgressCatalogPort for CanonicalStore {
 async fn snapshot(
     tx: &mut BackendConn<'_>,
     ctx: &AccountContext,
+    abilities_auth: &EngineAuthContext,
     request: &ProviderEgressRequest,
     spaces: BTreeSet<SpaceId>,
+    disclosure_spaces: &BTreeSet<SpaceId>,
 ) -> Result<
     (
         Vec<ProviderCurrentContent>,
@@ -830,6 +848,16 @@ async fn snapshot(
         {
             return Err(DomainError::ResourceNotFound.into());
         }
+        let classified = super::abilities::classify_ability_scope_tx(
+            tx,
+            record,
+            &live_row.parent_folder_id,
+            &mut live_ancestry,
+        )
+        .await?;
+        if classified.as_ref() != Some(&approved.scope) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         let (live_facts, _) = live_ancestry
             .build_resource_facts_tx(
                 tx,
@@ -840,7 +868,7 @@ async fn snapshot(
                 true,
             )
             .await?;
-        ctx.auth().can_view_resource(&live_facts)?;
+        abilities_auth.can_view_resource(&live_facts)?;
     }
 
     let mut result = Vec::with_capacity(request.origins.len());
@@ -937,7 +965,11 @@ async fn snapshot(
     .await?;
     verify_derived_chat_redacted_ancestors_tx(tx, &derived_entries).await?;
 
-    let verified_spaces = records.into_values().map(|record| record.space).collect();
+    let verified_spaces = records
+        .into_iter()
+        .filter(|(id, _)| disclosure_spaces.contains(id))
+        .map(|(_, record)| record.space)
+        .collect();
     Ok((result, verified_spaces, taint.into_pending()))
 }
 

@@ -202,6 +202,7 @@ pub struct AgentRunSupervisor {
 type ThreadKey = (SpaceId, ChatThreadId);
 
 const MAX_ABANDONED_CLAIMS: usize = 512;
+const MAX_ABANDONED_PER_THREAD: usize = 4;
 
 struct SupervisorState {
     registry: Arc<ToolRegistry>,
@@ -964,6 +965,8 @@ impl AgentRunSupervisor {
                         && let Ok(latest) = service
                             .thread_at(latest_ctx, &thread, ThreadEntrySeq::ZERO)
                             .await
+                        && latest.thread.revision != current.thread.revision
+                        && latest.thread.updated_seq > current.thread.updated_seq
                     {
                         if let Some(hold) = hold.as_mut() {
                             hold.record_watermark(
@@ -1294,14 +1297,40 @@ impl AgentRunSupervisor {
         if self.inner.shutdown.is_cancelled() {
             return;
         }
-        if state.abandoned_len() >= MAX_ABANDONED_CLAIMS {
+        let already_tracked = state
+            .abandoned
+            .get(&key)
+            .is_some_and(|runs| runs.contains_key(&run.id));
+        if !already_tracked
+            && (state.abandoned_len() >= MAX_ABANDONED_CLAIMS
+                || state.abandoned.get(&key).map_or(0, BTreeMap::len) >= MAX_ABANDONED_PER_THREAD)
+        {
             state.prune_dead_abandoned();
         }
-        state
-            .abandoned
-            .entry(key)
-            .or_default()
-            .insert(run.id.clone(), run.claim_target());
+        let target = run.claim_target();
+        let total = state.abandoned_len();
+        if let Some(runs) = state.abandoned.get_mut(&key) {
+            let mut total = total;
+            if !runs.contains_key(&run.id) {
+                while runs.len() >= MAX_ABANDONED_PER_THREAD {
+                    if runs.pop_first().is_some() {
+                        total = total.saturating_sub(1);
+                    }
+                }
+            }
+            if runs.contains_key(&run.id) || total < MAX_ABANDONED_CLAIMS {
+                runs.insert(run.id.clone(), target);
+            } else if !runs.is_empty() {
+                let _ = runs.pop_first();
+                runs.insert(run.id.clone(), target);
+            }
+        } else if total < MAX_ABANDONED_CLAIMS {
+            state
+                .abandoned
+                .entry(key)
+                .or_default()
+                .insert(run.id.clone(), target);
+        }
     }
 
     pub(super) fn clear_abandoned_claim(
@@ -1567,11 +1596,23 @@ impl AgentRunSupervisor {
             if self.inner.shutdown.is_cancelled() {
                 return Ok(LaunchOutcome::Settled(owner_unavailable()));
             }
-            if threads.abandoned_len() >= MAX_ABANDONED_CLAIMS {
+            let thread_abandoned = threads.abandoned.get(&key).map_or(0, BTreeMap::len);
+            if threads.abandoned_len() >= MAX_ABANDONED_CLAIMS
+                || thread_abandoned >= MAX_ABANDONED_PER_THREAD
+            {
                 threads.prune_dead_abandoned();
-                if threads.abandoned_len() >= MAX_ABANDONED_CLAIMS
-                    && !threads.abandoned.contains_key(&key)
+                let thread_abandoned = threads.abandoned.get(&key).map_or(0, BTreeMap::len);
+                let will_reclaim_tracked = predecessor_id.is_none()
+                    && thread.active_run.as_ref().is_some_and(|previous| {
+                        threads
+                            .abandoned
+                            .get(&key)
+                            .is_some_and(|runs| runs.contains_key(previous))
+                    });
+                if !will_reclaim_tracked
                     && predecessor_id.is_none()
+                    && (threads.abandoned_len() >= MAX_ABANDONED_CLAIMS
+                        || thread_abandoned >= MAX_ABANDONED_PER_THREAD)
                 {
                     return Ok(LaunchOutcome::Settled(owner_unavailable()));
                 }
@@ -1596,6 +1637,25 @@ impl AgentRunSupervisor {
             {
                 ReclaimOutcome::Cleared => {
                     thread.active_run = None;
+                    let saturated = {
+                        let mut threads = self
+                            .inner
+                            .threads
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if threads.abandoned_len() >= MAX_ABANDONED_CLAIMS
+                            || threads.abandoned.get(&key).map_or(0, BTreeMap::len)
+                                >= MAX_ABANDONED_PER_THREAD
+                        {
+                            threads.prune_dead_abandoned();
+                        }
+                        threads.abandoned_len() >= MAX_ABANDONED_CLAIMS
+                            || threads.abandoned.get(&key).map_or(0, BTreeMap::len)
+                                >= MAX_ABANDONED_PER_THREAD
+                    };
+                    if saturated {
+                        return Ok(LaunchOutcome::Settled(owner_unavailable()));
+                    }
                 }
                 ReclaimOutcome::Changed => {
                     return Ok(LaunchOutcome::Settled(owner_unavailable()));

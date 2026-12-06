@@ -1022,6 +1022,9 @@ impl ProjectionEngine {
                                 DomainError::validation(ValidationReason::InvalidCutoff).into()
                             );
                         }
+                        if required > SpaceSeq::ZERO {
+                            authorize_space_entry(&permit, &staged, &initial.root_folder_id, true)?;
+                        }
                         head
                     };
                     let target = head.max(required);
@@ -1163,6 +1166,14 @@ impl ProjectionEngine {
                             ) =>
                     {
                         continue;
+                    }
+                    Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                        // If a non-zero causal cutoff was verified against this
+                        // Space's live head before the negative folder lookup,
+                        // commit staged taint so `ResourceNotFound` cannot act
+                        // as a zero-taint foreign `head()` oracle.
+                        ctx.commit_staged_taint(&staged);
+                        return Err(DomainError::ResourceNotFound.into());
                     }
                     result => return result,
                 }

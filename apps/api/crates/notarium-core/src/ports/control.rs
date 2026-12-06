@@ -290,6 +290,9 @@ pub enum ExpectedEpisodeProject {
     Unscoped,
     /// Require the session's stored `project_hint` to equal this project.
     Project(FolderRef),
+    /// Require the session's stored `project_hint` to be a non-null, currently
+    /// unavailable/hidden project (`EpisodeDiagnostic::ProjectUnavailable`).
+    Unavailable,
 }
 
 impl ExpectedEpisodeProject {
@@ -305,6 +308,16 @@ impl ExpectedEpisodeProject {
             Self::Any => true,
             Self::Unscoped => current.is_none(),
             Self::Project(expected) => current == Some(expected),
+            Self::Unavailable => false,
+        }
+    }
+
+    pub fn matches_live(&self, current: Option<&FolderRef>, unavailable: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Unscoped => current.is_none() && !unavailable,
+            Self::Project(expected) => !unavailable && current == Some(expected),
+            Self::Unavailable => unavailable,
         }
     }
 }

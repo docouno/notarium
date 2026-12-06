@@ -3391,6 +3391,81 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
         "pg={pg}: expired pin_deadline claim must leave zero schedule_runs rows"
     );
 
+    // `ScheduleAbilityPin::ProjectUnavailable` separation:
+    // 1. A project-scoped schedule whose project disappears pauses on claim with
+    //    `SchedulePauseReason::SpaceUnavailable` (NOT `RoleChanged`).
+    // 2. Creating a new schedule on that unavailable project fails with
+    //    `DomainError::ResourceNotFound` (NOT `InvalidState`).
+    let proj_sched_id = ScheduleId::from_bytes([0x7A; 16]);
+    let mut proj_def = base_def.clone();
+    proj_def.title = "Project Unavailable Check".into();
+    proj_def.project = Some(proj_ref.clone());
+    let proj_created = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 251).await,
+                input: CreateSchedule {
+                    id: proj_sched_id.clone(),
+                    definition: proj_def.clone(),
+                    approved_skills: Vec::new(),
+                    next_slot: exp_slot,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    // Remove `proj_ref` from the catalog so `pin_schedule_approval` returns `ProjectUnavailable`.
+    fixture
+        .catalog
+        .project_entries
+        .lock()
+        .unwrap()
+        .remove(&(proj_ref.space_id.clone(), proj_ref.folder_id.clone()));
+    let unavail_claim = service
+        .claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: proj_sched_id.clone(),
+                slot: exp_slot,
+                current_role: role.clone(),
+                expected: proj_created.revision,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            unavail_claim,
+            ScheduleClaim::Paused(SchedulePauseReason::SpaceUnavailable)
+        ),
+        "pg={pg}: missing schedule project must pause with SpaceUnavailable (not RoleChanged), got {unavail_claim:?}"
+    );
+    let create_missing_proj = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 252).await,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([0x7B; 16]),
+                    definition: proj_def,
+                    approved_skills: Vec::new(),
+                    next_slot: exp_slot,
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            create_missing_proj,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: create_schedule with unavailable project must fail ResourceNotFound (not InvalidState), got {create_missing_proj:?}"
+    );
+
     drop(service);
     fixture.close().await;
 }

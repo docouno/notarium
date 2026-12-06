@@ -9839,6 +9839,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
                 approved_abilities: Vec::new(),
+                approved_abilities_auth: None,
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -9882,6 +9883,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
                 approved_abilities: Vec::new(),
+                approved_abilities_auth: None,
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -9905,6 +9907,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
                 approved_abilities: Vec::new(),
+                approved_abilities_auth: None,
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -18665,6 +18668,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
                 approved_abilities: Vec::new(),
+                approved_abilities_auth: None,
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -18699,6 +18703,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
                 approved_abilities: Vec::new(),
+                approved_abilities_auth: None,
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -21634,33 +21639,40 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         ok_page2.err()
     );
 
-    // (c2b) `list_notes` invalid filter syntax (missing `note.` prefix) on a foreign
-    //       project must fail `InvalidQuery` with ZERO taint before target resolution.
-    let (auth_bad_filt, acc_bad_filt) = make_in_app_run(10, human_with_s2.auth().spaces().clone());
-    let bad_filt_err = fixture
-        .registry
-        .call_tool(
-            in_app_ctx(&acc_bad_filt, 44),
-            "list_notes",
-            json!({
-                "project": s2_p1_handle,
-                "filters": { "equals": { "status": "draft" } },
-            }),
-        )
-        .await;
-    assert!(
-        matches!(
-            bad_filt_err,
-            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                if diagnostic.reason == ValidationReason::InvalidQuery
-        ),
-        "pg={pg}: list_notes filter without note. prefix must fail InvalidQuery, got {:?}",
-        bad_filt_err.err()
-    );
-    assert!(
-        !auth_bad_filt.taint().is_tainted(),
-        "pg={pg}: list_notes syntax error on foreign project must not taint BranchTaint"
-    );
+    // (c2b) `list_notes` invalid filter syntax (missing `note.` prefix on
+    //       schema-valid `field`/`fieldAny` keys) on a foreign project must fail
+    //       `InvalidQuery` with ZERO taint inside `Filters::validate_syntax()`
+    //       BEFORE target project resolution.
+    for bad_args in [
+        json!({
+            "project": s2_p1_handle,
+            "field": ["status:draft"],
+        }),
+        json!({
+            "project": s2_p1_handle,
+            "fieldAny": ["status"],
+        }),
+    ] {
+        let (auth_bad_filt, acc_bad_filt) =
+            make_in_app_run(10, human_with_s2.auth().spaces().clone());
+        let bad_filt_err = fixture
+            .registry
+            .call_tool(in_app_ctx(&acc_bad_filt, 44), "list_notes", bad_args)
+            .await;
+        assert!(
+            matches!(
+                bad_filt_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidQuery
+            ),
+            "pg={pg}: list_notes filter without note. prefix must fail InvalidQuery, got {:?}",
+            bad_filt_err.err()
+        );
+        assert!(
+            !auth_bad_filt.taint().is_tainted(),
+            "pg={pg}: list_notes syntax error on foreign project must not taint BranchTaint"
+        );
+    }
 
     // (c2c) `use_role(..., space, session)` on the SAME Space must preserve
     //       `episode.project_hint` (and bind project-scoped roles cleanly), while
@@ -21849,6 +21861,334 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             "pg={pg}: read-only preview rendering healthy activeRole must not emit stale role_unavailable diagnostic, got {:?}",
             resumed_preview["session"].get("diagnostics")
         );
+    })
+    .await;
+
+    // (c2d) Regression checks for:
+    //   1. Direct `SearchPort::search` with `folder: Some(..)` on a foreign Space returning
+    //      zero hits commits `BranchTaint` (no zero-taint folder existence oracle).
+    //   2. `resolve_note_alias_tx` Step 1 ignores unreadable/encrypted `slug_fold` matches
+    //      instead of short-circuiting, preserving self-link rejection via `note_aliases`.
+    //   3. `ProviderEgressRequest.approved_abilities` + `approved_abilities_auth`:
+    //      succeeds under a project-narrowed Keeper auth (`readonly_abilities_in_project_only = true`)
+    //      when un-narrowed schedule auth is supplied, rejects stale revision / wrong `AbilityScope`,
+    //      and rejects `.abilities/` folder rename (even though `note_heads.head_rev_id` is unchanged).
+    box_step(|| async {
+        use notarium_core::{
+            auth::{AuthenticatedCredential, EngineAuthContext, VerifiedHuman},
+            query::{FieldFilterAstV1, Predicate},
+            receipt::AwaitWatermarks,
+        };
+        // 1. Direct `SearchPort::search` with `folder: Some(s2_p1_id)` on foreign `s2`:
+        let (auth_dir_search, _) = make_in_app_run(11, human_with_s2.auth().spaces().clone());
+        assert!(!auth_dir_search.taint().is_tainted());
+        let search_s2_empty = search
+            .search(
+                SpaceContext::new(auth_dir_search.clone(), s2_rec.scope.clone(), budget()).unwrap(),
+                SearchQuery {
+                    text: "!!!".to_owned(),
+                    filter: FieldFilterAstV1 {
+                        version: 1,
+                        predicate: Predicate::All(Vec::new()),
+                    },
+                    classes: BTreeSet::from([DocClass::UserDoc]),
+                    top_k: PageLimit::new(5).unwrap(),
+                    model: None,
+                    causal: CausalBasis::Await(AwaitWatermarks::default()),
+                    include_chats: false,
+                    folder: Some(s2_p1_id.clone()),
+                },
+            )
+            .await
+            .expect("direct folder-targeted search on foreign s2 must succeed");
+        assert!(search_s2_empty.hits.is_empty());
+        assert!(
+            auth_dir_search.taint().is_tainted(),
+            "pg={pg}: direct SearchPort::search with folder: Some(..) on foreign Space must commit BranchTaint even on zero hits"
+        );
+
+        // 2. `resolve_note_alias_tx` Step 1 must not short-circuit on `EncryptedNote` `slug_fold`:
+        let enc_note_id = NoteId::from_bytes([0xD6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        fixture
+            .canonical
+            .create_note(
+                personal_scope.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_scope.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([0xD6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+                        hash: ContentDigest::from_bytes([0xD6; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: enc_note_id,
+                        parent: Some(proj_id.clone()),
+                        slug: "enc-collision".to_owned(),
+                        class: DocClass::EncryptedNote,
+                        carrier: AGE_ARMOR.into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .expect("create EncryptedNote with slug enc-collision");
+        let src_created = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([0xD6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                },
+                "create_note",
+                json!({
+                    "project": proj_handle,
+                    "fileName": "probe-src",
+                    "body": "# enc-collision\n\nBody.",
+                }),
+            )
+            .await
+            .expect("create probe-src note with title enc-collision")
+            .structured_content;
+        let src_ref_str = src_created["noteId"].as_str().unwrap().to_owned();
+        fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([0xD6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+                },
+                "edit_note",
+                json!({
+                    "ref": src_ref_str,
+                    "operation": "replace",
+                    "content": "# Probe Src Renamed\n\nBody.",
+                }),
+            )
+            .await
+            .expect("rename probe-src title to record note_aliases entry for enc-collision");
+        let self_link_err = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([0xD6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]),
+                },
+                "link",
+                json!({
+                    "from": src_ref_str,
+                    "relation": "references",
+                    "toTitle": "enc-collision",
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                self_link_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidQuery
+            ),
+            "pg={pg}: EncryptedNote slug_fold must not short-circuit resolve_note_alias_tx and allow self-link via note_aliases, got {:?}",
+            self_link_err.err()
+        );
+
+        // 3. `acquire_egress` `approved_abilities` + `approved_abilities_auth` + `.abilities/` rename fencing:
+        let pin_role_res = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([0xD6, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                },
+                "create_ability",
+                json!({
+                    "kind": "role",
+                    "name": "egress-pin-role",
+                    "description": "Space role for acquire_egress tip & scope checks",
+                    "instructions": "Egress pin check.",
+                    "scope": { "kind": "space" },
+                }),
+            )
+            .await
+            .expect("create egress-pin-role")
+            .structured_content;
+        let AbilityIdentity::Note { note: pin_note_ref } =
+            AbilityIdentity::parse_mute_key(pin_role_res["ref"].as_str().unwrap()).unwrap()
+        else {
+            panic!("expected note-backed ability ref");
+        };
+        let pin_role_note = pin_note_ref.note_id;
+        let pin_role_meta = fixture
+            .canonical
+            .get_note_metadata(
+                personal_scope.clone(),
+                GetNote {
+                    note: pin_role_note.clone(),
+                    revision: None,
+                    causal: CausalBasis::Await(AwaitWatermarks::default()),
+                },
+            )
+            .await
+            .expect("read egress-pin-role metadata");
+        let pin_role_ref = AbilityRef {
+            identity: AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: personal_scope.scope().space_id.clone(),
+                    note_id: pin_role_note.clone(),
+                },
+            },
+            scope: AbilityScope::Space(personal_scope.scope().space_id.clone()),
+            revision: pin_role_meta.metadata.revision().clone(),
+        };
+        let keeper_run = AgentRunId::from_bytes([0xD6, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let keeper_sched = ScheduleId::from_bytes([0xD6, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let keeper_base = EngineAuthContext::for_human(
+            VerifiedHuman::attest(
+                owner_id.clone(),
+                GrantId::from_bytes([0xD6, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]),
+                human.auth().spaces().clone(),
+                false,
+            )
+            .with_credential(AuthenticatedCredential::ScheduledRun {
+                schedule: keeper_sched,
+                run: keeper_run.clone(),
+                lease: LeaseEpoch::new(1).unwrap(),
+            }),
+        );
+        let unnarrowed_keeper = keeper_base
+            .for_keeper(
+                keeper_run,
+                personal_scope.scope().space_id.clone(),
+                None,
+                BTreeSet::from([NoteRef {
+                    space_id: personal_scope.scope().space_id.clone(),
+                    note_id: pin_role_note.clone(),
+                }]),
+            )
+            .expect("mint un-narrowed keeper auth");
+        // Narrow to project `proj_id` (sets `readonly_abilities_in_project_only = true`, matching search/recall).
+        let narrowed_keeper = unnarrowed_keeper
+            .restrict_to_project(&s1_primary_project)
+            .expect("narrow keeper auth to primary project");
+        let make_egress_req = |approved: Vec<AbilityRef>, auth: Option<EngineAuthContext>| {
+            ProviderEgressRequest {
+                origins: Vec::new(),
+                primary: personal_scope.scope().clone(),
+                project: Some(s1_primary_project.clone()),
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::new(),
+                approved_abilities: approved,
+                approved_abilities_auth: auth,
+            }
+        };
+        // With `approved_abilities_auth = Some(unnarrowed_keeper)`, query-narrowed Keeper succeeds!
+        let mut ok_lease = fixture
+            .canonical
+            .acquire_egress(
+                AccountContext::new(narrowed_keeper.clone(), budget()),
+                make_egress_req(vec![pin_role_ref.clone()], Some(unnarrowed_keeper.clone())),
+                Cancellation::default(),
+            )
+            .await
+            .expect("pg/sqlite: acquire_egress with un-narrowed approved_abilities_auth must succeed for project-narrowed Keeper");
+        ok_lease.close().await.unwrap();
+
+        // Stale revision must fail closed (`ResourceNotFound`).
+        let mut stale_ref = pin_role_ref.clone();
+        stale_ref.revision = RevisionId::from_bytes([0xEE; 16]);
+        let stale_err = fixture
+            .canonical
+            .acquire_egress(
+                AccountContext::new(narrowed_keeper.clone(), budget()),
+                make_egress_req(vec![stale_ref], Some(unnarrowed_keeper.clone())),
+                Cancellation::default(),
+            )
+            .await;
+        assert!(
+            matches!(stale_err, Err(PortError::Domain(DomainError::ResourceNotFound))),
+            "pg={pg}: acquire_egress must reject stale approved ability revision, got {:?}",
+            stale_err.err()
+        );
+
+        // Wrong `AbilityScope` (`Project` instead of `Space`) must fail closed (`ResourceNotFound`).
+        let mut wrong_scope_ref = pin_role_ref.clone();
+        wrong_scope_ref.scope = AbilityScope::Project(s1_primary_project.clone());
+        let wrong_scope_err = fixture
+            .canonical
+            .acquire_egress(
+                AccountContext::new(narrowed_keeper.clone(), budget()),
+                make_egress_req(vec![wrong_scope_ref], Some(unnarrowed_keeper.clone())),
+                Cancellation::default(),
+            )
+            .await;
+        assert!(
+            matches!(wrong_scope_err, Err(PortError::Domain(DomainError::ResourceNotFound))),
+            "pg={pg}: acquire_egress must reject mismatched approved AbilityScope, got {:?}",
+            wrong_scope_err.err()
+        );
+
+        // Renaming `.abilities` -> `disabled-abilities` leaves `note_heads.head_rev_id` untouched,
+        // yet `acquire_egress` MUST reject the ability via `classify_ability_scope_tx`!
+        let abilities_folder_id = pin_role_meta.parent.clone().expect(".abilities parent folder");
+        let renamed_ab = fixture
+            .canonical
+            .rename_folder(
+                personal_scope.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_scope.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([0xD6, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                        hash: ContentDigest::from_bytes([0xD7; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: RenameFolder {
+                        folder: abilities_folder_id.clone(),
+                        name: "disabled-abilities".to_owned(),
+                    },
+                },
+            )
+            .await
+            .expect("rename .abilities to disabled-abilities");
+        let _ = renamed_ab;
+        let renamed_err = fixture
+            .canonical
+            .acquire_egress(
+                AccountContext::new(narrowed_keeper, budget()),
+                make_egress_req(vec![pin_role_ref], Some(unnarrowed_keeper)),
+                Cancellation::default(),
+            )
+            .await;
+        assert!(
+            matches!(renamed_err, Err(PortError::Domain(DomainError::ResourceNotFound))),
+            "pg={pg}: acquire_egress must reject approved ability after .abilities folder rename, got {:?}",
+            renamed_err.err()
+        );
+        // Restore `.abilities` folder name so subsequent test steps see normal state.
+        fixture
+            .canonical
+            .rename_folder(
+                personal_scope.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_scope.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([0xD6, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+                        hash: ContentDigest::from_bytes([0xD8; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: RenameFolder {
+                        folder: abilities_folder_id,
+                        name: ".abilities".to_owned(),
+                    },
+                },
+            )
+            .await
+            .expect("restore .abilities folder slug");
     })
     .await;
 

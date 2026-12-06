@@ -2196,7 +2196,18 @@ async fn use_ability(
                 } else {
                     None
                 };
-            let expected_project_hint = if explicit_project.is_none() && !explicit_space_override {
+            let expected_project_hint = if explicit_project.is_some() {
+                ExpectedEpisodeProject::Any
+            } else if let Some(ep) = &preloaded_episode {
+                if ep
+                    .diagnostics
+                    .contains(&EpisodeDiagnostic::ProjectUnavailable)
+                {
+                    ExpectedEpisodeProject::Unavailable
+                } else {
+                    ExpectedEpisodeProject::exact(ep.project_hint.clone())
+                }
+            } else if !explicit_space_override {
                 ExpectedEpisodeProject::exact(project.clone())
             } else {
                 ExpectedEpisodeProject::Any
@@ -2341,12 +2352,14 @@ async fn bind_episode_role_from_mcp(
                     .control
                     .get_episode(call.account(), episode_id.clone())
                     .await?;
-                if !expected_project_hint.matches(episode.project_hint.as_ref()) {
-                    return Err(invalid(ValidationReason::ScopeMismatch));
-                }
                 let hint_unavailable = episode
                     .diagnostics
                     .contains(&EpisodeDiagnostic::ProjectUnavailable);
+                if !expected_project_hint
+                    .matches_live(episode.project_hint.as_ref(), hint_unavailable)
+                {
+                    return Err(invalid(ValidationReason::ScopeMismatch));
+                }
                 let clear_project_hint = explicit_project.is_none() && explicit_space_override;
                 let effective_project = if let Some(proj) = explicit_project {
                     Some(proj.clone())

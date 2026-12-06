@@ -269,10 +269,11 @@ impl StreamState {
 
     fn apply_redaction(&mut self, redaction: &ThreadRedactionState) -> bool {
         let mut changed = false;
-        let affects_run = redaction
-            .watermark
-            .as_ref()
-            .is_none_or(|wm| wm.seq > self.head.base_seq);
+        let affects_run = redaction.unbounded_generation > self.base_redaction_gen
+            || redaction
+                .watermark
+                .as_ref()
+                .is_none_or(|wm| wm.seq > self.head.base_seq);
         if self.terminal.is_none()
             && redaction.generation > self.base_redaction_gen
             && let Some(wm) = &redaction.watermark
@@ -951,6 +952,58 @@ mod redaction_watermark_tests {
         assert!(!post_cut_state.redacted);
         assert!(post_cut_state.ephemeral.is_some());
         assert!(post_cut_state.aborted_step.is_none());
+
+        // Path A (`CommitEffect::Unknown` without a proven post-redaction watermark):
+        // even when `state.watermark` still holds an earlier redaction's seq (130 <= base_seq 135),
+        // dropping a watermark-less `discard = true` guard must advance `unbounded_generation`
+        // and fail closed on the active stream (discarding ephemeral text and setting `redacted = true`).
+        let gen_before_unknown = rx.borrow().generation;
+        let mut run_after_first = StreamState {
+            head: HeadCursor {
+                base_seq: SpaceSeq::new(135).unwrap(),
+                seq: SpaceSeq::new(135).unwrap(),
+                leaf: ThreadEntrySeq::new(6).unwrap(),
+                revision: rev_r5.clone(),
+            },
+            base_redaction_gen: gen_before_unknown,
+            observed_redaction_gen: gen_before_unknown,
+            redacted: false,
+            terminal: None,
+            entry_tainted: false,
+            last_step: None,
+            ephemeral: Some(EphemeralStep {
+                step: 1,
+                base_leaf: ThreadEntrySeq::new(6).unwrap(),
+                text: "sensitive-before-unknown-redaction".into(),
+                tool_calls: Vec::new(),
+                tool_call_bytes: 0,
+            }),
+            aborted_step: None,
+            sync_seq: 0,
+            ephemeral_seq: 0,
+        };
+        {
+            let _unknown_guard = hub.begin_thread_redaction(&scope, &thread);
+            // No watermark recorded (`CommitEffect::Unknown` whose probe saw no revision advance).
+        }
+        let after_unknown = rx.borrow().clone();
+        assert_eq!(after_unknown.generation, gen_before_unknown + 1);
+        assert_eq!(after_unknown.unbounded_generation, after_unknown.generation);
+        assert_eq!(
+            after_unknown.watermark.as_ref().map(|w| w.seq),
+            Some(SpaceSeq::new(130).unwrap()),
+            "older watermark must not mask the newer unbounded_generation"
+        );
+        assert!(
+            run_after_first.apply_redaction(&after_unknown),
+            "watermark-less discard guard must fail closed even when prior watermark.seq <= base_seq"
+        );
+        assert!(run_after_first.redacted);
+        assert!(run_after_first.ephemeral.is_none());
+        assert_eq!(
+            run_after_first.aborted_step,
+            Some((1, ThreadEntrySeq::new(6).unwrap()))
+        );
     }
 }
 

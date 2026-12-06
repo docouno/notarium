@@ -25088,6 +25088,7 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
                 extra_spaces: Default::default(),
                 project_folders: Default::default(),
                 approved_abilities: Default::default(),
+                approved_abilities_auth: None,
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -25133,6 +25134,7 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
                 extra_spaces: Default::default(),
                 project_folders: Default::default(),
                 approved_abilities: Default::default(),
+                approved_abilities_auth: None,
             },
             notarium_core::ports::Cancellation::default(),
         )

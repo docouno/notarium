@@ -40,6 +40,12 @@ pub(crate) struct RedactionWatermark {
 pub(crate) struct ThreadRedactionState {
     pub pending: usize,
     pub generation: u64,
+    /// Latest redaction generation that finished with `discard = true` and NO
+    /// proven post-redaction `SpaceSeq` watermark (for example, an uncertain
+    /// `CommitEffect::Unknown` redaction whose follow-up probe could not confirm
+    /// a revision advance). Streams whose `base_redaction_gen < unbounded_generation`
+    /// must fail closed even if `watermark` still holds an earlier redaction's seq.
+    pub unbounded_generation: u64,
     pub watermark: Option<RedactionWatermark>,
 }
 
@@ -768,6 +774,9 @@ impl Drop for ThreadRedactionGuard {
                 state.pending = state.pending.saturating_sub(1);
                 if discard {
                     state.generation = state.generation.saturating_add(1);
+                    if watermark.is_none() {
+                        state.unbounded_generation = state.generation;
+                    }
                 }
                 if let Some(incoming) = watermark {
                     match &mut state.watermark {

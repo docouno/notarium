@@ -1831,6 +1831,7 @@ async fn check_ability_notes_and_instance_space(
                 project_folders: BTreeSet::new(),
                 extra_spaces: BTreeSet::new(),
                 approved_abilities: Vec::new(),
+                approved_abilities_auth: None,
             },
             Cancellation::default(),
         )

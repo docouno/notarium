@@ -514,11 +514,16 @@ impl ControlStore {
                                 .map_err(database_not_committed)?,
                         ),
                     };
+                    let pg_commit_ceiling = budget
+                        .remaining_now()
+                        .saturating_add(Duration::from_secs(3))
+                        .clamp(Duration::from_secs(5), Duration::from_secs(60));
                     let mut tx = WriteTransaction {
                         resources: Some(WriteResources {
                             inner,
                             file_fence,
                             schedule_pin: None,
+                            pg_commit_ceiling,
                             _guard: guard,
                             _admission: admission,
                         }),
@@ -703,6 +708,8 @@ pub(crate) enum Transaction {
     Postgres(PgTransaction),
 }
 
+const PG_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(2);
+
 struct ReadResources {
     inner: Transaction,
     _admission: OwnedSemaphorePermit,
@@ -724,7 +731,14 @@ impl ReadTransaction {
             self.resources.take().expect("live read transaction");
         let result = match inner {
             Transaction::Sqlite(tx) => tx.rollback().await.map_err(database_not_committed),
-            Transaction::Postgres(tx) => tx.rollback().await.map_err(database_not_committed),
+            Transaction::Postgres(tx) => {
+                match tokio::time::timeout(PG_ROLLBACK_TIMEOUT, tx.rollback()).await {
+                    Ok(res) => res.map_err(database_not_committed),
+                    Err(_) => Err(PortError::DeadlineExceeded(lease::budget_failure(
+                        CommitEffect::NotCommitted,
+                    ))),
+                }
+            }
         };
         drop(_admission);
         result
@@ -738,6 +752,7 @@ struct WriteResources {
     inner: Transaction,
     file_fence: Option<fence::FileFence>,
     schedule_pin: Option<Box<dyn notarium_core::ports::ScheduleAbilityLease>>,
+    pg_commit_ceiling: Duration,
     _guard: OwnedRwLockReadGuard<()>,
     _admission: OwnedSemaphorePermit,
 }
@@ -746,13 +761,21 @@ impl WriteResources {
         let Self {
             inner,
             schedule_pin,
+            pg_commit_ceiling: _,
             _guard,
             _admission,
             file_fence,
         } = self;
         let result = match inner {
             Transaction::Sqlite(tx) => tx.rollback().await.map_err(database_not_committed),
-            Transaction::Postgres(tx) => tx.rollback().await.map_err(database_not_committed),
+            Transaction::Postgres(tx) => {
+                match tokio::time::timeout(PG_ROLLBACK_TIMEOUT, tx.rollback()).await {
+                    Ok(res) => res.map_err(database_not_committed),
+                    Err(_) => Err(PortError::DeadlineExceeded(lease::budget_failure(
+                        CommitEffect::NotCommitted,
+                    ))),
+                }
+            }
         };
         let fence_result = if let Some(fence) = file_fence {
             fence.release()
@@ -771,6 +794,7 @@ impl WriteResources {
         let Self {
             inner,
             schedule_pin,
+            pg_commit_ceiling,
             _guard,
             _admission,
             file_fence,
@@ -785,7 +809,8 @@ impl WriteResources {
                     const MAX_PG_COMMIT_TIMEOUT: Duration = Duration::from_secs(29);
                     let rem = pin_deadline.saturating_duration_since(std::time::Instant::now());
                     if rem <= PIN_ABORT_THRESHOLD {
-                        let _ = tx.rollback().await;
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(25), tx.rollback()).await;
                         Err(PortError::DeadlineExceeded(lease::budget_failure(
                             CommitEffect::NotCommitted,
                         )))
@@ -828,11 +853,20 @@ impl WriteResources {
                                         CommitEffect::NotCommitted,
                                     )))
                                 } else {
-                                    tx.commit().await.map_err(database)
+                                    let commit_ceiling = Duration::from_millis(commit_ms as u64)
+                                        .saturating_add(Duration::from_secs(2));
+                                    match tokio::time::timeout(commit_ceiling, tx.commit()).await {
+                                        Ok(res) => res.map_err(database),
+                                        Err(_) => Err(PortError::DeadlineExceeded(
+                                            lease::budget_failure(CommitEffect::Unknown),
+                                        )),
+                                    }
                                 }
                             }
                             Ok(Err(err)) => {
-                                let _ = tx.rollback().await;
+                                let _ =
+                                    tokio::time::timeout(Duration::from_millis(25), tx.rollback())
+                                        .await;
                                 Err(database_not_committed(err))
                             }
                             Err(_) => {
@@ -844,7 +878,12 @@ impl WriteResources {
                         }
                     }
                 } else {
-                    tx.commit().await.map_err(database)
+                    match tokio::time::timeout(pg_commit_ceiling, tx.commit()).await {
+                        Ok(res) => res.map_err(database),
+                        Err(_) => Err(PortError::DeadlineExceeded(lease::budget_failure(
+                            CommitEffect::Unknown,
+                        ))),
+                    }
                 }
             }
         };

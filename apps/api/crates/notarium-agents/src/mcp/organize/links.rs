@@ -413,7 +413,7 @@ async fn plan_link_located(
                 .as_ref()
                 .and_then(|snapshot| snapshot.parent.clone());
             if let Some(norm) = notarium_syntax::extract::normalize_wikilink_leaf(name) {
-                let resolved = check
+                let resolved = match check
                     .registry
                     .engine
                     .resolve_note_target(
@@ -421,7 +421,14 @@ async fn plan_link_located(
                         parent.clone(),
                         name.clone(),
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(found) => found,
+                    Err(err) if provider.is_some() && corpus::hidden(&err) => {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    Err(err) => return Err(err),
+                };
                 if resolved.as_ref().is_some_and(|found| {
                     found.space_id == scope.scope().space_id && found.note_id == source
                 }) {
@@ -458,7 +465,15 @@ async fn plan_link_located(
                         )
                         .await
                         {
-                            Ok(meta) => visible_other = Some(meta),
+                            Ok(meta) => {
+                                match corpus::note_metadata(check, &check_scope, &meta.metadata)
+                                    .await
+                                {
+                                    Ok(()) => visible_other = Some(meta),
+                                    Err(err) if corpus::hidden(&err) => {}
+                                    Err(err) => return Err(err),
+                                }
+                            }
                             Err(err) if corpus::hidden(&err) => {}
                             Err(err) => return Err(err),
                         }
@@ -499,14 +514,21 @@ async fn plan_link_located(
                     let pinned_rev = source_snapshot
                         .as_ref()
                         .map(|snapshot| snapshot.metadata.revision().clone());
-                    let (matches_slug, matches_alias) = source_frontmatter_matches_wikilink(
+                    let (matches_slug, matches_alias) = match source_frontmatter_matches_wikilink(
                         check,
                         &check_scope,
                         &source,
                         pinned_rev,
                         &norm,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(matched) => matched,
+                        Err(err) if provider.is_some() && corpus::hidden(&err) => {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        Err(err) => return Err(err),
+                    };
                     if (matches_slug && !other_beats_slug) || (matches_alias && !other_beats_alias)
                     {
                         return Err(invalid(ValidationReason::InvalidQuery));

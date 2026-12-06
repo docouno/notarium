@@ -515,6 +515,7 @@ impl ProviderService {
             let mut egress = job.egress(&parts)?;
             if let Some(keeper) = &keeper {
                 egress.approved_abilities = keeper.approved().cloned().collect();
+                egress.approved_abilities_auth = Some(keeper.probe_auth().clone());
             }
             let extra_spaces = egress.extra_spaces.clone();
             let project_folders = egress.project_folders.clone();
