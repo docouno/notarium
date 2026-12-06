@@ -179,9 +179,10 @@ impl TargetExport {
             )
             .await;
         if result.is_err() {
+            self.lease.mark_closed();
             let _ = active.rollback().await;
         } else {
-            self.lease.restore(active);
+            self.lease.restore(active).await;
         }
         result
     }

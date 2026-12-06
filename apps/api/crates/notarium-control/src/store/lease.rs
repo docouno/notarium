@@ -80,7 +80,10 @@ impl OperationBudget {
     /// run inline; transactions carrying revocation fences or schedule pins keep
     /// their leases held through DB completion.
     pub async fn commit_tx(&self, tx: WriteTransaction) -> Result<(), PortError> {
-        self.check(CommitEffect::NotCommitted)?;
+        if let Err(err) = self.check(CommitEffect::NotCommitted) {
+            self.rollback_tx(tx).await;
+            return Err(err);
+        }
         if tx.has_attached_leases() {
             let handle = tx.spawn_commit();
             return self.await_spawned(handle, "control commit worker").await;
@@ -193,9 +196,20 @@ impl InFlightLease {
     }
 }
 
+const WATCHDOG_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+enum LeaseLifecycle {
+    Idle {
+        tx: LeasedTransaction,
+        slot: Option<OwnedSemaphorePermit>,
+    },
+    InFlight,
+    Reaping,
+    Closed,
+}
+
 struct LeaseSlot {
-    tx: Option<LeasedTransaction>,
-    slot: Option<OwnedSemaphorePermit>,
+    lifecycle: LeaseLifecycle,
     closed_reason: Option<PortError>,
 }
 
@@ -208,6 +222,7 @@ struct LeaseSlot {
 /// export slots and SQLite write locks are never stranded between pages.
 pub(super) struct TransactionLease {
     state: Arc<std::sync::Mutex<LeaseSlot>>,
+    shutdown: Arc<tokio::sync::Notify>,
     pub budget: OperationBudget,
     retention: RetentionCheck,
     watchdog: Option<tokio::task::JoinHandle<()>>,
@@ -220,13 +235,14 @@ impl TransactionLease {
         slot: Option<OwnedSemaphorePermit>,
     ) -> Self {
         let state = Arc::new(std::sync::Mutex::new(LeaseSlot {
-            tx: Some(value),
-            slot,
+            lifecycle: LeaseLifecycle::Idle { tx: value, slot },
             closed_reason: None,
         }));
-        let watchdog = Self::spawn_watchdog(&state, budget.clone(), retention.clone());
+        let shutdown = Arc::new(tokio::sync::Notify::new());
+        let watchdog = Self::spawn_watchdog(&state, &shutdown, budget.clone(), retention.clone());
         Self {
             state,
+            shutdown,
             budget,
             retention,
             watchdog,
@@ -235,6 +251,7 @@ impl TransactionLease {
 
     fn spawn_watchdog(
         state: &Arc<std::sync::Mutex<LeaseSlot>>,
+        shutdown: &Arc<tokio::sync::Notify>,
         budget: OperationBudget,
         retention: RetentionCheck,
     ) -> Option<tokio::task::JoinHandle<()>> {
@@ -242,9 +259,19 @@ impl TransactionLease {
             return None;
         };
         let state = Arc::clone(state);
+        let shutdown = Arc::clone(shutdown);
         Some(handle.spawn(async move {
             const RETENTION_POLL: Duration = Duration::from_millis(100);
             loop {
+                {
+                    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(
+                        guard.lifecycle,
+                        LeaseLifecycle::Closed | LeaseLifecycle::Reaping
+                    ) {
+                        return;
+                    }
+                }
                 let err = budget
                     .check(CommitEffect::NotCommitted)
                     .and_then(|()| (retention)())
@@ -253,17 +280,35 @@ impl TransactionLease {
                     let taken = {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.closed_reason.get_or_insert(reason);
-                        (guard.tx.take(), guard.slot.take())
+                        match std::mem::replace(&mut guard.lifecycle, LeaseLifecycle::Closed) {
+                            LeaseLifecycle::Idle { tx, slot } => {
+                                guard.lifecycle = LeaseLifecycle::Reaping;
+                                Some((tx, slot))
+                            }
+                            LeaseLifecycle::InFlight => {
+                                guard.lifecycle = LeaseLifecycle::InFlight;
+                                None
+                            }
+                            LeaseLifecycle::Reaping => {
+                                guard.lifecycle = LeaseLifecycle::Reaping;
+                                None
+                            }
+                            LeaseLifecycle::Closed => None,
+                        }
                     };
-                    if let Some(tx) = taken.0 {
-                        let _ = tx.rollback().await;
+                    if let Some((tx, slot)) = taken {
+                        let _ =
+                            tokio::time::timeout(WATCHDOG_ROLLBACK_TIMEOUT, tx.rollback()).await;
+                        drop(slot);
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.lifecycle = LeaseLifecycle::Closed;
                     }
-                    drop(taken.1);
                     return;
                 }
                 let step = budget.remaining_now().min(RETENTION_POLL);
                 tokio::select! {
                     biased;
+                    () = shutdown.notified() => return,
                     () = budget.cancellation().cancelled() => {}
                     () = tokio::time::sleep(step) => {}
                 }
@@ -286,70 +331,124 @@ impl TransactionLease {
             let _ = self.close().await;
             return Err(err);
         }
-        let (tx, slot, closed_reason) = {
+        let taken = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                guard.tx.take(),
-                guard.slot.take(),
-                guard.closed_reason.clone(),
-            )
+            match std::mem::replace(&mut guard.lifecycle, LeaseLifecycle::InFlight) {
+                LeaseLifecycle::Idle { tx, slot } => Ok(InFlightLease { tx, slot }),
+                other => {
+                    guard.lifecycle = other;
+                    Err(guard
+                        .closed_reason
+                        .clone()
+                        .unwrap_or_else(|| invalid(ValidationReason::InvalidState)))
+                }
+            }
         };
-        match tx {
-            Some(tx) => Ok(InFlightLease { tx, slot }),
-            None => {
-                drop(slot);
-                Err(closed_reason.unwrap_or_else(|| invalid(ValidationReason::InvalidState)))
+        if let Err(err) = taken {
+            let _ = self.close().await;
+            return Err(err);
+        }
+        taken
+    }
+    pub async fn restore(&mut self, active: InFlightLease) {
+        let to_rollback = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(guard.lifecycle, LeaseLifecycle::InFlight) && guard.closed_reason.is_none()
+            {
+                guard.lifecycle = LeaseLifecycle::Idle {
+                    tx: active.tx,
+                    slot: active.slot,
+                };
+                None
+            } else {
+                guard.lifecycle = LeaseLifecycle::Closed;
+                Some(active)
+            }
+        };
+        if let Some(active) = to_rollback {
+            self.shutdown.notify_one();
+            let _ = tokio::time::timeout(WATCHDOG_ROLLBACK_TIMEOUT, active.rollback()).await;
+            if let Some(handle) = self.watchdog.take() {
+                let _ = handle.await;
             }
         }
     }
-    pub fn restore(&mut self, active: InFlightLease) {
-        let expired = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.closed_reason.is_some() {
-                true
-            } else {
-                guard.tx = Some(active.tx);
-                guard.slot = active.slot;
-                return;
-            }
-        };
-        if expired {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = active.rollback().await;
-                });
-            } else {
-                drop(active);
-            }
+    pub fn mark_closed(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(guard.lifecycle, LeaseLifecycle::Reaping) {
+            guard.lifecycle = LeaseLifecycle::Closed;
         }
+        drop(guard);
+        self.shutdown.notify_one();
     }
     pub async fn close(&mut self) -> Result<(), PortError> {
-        if let Some(handle) = self.watchdog.take() {
-            handle.abort();
+        enum Action {
+            Rollback(LeasedTransaction, Option<OwnedSemaphorePermit>),
+            AwaitReaping,
+            Done,
         }
-        let (tx, slot) = {
+        let action = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.tx.take(), guard.slot.take())
+            match std::mem::replace(&mut guard.lifecycle, LeaseLifecycle::Closed) {
+                LeaseLifecycle::Idle { tx, slot } => Action::Rollback(tx, slot),
+                LeaseLifecycle::Reaping => {
+                    guard.lifecycle = LeaseLifecycle::Reaping;
+                    Action::AwaitReaping
+                }
+                LeaseLifecycle::InFlight | LeaseLifecycle::Closed => Action::Done,
+            }
         };
-        let result = if let Some(tx) = tx {
-            tx.rollback().await
-        } else {
-            Ok(())
-        };
-        drop(slot);
-        result
+        match action {
+            Action::Rollback(tx, slot) => {
+                self.shutdown.notify_one();
+                let result = tokio::time::timeout(WATCHDOG_ROLLBACK_TIMEOUT, tx.rollback())
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(crate::error::unavailable(
+                            "control lease rollback",
+                            CommitEffect::NotCommitted,
+                        ))
+                    });
+                drop(slot);
+                if let Some(handle) = self.watchdog.take() {
+                    let _ = handle.await;
+                }
+                result
+            }
+            Action::AwaitReaping => {
+                if let Some(handle) = self.watchdog.take() {
+                    let _ = handle.await;
+                }
+                Ok(())
+            }
+            Action::Done => {
+                self.shutdown.notify_one();
+                if let Some(handle) = self.watchdog.take() {
+                    let _ = handle.await;
+                }
+                Ok(())
+            }
+        }
     }
 }
 impl Drop for TransactionLease {
     fn drop(&mut self) {
-        if let Some(handle) = self.watchdog.take() {
-            handle.abort();
-        }
-        let (tx, slot) = {
+        let taken = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.tx.take(), guard.slot.take())
+            match std::mem::replace(&mut guard.lifecycle, LeaseLifecycle::Closed) {
+                LeaseLifecycle::Idle { tx, slot } => Some((tx, slot)),
+                LeaseLifecycle::Reaping => {
+                    // Let the active bounded watchdog rollback finish cleanly and release `slot`.
+                    guard.lifecycle = LeaseLifecycle::Reaping;
+                    None
+                }
+                LeaseLifecycle::InFlight | LeaseLifecycle::Closed => None,
+            }
         };
-        drop(tx);
-        drop(slot);
+        self.shutdown.notify_one();
+        if let Some((tx, slot)) = taken {
+            drop(tx);
+            drop(slot);
+        }
     }
 }

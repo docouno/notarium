@@ -171,7 +171,7 @@ impl ControlService {
         }
         let mut to_revoke = Vec::with_capacity(events.len());
         for id in events {
-            let event = budget
+            let event = match budget
                 .run(
                     async {
                         rows!(tx.inner_mut(), RevocationEventsRow, fetch_one,
@@ -181,23 +181,41 @@ impl ControlService {
                     },
                     CommitEffect::NotCommitted,
                 )
-                .await?;
+                .await
+            {
+                Ok(event) => event,
+                Err(err) => {
+                    budget.rollback_tx(tx).await;
+                    return Err(err);
+                }
+            };
             if event.delivered_at.is_none() {
-                to_revoke.push(decode_event(event)?);
+                match decode_event(event) {
+                    Ok(decoded) => to_revoke.push(decoded),
+                    Err(err) => {
+                        budget.rollback_tx(tx).await;
+                        return Err(err);
+                    }
+                }
             }
         }
         if to_revoke.is_empty() {
             return budget.commit_tx(tx).await;
         }
-        budget.check(CommitEffect::NotCommitted)?;
-        let waiter = Arc::clone(&self.outbox_waiters)
-            .try_acquire_owned()
-            .map_err(|_| {
-                unavailable(
+        if let Err(err) = budget.check(CommitEffect::NotCommitted) {
+            budget.rollback_tx(tx).await;
+            return Err(err);
+        }
+        let waiter = match Arc::clone(&self.outbox_waiters).try_acquire_owned() {
+            Ok(waiter) => waiter,
+            Err(_) => {
+                budget.rollback_tx(tx).await;
+                return Err(unavailable(
                     "control revocation delivery queue full",
                     CommitEffect::NotCommitted,
-                )
-            })?;
+                ));
+            }
+        };
         let store = self.store.clone();
         let revoker = Arc::clone(&self.revoker);
         let clock = Arc::clone(&self.clock);

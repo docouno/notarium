@@ -7549,12 +7549,20 @@ pub(super) async fn get_note_impl(
         })
         .await.map_err(|err| record_failure("revision_and_authorization", err))?;
 
+    ctx.budget.remaining = deadline
+        .remaining(&ctx.budget)
+        .map_err(|err| record_failure("blob", err))?;
     let raw_bytes = match fast_local_read {
         Some(plan) => {
             let pub_id = plan.publication_id().to_owned();
-            let outcome = plan.read_verified_or_not_found_async().await;
+            let outcome = deadline
+                .prepare(&ctx.budget, || plan.read_verified_or_not_found_async())
+                .await;
             match outcome {
                 Ok(out) => {
+                    ctx.budget.remaining = deadline
+                        .remaining(&ctx.budget)
+                        .map_err(|err| record_failure("blob", err))?;
                     store
                         .resolve_local_read_outcome(
                             &ctx.scope().space_id,
@@ -8212,13 +8220,20 @@ pub(crate) async fn is_live_visible_impl(
                 if space_rec.space.lifecycle != SpaceLifecycle::Active {
                     return Ok(false);
                 }
-                crate::domain::folders::is_note_live_readable_tx(
+                match crate::domain::folders::is_note_live_readable_tx(
                     tx,
                     &space_rec.space,
                     &auth,
                     &note_cl,
                 )
-                .await
+                .await?
+                {
+                    Some(taint) => {
+                        taint.commit(&auth);
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                }
             })
         })
         .await

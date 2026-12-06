@@ -62,10 +62,14 @@ subsequent calls to reuse the session's bound project and role. Folder listing,
 moves and renames resolve relative paths using the explicit project, then the
 project bound to the session.
 `list_notes` and `list_abilities` share bounded per-instance server-side opaque
-continuation stores with per-principal quotas inside the global cap: cursors
-bind the caller, target scope, filter criteria and cut (`cursor_scope_mismatch`
-on same-Space scope mismatch, `ResourceNotFound` when a target resolves in a
-different Space, `cursor_stale` on expiry or failover). Multi-instance MCP
+continuation stores with per-principal quotas inside the global cap
+(`cursor_stale` on expiry, failover, or non-canonical tokens). `list_notes`
+binds caller authority, folder, filter criteria and projection cut;
+`list_abilities` binds caller authority, effective Space grants, egress target,
+resolved target Space/project, filter criteria, and Space `HistoryIncarnation`
+over live catalog reads. Both return `cursor_scope_mismatch` on same-Space
+scope or filter mismatches and `ResourceNotFound` (with zero branch taint) when
+an explicit target resolves in a different Space. Multi-instance MCP
 deployments should use sticky session routing for paged `list_notes` and
 `list_abilities` calls; when a cursor misses after failover or expiry, callers
 receive `cursor_stale` and restart from the page start.

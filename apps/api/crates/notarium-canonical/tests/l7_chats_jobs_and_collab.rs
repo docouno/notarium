@@ -7406,14 +7406,17 @@ async fn postgres_title_aliases_recorded_on_collab_observation_and_schema() {
     fixtures.drop_pg_schema(&schema).await;
 }
 
-/// Verify S4 chat guarantees on both SQLite and PostgreSQL:
-/// - `AppendChat` idempotent replay returns `replayed == true` (IMPL-727).
+/// Verify chat replay, `ChatRead.after` SQL pushdown, and adaptive redaction
+/// invariants on both SQLite and PostgreSQL:
+/// - `AppendChat` idempotent replay returns `replayed == true`.
 /// - `ChatRead.after` pushes `entry_seq > after` into SQL on `read_chat`,
-///   `read_chat_context`, and `read_chat_compaction_prefix` (IMPL-726).
-/// - Adaptive redaction checkpoint invalidation marks descendant compactions
-///   stale across both Align-then-Spine (`<= 256` compactions) and downward CTE
-///   (`> 256` compactions) paths (IMPL-725).
-async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
+///   `read_chat_context`, and `read_chat_compaction_prefix`, including
+///   `before + after` combinations and untainted `InvalidRange` rejection.
+/// - Adaptive redaction checkpoint invalidation marks ONLY on-branch descendant
+///   compactions stale across both multi-hop Align-then-Spine (`<= 256`
+///   compactions, depth >= 512) and downward CTE (`> 256` compactions) paths,
+///   preserving off-branch sibling compactions.
+async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
     let scope = HistoryScope {
         space_id: sample_space_id(0x9A),
         incarnation: sample_incarnation(0x9A),
@@ -7425,7 +7428,7 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
             space_id: scope.space_id.clone(),
             incarnation: scope.incarnation,
             root_folder_id: root_folder,
-            slug: "s4-chat-suite".to_owned(),
+            slug: "chat-replay-after-suite".to_owned(),
             kind: SpaceKind::Personal,
             owner: owner.clone(),
             active_epoch: LeaseEpoch::new(1).unwrap(),
@@ -7447,14 +7450,14 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
                     kind: ChatThreadKind::Personal,
                     owner: owner.clone(),
                     project_folder: None,
-                    title: "S4 Chat Suite".to_owned(),
+                    title: "Chat Replay After Suite".to_owned(),
                 },
             ),
         )
         .await
         .unwrap();
 
-    // 1. AppendChat idempotent replay must report `replayed == true` (IMPL-727).
+    // 1. AppendChat idempotent replay must report `replayed == true`.
     let append_cmd = next_mutation(
         &scope,
         &owner,
@@ -7488,12 +7491,14 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
     );
     assert_eq!(replayed.value.seq, first.value.seq);
 
-    // 2. Build a 270-entry linear chain with 2 compactions (depths 10 and 265)
-    //    to exercise `ChatRead.after` AND Align-then-Spine redaction (>256 depth gap).
+    // 2. Build a 530-entry main branch with compactions at depths 10, 265, and 525
+    //    (exercising multi-hop `anc_256_seq` Align-then-Spine + memoization) PLUS
+    //    an off-branch sibling compaction forked from `seqs[0]` (`first`) that MUST
+    //    NOT be invalidated when redacting `seqs[1]`.
     let mut tip = first.value.seq;
     let mut seqs = vec![tip];
-    for step in 2..=270usize {
-        let is_cp = step == 10 || step == 265;
+    for step in 2..=530usize {
+        let is_cp = step == 10 || step == 265 || step == 525;
         let req = next_mutation(
             &scope,
             &owner,
@@ -7527,8 +7532,65 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
         seqs.push(tip);
     }
 
-    // `ChatRead.after` pushdown tests (IMPL-726).
-    let floor = seqs[265]; // index 265 -> 266th entry, leaving 4 entries after it (267..=270)
+    // Fork a sibling branch off `seqs[0]` with its own compaction so redacting `seqs[1]`
+    // proves off-branch compactions are NOT invalidated by Align-then-Spine.
+    let sib_msg = store
+        .append_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: seqs[0],
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("sibling-branch-turn".to_owned()),
+                    tainted: false,
+                    referenced_notes: Vec::new(),
+                    compacts_through: None,
+                    tool_calls: Vec::new(),
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value
+        .seq;
+    let sib_cp = append_as_run(
+        store,
+        ctx.clone(),
+        ChatAudience::Personal,
+        next_mutation(
+            &scope,
+            &owner,
+            AppendChat {
+                thread: thread.clone(),
+                parent: sib_msg,
+                kind: ChatEntryKind::Compaction,
+                body: ChatInputBody::Text("sibling-cp".to_owned()),
+                tainted: false,
+                referenced_notes: Vec::new(),
+                compacts_through: Some(sib_msg),
+                tool_calls: Vec::new(),
+                egress_delta: None,
+                interruption: None,
+                proposed_diff: None,
+                proposed_effect: None,
+            },
+        ),
+    )
+    .await
+    .0
+    .value
+    .seq;
+
+    // `ChatRead.after` pushdown tests on `read_chat`, `read_chat_context`,
+    // `read_chat_compaction_prefix`, and `before + after` combinations.
+    let floor = seqs[525]; // 526th entry -> leaves 4 entries after it (527..=530)
     let after_branch = store
         .read_chat(
             ctx.clone(),
@@ -7549,6 +7611,48 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
         "next_ancestor must be None when oldest entry's parent <= after"
     );
 
+    // Valid `before > after` window exercises PG multi-statement + SQLite ancestor checks.
+    let before_and_after = store
+        .read_chat(
+            ctx.clone(),
+            ChatRead {
+                thread: thread.clone(),
+                leaf: tip,
+                before: Some(seqs[528]), // inclusive upper bound (529th entry)
+                after: Some(floor),      // exclusive lower bound (526th entry)
+                max_entries: PageLimit::new(200).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(before_and_after.entries.len(), 3);
+    assert!(
+        before_and_after
+            .entries
+            .iter()
+            .all(|e| e.seq > floor && e.seq <= seqs[528])
+    );
+    assert_eq!(before_and_after.next_ancestor, None);
+
+    // Invalid `before <= after` must fail `InvalidRange` identically on SQLite & PG.
+    let bad_before_after = store
+        .read_chat(
+            ctx.clone(),
+            ChatRead {
+                thread: thread.clone(),
+                leaf: tip,
+                before: Some(floor),
+                after: Some(floor),
+                max_entries: PageLimit::new(10).unwrap(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        bad_before_after,
+        Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidRange
+    ));
+
     let after_leaf = store
         .read_chat(
             ctx.clone(),
@@ -7565,9 +7669,38 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
     assert!(after_leaf.entries.is_empty());
     assert_eq!(after_leaf.next_ancestor, None);
 
+    // Cross-Space `after > leaf` and `before <= after` must fail `InvalidRange`
+    // with ZERO branch taint on both dialects (while a valid cross-Space read does taint).
+    let home_space = sample_space_id(0x9E);
+    let dual_grant = SpaceGrant {
+        role: SpaceRole::Owner,
+        read_classes: DocClass::all(),
+        write_classes: DocClass::all(),
+        project_root: None,
+    };
+    let dual_grants = BTreeMap::from([
+        (home_space.clone(), dual_grant.clone()),
+        (scope.space_id.clone(), dual_grant),
+    ]);
+    let dual_human = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([0x9F; 16]),
+        dual_grants.clone(),
+        true,
+    ));
+    let foreign_run_auth = dual_human
+        .for_agent_run(
+            AgentRunId::from_bytes([0x9D; 16]),
+            home_space,
+            ChatAudience::Personal,
+            dual_grants,
+        )
+        .unwrap();
+    let foreign_ctx =
+        SpaceContext::new(foreign_run_auth, scope.clone(), ctx.budget.clone()).unwrap();
     let bad_after = store
         .read_chat(
-            ctx.clone(),
+            foreign_ctx.clone(),
             ChatRead {
                 thread: thread.clone(),
                 leaf: floor,
@@ -7582,6 +7715,43 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
         Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
             if diagnostic.reason == ValidationReason::InvalidRange
     ));
+    assert!(
+        !foreign_ctx.auth().taint().is_tainted(),
+        "rejected InvalidRange read_chat must never commit cross-space taint"
+    );
+    let _valid_foreign = store
+        .read_chat(
+            foreign_ctx.clone(),
+            ChatRead {
+                thread: thread.clone(),
+                leaf: tip,
+                before: None,
+                after: Some(floor),
+                max_entries: PageLimit::new(2).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        foreign_ctx.auth().taint().is_tainted(),
+        "valid cross-space read_chat must commit branch taint on positive delivery"
+    );
+
+    let context_after = store
+        .read_chat_context(
+            ctx.clone(),
+            ChatRead {
+                thread: thread.clone(),
+                leaf: tip,
+                before: None,
+                after: Some(floor),
+                max_entries: PageLimit::new(200).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(context_after.entries.len(), 4);
+    assert!(context_after.entries.iter().all(|e| e.seq > floor));
 
     let prefix_after = store
         .read_chat_compaction_prefix(
@@ -7600,7 +7770,8 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
     assert!(prefix_after.branch.entries.iter().all(|e| e.seq > floor));
     assert!(prefix_after.has_tail);
 
-    // 3. Redact entry #1 -> must stale BOTH compactions (near depth 10 + far depth 265 via Align-then-Spine).
+    // 3. Redact entry #2 (`seqs[1]`) -> must stale all 3 on-branch compactions
+    //    (depths 10, 265, 525 via multi-hop Align-then-Spine) and MUST NOT stale `sib_cp`.
     let latest_thread = after_branch.thread.clone();
     let redacted_spine = store
         .redact_chat_entry(
@@ -7610,7 +7781,7 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
                 &owner,
                 RedactChatEntry {
                     thread: thread.clone(),
-                    entry: seqs[0],
+                    entry: seqs[1],
                     expected_thread_revision: latest_thread.revision,
                 },
             ),
@@ -7622,13 +7793,22 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
             && redacted_spine
                 .value
                 .invalidated_contexts
-                .contains(&seqs[264]),
-        "Align-then-Spine redaction must stale both near and far descendant compactions: {:?}",
+                .contains(&seqs[264])
+            && redacted_spine
+                .value
+                .invalidated_contexts
+                .contains(&seqs[524]),
+        "Align-then-Spine redaction must stale near + multi-hop far descendant compactions: {:?}",
         redacted_spine.value.invalidated_contexts
     );
+    assert!(
+        !redacted_spine.value.invalidated_contexts.contains(&sib_cp),
+        "Align-then-Spine redaction must NOT invalidate off-branch sibling compaction"
+    );
 
-    // 4. Create a second thread with 260 active compactions after entry #1 to
-    //    exercise the >256 downward recursive CTE path (IMPL-725).
+    // 4. Create a second thread with a root turn, a target branch containing 260 active
+    //    compactions (`> 256` downward recursive CTE path), AND an off-branch sibling
+    //    compaction forked from `root_msg` that MUST NOT be invalidated when redacting `branch_start`.
     let thread2 = ChatThreadId::from_bytes([0x9C; 16]);
     store
         .create_chat(
@@ -7641,7 +7821,7 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
                     kind: ChatThreadKind::Personal,
                     owner: owner.clone(),
                     project_folder: None,
-                    title: "S4 Downward CTE Suite".to_owned(),
+                    title: "Downward CTE Suite".to_owned(),
                 },
             ),
         )
@@ -7673,6 +7853,32 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
         .unwrap()
         .value
         .seq;
+    let branch_start = store
+        .append_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread2.clone(),
+                    parent: root_msg,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("target-branch-start".to_owned()),
+                    tainted: false,
+                    referenced_notes: Vec::new(),
+                    compacts_through: None,
+                    tool_calls: Vec::new(),
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value
+        .seq;
     let run2 = AgentRunId::from_bytes(random_bytes_16());
     let agent2 = claim_run(
         store,
@@ -7680,10 +7886,10 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
         ChatAudience::Personal,
         &thread2,
         &run2,
-        root_msg,
+        branch_start,
     )
     .await;
-    let mut cur = root_msg;
+    let mut cur = branch_start;
     for i in 0..260usize {
         let msg = store
             .append_chat(
@@ -7751,6 +7957,60 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
             .unwrap(),
         FinishChatRunOutcome::Cleared
     );
+    // Fork an off-branch sibling compaction directly off `root_msg` (outside `branch_start`'s subtree).
+    let off_branch_msg = store
+        .append_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread2.clone(),
+                    parent: root_msg,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("off-branch-root".to_owned()),
+                    tainted: false,
+                    referenced_notes: Vec::new(),
+                    compacts_through: None,
+                    tool_calls: Vec::new(),
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value
+        .seq;
+    let off_branch_cp = append_as_run(
+        store,
+        ctx.clone(),
+        ChatAudience::Personal,
+        next_mutation(
+            &scope,
+            &owner,
+            AppendChat {
+                thread: thread2.clone(),
+                parent: off_branch_msg,
+                kind: ChatEntryKind::Compaction,
+                body: ChatInputBody::Text("off-branch-cp".to_owned()),
+                tainted: false,
+                referenced_notes: Vec::new(),
+                compacts_through: Some(off_branch_msg),
+                tool_calls: Vec::new(),
+                egress_delta: None,
+                interruption: None,
+                proposed_diff: None,
+                proposed_effect: None,
+            },
+        ),
+    )
+    .await
+    .0
+    .value
+    .seq;
     let expected_rev = store
         .read_chat(
             ctx.clone(),
@@ -7774,7 +8034,7 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
                 &owner,
                 RedactChatEntry {
                     thread: thread2,
-                    entry: root_msg,
+                    entry: branch_start,
                     expected_thread_revision: expected_rev,
                 },
             ),
@@ -7784,32 +8044,108 @@ async fn run_s4_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
     assert_eq!(
         redacted_downward.value.invalidated_contexts.len(),
         260,
-        "downward CTE path (>256 compactions) must stale all 260 descendant compactions"
+        "downward CTE path (>256 compactions) must stale all 260 on-branch descendant compactions"
+    );
+    assert!(
+        !redacted_downward
+            .value
+            .invalidated_contexts
+            .contains(&off_branch_cp),
+        "downward CTE path must NOT invalidate off-branch sibling compaction"
     );
 }
 
 #[tokio::test]
-async fn sqlite_s4_chat_replay_after_pushdown_and_adaptive_redaction() {
-    let root = TempDataRoot::new("l7_s4_chat_sqlite");
+async fn sqlite_chat_replay_after_pushdown_and_adaptive_redaction() {
+    let root = TempDataRoot::new("l7_chat_replay_after_sqlite");
     let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
         sample_installation_id(0x9A),
         root.data_root(),
     ))
     .await
     .unwrap();
-    run_s4_chat_replay_after_and_redaction_suite(&store).await;
+    run_chat_replay_after_and_redaction_suite(&store).await;
     runtime.shutdown().await.unwrap();
+
+    // Verify unanalyzed SQLite EXPLAIN QUERY PLAN for the downward CTE uses
+    // `idx_chat_entries_parent` (never `idx_chat_entries_projection`), and verify
+    // `ChatRead.after` recursive CTE stops at `parent_seq > after` (scanning only
+    // the 4-row suffix instead of walking the full 530-entry chain).
+    use sqlx::Connection;
+    let url = format!("sqlite:{}", root.data_root().canonical().display());
+    let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    let downward_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN
+         WITH RECURSIVE desc_tree(entry_seq, kind, checkpoint_stale) AS (
+             SELECT entry_seq, kind, checkpoint_stale
+             FROM chat_entries
+             WHERE space_id = 's' AND thread_id = 't' AND entry_seq = 1
+             UNION ALL
+             SELECT e.entry_seq, e.kind, e.checkpoint_stale
+             FROM desc_tree d
+             CROSS JOIN chat_entries e INDEXED BY idx_chat_entries_parent
+             WHERE e.space_id = 's' AND e.thread_id = 't'
+               AND e.parent_seq IS NOT NULL
+               AND e.parent_seq = d.entry_seq
+               AND e.entry_seq > d.entry_seq
+         )
+         SELECT entry_seq FROM desc_tree
+         WHERE entry_seq > 1 AND kind = 'compaction' AND checkpoint_stale = 0",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let plan_joined = downward_plan
+        .into_iter()
+        .map(|(_, _, _, detail)| detail)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan_joined.contains("idx_chat_entries_parent"),
+        "unanalyzed SQLite downward CTE must use idx_chat_entries_parent, got:\n{plan_joined}"
+    );
+    assert!(
+        !plan_joined.contains("idx_chat_entries_projection"),
+        "unanalyzed SQLite downward CTE must not fall back to idx_chat_entries_projection:\n{plan_joined}"
+    );
+    let visited_suffix: i64 = sqlx::query_scalar(
+        "WITH RECURSIVE walk(entry_seq, parent_seq, depth) AS (
+             SELECT entry_seq, parent_seq, 1
+             FROM chat_entries
+             WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = 530 AND entry_seq > 526
+             UNION ALL
+             SELECT e.entry_seq, e.parent_seq, w.depth + 1
+             FROM walk w
+             CROSS JOIN chat_entries e
+             WHERE e.space_id = ?1 AND e.thread_id = ?2
+               AND e.entry_seq = w.parent_seq
+               AND w.parent_seq IS NOT NULL
+               AND w.parent_seq > 526
+               AND w.depth < 200
+         )
+         SELECT COUNT(*) FROM walk",
+    )
+    .bind(sample_space_id(0x9A).as_str())
+    .bind(ChatThreadId::from_bytes([0x9B; 16]).as_str())
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        visited_suffix, 4,
+        "ChatRead.after SQL pushdown must visit only the 4-entry suffix"
+    );
+    conn.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn postgres_s4_chat_replay_after_pushdown_and_adaptive_redaction() {
+async fn postgres_chat_replay_after_pushdown_and_adaptive_redaction() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();
     let cfg = fixtures
         .open_pg_s3_config(sample_installation_id(0x9B), &schema)
         .await;
     let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
-    run_s4_chat_replay_after_and_redaction_suite(&store).await;
+    run_chat_replay_after_and_redaction_suite(&store).await;
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }

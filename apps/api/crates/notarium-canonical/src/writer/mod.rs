@@ -364,29 +364,25 @@ enum QueuedWriteEntry {
 }
 
 /// Deterministic fault hooks for storage tests.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
 #[derive(Default)]
 pub struct WriterFaultState {
-    #[cfg(feature = "test-support")]
     pub drop_commit_response_once: AtomicBool,
-    #[cfg(feature = "test-support")]
     pub rollback_commit_response_once: AtomicBool,
-    #[cfg(feature = "test-support")]
     pub drop_room_open_response_once: AtomicBool,
-    #[cfg(feature = "test-support")]
     pub room_wal_admission_pause_once: std::sync::Mutex<Option<RoomWalAdmissionPause>>,
-    #[cfg(feature = "test-support")]
     pub guarded_admission_pause_once: std::sync::Mutex<Option<TestPauseGate>>,
-    #[cfg(feature = "test-support")]
     pub active_sql_pause_once: std::sync::Mutex<Option<ActiveSqlPauseGate>>,
-    #[cfg(feature = "test-support")]
     pub planned_observation_pause_once: std::sync::Mutex<Option<PlannedObservationPause>>,
-    #[cfg(feature = "test-support")]
     pub safe_point_blocked_waiters: AtomicUsize,
-    #[cfg(feature = "test-support")]
     pub safe_point_blocked_notify: Notify,
-    #[cfg(feature = "test-support")]
     pub pre_commit_space_delays: Mutex<HashMap<SpaceId, Duration>>,
 }
+
+#[cfg(not(feature = "test-support"))]
+#[derive(Default)]
+pub(crate) struct WriterFaultState {}
 
 #[cfg(feature = "test-support")]
 pub struct TestPauseGate {

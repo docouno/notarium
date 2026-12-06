@@ -683,7 +683,7 @@ async fn verify(store: ControlStore, mut observer: Observer) {
         } else {
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
-        // S4 watchdog (IMPL-729): idle cancelled/expired export handle must
+        // Background watchdog: idle cancelled/expired export handle must
         // release its snapshot and export slot WITHOUT any caller poll on `cut`.
         tokio::time::sleep(Duration::from_millis(60)).await;
         observer.snapshot_released().await;
@@ -700,7 +700,7 @@ async fn verify(store: ControlStore, mut observer: Observer) {
         assert!(cut.page(TargetTable::Users, None, 1).await.is_err());
         cut.close().await.unwrap();
     }
-    // S4 watchdog (IMPL-729): idle cancelled/expired TargetImport handle must
+    // Background watchdog: idle cancelled/expired TargetImport handle must
     // release its write transaction WITHOUT any caller poll on `import`.
     observer
         .execute("UPDATE v1_storage_epoch SET state='migrating'")

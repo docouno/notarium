@@ -90,29 +90,31 @@ fn authorize_chat_thread_header(
     space: &Space,
     thread: ThreadHeadRow,
     leaf_tainted: bool,
-) -> Result<ChatThread, PortError> {
-    auth.check_chat_thread_read(
+) -> Result<(ChatThread, notarium_core::auth::PendingTaint), PortError> {
+    let taint = auth.check_chat_thread_read(
         space,
         &thread.thread_id,
         thread.kind,
         &thread.owner,
         thread.project_folder.as_ref(),
         leaf_tainted,
-    )?
-    .commit(auth);
-    Ok(ChatThread {
-        id: thread.thread_id,
-        space: space.id.clone(),
-        kind: thread.kind,
-        owner: thread.owner,
-        project_folder: thread.project_folder,
-        head: thread.head_leaf_seq,
-        revision: thread.head_rev_id,
-        updated_seq: thread.updated_seq,
-        tainted: leaf_tainted,
-        title: thread.title,
-        active_run: thread.active_run_id,
-    })
+    )?;
+    Ok((
+        ChatThread {
+            id: thread.thread_id,
+            space: space.id.clone(),
+            kind: thread.kind,
+            owner: thread.owner,
+            project_folder: thread.project_folder,
+            head: thread.head_leaf_seq,
+            revision: thread.head_rev_id,
+            updated_seq: thread.updated_seq,
+            tainted: leaf_tainted,
+            title: thread.title,
+            active_run: thread.active_run_id,
+        },
+        taint,
+    ))
 }
 
 fn handle_zero_leaf(
@@ -545,6 +547,11 @@ pub(super) async fn read_chat_impl(
     request: ChatRead,
 ) -> Result<ChatBranch, PortError> {
     store.ensure_open()?;
+    if request.after.is_some_and(|after| after > request.leaf)
+        || matches!((request.before, request.after), (Some(before), Some(after)) if before <= after)
+    {
+        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+    }
     if let crate::runtime::SqlDriverState::Sqlite { fast_read_pool, .. } = &store.inner.sql {
         let wal = store.inner.wal_coord.get().ok_or_else(|| {
             internal_not_committed(
@@ -595,14 +602,20 @@ pub(super) async fn read_chat_impl(
                     )?;
                     let thread_tainted =
                         read_leaf_taint(tx, &scope.space_id, &request.thread, request.leaf).await?;
-                    let thread_out =
+                    let mut taint = notarium_core::auth::TaintScope::new(&auth);
+                    let (thread_out, header_taint) =
                         authorize_chat_thread_header(&auth, &srec.space, th, thread_tainted)?;
+                    taint.stage(header_taint);
 
                     if let Some(empty) = handle_zero_leaf(&request, thread_out.clone())? {
-                        return Ok(empty);
+                        return taint.finish(Ok(empty));
                     }
                     if request.before.is_none() && request.after == Some(request.leaf) {
-                        return Ok(finalize_branch(thread_out, Vec::new(), request.after));
+                        return taint.finish(Ok(finalize_branch(
+                            thread_out,
+                            Vec::new(),
+                            request.after,
+                        )));
                     }
 
                     let window_tip = match request.before {
@@ -738,7 +751,7 @@ pub(super) async fn read_chat_impl(
                         raw_rows,
                     )?;
                     filter_branch_referenced_notes_tx(tx, &srec.space, &auth, &mut entries).await?;
-                    Ok(finalize_branch(thread_out, entries, request.after))
+                    taint.finish(Ok(finalize_branch(thread_out, entries, request.after)))
                 })
             },
         )
@@ -886,9 +899,12 @@ async fn read_chat_pg_single_query(
         return Err(DomainError::ResourceNotFound.into());
     }
     let thread_tainted = hdr.get::<i32, usize>(19) != 0;
-    let thread_out = authorize_chat_thread_header(auth, &space, th, thread_tainted)?;
+    let mut taint = notarium_core::auth::TaintScope::new(auth);
+    let (thread_out, header_taint) =
+        authorize_chat_thread_header(auth, &space, th, thread_tainted)?;
+    taint.stage(header_taint);
     if request.after == Some(request.leaf) {
-        return Ok(finalize_branch(thread_out, Vec::new(), request.after));
+        return taint.finish(Ok(finalize_branch(thread_out, Vec::new(), request.after)));
     }
 
     let raw_rows = rows
@@ -915,7 +931,7 @@ async fn read_chat_pg_single_query(
     let mut entries = decode_and_authorize_branch_entries(auth, &space, &thread_out, raw_rows)?;
     let mut backend = BackendConn::Postgres(conn);
     filter_branch_referenced_notes_tx(&mut backend, &space, auth, &mut entries).await?;
-    Ok(finalize_branch(thread_out, entries, request.after))
+    taint.finish(Ok(finalize_branch(thread_out, entries, request.after)))
 }
 
 fn read_chat_rusqlite(
@@ -997,13 +1013,16 @@ fn read_chat_rusqlite(
         .ok_or(DomainError::ResourceNotFound)?
             != 0
     };
-    let thread_out = authorize_chat_thread_header(auth, &srec.space, th, thread_tainted)?;
+    let mut taint = notarium_core::auth::TaintScope::new(auth);
+    let (thread_out, header_taint) =
+        authorize_chat_thread_header(auth, &srec.space, th, thread_tainted)?;
+    taint.stage(header_taint);
 
     if let Some(empty) = handle_zero_leaf(request, thread_out.clone())? {
-        return Ok(empty);
+        return taint.finish(Ok(empty));
     }
     if request.before.is_none() && request.after == Some(request.leaf) {
-        return Ok(finalize_branch(thread_out, Vec::new(), request.after));
+        return taint.finish(Ok(finalize_branch(thread_out, Vec::new(), request.after)));
     }
 
     let load_depth_rusqlite = |seq: ThreadEntrySeq| -> Result<Option<u32>, PortError> {
@@ -1171,5 +1190,5 @@ fn read_chat_rusqlite(
     let mut entries =
         decode_and_authorize_branch_entries(auth, &srec.space, &thread_out, raw_rows)?;
     filter_branch_referenced_notes_rusqlite(conn, &srec.space, auth, &mut entries)?;
-    Ok(finalize_branch(thread_out, entries, request.after))
+    taint.finish(Ok(finalize_branch(thread_out, entries, request.after)))
 }

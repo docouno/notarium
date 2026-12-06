@@ -38,8 +38,10 @@ contexts carry zero ability-authoring and human-management authority. Both old a
 are checked on direct writes. A run pins its
 write Space; non-tainting metadata visibility checks (`can_view_resource`,
 `can_view_folder`) filter listings and references without tainting the branch,
-whereas content-bearing `authorize_read` / `authorize_folder_read` taint
-already-existing clones before external content returns. Shared chat limits reads
+whereas content-bearing `check_read` / `check_folder_read` return a linear
+`#[must_use]` `PendingTaint` that callers stage in `TaintScope` and commit to
+already-existing clones strictly on `Ok` delivery (or discard cleanly on
+error/rejection). Shared chat limits reads
 to its Space (and to matching project-scoped threads when a Keeper is pinned to a
 `project_root`) and excludes the sender's profile.
 A scheduled credential also binds its own Keeper log. Nested Keeper runs can

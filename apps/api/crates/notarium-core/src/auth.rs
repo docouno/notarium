@@ -1387,9 +1387,9 @@ impl EngineAuthContext {
     /// Derive a read-only preflight context with a detached `BranchTaint`
     /// initialized from the caller's current taint state (never clearing
     /// pre-existing taint and stripping all write/management privileges).
-    /// Callers MUST still enforce `ClassEgressFence` / `authorize_read` /
-    /// `authorize_folder_read` on the live `EngineAuthContext` for every
-    /// item actually admitted into a response.
+    /// Callers MUST still enforce `ClassEgressFence` / `check_read` /
+    /// `check_folder_read` (committing the returned `PendingTaint` on delivery)
+    /// on the live `EngineAuthContext` for every item actually admitted into a response.
     pub fn with_preflight_taint(&self) -> Self {
         let taint = BranchTaint::default();
         if self.taint.is_tainted() {
@@ -2363,7 +2363,8 @@ impl EngineAuthContext {
     }
 
     /// Metadata visibility check that never mutates shared branch taint.
-    /// Content reading and provider egress must still call `authorize_folder_read`.
+    /// Content reading and provider egress must still call `check_folder_read`
+    /// and commit the returned `PendingTaint` on delivery.
     pub fn can_view_folder(
         &self,
         space: &Space,
@@ -2381,7 +2382,8 @@ impl EngineAuthContext {
         Ok(())
     }
     /// Metadata visibility check that never mutates shared branch taint.
-    /// Content reading and provider egress must still call `authorize_read`.
+    /// Content reading and provider egress must still call `check_read` and
+    /// commit the returned `PendingTaint` on delivery.
     pub fn can_view_resource(&self, resource: &ResourceFacts) -> DomainResult<()> {
         let grant = self
             .spaces
@@ -2615,19 +2617,38 @@ impl EngineAuthContext {
         self.authorize_write_space_pin(space)
     }
 
+    /// Exhaustive positive allowlist for Space-level content jobs (`Export`,
+    /// `Import`, `Backup`, `Restore`, `Reindex`, `Reembed`): only an interactive
+    /// `DirectHuman` (never `Pat`, `OAuth`, `Keeper`, `AgentRun`, `SearchIndexing`,
+    /// `InAppProvider`, `proposal_read`, or `inactive_management_space`) may read
+    /// or mutate Space-level content jobs.
+    fn is_direct_human_job_actor(&self) -> bool {
+        match self.kind {
+            PrincipalKind::DirectHuman
+                if self.in_app_provider.is_none()
+                    && !self.proposal_read
+                    && self.inactive_management_space.is_none()
+                    && self.keeper_log().is_none() =>
+            {
+                true
+            }
+            PrincipalKind::DirectHuman
+            | PrincipalKind::Pat
+            | PrincipalKind::OAuth { .. }
+            | PrincipalKind::Keeper(_)
+            | PrincipalKind::AgentRun(_)
+            | PrincipalKind::SearchIndexing => false,
+        }
+    }
+
     /// Untainted visibility check for a Space-level content job.
     ///
-    /// Enforces whole-Space membership (never project-pinned), active Space lifecycle,
-    /// non-search-indexing/non-Instance access, excludes autonomous `Keeper` and
-    /// `AgentRun`/`InAppProvider` callers, and blocks `Export { encrypted: true, .. }`
-    /// unless the caller holds `DocClass::EncryptedNote` read access.
+    /// Enforces the exhaustive `DirectHuman` allowlist, whole-Space membership
+    /// (never project-pinned), active Space lifecycle, non-Instance access, and
+    /// blocks `Export { encrypted: true, .. }` unless the caller holds
+    /// `DocClass::EncryptedNote` read access.
     pub fn can_view_job_kind(&self, space: &Space, kind: &ContentJobKind) -> DomainResult<()> {
-        if matches!(
-            self.kind,
-            PrincipalKind::Keeper(_) | PrincipalKind::AgentRun(_)
-        ) || self.in_app_provider.is_some()
-            || self.keeper_log().is_some()
-        {
+        if !self.is_direct_human_job_actor() {
             return Err(DomainError::ResourceNotFound);
         }
         let grant = self
@@ -2652,19 +2673,14 @@ impl EngineAuthContext {
     }
 
     /// Pure read authorization for Space-level job metadata returning `PendingTaint`.
-    /// Rejects autonomous `Keeper`, `AgentRun`, and `InAppProvider` callers, and when
-    /// `kind` is `Some`, validates `can_view_job_kind` before producing taint.
+    /// Enforces the exhaustive `DirectHuman` allowlist, and when `kind` is `Some`,
+    /// validates `can_view_job_kind` before producing taint.
     pub fn check_job_read(
         &self,
         space: &Space,
         kind: Option<&ContentJobKind>,
     ) -> DomainResult<PendingTaint> {
-        if matches!(
-            self.kind,
-            PrincipalKind::Keeper(_) | PrincipalKind::AgentRun(_)
-        ) || self.in_app_provider.is_some()
-            || self.keeper_log().is_some()
-        {
+        if !self.is_direct_human_job_actor() {
             return Err(DomainError::ResourceNotFound);
         }
         if let Some(kind) = kind {
@@ -2702,19 +2718,8 @@ impl EngineAuthContext {
         if grant.project_root.is_some() {
             return Err(DomainError::SpaceReadOnly);
         }
-        match self.kind {
-            PrincipalKind::DirectHuman
-                if self.in_app_provider.is_none()
-                    && !self.proposal_read
-                    && self.inactive_management_space.is_none() => {}
-            PrincipalKind::DirectHuman
-            | PrincipalKind::Pat
-            | PrincipalKind::OAuth { .. }
-            | PrincipalKind::Keeper(_)
-            | PrincipalKind::AgentRun(_)
-            | PrincipalKind::SearchIndexing => {
-                return Err(DomainError::AccessDenied);
-            }
+        if !self.is_direct_human_job_actor() {
+            return Err(DomainError::AccessDenied);
         }
         if !grant.write_classes.contains(&DocClass::UserDoc) {
             return Err(DomainError::AccessDenied);

@@ -2078,11 +2078,37 @@ impl crate::CanonicalStore {
         max_raw_bytes: u64,
     ) -> Result<Vec<u8>, PortError> {
         let cap = max_raw_bytes.min(MAX_BLOB_DECODE_BYTES);
+        let deadline = budget
+            .map(|b| crate::runtime::deadline_after(tokio::time::Instant::now(), b.remaining));
+        let remaining_budget = || -> Result<Option<CallBudget>, PortError> {
+            match (budget, deadline) {
+                (Some(b), Some(dl)) => {
+                    if b.cancellation.is_cancelled() {
+                        return Err(crate::codec::cancelled_not_committed(
+                            "blob_read_cancelled",
+                            "blob read cancelled",
+                        ));
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= dl {
+                        return Err(crate::codec::deadline_not_committed(
+                            "blob_read_deadline",
+                            "blob read deadline exceeded",
+                        ));
+                    }
+                    let mut next = b.clone();
+                    next.remaining = dl.saturating_duration_since(now);
+                    Ok(Some(next))
+                }
+                _ => Ok(None),
+            }
+        };
         match &self.inner.blobs {
             BlobBackendDriver::Local(local) => {
                 let scope_cl = scope.clone();
+                let step_budget = remaining_budget()?;
                 let meta = self
-                    .with_read_tx_budget(budget, |tx| {
+                    .with_read_tx_budget(step_budget.as_ref(), |tx| {
                         Box::pin(async move {
                             let space_rec = load_space_record(tx, &scope_cl.space_id).await?;
                             space_rec.scope.check(&scope_cl)?;
@@ -2107,14 +2133,22 @@ impl crate::CanonicalStore {
                     meta.raw_size,
                 )
                 .read_verified_or_not_found_async();
-                let outcome = run_blob_io_with_budget(budget, local_fut).await?;
-                self.resolve_local_read_outcome(&scope.space_id, &pub_id, outcome, budget)
-                    .await
+                let io_budget = remaining_budget()?;
+                let outcome = run_blob_io_with_budget(io_budget.as_ref(), local_fut).await?;
+                let resolve_budget = remaining_budget()?;
+                self.resolve_local_read_outcome(
+                    &scope.space_id,
+                    &pub_id,
+                    outcome,
+                    resolve_budget.as_ref(),
+                )
+                .await
             }
             BlobBackendDriver::S3(s3) => {
                 let scope_cl = scope.clone();
+                let step_budget = remaining_budget()?;
                 let meta_and_parts = self
-                    .with_read_tx_budget(budget, |tx| {
+                    .with_read_tx_budget(step_budget.as_ref(), |tx| {
                         Box::pin(async move {
                             let space_rec = load_space_record(tx, &scope_cl.space_id).await?;
                             space_rec.scope.check(&scope_cl)?;
@@ -2144,16 +2178,23 @@ impl crate::CanonicalStore {
                     })
                     .await?;
                 let (meta, pub_id, parts) = meta_and_parts;
+                let io_budget = remaining_budget()?;
                 let outcome = s3
                     .read_verified_chunked_or_missing_with_budget(
                         digest,
                         meta.raw_size,
                         &parts,
-                        budget,
+                        io_budget.as_ref(),
                     )
                     .await?;
-                self.resolve_s3_read_outcome(&scope.space_id, &pub_id, outcome, budget)
-                    .await
+                let resolve_budget = remaining_budget()?;
+                self.resolve_s3_read_outcome(
+                    &scope.space_id,
+                    &pub_id,
+                    outcome,
+                    resolve_budget.as_ref(),
+                )
+                .await
             }
         }
     }

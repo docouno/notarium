@@ -307,6 +307,7 @@ pub fn validate_authored_link_name(raw: &str) -> DomainResult<&str> {
     let name = validate_link_label(raw)?;
     if name.contains(['/', '#'])
         || matches!(name, "." | "..")
+        || normalize_wikilink_leaf(name).is_none()
         || NoteId::parse(name).is_ok()
         || FolderId::parse(name).is_ok()
     {
@@ -387,6 +388,12 @@ mod round_trip_tests {
             validate_authored_link_name("code`title").is_err(),
             "authored link name with backtick must fail round-trip validation"
         );
+        for bad_leaf in [".md", "..md", "...md", ".MD"] {
+            assert!(
+                validate_authored_link_name(bad_leaf).is_err(),
+                "authored link name {bad_leaf:?} must fail normalize_wikilink_leaf validation"
+            );
+        }
         let ok = format_link_line("links-to", &LinkTarget::Note(note), Some("Design Doc")).unwrap();
         assert!(ok.starts_with("- links-to: [[") && ok.ends_with("|Design Doc]]\n"));
     }

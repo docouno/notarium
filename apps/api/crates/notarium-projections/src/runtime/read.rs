@@ -383,13 +383,19 @@ impl ProjectionEngine {
     ) -> Result<ChosenRead, PortError> {
         let scope = ctx.scope();
         // Fail closed on unauthorized callers before waiting on projector lag
-        // so `wait_for_cut` cannot act as a timing/existence oracle.
+        // so `wait_for_cut` cannot act as a timing/existence oracle, without
+        // committing branch taint before delivery succeeds.
+        let _ = mark_taint;
         self.preauthorize_projection_read(ctx, |permit| match query {
-            Some(RetainedQuery::Notes(notes)) => {
-                authorize_notes(permit, ctx, permit.root_folder_id(), notes).map(|_| ())
-            }
-            Some(RetainedQuery::View(view)) => ensure_active(permit, ctx, &view.view.note),
-            None if mark_taint => authorize_space_entry(permit, ctx, permit.root_folder_id(), true),
+            Some(RetainedQuery::Notes(notes)) => can_view_query_entry(
+                permit,
+                ctx,
+                permit.root_folder_id(),
+                notes.folder.as_ref(),
+                matches!(notes.lifecycle, LifecycleMask::Active),
+            )
+            .map(|_| ()),
+            Some(RetainedQuery::View(view)) => can_view_active(permit, ctx, &view.view.note),
             None => can_view_space_entry(permit, ctx, permit.root_folder_id(), true),
         })
         .await?;
@@ -479,9 +485,17 @@ impl ProjectionEngine {
                     let permit = cut.live.try_read()?;
                     match query {
                         RetainedQuery::Notes(notes) => {
-                            authorize_notes(&permit, ctx, &cut.root_folder_id, notes)?;
+                            can_view_query_entry(
+                                &permit,
+                                ctx,
+                                &cut.root_folder_id,
+                                notes.folder.as_ref(),
+                                matches!(notes.lifecycle, LifecycleMask::Active),
+                            )?;
                         }
-                        RetainedQuery::View(view) => ensure_active(&permit, ctx, &view.view.note)?,
+                        RetainedQuery::View(view) => {
+                            can_view_active(&permit, ctx, &view.view.note)?;
+                        }
                     }
                 }
                 match self.try_exact(ctx, &cut, receipts).await {
@@ -686,7 +700,7 @@ impl ProjectionEngine {
         view: &ViewRef,
         overlay: &BTreeMap<u32, ExactRow>,
     ) -> Result<(ProjectedNote, NotaDescriptor), PortError> {
-        ensure_active(&cut.live.try_read()?, ctx, &view.note)?;
+        can_view_active(&cut.live.try_read()?, ctx, &view.note)?;
         if let Some(row) = overlay.values().find(|row| row.note.note_id == view.note) {
             self.authorize_recorded_view(ctx, cut, &row.note).await?;
             let blocks = records::decode::<Vec<_>>(&row.note.view_blocks_msgpack)?;
@@ -1817,6 +1831,18 @@ pub(super) fn can_view_space_entry(
     check_space_entry(permit, ctx, root, active_only, false)
 }
 
+pub(super) fn can_view_active(
+    permit: &LiveReadPermit,
+    ctx: &SpaceContext,
+    note: &NoteId,
+) -> Result<(), PortError> {
+    let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, note, true)? else {
+        return Err(DomainError::ResourceNotFound.into());
+    };
+    ctx.auth().can_view_resource(&facts)?;
+    Ok(())
+}
+
 pub(super) fn ensure_active(
     permit: &LiveReadPermit,
     ctx: &SpaceContext,
@@ -2892,47 +2918,11 @@ impl StructuralSnapshot for Snapshot {
         })
     }
 
-    fn filter_note_nodes<'a>(
-        &'a self,
-        filter: &'a FieldFilterAstV1,
-    ) -> PortFuture<'a, Option<Vec<DenseNodeId>>> {
-        Box::pin(async move {
-            self.within_request(async {
-                let Some((verified, _)) = self.filter_notes_bitmap(filter).await? else {
-                    return Ok(None);
-                };
-                let generation = self.cut.generation;
-                Ok(Some(
-                    bitmap_ids(verified)
-                        .map(|id| DenseNodeId::new(generation, id))
-                        .collect(),
-                ))
-            })
-            .await
-        })
-    }
-
     fn folder_subtree<'a>(&'a self, folder: &'a FolderId) -> PortFuture<'a, DenseNodeIter<'a>> {
         Box::pin(async move {
             self.within_request(async {
                 let (verified, verified_head) = self.folder_subtree_bitmap(folder).await?;
                 Ok(self.live_bitmap_iter(verified, verified_head, Some(folder.clone())))
-            })
-            .await
-        })
-    }
-
-    fn folder_subtree_nodes<'a>(
-        &'a self,
-        folder: &'a FolderId,
-    ) -> PortFuture<'a, Vec<DenseNodeId>> {
-        Box::pin(async move {
-            self.within_request(async {
-                let (verified, _) = self.folder_subtree_bitmap(folder).await?;
-                let generation = self.cut.generation;
-                Ok(bitmap_ids(verified)
-                    .map(|id| DenseNodeId::new(generation, id))
-                    .collect())
             })
             .await
         })

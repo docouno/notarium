@@ -4179,7 +4179,7 @@ fn job_kind_and_ability_mute_ssot_guards_fail_closed() {
             AgentRunId::from_bytes([0xE5; 16]),
             space_id.clone(),
             ChatAudience::Personal,
-            BTreeMap::from([(space_id.clone(), grant_with_enc)]),
+            BTreeMap::from([(space_id.clone(), grant_with_enc.clone())]),
         )
         .unwrap()
         .for_in_app_provider(
@@ -4326,6 +4326,87 @@ fn job_kind_and_ability_mute_ssot_guards_fail_closed() {
         mem_only_human.authorize_job_write(&space, Some(&ContentJobKind::Reindex)),
         Err(DomainError::AccessDenied)
     );
+
+    // Exhaustive `DirectHuman` allowlist also rejects write-scoped PATs, OAuth
+    // tokens, non-provider AgentRuns, and proposal read-only contexts for both
+    // reading (`ResourceNotFound`) and mutating (`AccessDenied`) Space jobs.
+    let pat_full = human_with_enc
+        .for_pat(BTreeMap::from([(space_id.clone(), grant_with_enc.clone())]))
+        .unwrap();
+    let oauth_full = human_with_enc
+        .for_oauth(
+            GrantId::from_bytes([0x9A; 16]),
+            BTreeMap::from([(space_id.clone(), grant_with_enc.clone())]),
+        )
+        .unwrap();
+    let bare_agent_run = human_with_enc
+        .for_agent_run(
+            AgentRunId::from_bytes([0x99; 16]),
+            space_id.clone(),
+            ChatAudience::Personal,
+            BTreeMap::from([(space_id.clone(), grant_with_enc.clone())]),
+        )
+        .unwrap();
+    let mgmt_human = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            principal.clone(),
+            grant_id.clone(),
+            BTreeMap::from([(space_id.clone(), grant_with_enc.clone())]),
+            true,
+        )
+        .with_human_management(true)
+        .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone),
+    );
+    let proposal_ro = EngineAuthContext::for_proposal_human(
+        &mgmt_human,
+        VerifiedHuman::attest(
+            principal.clone(),
+            grant_id.clone(),
+            BTreeMap::from([(space_id.clone(), grant_with_enc.clone())]),
+            true,
+        )
+        .with_human_management(true)
+        .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone),
+        ProposalHumanAccess::ReadOnly,
+    )
+    .unwrap();
+    for (label, actor, expected_write_err) in [
+        ("Pat", &pat_full, DomainError::AccessDenied),
+        ("OAuth", &oauth_full, DomainError::AccessDenied),
+        ("AgentRun", &bare_agent_run, DomainError::AccessDenied),
+        ("ProposalReadOnly", &proposal_ro, DomainError::SpaceReadOnly),
+    ] {
+        assert_eq!(
+            actor.can_view_job_kind(&space, &plain_export),
+            Err(DomainError::ResourceNotFound),
+            "{label} must not view plain Export job"
+        );
+        assert_eq!(
+            actor.can_view_job_kind(&space, &enc_export),
+            Err(DomainError::ResourceNotFound),
+            "{label} must not view encrypted Export job"
+        );
+        assert_eq!(
+            actor.can_view_job_kind(&space, &ContentJobKind::Backup),
+            Err(DomainError::ResourceNotFound),
+            "{label} must not view Backup job"
+        );
+        assert_eq!(
+            actor.check_job_read(&space, None),
+            Err(DomainError::ResourceNotFound),
+            "{label} must fail check_job_read"
+        );
+        assert_eq!(
+            actor.authorize_job_write(&space, Some(&plain_export)),
+            Err(expected_write_err.clone()),
+            "{label} must not mutate plain Export job"
+        );
+        assert_eq!(
+            actor.authorize_job_write(&space, Some(&ContentJobKind::Reindex)),
+            Err(expected_write_err),
+            "{label} must not mutate Reindex job"
+        );
+    }
 
     // SSOT `authorize_ability_mute`: lacking capability -> AbilityWriteForbidden;
     // Cap::AbilityWrite without human_management on missing Space -> AccessDenied;

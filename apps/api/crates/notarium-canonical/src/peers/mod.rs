@@ -855,9 +855,11 @@ fn new_effective_read_id() -> Result<EffectiveReadId, PortError> {
 
 fn sanitize_erased_job_kind(job_kind_raw: &str) -> Result<ContentJobKind, PortError> {
     match job_kind_raw {
+        // Fail closed once payload metadata is erased by hard-purge: without the
+        // original payload we cannot prove the export excluded encrypted notes.
         "export" => Ok(ContentJobKind::Export {
             notes: Vec::new(),
-            encrypted: false,
+            encrypted: true,
         }),
         "backup" => Ok(ContentJobKind::Backup),
         "reindex" => Ok(ContentJobKind::Reindex),
@@ -1484,12 +1486,8 @@ async fn list_jobs_impl(
                             cursor.check(&eff)?;
                             if retained.base_cut != srec.last_seq
                                 || retained.progress_digest
-                                    != job_progress_digest(
-                                        tx,
-                                        &srec.scope.space_id,
-                                        &retained.states,
-                                    )
-                                    .await?
+                                    != job_progress_digest(tx, &srec.space, &auth, &retained.states)
+                                        .await?
                             {
                                 return Err(
                                     DomainError::validation(ValidationReason::CursorStale).into()
@@ -1567,7 +1565,7 @@ async fn list_jobs_impl(
                             principal: auth.principal().clone(),
                             fingerprint,
                             base_cut,
-                            progress_digest: job_progress_digest(tx, &srec.scope.space_id, &states)
+                            progress_digest: job_progress_digest(tx, &srec.space, &auth, &states)
                                 .await?,
                             states,
                             limit,
@@ -1607,39 +1605,70 @@ async fn list_jobs_impl(
 }
 
 /// Heartbeats can change the visible progress of a running job without a SpaceSeq.
+/// Hash only jobs visible to `auth` so hidden exports never trigger spurious `CursorStale`.
 async fn job_progress_digest(
     tx: &mut BackendConn<'_>,
-    space: &SpaceId,
+    space: &notarium_core::auth::Space,
+    auth: &EngineAuthContext,
     states: &[JobState],
 ) -> Result<Option<ContentDigest>, PortError> {
     if !states.is_empty() && !states.contains(&JobState::Running) {
         return Ok(None);
     }
-    use futures_util::TryStreamExt;
-    type Progress = (String, i64, Option<i64>);
-    let mut rows = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_as::<_, Progress>(
-            "SELECT job_id, completed_units, total_units FROM content_jobs
+    type ProgressRow = (
+        String,
+        String,
+        Option<Vec<u8>>,
+        i64,
+        i64,
+        Option<i64>,
+        i64,
+        String,
+    );
+    let rows: Vec<ProgressRow> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as::<_, ProgressRow>(
+            "SELECT job_id, job_kind, payload_msgpack, payload_erased_by_purge,
+                    completed_units, total_units, lease_epoch, artifacts_json
+             FROM content_jobs
              WHERE space_id = ? AND state = 'running' ORDER BY job_id",
         )
-        .bind(space.as_str())
-        .fetch(&mut **conn),
-        BackendConn::Postgres(conn) => sqlx::query_as::<_, Progress>(
-            "SELECT job_id, completed_units, total_units FROM content_jobs
+        .bind(space.id.as_str())
+        .fetch_all(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_job_progress_digest", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_as::<_, ProgressRow>(
+            "SELECT job_id, job_kind, payload_msgpack, payload_erased_by_purge::BIGINT,
+                    completed_units, total_units, lease_epoch, artifacts_json
+             FROM content_jobs
              WHERE space_id = $1 AND state = 'running' ORDER BY job_id",
         )
-        .bind(space.as_str())
-        .fetch(&mut **conn),
+        .bind(space.id.as_str())
+        .fetch_all(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("job_progress_digest", err))?,
     };
     let mut hash = blake3::Hasher::new();
-    while let Some((id, done, total)) = rows
-        .try_next()
-        .await
-        .map_err(|err| crate::runtime::pg_read_error("job_progress_digest", err))?
-    {
-        hash.update(id.as_bytes());
-        hash.update(&done.to_be_bytes());
-        hash.update(&total.unwrap_or(-1).to_be_bytes());
+    for (job_id, job_kind, payload_msgpack, payload_erased, done, total, lease, artifacts) in rows {
+        let job = decode_content_job_row(
+            job_id.clone(),
+            job_kind,
+            payload_msgpack,
+            payload_erased,
+            "running".to_owned(),
+            done,
+            total,
+            lease,
+            artifacts,
+        )?;
+        match authorize_job_payload_tx(tx, space, auth, &job).await {
+            Ok(()) => {
+                hash.update(job_id.as_bytes());
+                hash.update(&done.to_be_bytes());
+                hash.update(&total.unwrap_or(-1).to_be_bytes());
+            }
+            Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
+            Err(err) => return Err(err),
+        }
     }
     Ok(Some(ContentDigest::from_bytes(*hash.finalize().as_bytes())))
 }

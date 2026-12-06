@@ -763,24 +763,17 @@ impl Drop for ThreadRedactionGuard {
                 if let Some(incoming) = watermark {
                     match &mut state.watermark {
                         Some(existing) if incoming.seq > existing.seq => {
-                            let merged_leaf = match (existing.leaf, incoming.leaf) {
-                                (Some(a), Some(b)) => Some(a.max(b)),
-                                (Some(a), None) => Some(a),
-                                (None, Some(b)) => Some(b),
-                                (None, None) => None,
-                            };
-                            *existing = RedactionWatermark {
-                                seq: incoming.seq,
-                                leaf: merged_leaf,
-                                revision: incoming.revision,
-                            };
+                            // Never carry a prior branch's higher `leaf` across a strictly
+                            // newer `SpaceSeq` (e.g. after `fork_chat` moved `head_leaf_seq`
+                            // back to an ancestor).
+                            *existing = incoming;
                         }
-                        Some(existing) => {
-                            if let Some(leaf) = incoming.leaf {
-                                existing.leaf =
-                                    Some(existing.leaf.map_or(leaf, |cur| cur.max(leaf)));
+                        Some(existing) if incoming.seq == existing.seq => {
+                            if existing.leaf.is_none() {
+                                existing.leaf = incoming.leaf;
                             }
                         }
+                        Some(_) => {}
                         None => state.watermark = Some(incoming),
                     }
                 }

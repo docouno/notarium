@@ -4021,7 +4021,7 @@ async fn project_pinned_caller_uses_space_wide_remote_embedder() {
     runtime.shutdown().await.unwrap();
 }
 
-/// Verify S4 search widening invariants (IMPL-721, IMPL-731):
+/// Verify search widening invariants under degraded vector budget:
 /// When pass-1 vector search overflows `initial_cap` (100) and recipient
 /// filtering triggers widening whose vector pass degrades with `BudgetExceeded`,
 /// the query preserves already-accepted pass-1 vector hits AND keeps
@@ -4310,6 +4310,139 @@ async fn widening_degraded_vector_budget_preserves_pass1_vectors_and_overflow() 
     assert_eq!(
         returned, allowed,
         "all 5 accepted pass-1 vector hits must survive degraded widening"
+    );
+
+    engine.shutdown().await;
+    runtime.shutdown().await.unwrap();
+}
+
+/// Verify multi-Space recall hydration honors `SearchRecipient::max_note_tokens`
+/// in Pass-1 early-stop admission so Batch-1 candidates that exceed `max_note_tokens`
+/// with framing never cut off valid Batch-2+ candidates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recall_hydration_honors_max_note_tokens_across_batches() {
+    use notarium_core::ports::{PortFuture, RecallQuery, SearchRecipient};
+
+    struct MaxNoteRecipient {
+        framing: u32,
+        budget: u32,
+    }
+    impl SearchRecipient for MaxNoteRecipient {
+        fn admit<'a>(
+            &'a self,
+            _: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+        fn framing_tokens(&self, _: &NoteId, first_chunk: bool) -> u32 {
+            if first_chunk { self.framing } else { 2 }
+        }
+        fn title_only_framing_tokens(&self, _: &NoteId) -> u32 {
+            self.framing
+        }
+        fn max_note_tokens(&self) -> Option<u32> {
+            Some(self.budget)
+        }
+    }
+
+    let _guard = INTEGRATION_LOCK.lock().await;
+    let data = TempDataRoot::new("recall-max-note-batches");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(102),
+        data.data_root(),
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(store);
+    let owner = sample_principal_id(102);
+    let root = sample_folder_id(102);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(102),
+            incarnation: sample_incarnation(102),
+            root_folder_id: root.clone(),
+            slug: "recall-max-note".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+
+    let mut view = View::new(scope.clone(), root.clone());
+    let mut live = BTreeSet::new();
+    let mut batch = Vec::new();
+    let mut small_id = NoteId::from_bytes([0u8; 16]);
+    // 18 notes with high lexical score ("recallbatchneedle" repeated) whose chunk
+    // costs ~60 tokens (<= max_per_source 80, but ~60 + framing 42 = ~102 > budget 80),
+    // plus 2 short notes (chunk cost <= 20 tokens, <= 62 <= budget 80) that land in Batch 2.
+    for i in 0u16..20 {
+        let mut raw = [0u8; 16];
+        raw[0] = 0xB2;
+        raw[14..16].copy_from_slice(&i.to_be_bytes());
+        let nid = NoteId::from_bytes(raw);
+        let body = if i < 18 {
+            format!(
+                "recallbatchneedle recallbatchneedle recallbatchneedle {}",
+                "longfillerword ".repeat(18)
+            )
+        } else {
+            small_id = nid.clone();
+            "recallbatchneedle".to_owned()
+        };
+        batch.push(note(&nid, &root, &format!("N{i}"), &body));
+        view.index(nid.clone(), root.clone());
+        live.insert(nid);
+    }
+    let (written, _) = store
+        .commit_synthetic_note_batch_for_test(&scope, epoch, &owner, batch)
+        .await
+        .unwrap();
+    view.advance(written.last_seq);
+
+    let projection = Arc::new(Projection {
+        store: store.clone(),
+        snapshot: RwLock::new(view),
+        live: RwLock::new(live),
+    });
+    let engine = SearchEngine::start(
+        SearchConfig::new(data.data_root(), VectorMode::Disabled),
+        SearchDependencies::new(store.clone(), projection),
+    );
+    engine.start_space(scope.clone()).unwrap();
+    acknowledged(&store, &data.data_root(), &scope, written.last_seq).await;
+
+    let mut search = query("recallbatchneedle");
+    search.top_k = PageLimit::new(2).unwrap();
+    search.causal = CausalBasis::Await(AwaitWatermarks::at(scope.clone(), written.last_seq));
+    let req = RecallQuery {
+        query: search,
+        graph_depth: 0,
+        token_budget: 131_072,
+        max_per_source: Some(80),
+    };
+    let recipient = MaxNoteRecipient {
+        framing: 42,
+        budget: 80,
+    };
+    let result = engine
+        .recall_for(context(&scope, &owner), req, Some(&recipient))
+        .await
+        .unwrap();
+    assert!(
+        !result.hits.is_empty(),
+        "Batch-2 short notes must be hydrated and returned when Batch-1 notes exceed max_note_tokens with framing"
+    );
+    assert!(
+        result
+            .hits
+            .iter()
+            .any(|h| h.card.document.provenance().reference().note_id == small_id),
+        "short Batch-2 note must be present in recall hits"
     );
 
     engine.shutdown().await;

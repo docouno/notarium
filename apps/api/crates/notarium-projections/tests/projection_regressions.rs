@@ -4086,14 +4086,27 @@ async fn trashed_folder_cover_note_stays_visible_in_trash_listing_and_blank_memo
     del_drop.preconditions.revision = Some(drop_committed.value.revision);
     store.delete_note(owner.clone(), del_drop).await.unwrap();
 
-    let subtree_nodes = snapshot.folder_subtree_nodes(&project_id).await.unwrap();
+    let set_contains = |set: &notarium_core::model::DenseNodeSet,
+                        dense: notarium_core::model::DenseNodeId| {
+        match set {
+            notarium_core::model::DenseNodeSet::Ids(ids) => ids.contains(&dense),
+            notarium_core::model::DenseNodeSet::PortableRoaring { generation, bytes } => {
+                dense.index(*generation).is_ok_and(|idx| {
+                    croaring::Bitmap::try_deserialize::<croaring::Portable>(bytes)
+                        .expect("valid Portable roaring bitmap")
+                        .contains(idx)
+                })
+            }
+        }
+    };
+    let subtree_set = snapshot.folder_subtree_set(&project_id).await.unwrap();
     assert!(
-        subtree_nodes.contains(&keep_dense),
-        "surviving note must remain in folder_subtree_nodes after concurrent write"
+        set_contains(&subtree_set, keep_dense),
+        "surviving note must remain in folder_subtree_set after concurrent write"
     );
     assert!(
-        !subtree_nodes.contains(&drop_dense),
-        "trashed note must be filtered out of folder_subtree_nodes via live delta check"
+        !set_contains(&subtree_set, drop_dense),
+        "trashed note must be filtered out of folder_subtree_set via live delta check"
     );
     let open_filter = FieldFilterAstV1 {
         version: 1,
@@ -4102,18 +4115,18 @@ async fn trashed_folder_cover_note_stays_visible_in_trash_listing_and_blank_memo
             value: ScalarValue::String("open".into()),
         },
     };
-    let filtered_nodes = snapshot
-        .filter_note_nodes(&open_filter)
+    let filtered_set = snapshot
+        .filter_note_set(&open_filter)
         .await
         .unwrap()
         .expect("indexed status predicate must return bitmap result");
     assert!(
-        filtered_nodes.contains(&keep_dense),
-        "surviving matching note must remain in filter_note_nodes after concurrent write"
+        set_contains(&filtered_set, keep_dense),
+        "surviving matching note must remain in filter_note_set after concurrent write"
     );
     assert!(
-        !filtered_nodes.contains(&drop_dense),
-        "trashed matching note must be filtered out of filter_note_nodes via live delta check"
+        !set_contains(&filtered_set, drop_dense),
+        "trashed matching note must be filtered out of filter_note_set via live delta check"
     );
 
     runtime.shutdown().await.unwrap();

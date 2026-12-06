@@ -676,7 +676,15 @@ pub fn spawn_pg_revocation_listener_with_fallback(
     shutdown: Cancellation,
     fallback_interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    let fallback_interval = fallback_interval.max(Duration::from_millis(1));
+    const MAX_FALLBACK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+    let fallback_interval =
+        fallback_interval.clamp(Duration::from_millis(1), MAX_FALLBACK_INTERVAL);
+    // Dedicate a single-connection lazy pool for `PgListener` so listening
+    // never consumes a connection from `pool` (even when `pool` has `max_connections == 1`).
+    let listener_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(PG_LISTENER_OP_TIMEOUT)
+        .connect_lazy_with((*pool.connect_options()).clone());
     // Fail closed immediately on startup until LISTEN is attached and the
     // initial revocation catch-up drain succeeds.
     registry.mark_authority_lost();
@@ -696,13 +704,14 @@ pub fn spawn_pg_revocation_listener_with_fallback(
             .unwrap_or(0);
         let mut watermark_ms = now_ms.saturating_sub(PG_LISTENER_LOOKBACK_MS);
         let mut seen_events: HashMap<String, i64> = HashMap::new();
-        while !shutdown.is_cancelled() && !registry.is_closed() {
+        'outer: while !shutdown.is_cancelled() && !registry.is_closed() && !pool.is_closed() {
             let connect_res = tokio::select! {
                 biased;
-                () = shutdown.cancelled() => break,
+                () = shutdown.cancelled() => break 'outer,
+                () = pool.close_event() => break 'outer,
                 res = tokio::time::timeout(
                     PG_LISTENER_OP_TIMEOUT,
-                    sqlx::postgres::PgListener::connect_with(&pool),
+                    sqlx::postgres::PgListener::connect_with(&listener_pool),
                 ) => res,
             };
             let mut listener = match connect_res {
@@ -712,7 +721,8 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                     registry.mark_authority_lost();
                     tokio::select! {
                         biased;
-                        () = shutdown.cancelled() => break,
+                        () = shutdown.cancelled() => break 'outer,
+                        () = pool.close_event() => break 'outer,
                         () = tokio::time::sleep(PG_RECONNECT_BACKOFF) => continue,
                     }
                 }
@@ -723,7 +733,8 @@ pub fn spawn_pg_revocation_listener_with_fallback(
             listener.eager_reconnect(false);
             let listen_res = tokio::select! {
                 biased;
-                () = shutdown.cancelled() => break,
+                () = shutdown.cancelled() => break 'outer,
+                () = pool.close_event() => break 'outer,
                 res = tokio::time::timeout(
                     PG_LISTENER_OP_TIMEOUT,
                     listener.listen(REVOCATION_PG_CHANNEL),
@@ -734,7 +745,8 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                 registry.mark_authority_lost();
                 tokio::select! {
                     biased;
-                    () = shutdown.cancelled() => break,
+                    () = shutdown.cancelled() => break 'outer,
+                    () = pool.close_event() => break 'outer,
                     () = tokio::time::sleep(PG_RECONNECT_BACKOFF) => continue,
                 }
             }
@@ -751,27 +763,30 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                 registry.mark_authority_lost();
                 tokio::select! {
                     biased;
-                    () = shutdown.cancelled() => break,
+                    () = shutdown.cancelled() => break 'outer,
+                    () = pool.close_event() => break 'outer,
                     () = tokio::time::sleep(PG_RECONNECT_BACKOFF) => continue,
                 }
             }
-            if shutdown.is_cancelled() || registry.is_closed() {
-                break;
+            if shutdown.is_cancelled() || registry.is_closed() || pool.is_closed() {
+                break 'outer;
             }
             registry.mark_authority_healthy();
             let now = tokio::time::Instant::now();
-            let start = now
-                .checked_add(fallback_interval)
-                .unwrap_or_else(|| now + PG_POLL_FALLBACK_INTERVAL);
-            let mut fallback = tokio::time::interval_at(start, fallback_interval);
+            let (start, period) = match now.checked_add(fallback_interval) {
+                Some(start) => (start, fallback_interval),
+                None => (now + PG_POLL_FALLBACK_INTERVAL, PG_POLL_FALLBACK_INTERVAL),
+            };
+            let mut fallback = tokio::time::interval_at(start, period);
             fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     biased;
-                    () = shutdown.cancelled() => return,
+                    () = shutdown.cancelled() => break 'outer,
+                    () = pool.close_event() => break 'outer,
                     _ = fallback.tick() => {
-                        if registry.is_closed() {
-                            return;
+                        if registry.is_closed() || pool.is_closed() {
+                            break 'outer;
                         }
                         if poll_pg_events(
                             &pool,
@@ -799,7 +814,8 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                                             .unwrap_or_else(|_| RequestId::from_bytes([0; 16]));
                                         let revoke_outcome = tokio::select! {
                                             biased;
-                                            () = shutdown.cancelled() => return,
+                                            () = shutdown.cancelled() => break 'outer,
+                                            () = pool.close_event() => break 'outer,
                                             res = registry.revoke(
                                                 MaintenanceContext {
                                                     authority: ServiceAuthority::admit(ServicePurpose::Revocation),
@@ -849,6 +865,7 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                 }
             }
         }
+        listener_pool.close().await;
     })
 }
 

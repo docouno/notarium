@@ -752,16 +752,33 @@ impl LiveLifecycleFence {
         }
     }
 
-    /// Acquires a short verified read permit, waiting within `budget` across
-    /// brief writer holds instead of failing/skipping on `try_read()` contention.
-    /// Always propagates `HistoryIncarnationMismatch` instead of masking it.
+    /// Acquires a short verified read permit from a single `OwnedRwLockReadGuard`,
+    /// waiting within `budget` across brief writer holds instead of failing/skipping
+    /// on `try_read()` contention. Always propagates `HistoryIncarnationMismatch`.
     pub async fn read_verified_for_projection(
         &self,
         scope: &HistoryScope,
         budget: &CallBudget,
     ) -> Result<LiveReadPermit, PortError> {
-        let handle = self.read_space(scope, budget).await?;
-        handle.read(budget).await
+        let gate = self
+            .topology
+            .read()
+            .expect("projection topology")
+            .get(&scope.space_id)
+            .cloned()
+            .ok_or_else(not_ready)?;
+        let deadline =
+            crate::runtime::deadline_after(tokio::time::Instant::now(), budget.remaining);
+        let guard = budgeted(budget, deadline, Arc::clone(&gate).read_owned()).await?;
+        let state = guard.state().ok_or_else(not_ready)?;
+        state.record.scope.check(scope)?;
+        if !state.readable || state.lookup_retired || self.closed.load(Ordering::Acquire) {
+            return Err(not_ready());
+        }
+        Ok(LiveReadPermit {
+            guard,
+            process: Arc::clone(&self.process),
+        })
     }
 
     /// Acquires a short final-delivery permit, or fails closed during a writer.

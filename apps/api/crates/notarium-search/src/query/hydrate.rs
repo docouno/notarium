@@ -378,6 +378,9 @@ impl SearchEngine {
             let (batch_hits, returned_relevance, next_hydrated_bytes, batch_truncated) = extracted?;
             relevance = Some(returned_relevance);
             hydrated_bytes = next_hydrated_bytes;
+            let max_note = delivery
+                .recipient
+                .and_then(notarium_core::ports::SearchRecipient::max_note_tokens);
             for (card, score, chunks) in batch_hits {
                 if let Some((remaining, cap, admitted)) = recall_budget.as_mut()
                     && *admitted < recall_max_notes
@@ -387,7 +390,7 @@ impl SearchEngine {
                         let frame = delivery
                             .recipient
                             .map_or(0, |r| r.title_only_framing_tokens(note_id));
-                        if frame <= *remaining {
+                        if frame <= *remaining && max_note.is_none_or(|limit| frame <= limit) {
                             *remaining -= frame;
                             *admitted += 1;
                         }
@@ -400,6 +403,7 @@ impl SearchEngine {
                             if let Some(charge) = cost.checked_add(frame)
                                 && cost <= *cap
                                 && charge <= *remaining
+                                && max_note.is_none_or(|limit| charge <= limit)
                             {
                                 *remaining -= charge;
                                 *admitted += 1;
@@ -420,16 +424,19 @@ impl SearchEngine {
             }
             if !ordered.is_empty()
                 && let Some((remaining, _, admitted)) = recall_budget
-                && (admitted >= recall_max_notes
+            {
+                let effective_remaining = max_note.map_or(remaining, |limit| remaining.min(limit));
+                if admitted >= recall_max_notes
                     || delivery.recipient.is_some_and(|recipient| {
                         ordered.iter().all(|(c, _)| {
-                            recipient.title_only_framing_tokens(&c.note) > remaining
-                                && recipient.framing_tokens(&c.note, true) > remaining
+                            recipient.title_only_framing_tokens(&c.note) > effective_remaining
+                                && recipient.framing_tokens(&c.note, true) > effective_remaining
                         })
-                    }))
-            {
-                truncated = true;
-                break 'batches;
+                    })
+                {
+                    truncated = true;
+                    break 'batches;
+                }
             }
         }
         Ok((hits, truncated))

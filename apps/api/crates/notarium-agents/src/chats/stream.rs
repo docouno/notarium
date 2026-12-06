@@ -139,20 +139,52 @@ struct WatchSignal {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct HeadCursor {
+    base_seq: SpaceSeq,
     seq: SpaceSeq,
     leaf: ThreadEntrySeq,
     revision: RevisionId,
 }
 
 impl HeadCursor {
-    fn advance(
+    /// Advance from a committed chain entry on this run's branch.
+    /// Rejects pre-fork entries committed before this run started (`seq < base_seq`),
+    /// while still allowing a concurrent step commit (`base_seq <= seq < self.seq`)
+    /// that raced with a higher-`SpaceSeq` redaction to advance `leaf` without
+    /// rewinding `seq` or `revision`.
+    fn advance_committed(
+        &mut self,
+        seq: SpaceSeq,
+        leaf: ThreadEntrySeq,
+        revision: Option<&RevisionId>,
+    ) -> bool {
+        let mut changed = false;
+        if seq >= self.base_seq && leaf > self.leaf {
+            self.leaf = leaf;
+            changed = true;
+        }
+        if seq > self.seq {
+            self.seq = seq;
+            if let Some(rev) = revision {
+                self.revision = rev.clone();
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    /// Advance from a thread-level redaction watermark.
+    /// Requires `seq >= self.seq` before applying `leaf` so stale/pre-fork
+    /// redaction watermarks from an older `SpaceSeq` never overwrite a forked
+    /// run's lower `leaf`.
+    fn advance_redaction(
         &mut self,
         seq: SpaceSeq,
         leaf: Option<ThreadEntrySeq>,
         revision: Option<&RevisionId>,
     ) -> bool {
         let mut changed = false;
-        if let Some(leaf) = leaf
+        if seq >= self.seq
+            && let Some(leaf) = leaf
             && leaf > self.leaf
         {
             self.leaf = leaf;
@@ -184,13 +216,22 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn advance_head(
+    fn advance_committed(
+        &mut self,
+        seq: SpaceSeq,
+        leaf: ThreadEntrySeq,
+        revision: Option<&RevisionId>,
+    ) -> bool {
+        self.head.advance_committed(seq, leaf, revision)
+    }
+
+    fn advance_redaction(
         &mut self,
         seq: SpaceSeq,
         leaf: Option<ThreadEntrySeq>,
         revision: Option<&RevisionId>,
     ) -> bool {
-        self.head.advance(seq, leaf, revision)
+        self.head.advance_redaction(seq, leaf, revision)
     }
 
     fn incomplete_step(&self) -> Option<u32> {
@@ -229,8 +270,12 @@ impl StreamState {
     fn apply_redaction(&mut self, redaction: &ThreadRedactionState) -> bool {
         let mut changed = false;
         if self.terminal.is_none()
+            && redaction.generation > self.base_redaction_gen
             && let Some(wm) = &redaction.watermark
-            && self.head.advance(wm.seq, wm.leaf, Some(&wm.revision))
+            && wm.seq > self.head.seq
+            && self
+                .head
+                .advance_redaction(wm.seq, wm.leaf, Some(&wm.revision))
         {
             changed = true;
         }
@@ -275,6 +320,7 @@ impl RunStream {
         let base_redaction_gen = redaction.borrow().generation;
         let state = StreamState {
             head: HeadCursor {
+                base_seq: initial_seq,
                 seq: initial_seq,
                 leaf: initial_leaf,
                 revision: initial_revision,
@@ -448,7 +494,7 @@ impl RunStream {
             state.aborted_step = None;
             changed = true;
         }
-        if state.advance_head(seq, Some(entry.seq), revision) {
+        if state.advance_committed(seq, entry.seq, revision) {
             changed = true;
         }
         let taint_changed = entry.tainted && !state.entry_tainted;
@@ -489,7 +535,7 @@ impl RunStream {
             state.ephemeral = None;
             state.aborted_step = None;
         }
-        let head_changed = state.advance_head(seq, Some(entry.seq), revision);
+        let head_changed = state.advance_committed(seq, entry.seq, revision);
         let taint_changed = entry.tainted && !state.entry_tainted;
         state.entry_tainted |= entry.tainted;
         if head_changed || clears_own_step || taint_changed {
@@ -514,7 +560,7 @@ impl RunStream {
         if state.terminal.is_some() {
             return false;
         }
-        if state.advance_head(seq, leaf, Some(revision)) {
+        if state.advance_redaction(seq, leaf, Some(revision)) {
             state.sync_seq = state.sync_seq.saturating_add(1);
             self.changed.send_replace(state.signal());
             return true;
@@ -740,6 +786,80 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn invalid_state() -> DomainError {
     DomainError::validation(ValidationReason::InvalidState)
+}
+
+#[cfg(test)]
+mod redaction_watermark_tests {
+    use super::*;
+    use crate::revocation::{RedactionWatermark, ThreadRedactionState};
+    use notarium_core::ids::{RevisionId, SpaceSeq, ThreadEntrySeq};
+
+    #[test]
+    fn stale_pre_fork_redaction_watermark_never_corrupts_forked_run_head() {
+        let rev_r2 = RevisionId::from_bytes([2; 16]);
+        let rev_r3 = RevisionId::from_bytes([3; 16]);
+        let rev_r4 = RevisionId::from_bytes([4; 16]);
+        let mut state = StreamState {
+            head: HeadCursor {
+                base_seq: SpaceSeq::new(110).unwrap(),
+                seq: SpaceSeq::new(110).unwrap(),
+                leaf: ThreadEntrySeq::new(3).unwrap(),
+                revision: rev_r3.clone(),
+            },
+            base_redaction_gen: 1,
+            observed_redaction_gen: 1,
+            redacted: false,
+            terminal: None,
+            entry_tainted: false,
+            last_step: None,
+            ephemeral: None,
+            aborted_step: None,
+            sync_seq: 0,
+            ephemeral_seq: 0,
+        };
+        // Pre-fork watermark from Run 1 (`seq=105, leaf=10, gen=1`) must NOT
+        // overwrite Run 2's forked head (`seq=110, leaf=3`), whether delivered
+        // via watch (`apply_redaction`), `advance_redaction`, or `advance_committed`.
+        let stale = ThreadRedactionState {
+            pending: 0,
+            generation: 1,
+            watermark: Some(RedactionWatermark {
+                seq: SpaceSeq::new(105).unwrap(),
+                leaf: Some(ThreadEntrySeq::new(10).unwrap()),
+                revision: rev_r2.clone(),
+            }),
+        };
+        assert!(!state.apply_redaction(&stale));
+        assert!(!state.advance_redaction(
+            SpaceSeq::new(105).unwrap(),
+            Some(ThreadEntrySeq::new(10).unwrap()),
+            Some(&rev_r2),
+        ));
+        assert!(!state.advance_committed(
+            SpaceSeq::new(105).unwrap(),
+            ThreadEntrySeq::new(10).unwrap(),
+            Some(&rev_r2),
+        ));
+        assert_eq!(state.head.leaf, ThreadEntrySeq::new(3).unwrap());
+        assert_eq!(state.head.revision, rev_r3);
+
+        // A genuinely newer redaction on the forked branch (`gen=2, seq=115, leaf=3`)
+        // advances seq/revision without reverting to pre-fork leaf 10.
+        let fresh = ThreadRedactionState {
+            pending: 0,
+            generation: 2,
+            watermark: Some(RedactionWatermark {
+                seq: SpaceSeq::new(115).unwrap(),
+                leaf: Some(ThreadEntrySeq::new(3).unwrap()),
+                revision: rev_r4.clone(),
+            }),
+        };
+        assert!(state.apply_redaction(&fresh));
+        assert!(state.redacted);
+        assert_eq!(state.head.seq, SpaceSeq::new(115).unwrap());
+        assert_eq!(state.head.leaf, ThreadEntrySeq::new(3).unwrap());
+        assert_eq!(state.head.revision, rev_r4);
+    }
 }
 
 #[cfg(test)]

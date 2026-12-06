@@ -4613,8 +4613,9 @@ async fn descendant_compactions_downward_tx(
                  UNION ALL
                  SELECT e.entry_seq, e.kind, e.checkpoint_stale
                  FROM desc_tree d
-                 CROSS JOIN chat_entries e
+                 CROSS JOIN chat_entries e INDEXED BY idx_chat_entries_parent
                  WHERE e.space_id = ?1 AND e.thread_id = ?2
+                   AND e.parent_seq IS NOT NULL
                    AND e.parent_seq = d.entry_seq
                    AND e.entry_seq > d.entry_seq
              )
@@ -4639,6 +4640,7 @@ async fn descendant_compactions_downward_tx(
                  FROM desc_tree d
                  JOIN chat_entries e
                    ON e.space_id = $1 AND e.thread_id = $2
+                  AND e.parent_seq IS NOT NULL
                   AND e.parent_seq = d.entry_seq
                   AND e.entry_seq > d.entry_seq
              )
@@ -4676,6 +4678,7 @@ async fn mark_descendant_compactions_stale_tx(
     //    - >256 active compactions -> 1-query downward recursive CTE via
     //      `idx_chat_entries_parent` (visits each subtree node at most once).
     let probe_limit = (FAST_COMPACTION_LIMIT + 1) as i64;
+    let target_depth_i64 = i64::from(target_depth);
     let candidates: Vec<(i64, i32)> = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(
             "SELECT entry_seq, CAST(branch_depth AS INTEGER)
@@ -4683,12 +4686,14 @@ async fn mark_descendant_compactions_stale_tx(
              WHERE space_id = ?1 AND thread_id = ?2
                AND kind = 'compaction' AND checkpoint_stale = 0
                AND entry_seq > ?3
+               AND branch_depth > ?4
              ORDER BY entry_seq ASC
-             LIMIT ?4",
+             LIMIT ?5",
         )
         .bind(space_id.as_str())
         .bind(thread_id.as_str())
         .bind(target_raw)
+        .bind(target_depth_i64)
         .bind(probe_limit)
         .fetch_all(&mut **conn)
         .await
@@ -4699,12 +4704,14 @@ async fn mark_descendant_compactions_stale_tx(
              WHERE space_id = $1 AND thread_id = $2
                AND kind = 'compaction' AND checkpoint_stale = 0
                AND entry_seq > $3
+               AND branch_depth > $4
              ORDER BY entry_seq ASC
-             LIMIT $4",
+             LIMIT $5",
         )
         .bind(space_id.as_str())
         .bind(thread_id.as_str())
         .bind(target_raw)
+        .bind(target_depth_i64)
         .bind(probe_limit)
         .fetch_all(&mut **conn)
         .await
@@ -4782,24 +4789,32 @@ async fn mark_descendant_compactions_stale_tx(
             let spine_edges =
                 walk_anc_256_spine_tx(tx, space_id, thread_id, &spine_starts, spine_base).await?;
 
-            // Resolve each unique aligned node down to its `spine_base` ancestor in memory.
+            // Resolve each unique aligned node down to its `spine_base` ancestor in memory,
+            // memoizing every visited intermediate spine node so shared paths run in O(|spine_edges|).
             let mut resolved_base: std::collections::HashMap<i64, Option<i64>> =
                 std::collections::HashMap::new();
             let mut unique_base_nodes = BTreeSet::new();
+            let mut path = Vec::new();
             for &(_, aligned_seq, aligned_depth) in &cand_aligned {
                 if resolved_base.contains_key(&aligned_seq) {
                     continue;
                 }
+                path.clear();
                 let landed = if aligned_depth == spine_base {
+                    path.push(aligned_seq);
                     Some(aligned_seq)
                 } else {
                     let mut cur = aligned_seq;
                     let mut steps = 0usize;
                     loop {
+                        if let Some(&cached) = resolved_base.get(&cur) {
+                            break cached;
+                        }
                         if steps > 100_000 {
                             break None;
                         }
                         steps += 1;
+                        path.push(cur);
                         let Some(&(depth, anc_256)) = spine_edges.get(&cur) else {
                             break None;
                         };
@@ -4818,7 +4833,9 @@ async fn mark_descendant_compactions_stale_tx(
                 if let Some(base_seq) = landed {
                     unique_base_nodes.insert(base_seq);
                 }
-                resolved_base.insert(aligned_seq, landed);
+                for node in path.drain(..) {
+                    resolved_base.insert(node, landed);
+                }
             }
 
             let mut final_reqs = Vec::with_capacity(unique_base_nodes.len());

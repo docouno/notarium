@@ -1060,10 +1060,15 @@ pub(crate) async fn resolve_folder_alias_impl(
                 let parent_id = parent.unwrap_or_else(|| space_rec.root_folder_id.clone());
                 let mut cache = FolderAncestryCache::default();
 
-                resolve_folder_component_tx(
+                let Some((found, taint)) = resolve_folder_component_tx(
                     tx, &space_rec, &auth, &parent_id, &slug_fold, true, &mut cache,
                 )
-                .await
+                .await?
+                else {
+                    return Ok(None);
+                };
+                taint.commit(&auth);
+                Ok(Some(found))
             })
         })
         .await
@@ -1077,7 +1082,7 @@ pub(super) async fn resolve_folder_component_tx(
     slug_fold: &str,
     aliases: bool,
     cache: &mut FolderAncestryCache,
-) -> Result<Option<FolderRef>, PortError> {
+) -> Result<Option<(FolderRef, notarium_core::auth::PendingTaint)>, PortError> {
     let scope = &space_rec.scope;
     // 1. Exact active sibling takes priority over any historical alias!
     let active_sibling: Option<String> = match tx {
@@ -1110,11 +1115,14 @@ pub(super) async fn resolve_folder_component_tx(
     if let Some(fid_raw) = active_sibling {
         let fid = FolderId::parse(&fid_raw)
             .map_err(|_| internal_not_committed("corrupt_folder_id", "invalid folder_id"))?;
-        if is_folder_readable_tx(tx, &space_rec.space, auth, &fid, cache).await? {
-            return Ok(Some(FolderRef {
-                space_id: scope.space_id.clone(),
-                folder_id: fid,
-            }));
+        if let Some(taint) = is_folder_readable_tx(tx, &space_rec.space, auth, &fid, cache).await? {
+            return Ok(Some((
+                FolderRef {
+                    space_id: scope.space_id.clone(),
+                    folder_id: fid,
+                },
+                taint,
+            )));
         }
         return Ok(None);
     }
@@ -1173,11 +1181,14 @@ pub(super) async fn resolve_folder_component_tx(
         let fid = FolderId::parse(&cand_raw).map_err(|_| {
             internal_not_committed("corrupt_alias_folder_id", "invalid target_folder_id")
         })?;
-        if is_folder_readable_tx(tx, &space_rec.space, auth, &fid, cache).await? {
-            return Ok(Some(FolderRef {
-                space_id: scope.space_id.clone(),
-                folder_id: fid,
-            }));
+        if let Some(taint) = is_folder_readable_tx(tx, &space_rec.space, auth, &fid, cache).await? {
+            return Ok(Some((
+                FolderRef {
+                    space_id: scope.space_id.clone(),
+                    folder_id: fid,
+                },
+                taint,
+            )));
         }
     }
     Ok(None)
@@ -1244,7 +1255,10 @@ pub(crate) async fn resolve_note_alias_impl(
                         let nid = NoteId::parse(&nid_raw).map_err(|_| {
                             internal_not_committed("corrupt_note_id", "invalid note_id")
                         })?;
-                        if is_note_live_readable_tx(tx, &space_rec.space, &auth, &nid).await? {
+                        if let Some(taint) =
+                            is_note_live_readable_tx(tx, &space_rec.space, &auth, &nid).await?
+                        {
+                            taint.commit(&auth);
                             return Ok(Some(NoteRef {
                                 space_id: scope.space_id,
                                 note_id: nid,
@@ -1303,7 +1317,10 @@ pub(crate) async fn resolve_note_alias_impl(
                         let nid = NoteId::parse(&nid_raw).map_err(|_| {
                             internal_not_committed("corrupt_note_id", "invalid note_id")
                         })?;
-                        if is_note_live_readable_tx(tx, &space_rec.space, &auth, &nid).await? {
+                        if let Some(taint) =
+                            is_note_live_readable_tx(tx, &space_rec.space, &auth, &nid).await?
+                        {
+                            taint.commit(&auth);
                             return Ok(Some(NoteRef {
                                 space_id: scope.space_id,
                                 note_id: nid,
@@ -1412,7 +1429,10 @@ pub(crate) async fn resolve_note_alias_impl(
                     let nid = NoteId::parse(&cand_raw).map_err(|_| {
                         internal_not_committed("corrupt_alias_note_id", "invalid target_note_id")
                     })?;
-                    if is_note_live_readable_tx(tx, &space_rec.space, &auth, &nid).await? {
+                    if let Some(taint) =
+                        is_note_live_readable_tx(tx, &space_rec.space, &auth, &nid).await?
+                    {
+                        taint.commit(&auth);
                         return Ok(Some(NoteRef {
                             space_id: scope.space_id,
                             note_id: nid,
@@ -1625,15 +1645,15 @@ async fn is_folder_readable_tx(
     auth: &notarium_core::auth::EngineAuthContext,
     folder_id: &FolderId,
     cache: &mut FolderAncestryCache,
-) -> Result<bool, PortError> {
+) -> Result<Option<notarium_core::auth::PendingTaint>, PortError> {
     let Some(anc) =
         super::common::optional_read(cache.load_ancestry_tx(tx, &space.id, folder_id, true).await)?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     Ok(auth
-        .can_view_folder(space, folder_id, &anc.ancestors)
-        .is_ok())
+        .check_folder_read(space, folder_id, &anc.ancestors)
+        .ok())
 }
 
 pub(crate) async fn is_note_live_readable_tx(
@@ -1641,15 +1661,15 @@ pub(crate) async fn is_note_live_readable_tx(
     space: &notarium_core::auth::Space,
     auth: &notarium_core::auth::EngineAuthContext,
     note_id: &NoteId,
-) -> Result<bool, PortError> {
+) -> Result<Option<notarium_core::auth::PendingTaint>, PortError> {
     if is_note_purge_fenced_tx(tx, &space.id, note_id.as_str()).await? {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(head) = load_note_head_row_opt_tx(tx, &space.id, note_id).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     if head.lifecycle != Lifecycle::Active {
-        return Ok(false);
+        return Ok(None);
     }
     let Some((facts, _)) = super::common::optional_read(
         build_resource_facts_tx(
@@ -1663,9 +1683,9 @@ pub(crate) async fn is_note_live_readable_tx(
         .await,
     )?
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(auth.can_view_resource(&facts).is_ok())
+    Ok(auth.check_read(&facts).ok())
 }
 
 const FOLDER_SUBTREE_AUTH_SQLITE_WITH_ROOT: &str = "WITH RECURSIVE subtree(folder_id, locked) AS (

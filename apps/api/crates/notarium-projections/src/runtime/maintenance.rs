@@ -197,16 +197,26 @@ pub(super) async fn select(
                     .ok_or_else(|| DomainError::validation(ValidationReason::SequenceOverflow))?,
                 cut_fingerprint: rotation::fingerprint(catalog)?,
             };
-            // Construct the RAII lease BEFORE reservation so any cancellation or
-            // failure between reservation and store activation cancels cleanly.
+            // Construct and arm the RAII lease BEFORE awaiting reservation so
+            // cancellation while SQLite's `spawn_blocking` write is in flight
+            // still cancels any durably written candidate under cache ownership.
             let mut lease = CandidateLease::new(
                 control.clone(),
                 coordinator.clone(),
                 local_owner.clone(),
                 postgres_runtime_guard.clone(),
             );
-            let candidate = reserve_candidate(coordinator, &old, &planned).await?;
-            lease.arm(candidate.clone());
+            lease.arm(planned.clone());
+            let candidate = match reserve_candidate(coordinator, &old, &planned).await {
+                Ok(candidate) => {
+                    lease.arm(candidate.clone());
+                    candidate
+                }
+                Err(error) => {
+                    lease.cancel().await;
+                    return Err(error);
+                }
+            };
             let open_candidate = async {
                 if let Some(store) = source.open(root, candidate.generation).await? {
                     return Ok(store);

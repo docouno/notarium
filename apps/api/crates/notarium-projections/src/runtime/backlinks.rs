@@ -152,13 +152,13 @@ impl ProjectionEngine {
             return Err(DomainError::ResourceNotFound.into());
         }
         {
-            let permit = match self.canonical.live_visibility_fence().space(scope) {
-                Ok(live) => live.read(&ctx.budget).await?,
-                Err(_) => self.live_handle(scope)?.read(&ctx.budget).await?,
-            };
+            let permit = self
+                .canonical
+                .live_visibility_fence()
+                .read_verified_for_projection(scope, &ctx.budget)
+                .await?;
             super::read::can_view_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
-            super::read::ensure_active(&permit, &ctx, note)?;
-            authorize_entry(&ctx, &permit)?;
+            super::read::can_view_active(&permit, &ctx, note)?;
         }
 
         let target_cut = tokio::select! {

@@ -91,10 +91,10 @@ impl ProjectionEngine {
             return Err(DomainError::AccessDenied.into());
         }
         let scope = ctx.scope();
-        if let Ok(live) = self.canonical.live_visibility_fence().space(scope) {
-            let permit = live.read(&ctx.budget).await?;
-            can_view_graph_query(&permit, ctx, permit.root_folder_id(), &query.tier)?;
-        }
+        self.preauthorize_projection_read(ctx, |permit| {
+            can_view_graph_query(permit, ctx, permit.root_folder_id(), &query.tier)
+        })
+        .await?;
         let cut = if let Some(causal) = &query.causal {
             let grace = (ctx.budget.remaining / 2).min(Duration::from_millis(50));
             let base = match self.published_cut(scope) {

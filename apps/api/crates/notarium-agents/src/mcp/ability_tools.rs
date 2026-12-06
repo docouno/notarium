@@ -94,7 +94,11 @@ type AbilitySortKey = (u8, String, String);
 
 #[derive(Clone)]
 pub(super) struct AbilityContinuation {
-    fingerprint: ContentDigest,
+    static_fingerprint: ContentDigest,
+    target_space: Option<SpaceId>,
+    explicit_space_id: Option<SpaceId>,
+    resolved_project: Option<FolderRef>,
+    scopes: Vec<HistoryScope>,
     after: AbilitySortKey,
 }
 
@@ -104,75 +108,148 @@ pub(super) struct SessionAbilities {
     pub next_cursor: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ability_list_fingerprint(
+fn ability_static_fingerprint(
+    call: &ToolCallContext<'_>,
     view: View,
     kind: Option<AbilityKind>,
     scope: Option<ScopeFilter>,
-    space: Option<&str>,
-    resolved_project: Option<&FolderRef>,
     include_muted: bool,
     needle: Option<&str>,
-    target: &EgressTarget,
-) -> ContentDigest {
-    let mut h = blake3::Hasher::new();
-    h.update(b"notarium.mcp.list_abilities.cursor.v1\0");
-    h.update(&[match view {
-        View::Runtime => 1,
-        View::Authoring => 2,
-    }]);
-    h.update(&[match kind {
-        None => 0,
-        Some(AbilityKind::Role) => 1,
-        Some(AbilityKind::Skill) => 2,
-    }]);
-    h.update(&[match scope {
-        None => 0,
-        Some(ScopeFilter::System) => 1,
-        Some(ScopeFilter::Instance) => 2,
-        Some(ScopeFilter::Space) => 3,
-        Some(ScopeFilter::Project) => 4,
-    }]);
-    h.update(&[u8::from(include_muted)]);
-    if let Some(s) = space {
-        h.update(b"sp:");
-        h.update(s.as_bytes());
-    }
-    h.update(&[0]);
-    if let Some(p) = resolved_project {
-        h.update(b"pr:");
-        h.update(p.space_id.as_str().as_bytes());
-        h.update(b":");
-        h.update(p.folder_id.as_str().as_bytes());
-    }
-    h.update(&[0]);
-    if let Some(q) = needle {
-        h.update(b"q:");
-        h.update(q.as_bytes());
-    }
-    h.update(&[0]);
-    match target {
-        EgressTarget::ExternalMcp => {
-            h.update(b"ext");
-        }
+) -> Result<ContentDigest, PortError> {
+    let auth = &call.auth;
+    let receiver = match &call.target {
+        EgressTarget::ExternalMcp => None,
         EgressTarget::InAppProvider {
             provider,
             model,
             primary_project,
-        } => {
-            h.update(b"iap:");
-            h.update(provider.as_str().as_bytes());
-            h.update(b":");
-            h.update(model.as_str().as_bytes());
-            if let Some(pp) = primary_project {
-                h.update(b":");
-                h.update(pp.space_id.as_str().as_bytes());
-                h.update(b":");
-                h.update(pp.folder_id.as_str().as_bytes());
+        } => Some((provider, model, primary_project)),
+    };
+    let grants: Vec<_> = auth
+        .spaces()
+        .iter()
+        .map(|(space_id, grant)| {
+            (
+                space_id,
+                grant.role,
+                &grant.read_classes,
+                &grant.project_root,
+            )
+        })
+        .collect();
+    let view_tag = match view {
+        View::Runtime => 1u8,
+        View::Authoring => 2u8,
+    };
+    let kind_tag = match kind {
+        None => 0u8,
+        Some(AbilityKind::Role) => 1u8,
+        Some(AbilityKind::Skill) => 2u8,
+    };
+    let scope_tag = match scope {
+        None => 0u8,
+        Some(ScopeFilter::System) => 1u8,
+        Some(ScopeFilter::Instance) => 2u8,
+        Some(ScopeFilter::Space) => 3u8,
+        Some(ScopeFilter::Project) => 4u8,
+    };
+    let audience_tag = match auth.chat_audience() {
+        None => 0u8,
+        Some(ChatAudience::Personal) => 1u8,
+        Some(ChatAudience::Shared) => 2u8,
+    };
+    let encoded = serde_json::to_vec(&(
+        "notarium.mcp.list_abilities.cursor.v2",
+        auth.principal(),
+        super::command_actor(auth),
+        auth.bearer_scope(),
+        audience_tag,
+        auth.pinned_write_space(),
+        auth.can_view_any_system_ability(),
+        auth.readonly_abilities(),
+        grants,
+        receiver,
+        view_tag,
+        kind_tag,
+        scope_tag,
+        include_muted,
+        needle,
+    ))
+    .map_err(|_| invalid(ValidationReason::InvalidState))?;
+    Ok(ContentDigest::from_bytes(
+        *blake3::hash(&encoded).as_bytes(),
+    ))
+}
+
+async fn resolve_bound_ability_scopes(
+    call: &ToolCallContext<'_>,
+    target_scope: &mut AbilityTargetScope,
+    system_only: bool,
+) -> Result<Vec<HistoryScope>, PortError> {
+    let external = matches!(call.target, EgressTarget::ExternalMcp);
+    let mut ids: BTreeSet<SpaceId> = BTreeSet::new();
+    if let Some(space_id) = &target_scope.explicit_space_id {
+        ids.insert(space_id.clone());
+    }
+    if let Some(proj) = &target_scope.project {
+        ids.insert(proj.space_id.clone());
+    }
+    if !system_only {
+        if let Some(instance_id) = call.auth.instance_space() {
+            ids.insert(instance_id.clone());
+        }
+        if target_scope.explicit_space_id.is_none() && target_scope.project.is_none() {
+            if !external
+                || call.auth.chat_audience() == Some(ChatAudience::Shared)
+                || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
+            {
+                if let Some(pin) = call.auth.pinned_write_space() {
+                    ids.insert(pin.clone());
+                }
+            } else {
+                let readable = session::readable_spaces(call).await?;
+                for card in readable.into_values() {
+                    let space_id = card.space.id.clone();
+                    if let Ok(ctx) = call.space(card.history.clone()) {
+                        target_scope
+                            .space_cache
+                            .entry(space_id.clone())
+                            .or_insert(Some(ctx));
+                    }
+                    ids.insert(space_id);
+                }
             }
         }
     }
-    ContentDigest::from_bytes(*h.finalize().as_bytes())
+    let mut scopes = Vec::with_capacity(ids.len());
+    for space_id in ids {
+        if let Some(Some(ctx)) = target_scope.space_cache.get(&space_id) {
+            scopes.push(ctx.scope().clone());
+            continue;
+        }
+        if let Ok(ctx) = session::space(call, &space_id).await {
+            scopes.push(ctx.scope().clone());
+            target_scope.space_cache.insert(space_id, Some(ctx));
+        }
+    }
+    scopes.sort_by(|a, b| a.space_id.cmp(&b.space_id));
+    Ok(scopes)
+}
+
+fn verify_bound_ability_scopes(
+    previous: &[HistoryScope],
+    current: &[HistoryScope],
+) -> Result<(), PortError> {
+    if previous.len() != current.len() {
+        return Err(invalid(ValidationReason::CursorStale));
+    }
+    for (prev, cur) in previous.iter().zip(current.iter()) {
+        if prev.space_id != cur.space_id {
+            return Err(invalid(ValidationReason::CursorStale));
+        }
+        cur.check(prev)?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -543,35 +620,6 @@ async fn resolve_ability_target_scope(
 /// Space(s)/Project. Under `InAppProvider`, unscoped calls scan only
 /// `primary_space (+ primary_project)`, `Instance`, and `System`; explicit
 /// foreign `space`/`project` targets are admitted and witnessed up front.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-async fn collect_candidates(
-    call: &ToolCallContext<'_>,
-    explicit_space: Option<&str>,
-    explicit_project: Option<&str>,
-    project_ref: Option<&FolderRef>,
-    episode: Option<&EpisodeId>,
-    system_only: bool,
-    include_all_projects: bool,
-) -> Result<
-    (
-        Vec<AbilitySummary>,
-        Option<FolderRef>,
-        std::collections::HashMap<SpaceId, Option<SpaceContext>>,
-    ),
-    PortError,
-> {
-    let target_scope = resolve_ability_target_scope(
-        call,
-        explicit_space,
-        explicit_project,
-        project_ref,
-        episode,
-        include_all_projects,
-    )
-    .await?;
-    collect_candidates_in_scope(call, target_scope, system_only, include_all_projects).await
-}
-
 #[allow(clippy::type_complexity)]
 async fn collect_candidates_in_scope(
     call: &ToolCallContext<'_>,
@@ -857,43 +905,146 @@ async fn list_with_project(
                 .open(call.auth.principal(), raw)
         })
         .transpose()?;
+    let static_fingerprint = ability_static_fingerprint(
+        call,
+        view,
+        filter_kind,
+        args.scope,
+        include_muted,
+        needle.as_deref(),
+    )?;
+    // Stage 1 (zero DB/catalog I/O, zero taint): verify caller authority,
+    // credentials, grants, egress target, and pure filter arguments up front.
+    if let Some(saved) = &continuation {
+        if saved.static_fingerprint != static_fingerprint {
+            return Err(invalid(ValidationReason::CursorScopeMismatch));
+        }
+        // Stage 2 (zero taint, before `resolve_project` or foreign admission):
+        // reject explicit cross-Space targets with `ResourceNotFound` and
+        // explicit-space presence mismatches with `CursorScopeMismatch`.
+        if let Some(sp) = args.space.as_deref() {
+            let resolved_space = session::resolve_space_raw(call, sp).await?;
+            let space_id = resolved_space.scope().space_id.clone();
+            if saved
+                .target_space
+                .as_ref()
+                .is_some_and(|prev| prev != &space_id)
+                || (saved.target_space.is_none()
+                    && !external
+                    && is_foreign_non_instance(call, &space_id))
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if saved.explicit_space_id.as_ref() != Some(&space_id) {
+                return Err(invalid(ValidationReason::CursorScopeMismatch));
+            }
+        } else if saved.explicit_space_id.is_some() {
+            return Err(invalid(ValidationReason::CursorScopeMismatch));
+        }
+        if let Some(handle) = args.project.as_deref() {
+            let (space_slug, _) = session::project_handle(handle)?;
+            let resolved_space = session::space_by_slug(call, space_slug).await?;
+            let space_id = resolved_space.scope().space_id.clone();
+            if saved
+                .target_space
+                .as_ref()
+                .is_some_and(|prev| prev != &space_id)
+                || (saved.target_space.is_none()
+                    && !external
+                    && is_foreign_non_instance(call, &space_id))
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if saved.target_space.is_none() {
+                return Err(invalid(ValidationReason::CursorScopeMismatch));
+            }
+        } else if let Some(proj) = project_ref {
+            if saved
+                .target_space
+                .as_ref()
+                .is_some_and(|prev| prev != &proj.space_id)
+                || (saved.target_space.is_none()
+                    && !external
+                    && is_foreign_non_instance(call, &proj.space_id))
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if saved.target_space.is_none() {
+                return Err(invalid(ValidationReason::CursorScopeMismatch));
+            }
+        } else if let Some(ep_id) = args.session.as_ref() {
+            let loaded = call
+                .registry
+                .control
+                .get_episode(call.account(), ep_id.clone())
+                .await?;
+            if let Some(hint) = loaded.project_hint.as_ref() {
+                if saved
+                    .target_space
+                    .as_ref()
+                    .is_some_and(|prev| prev != &hint.space_id)
+                    || (saved.target_space.is_none()
+                        && !external
+                        && is_foreign_non_instance(call, &hint.space_id))
+                {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                if saved.target_space.is_none() {
+                    return Err(invalid(ValidationReason::CursorScopeMismatch));
+                }
+            }
+        }
+    }
     let system_only = args.scope == Some(ScopeFilter::System) && view == View::Authoring;
+    let include_all_projects =
+        view == View::Authoring && args.project.is_none() && project_ref.is_none();
+
+    let mut target_scope = resolve_ability_target_scope(
+        call,
+        args.space.as_deref(),
+        args.project.as_deref(),
+        project_ref,
+        args.session.as_ref(),
+        include_all_projects,
+    )
+    .await?;
+    let current_target_space = target_scope
+        .project
+        .as_ref()
+        .map(|p| p.space_id.clone())
+        .or_else(|| target_scope.explicit_space_id.clone());
+    let current_explicit_space_id = target_scope.explicit_space_id.clone();
+    let current_resolved_project = target_scope.project.clone();
+    let bound_scopes = resolve_bound_ability_scopes(call, &mut target_scope, system_only).await?;
+
+    // Stage 3 (before scanning catalog or mutes): verify resolved target Space,
+    // project, and Space HistoryIncarnation match the continuation.
+    let cursor_after = match continuation {
+        Some(saved) => {
+            if let (Some(prev_sp), Some(cur_sp)) = (&saved.target_space, &current_target_space)
+                && prev_sp != cur_sp
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if saved.target_space != current_target_space
+                || saved.explicit_space_id != current_explicit_space_id
+                || saved.resolved_project != current_resolved_project
+            {
+                return Err(invalid(ValidationReason::CursorScopeMismatch));
+            }
+            verify_bound_ability_scopes(&saved.scopes, &bound_scopes)?;
+            Some(saved.after)
+        }
+        None => None,
+    };
 
     let mutes = call
         .registry
         .control
         .list_ability_mutes(call.account())
         .await?;
-    let (candidates, resolved_project, mut space_cache) = collect_candidates(
-        call,
-        args.space.as_deref(),
-        args.project.as_deref(),
-        project_ref,
-        args.session.as_ref(),
-        system_only,
-        view == View::Authoring && args.project.is_none() && project_ref.is_none(),
-    )
-    .await?;
-
-    let fingerprint = ability_list_fingerprint(
-        view,
-        filter_kind,
-        args.scope,
-        args.space.as_deref(),
-        resolved_project.as_ref(),
-        include_muted,
-        needle.as_deref(),
-        &call.target,
-    );
-    let cursor_after = match continuation {
-        Some(saved) => {
-            if saved.fingerprint != fingerprint {
-                return Err(invalid(ValidationReason::CursorScopeMismatch));
-            }
-            Some(saved.after)
-        }
-        None => None,
-    };
+    let (candidates, _resolved_project, mut space_cache) =
+        collect_candidates_in_scope(call, target_scope, system_only, include_all_projects).await?;
 
     let mut best_prec: BTreeMap<(u8, String), u8> = BTreeMap::new();
     let eligible: Vec<(AbilitySummary, bool)> = candidates
@@ -1122,7 +1273,11 @@ async fn list_with_project(
         Some(call.registry.ability_cursors.insert(
             call.auth.principal().clone(),
             AbilityContinuation {
-                fingerprint,
+                static_fingerprint,
+                target_space: current_target_space,
+                explicit_space_id: current_explicit_space_id,
+                resolved_project: current_resolved_project,
+                scopes: bound_scopes,
                 after: last_key,
             },
         )?)
@@ -2479,7 +2634,7 @@ pub(super) async fn session_ability_summaries(
     call: &mut ToolCallContext<'_>,
     episode: &AgentEpisode,
 ) -> Result<SessionAbilities, PortError> {
-    list_with_project(
+    let mut abilities = list_with_project(
         call,
         ListArgs {
             view: Some(View::Runtime),
@@ -2495,7 +2650,17 @@ pub(super) async fn session_ability_summaries(
         },
         episode.project_hint.as_ref(),
     )
-    .await
+    .await?;
+    // When the session's bound project is unavailable, `list_abilities(session: id)`
+    // fails closed with `ResourceNotFound`; omit `abilitiesNextCursor` so bootstrap
+    // never hands back a cursor that contradicts the returned `session.id`.
+    if episode
+        .diagnostics
+        .contains(&EpisodeDiagnostic::ProjectUnavailable)
+    {
+        abilities.next_cursor = None;
+    }
+    Ok(abilities)
 }
 
 /// Resolves and binds a chat run's requested role onto its episode after

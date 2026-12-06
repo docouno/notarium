@@ -20245,8 +20245,8 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         revoked_read_err
     );
 
-    // 25. S4 (IMPL-706): post-telemetry ExternalMcp release gate must also run
-    //     on state-disclosing DomainError (e.g. `RevisionConflict` on `edit_note`).
+    // 25. Post-telemetry ExternalMcp release gate must also run on
+    //     state-disclosing DomainError (e.g. `RevisionConflict` on `edit_note`).
     let write_pat = fixture.pat(BearerScope::Write, false).await;
     let write_pat_id = match write_pat.auth().credential() {
         Some(notarium_core::auth::AuthenticatedCredential::Pat(id)) => id.clone(),
@@ -20298,9 +20298,10 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         revoked_conflict.err()
     );
 
-    // 26. S4 (IMPL-700, IMPL-711): `start_session` with >50 abilities returns
-    //     `abilitiesTruncated: true` and an opaque `ab_` `abilitiesNextCursor`
-    //     that continues cleanly via `list_abilities`.
+    // 26. `start_session` with >50 abilities returns `abilitiesTruncated: true`
+    //     and an opaque `ab_` `abilitiesNextCursor` that continues cleanly via
+    //     `list_abilities`, rejects non-canonical hex tokens with `CursorStale`,
+    //     and rejects altered filter parameters with `CursorScopeMismatch`.
     let ability_owner = human.clone();
     for i in 0u16..52 {
         let mut key_bytes = [0xD4u8; 16];
@@ -20316,7 +20317,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 "create_ability",
                 json!({
                     "kind": "skill",
-                    "name": format!("s4-paged-skill-{i:02}"),
+                    "name": format!("paged-skill-{i:02}"),
                     "description": format!("Paged skill {i}"),
                     "instructions": format!("Instructions {i}"),
                     "scope": { "kind": "space" },
@@ -20357,6 +20358,55 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         next_cursor.starts_with("ab_"),
         "pg={pg}: abilitiesNextCursor must use opaque server-side ab_ token, got {next_cursor}"
     );
+    let uppercase_cursor = format!("ab_{}", next_cursor["ab_".len()..].to_ascii_uppercase());
+    if uppercase_cursor != next_cursor {
+        let upper_err = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: ability_owner.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xD5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "list_abilities",
+                json!({ "cursor": uppercase_cursor }),
+            )
+            .await;
+        assert!(
+            matches!(
+                upper_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::CursorStale
+            ),
+            "pg={pg}: non-canonical uppercase ab_ cursor must fail CursorStale, got {:?}",
+            upper_err.err()
+        );
+    }
+    let filter_mismatch = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: ability_owner.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xD5, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                ]),
+            },
+            "list_abilities",
+            json!({ "cursor": next_cursor, "kind": "role" }),
+        )
+        .await;
+    assert!(
+        matches!(
+            filter_mismatch,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::CursorScopeMismatch
+        ),
+        "pg={pg}: altered filter on ab_ cursor must fail CursorScopeMismatch, got {:?}",
+        filter_mismatch.err()
+    );
     let page2 = fixture
         .registry
         .call_tool(
@@ -20378,12 +20428,202 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         "pg={pg}: page 2 via abilitiesNextCursor must return remaining abilities, got {page2}"
     );
 
-    // 27. S4 (IMPL-712): `edit_ability(muted: false)` (`missing_unmute`) on an
-    //     inaccessible/archived Space must fail closed instead of bypassing `NoteSpaceAnchor`.
-    let archived_note = NoteRef {
-        space_id: SpaceId::from_bytes([0xD7; 16]),
-        note_id: NoteId::from_bytes([0xD8; 16]),
-    };
+    // 27. `edit_ability(muted: false)` (`MutePlanMode::MissingUnmute`) verifies
+    //     `NoteSpaceAnchor`: (a) replaying a MissingUnmute plan after rotating
+    //     the Space's `HistoryIncarnation` fails `HistoryIncarnationMismatch`,
+    //     and (b) unmuting a purged muted ability on an archived Space (while
+    //     retaining Control grant + mute row) fails closed `ResourceNotFound`.
+    let created_ab1 = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: ability_owner.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xD7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_ability",
+            json!({
+                "kind": "skill",
+                "name": "missing-unmute-replay-skill",
+                "description": "Missing unmute incarnation test",
+                "instructions": "Instructions",
+                "scope": { "kind": "space" },
+            }),
+        )
+        .await
+        .expect("create ability 1")
+        .structured_content;
+    let ab1_ref = created_ab1["ref"].as_str().expect("ab1 ref").to_owned();
+    let ab1_note_id = NoteId::parse(ab1_ref.rsplit(':').next().expect("ab1 note id suffix"))
+        .expect("parse ab1 note id");
+    fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: ability_owner.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xD7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                ]),
+            },
+            "edit_ability",
+            json!({ "ref": ab1_ref, "muted": true }),
+        )
+        .await
+        .expect("mute ab1");
+    let created_ab2 = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: ability_owner.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xD7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_ability",
+            json!({
+                "kind": "skill",
+                "name": "missing-unmute-archived-skill",
+                "description": "Missing unmute archived Space test",
+                "instructions": "Instructions",
+                "scope": { "kind": "space" },
+            }),
+        )
+        .await
+        .expect("create ability 2")
+        .structured_content;
+    let ab2_ref = created_ab2["ref"].as_str().expect("ab2 ref").to_owned();
+    let ab2_note_id = NoteId::parse(ab2_ref.rsplit(':').next().expect("ab2 note id suffix"))
+        .expect("parse ab2 note id");
+    fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: ability_owner.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xD7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                ]),
+            },
+            "edit_ability",
+            json!({ "ref": ab2_ref, "muted": true }),
+        )
+        .await
+        .expect("mute ab2");
+    let personal_space_id = fixture.personal_scope().await.scope().space_id.clone();
+    let personal_space = fixture
+        .canonical
+        .read_space(&personal_space_id)
+        .await
+        .expect("read personal space");
+    let purge_ctx = SpaceContext::new(
+        ability_owner.auth().clone(),
+        personal_space.scope.clone(),
+        budget(),
+    )
+    .expect("purge SpaceContext");
+    for (idx, nid) in [(3u8, ab1_note_id), (4u8, ab2_note_id)] {
+        fixture
+            .canonical
+            .delete_note(
+                purge_ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_space.scope.clone(),
+                        actor: ability_owner.auth().principal().clone(),
+                        key: CommandKey::from_bytes([
+                            0xD7, idx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, idx,
+                        ]),
+                        hash: ContentDigest::from_bytes([0xD7 ^ idx; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: nid,
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .expect("purge muted ability note");
+    }
+    let missing_unmute_key = CommandKey::from_bytes([0xD8; 16]);
+    let unmuted_ab1 = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: ability_owner.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: missing_unmute_key.clone(),
+            },
+            "edit_ability",
+            json!({ "ref": ab1_ref, "muted": false }),
+        )
+        .await
+        .expect(
+            "MissingUnmute on active Space must unmute purged ability and journal NoteSpaceAnchor",
+        );
+    assert_eq!(unmuted_ab1.structured_content["muted"], json!(false));
+
+    // Rotate the Space's HistoryIncarnation and replay the journaled MissingUnmute plan.
+    let rotated_inc = HistoryIncarnation::from_bytes([0xDA; 16]);
+    let latest_space = fixture
+        .canonical
+        .read_space(&personal_space_id)
+        .await
+        .expect("read space before restore_cursors");
+    fixture
+        .canonical
+        .restore_cursors(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Restore),
+                budget: budget(),
+            },
+            vec![notarium_core::receipt::ChangeCursor {
+                scope: notarium_core::model::HistoryScope {
+                    space_id: latest_space.scope.space_id.clone(),
+                    incarnation: rotated_inc,
+                },
+                after: latest_space.last_seq,
+            }],
+        )
+        .await
+        .expect("rotate Space incarnation via restore_cursors");
+    let replay_after_rotation = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: ability_owner.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: missing_unmute_key,
+            },
+            "edit_ability",
+            json!({ "ref": ab1_ref, "muted": false }),
+        )
+        .await;
+    assert!(
+        matches!(
+            replay_after_rotation,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+        ),
+        "pg={pg}: replaying MissingUnmute after incarnation rotation must fail HistoryIncarnationMismatch via NoteSpaceAnchor, got {:?}",
+        replay_after_rotation.err()
+    );
+
+    // Archive the Space in Canonical while keeping `ability_owner`'s pre-archive grant
+    // and Control's mute row for `ab2_ref` intact, then verify `MissingUnmute` fails closed.
+    let archived_rows = fixture
+        .canonical
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE spaces SET lifecycle_state='archived' WHERE space_id='{}'",
+            personal_space_id.as_str(),
+        ))
+        .await
+        .expect("archive personal space in canonical");
+    assert_eq!(archived_rows, 1);
     let archived_unmute = fixture
         .registry
         .call_tool(
@@ -20393,10 +20633,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 request_key: CommandKey::from_bytes([0xD9; 16]),
             },
             "edit_ability",
-            json!({
-                "ref": format!("note:{}:{}", archived_note.space_id, archived_note.note_id),
-                "muted": false,
-            }),
+            json!({ "ref": ab2_ref, "muted": false }),
         )
         .await;
     assert!(
@@ -20404,7 +20641,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             archived_unmute,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
-        "pg={pg}: missing_unmute on inaccessible/archived Space must fail closed ResourceNotFound, got {:?}",
+        "pg={pg}: MissingUnmute on archived Space must fail closed ResourceNotFound at NoteSpaceAnchor, got {:?}",
         archived_unmute.err()
     );
 

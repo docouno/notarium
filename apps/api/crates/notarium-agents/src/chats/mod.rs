@@ -1606,13 +1606,27 @@ impl AgentRunSupervisor {
                     let Ok(list_ctx) = run.settlement_context_bounded(
                         deadline.saturating_duration_since(Instant::now()),
                     ) else {
-                        return ClaimSettlement::Abandoned;
+                        return if !shutting_down && run.owner.check().is_ok() {
+                            ClaimSettlement::Uncertain
+                        } else {
+                            ClaimSettlement::Abandoned
+                        };
                     };
-                    let Ok(items) = engine
+                    let items = match engine
                         .list_pending_chat_inputs(list_ctx, run.thread.clone())
                         .await
-                    else {
-                        return ClaimSettlement::Abandoned;
+                    {
+                        Ok(items) => items,
+                        Err(error) => {
+                            return if queue::retry_cleanup(&error)
+                                && !shutting_down
+                                && run.owner.check().is_ok()
+                            {
+                                ClaimSettlement::Uncertain
+                            } else {
+                                ClaimSettlement::Abandoned
+                            };
+                        }
                     };
                     if items.is_empty() {
                         // Queue just emptied between `finish_run_if_queue_empty` and
@@ -1630,9 +1644,12 @@ impl AgentRunSupervisor {
                     empty_rechecks = 0;
                     let mut dismissed_any = false;
                     for item in items {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() || run.owner.check().is_err() {
+                        if shutting_down || run.owner.check().is_err() {
                             return ClaimSettlement::Abandoned;
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return ClaimSettlement::Uncertain;
                         }
                         let key = PendingCredentialKey {
                             scope: run.scope.clone(),
@@ -1640,7 +1657,11 @@ impl AgentRunSupervisor {
                             input: item.id,
                         };
                         let Ok(dismiss_ctx) = run.settlement_context_bounded(rem) else {
-                            return ClaimSettlement::Abandoned;
+                            return if !shutting_down && run.owner.check().is_ok() {
+                                ClaimSettlement::Uncertain
+                            } else {
+                                ClaimSettlement::Abandoned
+                            };
                         };
                         if engine
                             .dismiss_chat_input(

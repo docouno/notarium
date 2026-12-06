@@ -122,15 +122,17 @@ impl TargetImport {
             )
             .await;
         if result.is_err() {
+            self.lease.mark_closed();
             let _ = active.rollback().await;
         } else {
             self.has_epoch = true;
-            self.lease.restore(active);
+            self.lease.restore(active).await;
         }
         result
     }
     pub async fn finish(mut self) -> Result<(), PortError> {
         let mut active = self.lease.take_for_operation().await?;
+        self.lease.mark_closed();
         if !self.has_epoch {
             let _ = active.rollback().await;
             return Err(invalid(ValidationReason::InvalidState));

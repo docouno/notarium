@@ -309,15 +309,19 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn drop_disposable_schema(pg_connect: &PgConnectConfig, schema: &str) {
+async fn drop_disposable_schema(pg_connect: &PgConnectConfig, schema: &str) -> Result<(), String> {
     let opts = build_pg_connect_options(pg_connect);
-    if let Ok(mut conn) = PgConnection::connect_with(&opts).await {
-        let drop_sql = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
-        let _ = sqlx::query(sqlx::AssertSqlSafe(drop_sql))
-            .execute(&mut conn)
-            .await;
-        let _ = conn.close().await;
-    }
+    let mut conn = PgConnection::connect_with(&opts)
+        .await
+        .map_err(|err| format!("connect PostgreSQL for disposable schema cleanup: {err}"))?;
+    let drop_sql = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
+    let drop_res = sqlx::query(sqlx::AssertSqlSafe(drop_sql))
+        .execute(&mut conn)
+        .await
+        .map(|_| ())
+        .map_err(|err| format!("drop disposable schema '{schema}': {err}"));
+    let _ = conn.close().await;
+    drop_res
 }
 
 async fn execute_live_suite(
@@ -339,17 +343,22 @@ async fn execute_live_suite(
     let _ = admin.close().await;
 
     let result = run_cloud_postgres_s3_checks(&pg_connect, schema, s3_cfg).await;
-    drop_disposable_schema(&pg_connect, schema).await;
-    result.map_err(|err| format!("{err:?}"))
+    let cleanup = drop_disposable_schema(&pg_connect, schema).await;
+    match (result, cleanup) {
+        (Ok(checks), Ok(())) => Ok(checks),
+        (Err(err), Ok(())) => Err(err),
+        (Ok(_), Err(cleanup_err)) => Err(cleanup_err),
+        (Err(err), Err(cleanup_err)) => Err(format!("{err}; cleanup failed: {cleanup_err}")),
+    }
 }
 
 async fn run_cloud_postgres_s3_checks(
     pg_connect: &PgConnectConfig,
     schema: &str,
     s3_cfg: S3Config,
-) -> Result<Vec<&'static str>, notarium_core::error::PortError> {
+) -> Result<Vec<&'static str>, String> {
     let mut rand16 = [0u8; 16];
-    getrandom::fill(&mut rand16).expect("CSPRNG");
+    getrandom::fill(&mut rand16).map_err(|err| format!("CSPRNG failed: {err}"))?;
 
     let cfg = CanonicalConfig {
         installation_id: InstallationId::from_bytes(rand16),
@@ -360,50 +369,55 @@ async fn run_cloud_postgres_s3_checks(
         default_backup_budget: default_postgres_backup_budget(),
     };
 
-    let (store, runtime) = CanonicalRuntime::open(cfg).await?;
-    let actor = PrincipalId::from_bytes([0x51; 16]);
-    let space = store
-        .create_space(CreateSpaceSpec {
-            space_id: SpaceId::from_bytes([0x52; 16]),
-            incarnation: HistoryIncarnation::from_bytes([0x53; 16]),
-            root_folder_id: FolderId::from_bytes([0x54; 16]),
-            slug: "live-s3-space".to_owned(),
-            kind: SpaceKind::Personal,
-            owner: actor.clone(),
-            active_epoch: LeaseEpoch::new(1)?,
-            initial_last_seq: SpaceSeq::ZERO,
-            created_at: None,
-        })
-        .await?;
+    let (store, runtime) = CanonicalRuntime::open(cfg)
+        .await
+        .map_err(|err| format!("open CloudPostgresS3 runtime: {err:?}"))?;
 
-    let grant = SpaceGrant {
-        role: SpaceRole::Owner,
-        read_classes: DocClass::all(),
-        write_classes: DocClass::all(),
-        project_root: None,
-    };
-    let verified = VerifiedHuman::attest(
-        actor.clone(),
-        GrantId::from_bytes([0x55; 16]),
-        BTreeMap::from([(space.scope.space_id.clone(), grant)]),
-        true,
-    );
-    let ctx = SpaceContext::new(
-        EngineAuthContext::for_human(verified),
-        space.scope.clone(),
-        CallBudget {
-            request: RequestId::from_bytes([0x56; 16]),
-            cancellation: Cancellation::default(),
-            remaining: Duration::from_secs(60),
-        },
-    )?;
+    let suite_res: Result<(), String> = async {
+        let actor = PrincipalId::from_bytes([0x51; 16]);
+        let space = store
+            .create_space(CreateSpaceSpec {
+                space_id: SpaceId::from_bytes([0x52; 16]),
+                incarnation: HistoryIncarnation::from_bytes([0x53; 16]),
+                root_folder_id: FolderId::from_bytes([0x54; 16]),
+                slug: "live-s3-space".to_owned(),
+                kind: SpaceKind::Personal,
+                owner: actor.clone(),
+                active_epoch: LeaseEpoch::new(1).map_err(|err| format!("lease epoch: {err:?}"))?,
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .map_err(|err| format!("create_space: {err:?}"))?;
 
-    // Multi-part (> 4 MiB) payload to exercise S3ChunkedV1 multi-frame PUT + readback + purge.
-    let body_chunk = "LiveS3AcceptancePayloadLine-0123456789abcdef\n".repeat(110_000);
-    let carrier = format!("---\ntitle: Live S3 MultiPart\n---\n# Live S3\n\n{body_chunk}");
-    let note_id = NoteId::from_bytes([0x57; 16]);
+        let grant = SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        };
+        let verified = VerifiedHuman::attest(
+            actor.clone(),
+            GrantId::from_bytes([0x55; 16]),
+            BTreeMap::from([(space.scope.space_id.clone(), grant)]),
+            true,
+        );
+        let ctx = SpaceContext::new(
+            EngineAuthContext::for_human(verified),
+            space.scope.clone(),
+            CallBudget {
+                request: RequestId::from_bytes([0x56; 16]),
+                cancellation: Cancellation::default(),
+                remaining: Duration::from_secs(60),
+            },
+        )
+        .map_err(|err| format!("SpaceContext::new: {err:?}"))?;
 
-    let suite_res: Result<(), notarium_core::error::PortError> = async {
+        // Multi-part (> 4 MiB) payload to exercise S3ChunkedV1 multi-frame PUT + readback + purge.
+        let body_chunk = "LiveS3AcceptancePayloadLine-0123456789abcdef\n".repeat(110_000);
+        let carrier = format!("---\ntitle: Live S3 MultiPart\n---\n# Live S3\n\n{body_chunk}");
+        let note_id = NoteId::from_bytes([0x57; 16]);
+
         let created = store
             .create_note(
                 ctx.clone(),
@@ -420,21 +434,40 @@ async fn run_cloud_postgres_s3_checks(
                     },
                 },
             )
-            .await?;
+            .await
+            .map_err(|err| format!("create_note: {err:?}"))?;
 
-        let snap = store
-            .get_note(
-                ctx.clone(),
-                GetNote {
-                    note: note_id.clone(),
-                    revision: None,
-                    causal: CausalBasis::Exact(ReceiptSet::new(vec![created.receipt])?),
-                },
-            )
-            .await?;
-        assert_eq!(snap.document.explicit_read(ctx.auth())?, carrier);
+        let readback_res: Result<(), String> = async {
+            let snap = store
+                .get_note(
+                    ctx.clone(),
+                    GetNote {
+                        note: note_id.clone(),
+                        revision: None,
+                        causal: CausalBasis::Exact(
+                            ReceiptSet::new(vec![created.receipt])
+                                .map_err(|err| format!("receipt set: {err:?}"))?,
+                        ),
+                    },
+                )
+                .await
+                .map_err(|err| format!("get_note: {err:?}"))?;
+            let readback = snap
+                .document
+                .explicit_read(ctx.auth())
+                .map_err(|err| format!("explicit_read: {err:?}"))?;
+            if readback != carrier {
+                return Err(format!(
+                    "readback payload mismatch: expected {} bytes, got {} bytes",
+                    carrier.len(),
+                    readback.len()
+                ));
+            }
+            Ok(())
+        }
+        .await;
 
-        let _purged = store
+        let purge_res = store
             .delete_note(
                 ctx.clone(),
                 Mutation {
@@ -446,12 +479,23 @@ async fn run_cloud_postgres_s3_checks(
                     },
                 },
             )
-            .await?;
-        Ok(())
+            .await
+            .map(|_| ())
+            .map_err(|err| format!("delete_note(Purge): {err:?}"));
+
+        match (readback_res, purge_res) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(err), Ok(())) => Err(err),
+            (Ok(()), Err(purge_err)) => Err(purge_err),
+            (Err(err), Err(purge_err)) => Err(format!("{err}; purge cleanup failed: {purge_err}")),
+        }
     }
     .await;
 
-    let shutdown_res = runtime.shutdown().await;
+    let shutdown_res = runtime
+        .shutdown()
+        .await
+        .map_err(|err| format!("runtime.shutdown: {err:?}"));
     suite_res?;
     shutdown_res?;
 

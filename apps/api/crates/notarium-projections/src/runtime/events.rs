@@ -266,15 +266,23 @@ impl EventBusPort for SpaceEventBus {
             let engine = self.running()?;
             let seq = after.check(ctx.scope())?;
             let scope = ctx.scope();
+            if !ctx.auth().spaces().contains_key(&scope.space_id) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
             // Verify slot existence before inserting a SpaceEventChannel so
             // invalid or unauthorized Space IDs never allocate phantom channels.
+            // Never hold `engine.publication.read()` across `.await` of canonical
+            // fence admission, so generation rotation cannot starve readers.
             let activation = engine.activation.subscribe();
-            let current_generation = engine.generation.load_full();
-            let generation = current_generation.store.generation();
-            let _admission = engine.current_admission(generation)?;
-            let slot = current_generation
-                .slot(&scope.space_id)
-                .ok_or_else(|| DomainError::validation(ValidationReason::NotReady))?;
+            let (generation, history_ended) = {
+                let current_generation = engine.generation.load_full();
+                let generation = current_generation.store.generation();
+                let _pre = engine.current_admission(generation)?;
+                let slot = current_generation
+                    .slot(&scope.space_id)
+                    .ok_or_else(|| DomainError::validation(ValidationReason::NotReady))?;
+                (generation, slot.history_ended.clone())
+            };
             // Register on the verified Space channel before reading the live
             // permit so any concurrent event published during admission is queued.
             let recv = engine.subscribe_space_events(&scope.space_id);
@@ -283,6 +291,7 @@ impl EventBusPort for SpaceEventBus {
                 .live_visibility_fence()
                 .read_verified_for_projection(scope, &ctx.budget)
                 .await?;
+            let _admission = engine.current_admission(generation)?;
             authorize_subscription(&ctx, &permit, seq)?;
             let initial = admitted_seq(&engine, scope);
             let pending = match initial {
@@ -297,7 +306,7 @@ impl EventBusPort for SpaceEventBus {
                 ctx,
                 recv,
                 activation,
-                history_ended: slot.history_ended.clone(),
+                history_ended,
                 stopped: engine.stopped.clone(),
                 terminal: false,
                 generation,

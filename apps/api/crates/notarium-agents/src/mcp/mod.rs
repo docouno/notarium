@@ -740,18 +740,7 @@ impl ToolRegistry {
                 | ToolName::LinkMany => box_tool(|| organize::handle(&mut call, tool, args)).await,
             };
             let payload = match payload_result {
-                Ok(payload) => {
-                    if matches!(call.target, EgressTarget::ExternalMcp) {
-                        call.revalidate_external_reads().await.map_err(|error| {
-                            if !tool.read_only_hint() && call.has_committed() {
-                                note_tools::batch_operational_error(tool.name(), error, true)
-                            } else {
-                                error
-                            }
-                        })?;
-                    }
-                    payload
-                }
+                Ok(payload) => payload,
                 Err(error) => {
                     let error = if !tool.read_only_hint() {
                         note_tools::batch_operational_error(
@@ -764,17 +753,6 @@ impl ToolRegistry {
                     };
                     if should_abort_tentative_plans(&error) {
                         call.abort_tentative_plans().await;
-                    }
-                    if matches!(call.target, EgressTarget::ExternalMcp)
-                        && should_revalidate_external_error(&error)
-                    {
-                        call.revalidate_external_reads().await.map_err(|err| {
-                            if !tool.read_only_hint() && call.has_committed() {
-                                note_tools::batch_operational_error(tool.name(), err, true)
-                            } else {
-                                err
-                            }
-                        })?;
                     }
                     return Err(error);
                 }
@@ -821,10 +799,10 @@ impl ToolRegistry {
         if let Err(error) = telemetry {
             tracing::warn!(code = error.code(), "agent telemetry completion failed");
         }
-        // Final release gate for ExternalMcp: re-check live credential and grant
-        // validity AFTER telemetry completion so a PAT/grant revoked during
-        // `finish_agent_call` can never receive already-built payload bytes OR
-        // canonical-state-disclosing DomainErrors (e.g., RevisionConflict / PathConflict).
+        // Single authoritative release gate for ExternalMcp: re-check live
+        // credential and grant validity AFTER telemetry completion so a revoked
+        // PAT/grant can never receive payload bytes or canonical-state-disclosing
+        // DomainErrors (e.g., RevisionConflict / PathConflict / SpaceReadOnly).
         if matches!(call.target, EgressTarget::ExternalMcp)
             && (result.is_ok() || result.as_ref().is_err_and(should_revalidate_external_error))
             && let Err(error) = box_tool(|| call.revalidate_external_reads()).await
@@ -834,6 +812,9 @@ impl ToolRegistry {
             } else {
                 error
             };
+            if should_abort_tentative_plans(&mapped) {
+                call.abort_tentative_plans().await;
+            }
             result = Err(mapped);
         }
         if result.is_ok() && call.auth.taint().is_tainted() {
@@ -903,7 +884,7 @@ fn allowed(auth: &EngineAuthContext, tool: ToolName) -> bool {
     }
 }
 
-fn command_actor(auth: &EngineAuthContext) -> &str {
+pub(super) fn command_actor(auth: &EngineAuthContext) -> &str {
     match auth.kind() {
         PrincipalKind::AgentRun(run) | PrincipalKind::Keeper(run) => run.as_str(),
         _ => auth.grant().as_str(),

@@ -6291,7 +6291,6 @@ async fn folder_heads_space_updated_index_present(fixture: &RuntimeFixture, pg: 
                    AND tablename = 'provider_call_log'
                    AND indexname = 'call_run'",
             )
-            .bind(schema)
             .fetch_one(&mut conn)
             .await
             .unwrap();

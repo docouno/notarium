@@ -1225,6 +1225,8 @@ impl S3BlobStore {
 
 /// Helper to create a bucket and optionally set its versioning status (`Enabled` or `Suspended`)
 /// against a test fixture or disposable live acceptance bucket.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
 pub async fn admin_ensure_bucket(
     config: &S3Config,
     versioning_xml_status: Option<&str>,
@@ -1254,6 +1256,8 @@ pub async fn admin_ensure_bucket(
     Ok(())
 }
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
 pub async fn admin_set_bucket_versioning(config: &S3Config, status: &str) -> Result<(), PortError> {
     let transport = ReqwestS3Transport::new(config)?;
     let xml = format!(

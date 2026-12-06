@@ -76,7 +76,7 @@ impl<T: Clone> ContinuationStore<T> {
     pub(super) fn open(&self, principal: &PrincipalId, token: &str) -> Result<T, PortError> {
         let stale = || invalid(ValidationReason::CursorStale);
         let key = token.strip_prefix(self.prefix).ok_or_else(stale)?;
-        if key.len() != 32 {
+        if key.len() != 32 || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(stale());
         }
         let id = u128::from_str_radix(key, 16).map_err(|_| stale())?;

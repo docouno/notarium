@@ -3431,7 +3431,7 @@ async fn shutdown_closes_retained_postgres_backup_phases() {
 }
 
 /// Verify manifest-driven `restore_cursors` rotates `space_schema_clears`
-/// `history_incarnation` alongside all other history-scoped tables (IMPL-696).
+/// `history_incarnation` alongside all other history-scoped tables.
 async fn verify_restore_cursors_rotates_space_schema_clears(case: BackendCase) {
     let actor = sample_principal_id(0xE4);
     let old_inc = sample_incarnation(0xE5);

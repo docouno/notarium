@@ -159,7 +159,7 @@ async fn resolve_with_components(
                             return taint.finish(Ok(None));
                         }
                     }
-                    let Some(found) = resolve_folder_component_tx(
+                    let Some((found, step_taint)) = resolve_folder_component_tx(
                         tx,
                         &space,
                         &auth,
@@ -172,6 +172,7 @@ async fn resolve_with_components(
                     else {
                         return taint.finish(Ok(None));
                     };
+                    taint.stage(step_taint);
                     parent = found.folder_id;
                     idx += 1;
                 }
@@ -740,7 +741,7 @@ async fn snapshot(
     if base.is_some_and(|base| !ancestry.ancestors.contains(base)) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let folder_taint = auth.check_folder_read(&space.space, id, &ancestry.ancestors)?;
+    let mut folder_taint = auth.check_folder_read(&space.space, id, &ancestry.ancestors)?;
     let row = match load_folder_head_row(tx, &space.scope.space_id, id).await {
         Ok(row) => row,
         Err(err) => {
@@ -750,8 +751,11 @@ async fn snapshot(
     };
     let cover_note = match row.cover_note_id {
         Some(note) => match is_note_live_readable_tx(tx, &space.space, auth, &note).await {
-            Ok(true) => Some(note),
-            Ok(false) => None,
+            Ok(Some(cover_taint)) => {
+                folder_taint.merge(cover_taint);
+                Some(note)
+            }
+            Ok(None) => None,
             Err(err) => {
                 folder_taint.discard();
                 return Err(err);
@@ -807,11 +811,15 @@ pub(super) async fn resolve_note(
                 else {
                     return Ok(None);
                 };
-                if head.doc_class == notarium_core::classes::DocClass::EncryptedNote
-                    || !is_note_live_readable_tx(tx, &space.space, &auth, &note_id).await?
-                {
+                if head.doc_class == notarium_core::classes::DocClass::EncryptedNote {
                     return Ok(None);
                 }
+                let Some(read_taint) =
+                    is_note_live_readable_tx(tx, &space.space, &auth, &note_id).await?
+                else {
+                    return Ok(None);
+                };
+                read_taint.commit(&auth);
                 Ok(Some(NoteRef {
                     space_id: scope.space_id,
                     note_id,
@@ -1218,12 +1226,13 @@ async fn existing_prefix_tx(
     let mut taint = notarium_core::auth::TaintScope::new(auth);
     taint.stage(auth.check_folder_read(&space.space, &parent, &base_ancestry.ancestors)?);
     for (index, (_, folded)) in parts.iter().enumerate() {
-        let Some(found) =
+        let Some((found, step_taint)) =
             resolve_folder_component_tx(tx, space, auth, &parent, folded, false, &mut folders)
                 .await?
         else {
             return taint.finish(Ok((parent, index)));
         };
+        taint.stage(step_taint);
         if let Some(confirmation) = confirmation {
             let head = load_folder_head_row(tx, &space.scope.space_id, &found.folder_id).await?;
             let revision = read_immutable_revision_tx(

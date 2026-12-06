@@ -313,6 +313,7 @@ impl CanonicalStore {
     }
 }
 
+#[cfg(feature = "test-support")]
 type RawViewOverlayTuple = (
     String,
     Vec<u8>,
@@ -325,6 +326,7 @@ type RawViewOverlayTuple = (
     i64,
 );
 
+#[cfg(feature = "test-support")]
 pub(crate) async fn load_view_overlays_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
@@ -409,6 +411,127 @@ pub(crate) async fn load_view_overlays_tx(
             useq,
         )?;
         map.insert(target_note_id, decoded);
+    }
+    Ok(map)
+}
+
+type RawNoteOverlayTuple = (
+    String,
+    Vec<u8>,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+);
+
+/// Point-loads `view_rank_overlays` strictly for the requested `note_ids` by primary key,
+/// avoiding full-view scans and diagnostic `updated_seq` decoding under the writer lock.
+pub(crate) async fn load_view_overlays_for_notes_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    view: &ViewRef,
+    note_ids: &[NoteId],
+) -> Result<HashMap<NoteId, OverlayRow>, PortError> {
+    const CHUNK: usize = 200;
+    let mut map = HashMap::with_capacity(note_ids.len());
+    if note_ids.is_empty() {
+        return Ok(map);
+    }
+    let mut unique: Vec<&str> = note_ids.iter().map(NoteId::as_str).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    for chunk in unique.chunks(CHUNK) {
+        let rows: Vec<RawNoteOverlayTuple> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let ids_json = serde_json::to_string(chunk).map_err(|err| {
+                    internal_not_committed("sqlite_overlay_ids_json", err.to_string())
+                })?;
+                let fetched = sqlx::query(
+                    "SELECT o.target_note_id, o.group_key_msgpack, o.group_key_hex,
+                            o.sort_rank_lexo, o.rank_rev_id, o.placement_revision,
+                            o.placement_actor_id, o.placement_run_id
+                     FROM json_each(?) AS req
+                     CROSS JOIN view_rank_overlays AS o
+                       ON o.space_id = ? AND o.view_note_id = ? AND o.view_key = ?
+                      AND o.target_note_id = req.value",
+                )
+                .bind(&ids_json)
+                .bind(space_id.as_str())
+                .bind(view.note.as_str())
+                .bind(view.key.as_str())
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_load_view_overlays_pk", err.to_string())
+                })?;
+                fetched
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get("target_note_id"),
+                            r.get("group_key_msgpack"),
+                            r.get("group_key_hex"),
+                            r.get("sort_rank_lexo"),
+                            r.get("rank_rev_id"),
+                            r.get("placement_revision"),
+                            r.get("placement_actor_id"),
+                            r.get("placement_run_id"),
+                        )
+                    })
+                    .collect()
+            }
+            BackendConn::Postgres(conn) => {
+                let ids: Vec<String> = chunk.iter().map(|s| (*s).to_owned()).collect();
+                let fetched = sqlx::query(
+                    "SELECT target_note_id, group_key_msgpack, group_key_hex,
+                            sort_rank_lexo, rank_rev_id, placement_revision,
+                            placement_actor_id, placement_run_id
+                     FROM view_rank_overlays
+                     WHERE space_id = $1 AND view_note_id = $2 AND view_key = $3
+                       AND target_note_id = ANY($4::text[])",
+                )
+                .bind(space_id.as_str())
+                .bind(view.note.as_str())
+                .bind(view.key.as_str())
+                .bind(&ids)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_load_view_overlays_pk", err))?;
+                fetched
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get("target_note_id"),
+                            r.get("group_key_msgpack"),
+                            r.get("group_key_hex"),
+                            r.get("sort_rank_lexo"),
+                            r.get("rank_rev_id"),
+                            r.get("placement_revision"),
+                            r.get("placement_actor_id"),
+                            r.get("placement_run_id"),
+                        )
+                    })
+                    .collect()
+            }
+        };
+        for (tn_raw, gk_bytes, gk_hex, rank_lexo, rrev, prev, pactor, prun) in rows {
+            let target_note_id = NoteId::parse(&tn_raw)
+                .map_err(|_| internal_not_committed("corrupt_overlay_target", "invalid NoteId"))?;
+            let decoded = decode_overlay_tuple(
+                target_note_id.clone(),
+                gk_bytes,
+                gk_hex,
+                rank_lexo,
+                rrev,
+                prev,
+                pactor,
+                prun,
+                0,
+            )?;
+            map.insert(target_note_id, decoded);
+        }
     }
     Ok(map)
 }
@@ -1209,9 +1332,27 @@ impl CanonicalStore {
                         return Err(DomainError::validation(ValidationReason::CursorStale).into());
                     }
 
-                    // Load existing overlays on this view and check caller + planner rank preconditions.
-                    let mut overlays =
-                        load_view_overlays_tx(tx, &scope_cl.space_id, &input.view).await?;
+                    // Load existing overlays strictly for the target note, destination group
+                    // members, and caller neighbor preconditions via primary-key lookup.
+                    let mut overlay_note_ids = Vec::with_capacity(
+                        1 + eval_group_rows.len()
+                            + usize::from(input.before.is_some())
+                            + usize::from(input.after.is_some()),
+                    );
+                    overlay_note_ids.push(input.note.clone());
+                    for row in eval_group_rows {
+                        overlay_note_ids.push(row.note.clone());
+                    }
+                    for neighbor in input.before.iter().chain(&input.after) {
+                        overlay_note_ids.push(neighbor.note.clone());
+                    }
+                    let mut overlays = load_view_overlays_for_notes_tx(
+                        tx,
+                        &scope_cl.space_id,
+                        &input.view,
+                        &overlay_note_ids,
+                    )
+                    .await?;
 
                     verify_rank_expectation(
                         &input.expected_rank,
