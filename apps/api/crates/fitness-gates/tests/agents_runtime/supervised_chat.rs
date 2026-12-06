@@ -1807,3 +1807,257 @@ async fn stream_snapshots(mut stream: ChatSubscription) -> Vec<StreamSnapshot> {
     .await
     .unwrap()
 }
+
+/// Verify `ClaimSettlement::Uncertain` retries past the former 6-stall cap while
+/// the owner remains live under `DismissBlockingPending`, and verify shutdown
+/// pending-input dismissal clears multiple blocking pending inputs instead of
+/// aborting on item 1.
+#[tokio::test]
+async fn sqlite_claim_settlement_uncertain_retries_and_shutdown_dismisses_all_pending() {
+    use notarium_core::error::{CommitEffect, OperationalFailure, RetryAdvice};
+
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    let fixture = Box::pin(RuntimeFixture::open_named(
+        false,
+        "claim_settlement_uncertain",
+    ))
+    .await;
+    let personal = fixture.personal_scope().await;
+    let owner = fixture.human.clone();
+    let actor = owner.auth().principal().clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = loopback_provider(&fixture, &owner, &listener, 0x71, true).await;
+    approve_disclosure(
+        &fixture,
+        &owner,
+        &local,
+        0x75,
+        ProviderAttachmentTarget::Personal {
+            owner: actor.clone(),
+            space: personal.scope().space_id.clone(),
+        },
+        [DocClass::UserDoc, DocClass::Profile].into(),
+    )
+    .await;
+
+    let options = ChatRunOptions {
+        provider: Some(local.resource.id.clone()),
+        model: Some(local.model.clone()),
+        limits: RunLimits {
+            max_steps: 4,
+            max_tokens: 100_000,
+            timeout_ms: 30_000,
+        },
+        ..ChatRunOptions::default()
+    };
+    let make_input =
+        |thread: &ChatThreadId, tag: u8, leaf: ThreadEntrySeq, text: &str| SubmitUserChatInput {
+            identity: CommandIdentity {
+                scope: personal.scope().clone(),
+                actor: actor.clone(),
+                key: CommandKey::from_bytes([
+                    0xE9, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, tag,
+                ]),
+                hash: ContentDigest::from_bytes([tag; 32]),
+            },
+            id: PendingInputId::from_bytes([0xE9, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, tag]),
+            thread: thread.clone(),
+            expected_leaf: leaf,
+            body: text.into(),
+            mentions_agent: true,
+        };
+    let retryable_unavailable = || {
+        PortError::Unavailable(
+            OperationalFailure::new(
+                ContentDigest::from_bytes([0xE8; 32]),
+                CommitEffect::NotCommitted,
+                RetryAdvice::RetrySameCommand,
+                true,
+            )
+            .unwrap(),
+        )
+    };
+
+    // Part A: `ClaimSettlement::Uncertain` on transient `list_pending_chat_inputs`
+    // failures under `DismissBlockingPending` retries past 6 stalls and clears
+    // `active_run_id` once storage recovers.
+    let supervisor_a = AgentRunSupervisor::new_local(
+        local.registry.clone(),
+        fixture.revocations.clone(),
+        ExclusiveDataRoot::attest_open_writer(),
+    );
+    let thread_a = ChatThreadId::from_bytes([0xE7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_chat(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE7; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: thread_a.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: actor.clone(),
+                    project_folder: None,
+                    title: "Uncertain Settlement".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let started_a = supervisor_a
+        .enqueue_input(
+            owner.clone(),
+            make_input(&thread_a, 1, ThreadEntrySeq::ZERO, "start run a"),
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    let leaf_a = match started_a.outcome {
+        SubmitUserChatOutcome::Appended(entry) => entry.value.seq,
+        other => panic!("expected Appended, got {other:?}"),
+    };
+    let (mut wire_a, _prompt_a) = timeout(Duration::from_secs(10), read_request(&listener))
+        .await
+        .unwrap();
+    let queued_a = supervisor_a
+        .enqueue_input(
+            owner.clone(),
+            make_input(&thread_a, 2, leaf_a, "blocking pending input"),
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(queued_a.outcome, SubmitUserChatOutcome::Queued(_)));
+
+    // Script:
+    // - stalls 0..=2 (`PreservePending`): `drain_locked` hits `AccessDenied` on `list_pending`
+    // - stalls 3..=6 (`DismissBlockingPending`): `drain_locked` hits `AccessDenied`, then
+    //   `settle_unpublished_claim` hits retryable `Unavailable` -> `ClaimSettlement::Uncertain`
+    //   four times (driving `pending_stalls` to 7, past the former cap of 6!)
+    // - stall 7 (`DismissBlockingPending`): `drain_locked` hits `AccessDenied`, then
+    //   `settle_unpublished_claim` lists and dismisses the blocking pending item and clears!
+    {
+        let mut faults = fixture.projections.list_pending_faults.lock().unwrap();
+        for _ in 0..3 {
+            faults.push_back(Some(DomainError::AccessDenied.into()));
+        }
+        for _ in 0..4 {
+            faults.push_back(Some(DomainError::AccessDenied.into()));
+            faults.push_back(Some(retryable_unavailable()));
+        }
+        faults.push_back(Some(DomainError::AccessDenied.into()));
+    }
+    fixture.projections.dismiss_calls.store(0, Ordering::SeqCst);
+    send_ollama(
+        &mut wire_a,
+        json!({"role":"assistant","content":"Done A."}),
+        "stop",
+    )
+    .await;
+    drop(wire_a);
+
+    let _idle_a = idle_leaf(&fixture, &personal, &thread_a).await;
+    assert!(
+        fixture
+            .projections
+            .list_pending_faults
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "all 4 Uncertain retries + recovery dismissal must have executed"
+    );
+    assert!(
+        fixture.projections.dismiss_calls.load(Ordering::SeqCst) >= 1,
+        "DismissBlockingPending must dismiss the blocking pending input after Uncertain retries"
+    );
+    supervisor_a.shutdown();
+
+    // Part B: During supervisor shutdown, `settle_unpublished_claim` must dismiss ALL
+    // blocking pending inputs while owner is live and budget remains (never aborting
+    // on item 1 and stranding `active_run_id`).
+    let supervisor_b = AgentRunSupervisor::new_local(
+        local.registry.clone(),
+        fixture.revocations.clone(),
+        ExclusiveDataRoot::attest_open_writer(),
+    );
+    let thread_b = ChatThreadId::from_bytes([0xE7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    fixture
+        .canonical
+        .create_chat(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE6; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: thread_b.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: actor.clone(),
+                    project_folder: None,
+                    title: "Shutdown Dismissal".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let started_b = supervisor_b
+        .enqueue_input(
+            owner.clone(),
+            make_input(&thread_b, 10, ThreadEntrySeq::ZERO, "start run b"),
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    let leaf_b = match started_b.outcome {
+        SubmitUserChatOutcome::Appended(entry) => entry.value.seq,
+        other => panic!("expected Appended, got {other:?}"),
+    };
+    let (wire_b, _prompt_b) = timeout(Duration::from_secs(10), read_request(&listener))
+        .await
+        .unwrap();
+    for (tag, body) in [(11u8, "queued item 1"), (12u8, "queued item 2")] {
+        let q = supervisor_b
+            .enqueue_input(
+                owner.clone(),
+                make_input(&thread_b, tag, leaf_b, body),
+                options.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(q.outcome, SubmitUserChatOutcome::Queued(_)));
+    }
+
+    // Fail `drain_locked`'s single `list_pending` call so `run_task` enters
+    // `settle_unpublished_claim` while `shutting_down == true`.
+    fixture.projections.dismiss_calls.store(0, Ordering::SeqCst);
+    fixture
+        .projections
+        .list_pending_faults
+        .lock()
+        .unwrap()
+        .push_back(Some(DomainError::AccessDenied.into()));
+    supervisor_b.shutdown();
+    drop(wire_b);
+
+    let _idle_b = idle_leaf(&fixture, &personal, &thread_b).await;
+    assert!(
+        fixture.projections.dismiss_calls.load(Ordering::SeqCst) >= 2,
+        "shutdown settlement must dismiss all 2 blocking pending inputs instead of aborting on item 1"
+    );
+    fixture.close().await;
+}

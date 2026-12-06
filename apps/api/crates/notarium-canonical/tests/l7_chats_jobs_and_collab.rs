@@ -3004,17 +3004,18 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
         .await
         .unwrap();
 
+    let export_create_mutation = next_mutation(
+        &scope,
+        &owner,
+        ContentJobKind::Export {
+            notes: vec![secret_note.clone()],
+            encrypted: false,
+        },
+    );
     let job_export = store
         .create_job(
             owner_ctx(&scope, owner.clone()),
-            next_mutation(
-                &scope,
-                &owner,
-                ContentJobKind::Export {
-                    notes: vec![secret_note.clone()],
-                    encrypted: false,
-                },
-            ),
+            export_create_mutation.clone(),
         )
         .await
         .expect("create Export job")
@@ -3279,18 +3280,288 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
         .expect("purge secret_note");
 
     let sanitized_export = store
-        .get_job(owner_ctx(&scope, owner.clone()), job_export.id)
+        .get_job(owner_ctx(&scope, owner.clone()), job_export.id.clone())
         .await
         .expect("get_job after purge");
+    assert!(
+        sanitized_export.artifacts.is_empty(),
+        "hard-purge must clear persisted content_jobs.artifacts_json"
+    );
     match sanitized_export.kind {
-        ContentJobKind::Export { notes, .. } => {
+        ContentJobKind::Export { notes, encrypted } => {
             assert!(
                 !notes.contains(&secret_note),
                 "purged NoteId must be scrubbed from Export job payload"
             );
+            assert!(
+                encrypted,
+                "erased Export job must be marked encrypted=true after hard-purge"
+            );
         }
         other => panic!("expected Export job kind, got {other:?}"),
     }
+    // Replaying the purged `create_job` mutation with the purged `secret_note` fails closed
+    // with `ResourceNotFound` (preventing purged note existence probes).
+    let replayed_create = store
+        .create_job(owner_ctx(&scope, owner.clone()), export_create_mutation)
+        .await;
+    assert!(
+        matches!(
+            replayed_create,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "replaying create_job referencing a purged note must fail closed ResourceNotFound, got {replayed_create:?}"
+    );
+
+    // Verify `cancel_job` sanitized receipt replay preserves `encrypted == true` and empty
+    // notes after hard-purge, while rejecting callers without `DocClass::EncryptedNote`.
+    let secret_note_2 = sample_note_id(0xB4);
+    store
+        .create_note(
+            owner_ctx(&scope, owner.clone()),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    note: secret_note_2.clone(),
+                    parent: None,
+                    slug: "secret-export-2".into(),
+                    folder_page: false,
+                    class: DocClass::UserDoc,
+                    carrier: "# Secret Export Note 2\n\nSensitive.\n".to_owned(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let job_export_to_cancel = store
+        .create_job(
+            owner_ctx(&scope, owner.clone()),
+            next_mutation(
+                &scope,
+                &owner,
+                ContentJobKind::Export {
+                    notes: vec![secret_note_2.clone()],
+                    encrypted: false,
+                },
+            ),
+        )
+        .await
+        .expect("create second export job for cancel replay")
+        .value;
+    let cancel_export_mutation = next_mutation(
+        &scope,
+        &owner,
+        CancelJob {
+            job: job_export_to_cancel.id.clone(),
+            expected_lease: job_export_to_cancel.lease,
+        },
+    );
+    store
+        .cancel_job(
+            owner_ctx(&scope, owner.clone()),
+            cancel_export_mutation.clone(),
+        )
+        .await
+        .expect("cancel second export job");
+    store
+        .delete_note(
+            owner_ctx(&scope, owner.clone()),
+            next_mutation(
+                &scope,
+                &owner,
+                DeleteNote {
+                    note: secret_note_2,
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .expect("purge secret_note_2");
+    let replayed_cancel = store
+        .cancel_job(
+            owner_ctx(&scope, owner.clone()),
+            cancel_export_mutation.clone(),
+        )
+        .await
+        .expect("replay sanitized cancel_job receipt")
+        .value;
+    match replayed_cancel.kind {
+        ContentJobKind::Export { notes, encrypted } => {
+            assert!(notes.is_empty());
+            assert!(
+                encrypted,
+                "sanitized cancel_job receipt must record encrypted=true"
+            );
+        }
+        other => panic!("expected sanitized Export receipt on cancel replay, got {other:?}"),
+    }
+
+    // A caller without `DocClass::EncryptedNote` cannot read or list the erased Export job,
+    // and heartbeating a hidden running encrypted Export job must NOT invalidate their cursor.
+    let mut non_enc_classes = DocClass::all();
+    non_enc_classes.remove(&DocClass::EncryptedNote);
+    let no_enc_ctx = || {
+        SpaceContext::new(
+            EngineAuthContext::for_human(VerifiedHuman::attest(
+                owner.clone(),
+                GrantId::from_bytes([0xEE; 16]),
+                BTreeMap::from([(
+                    scope.space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Owner,
+                        read_classes: non_enc_classes.clone(),
+                        write_classes: non_enc_classes.clone(),
+                        project_root: None,
+                    },
+                )]),
+                false,
+            )),
+            scope.clone(),
+            make_budget(),
+        )
+        .unwrap()
+    };
+    let hidden_get = store.get_job(no_enc_ctx(), job_export.id.clone()).await;
+    assert!(
+        matches!(
+            hidden_get,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "non-EncryptedNote caller must get ResourceNotFound for erased Export job, got {hidden_get:?}"
+    );
+    let hidden_cancel_replay = store.cancel_job(no_enc_ctx(), cancel_export_mutation).await;
+    assert!(
+        matches!(
+            hidden_cancel_replay,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "non-EncryptedNote caller must get ResourceNotFound on erased cancel_job receipt replay, got {hidden_cancel_replay:?}"
+    );
+    let listed_no_enc = store
+        .list_jobs(
+            no_enc_ctx(),
+            ReadRequest::Open {
+                query: JobQuery {
+                    states: Vec::new(),
+                    limit: PageLimit::new(20).unwrap(),
+                },
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            },
+        )
+        .await
+        .expect("list_jobs without EncryptedNote");
+    assert!(
+        listed_no_enc.items.iter().all(|j| j.id != job_export.id),
+        "erased Export job must be omitted from non-EncryptedNote list_jobs"
+    );
+
+    // Queue + claim a hidden encrypted Export and a visible Backup job, then verify
+    // heartbeat on the hidden job does NOT stale `no_enc_ctx`'s cursor whereas
+    // heartbeat on the visible Backup job DOES stale it.
+    let hidden_running_export = store
+        .create_job(
+            owner_ctx(&scope, owner.clone()),
+            next_mutation(
+                &scope,
+                &owner,
+                ContentJobKind::Export {
+                    notes: Vec::new(),
+                    encrypted: true,
+                },
+            ),
+        )
+        .await
+        .expect("create encrypted export")
+        .value;
+    let visible_running_backup = store
+        .create_job(
+            owner_ctx(&scope, owner.clone()),
+            next_mutation(&scope, &owner, ContentJobKind::Backup),
+        )
+        .await
+        .expect("create visible backup")
+        .value;
+    let claimed_a = store
+        .claim_next_job(&make_budget(), &scope, "worker-hb", Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    let claimed_b = store
+        .claim_next_job(&make_budget(), &scope, "worker-hb", Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    let (hidden_claim, visible_claim) = if claimed_a.job.id == hidden_running_export.id {
+        (claimed_a, claimed_b)
+    } else {
+        (claimed_b, claimed_a)
+    };
+    assert_eq!(hidden_claim.job.id, hidden_running_export.id);
+    assert_eq!(visible_claim.job.id, visible_running_backup.id);
+
+    let no_enc_cursor = store
+        .list_jobs(
+            no_enc_ctx(),
+            ReadRequest::Open {
+                query: JobQuery {
+                    states: Vec::new(),
+                    limit: PageLimit::new(1).unwrap(),
+                },
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            },
+        )
+        .await
+        .unwrap()
+        .next
+        .expect("non-EncryptedNote caller has >1 visible job");
+    store
+        .heartbeat_job_lease(
+            &make_budget(),
+            &scope,
+            &hidden_claim.job.id,
+            "worker-hb",
+            hidden_claim.job.lease,
+            Duration::from_secs(30),
+            3,
+            Some(10),
+        )
+        .await
+        .expect("heartbeat hidden encrypted export");
+    let still_valid = store
+        .list_jobs(
+            no_enc_ctx(),
+            ReadRequest::Continue {
+                cursor: no_enc_cursor.clone(),
+            },
+        )
+        .await;
+    assert!(
+        still_valid.is_ok(),
+        "heartbeating a hidden encrypted export must not stale a non-EncryptedNote list_jobs cursor: {still_valid:?}"
+    );
+    store
+        .heartbeat_job_lease(
+            &make_budget(),
+            &scope,
+            &visible_claim.job.id,
+            "worker-hb",
+            visible_claim.job.lease,
+            Duration::from_secs(30),
+            2,
+            Some(5),
+        )
+        .await
+        .expect("heartbeat visible backup");
+    let now_stale = store
+        .list_jobs(
+            no_enc_ctx(),
+            ReadRequest::Continue {
+                cursor: no_enc_cursor,
+            },
+        )
+        .await;
+    assert_validation_err(&now_stale, ValidationReason::CursorStale);
 
     // 2. Collaborative room persistence & `ClosedRoomReservation` fence races:
     let interceptor = Arc::new(TestCollabInterceptor::new(
@@ -8067,34 +8338,25 @@ async fn sqlite_chat_replay_after_pushdown_and_adaptive_redaction() {
     run_chat_replay_after_and_redaction_suite(&store).await;
     runtime.shutdown().await.unwrap();
 
-    // Verify unanalyzed SQLite EXPLAIN QUERY PLAN for the downward CTE uses
-    // `idx_chat_entries_parent` (never `idx_chat_entries_projection`), and verify
-    // `ChatRead.after` recursive CTE stops at `parent_seq > after` (scanning only
-    // the 4-row suffix instead of walking the full 530-entry chain).
+    // Verify unanalyzed SQLite EXPLAIN QUERY PLAN for the actual production downward
+    // CTE uses `idx_chat_entries_parent` (never `idx_chat_entries_projection`), and
+    // verify the actual production `SQLITE_READ_CHAT_WIN_SQL` stops at `parent_seq > after`
+    // (returning only the 4-row suffix instead of walking the full 530-entry chain).
     use sqlx::Connection;
     let url = format!("sqlite:{}", root.data_root().canonical().display());
     let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
-    let downward_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
-        "EXPLAIN QUERY PLAN
-         WITH RECURSIVE desc_tree(entry_seq, kind, checkpoint_stale) AS (
-             SELECT entry_seq, kind, checkpoint_stale
-             FROM chat_entries
-             WHERE space_id = 's' AND thread_id = 't' AND entry_seq = 1
-             UNION ALL
-             SELECT e.entry_seq, e.kind, e.checkpoint_stale
-             FROM desc_tree d
-             CROSS JOIN chat_entries e INDEXED BY idx_chat_entries_parent
-             WHERE e.space_id = 's' AND e.thread_id = 't'
-               AND e.parent_seq IS NOT NULL
-               AND e.parent_seq = d.entry_seq
-               AND e.entry_seq > d.entry_seq
-         )
-         SELECT entry_seq FROM desc_tree
-         WHERE entry_seq > 1 AND kind = 'compaction' AND checkpoint_stale = 0",
-    )
-    .fetch_all(&mut conn)
-    .await
-    .unwrap();
+    let explain_sql = format!(
+        "EXPLAIN QUERY PLAN {}",
+        notarium_canonical::SQLITE_DESC_COMPACTIONS_DOWNWARD_SQL
+    );
+    let downward_plan: Vec<(i64, i64, i64, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(explain_sql))
+            .bind(sample_space_id(0x9A).as_str())
+            .bind(ChatThreadId::from_bytes([0x9B; 16]).as_str())
+            .bind(1i64)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
     let plan_joined = downward_plan
         .into_iter()
         .map(|(_, _, _, detail)| detail)
@@ -8108,31 +8370,19 @@ async fn sqlite_chat_replay_after_pushdown_and_adaptive_redaction() {
         !plan_joined.contains("idx_chat_entries_projection"),
         "unanalyzed SQLite downward CTE must not fall back to idx_chat_entries_projection:\n{plan_joined}"
     );
-    let visited_suffix: i64 = sqlx::query_scalar(
-        "WITH RECURSIVE walk(entry_seq, parent_seq, depth) AS (
-             SELECT entry_seq, parent_seq, 1
-             FROM chat_entries
-             WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = 530 AND entry_seq > 526
-             UNION ALL
-             SELECT e.entry_seq, e.parent_seq, w.depth + 1
-             FROM walk w
-             CROSS JOIN chat_entries e
-             WHERE e.space_id = ?1 AND e.thread_id = ?2
-               AND e.entry_seq = w.parent_seq
-               AND w.parent_seq IS NOT NULL
-               AND w.parent_seq > 526
-               AND w.depth < 200
-         )
-         SELECT COUNT(*) FROM walk",
-    )
-    .bind(sample_space_id(0x9A).as_str())
-    .bind(ChatThreadId::from_bytes([0x9B; 16]).as_str())
-    .fetch_one(&mut conn)
-    .await
-    .unwrap();
+    let win_rows = sqlx::query(notarium_canonical::SQLITE_READ_CHAT_WIN_SQL)
+        .bind(sample_space_id(0x9A).as_str())
+        .bind(ChatThreadId::from_bytes([0x9B; 16]).as_str())
+        .bind(530i64)
+        .bind(200i64)
+        .bind(526i64)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
     assert_eq!(
-        visited_suffix, 4,
-        "ChatRead.after SQL pushdown must visit only the 4-entry suffix"
+        win_rows.len(),
+        4,
+        "production SQLITE_READ_CHAT_WIN_SQL with after=526 must return only the 4-entry suffix"
     );
     conn.close().await.unwrap();
 }
@@ -8147,5 +8397,42 @@ async fn postgres_chat_replay_after_pushdown_and_adaptive_redaction() {
     let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
     run_chat_replay_after_and_redaction_suite(&store).await;
     runtime.shutdown().await.unwrap();
+
+    // Verify PostgreSQL EXPLAIN on the production downward CTE can use
+    // `idx_chat_entries_parent` (disabling seqscan on the tiny 531-row single-thread
+    // fixture so the planner verifies partial-index predicate and column-order match).
+    use sqlx::Connection;
+    let mut conn = fixtures.open_raw_pg().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\""
+    )))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE chat_entries")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let explain_sql = format!(
+        "EXPLAIN {}",
+        notarium_canonical::PG_DESC_COMPACTIONS_DOWNWARD_SQL
+    );
+    let pg_plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain_sql))
+        .bind(sample_space_id(0x9A).as_str())
+        .bind(ChatThreadId::from_bytes([0x9B; 16]).as_str())
+        .bind(1i64)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    let pg_plan_joined = pg_plan.join("\n");
+    assert!(
+        pg_plan_joined.contains("idx_chat_entries_parent"),
+        "PostgreSQL downward CTE must use idx_chat_entries_parent, got:\n{pg_plan_joined}"
+    );
+    conn.close().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }

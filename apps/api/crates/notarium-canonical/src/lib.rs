@@ -46,6 +46,11 @@ pub use changes::{
 };
 #[cfg(feature = "test-support")]
 pub use chats::OTHER_HUMAN_ON_BRANCH_SQL;
+#[cfg(feature = "test-support")]
+pub use chats::{
+    PG_DESC_COMPACTIONS_DOWNWARD_SQL, SQLITE_DESC_COMPACTIONS_DOWNWARD_SQL,
+    SQLITE_READ_CHAT_WIN_SQL,
+};
 pub use config::{
     BlobBackendConfig, CanonicalConfig, PgConnectConfig, PgTransport, S3AddressingStyle,
     S3BucketMode, S3BucketModePolicy, S3Config, S3Credentials, SqlBackendConfig, WriterConfig,

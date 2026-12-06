@@ -103,7 +103,9 @@ pub(crate) struct RoomHandle {
     last_self_seq: Arc<AtomicU64>,
     pending_note_seq: Arc<AtomicU64>,
     pending_broad_change: Arc<AtomicBool>,
-    policy_eviction_pending: Arc<AtomicU64>,
+    policy_eviction_requested: Arc<AtomicU64>,
+    policy_eviction_settled: Arc<AtomicU64>,
+    policy_evicted_contexts: Arc<std::sync::Mutex<Vec<(u64, SpaceContext)>>>,
     opening_space_epoch: AuthorityVersion,
 }
 
@@ -112,22 +114,69 @@ impl RoomHandle {
         self.opening_space_epoch
     }
 
-    pub fn mark_policy_eviction_pending(&self) {
-        self.policy_eviction_pending.fetch_add(1, Ordering::AcqRel);
+    pub fn record_policy_eviction(&self, ctx: SpaceContext) -> u64 {
+        let eviction_gen = self
+            .policy_eviction_requested
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        let settled = self.policy_eviction_settled.load(Ordering::Acquire);
+        let mut contexts = self
+            .policy_evicted_contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        contexts.retain(|(entry_gen, _)| *entry_gen > settled);
+        contexts.push((eviction_gen, ctx));
+        eviction_gen
     }
 
-    pub fn policy_eviction_gen(&self) -> u64 {
-        self.policy_eviction_pending.load(Ordering::Acquire)
+    pub fn policy_eviction_matching<F>(&self, mut predicate: F) -> Option<u64>
+    where
+        F: FnMut(&SpaceContext) -> bool,
+    {
+        let settled = self.policy_eviction_settled.load(Ordering::Acquire);
+        let req = self.policy_eviction_requested.load(Ordering::Acquire);
+        if req <= settled {
+            return None;
+        }
+        let contexts = self
+            .policy_evicted_contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        contexts
+            .iter()
+            .filter(|(entry_gen, ctx)| *entry_gen > settled && predicate(ctx))
+            .map(|(entry_gen, _)| *entry_gen)
+            .max()
     }
 
-    pub fn clear_policy_eviction_pending(&self, seen_gen: u64) {
+    pub fn unsettled_policy_evictions(&self) -> Vec<SpaceContext> {
+        let settled = self.policy_eviction_settled.load(Ordering::Acquire);
+        let req = self.policy_eviction_requested.load(Ordering::Acquire);
+        if req <= settled {
+            return Vec::new();
+        }
+        let contexts = self
+            .policy_evicted_contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        contexts
+            .iter()
+            .filter(|(entry_gen, _)| *entry_gen > settled)
+            .map(|(_, ctx)| ctx.clone())
+            .collect()
+    }
+
+    pub fn mark_policy_eviction_settled(&self, seen_gen: u64) {
         if seen_gen != 0 {
-            let _ = self.policy_eviction_pending.compare_exchange(
-                seen_gen,
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            let prev = self
+                .policy_eviction_settled
+                .fetch_max(seen_gen, Ordering::AcqRel);
+            let cur_settled = prev.max(seen_gen);
+            let mut contexts = self
+                .policy_evicted_contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            contexts.retain(|(entry_gen, _)| *entry_gen > cur_settled);
         }
     }
 
@@ -280,7 +329,9 @@ impl RoomHandle {
             last_self_seq: Arc::new(AtomicU64::new(0)),
             pending_note_seq: Arc::new(AtomicU64::new(0)),
             pending_broad_change: Arc::new(AtomicBool::new(false)),
-            policy_eviction_pending: Arc::new(AtomicU64::new(0)),
+            policy_eviction_requested: Arc::new(AtomicU64::new(0)),
+            policy_eviction_settled: Arc::new(AtomicU64::new(0)),
+            policy_evicted_contexts: Arc::new(std::sync::Mutex::new(Vec::new())),
             opening_space_epoch: 0,
         }
     }
@@ -320,7 +371,9 @@ pub(crate) struct Room {
     lease: Arc<RoomLease>,
     slug: watch::Sender<String>,
     last_self_seq: Arc<AtomicU64>,
-    policy_eviction_pending: Arc<AtomicU64>,
+    policy_eviction_requested: Arc<AtomicU64>,
+    policy_eviction_settled: Arc<AtomicU64>,
+    policy_evicted_contexts: Arc<std::sync::Mutex<Vec<(u64, SpaceContext)>>>,
     twin: TwinDoc,
     carrier: RoomCarrierState,
     last_seq: u64,
@@ -355,7 +408,9 @@ impl Room {
         let (commands, receiver) = mpsc::channel(MAILBOX_CAPACITY);
         let (slug, file) = watch::channel(slug);
         let last_self_seq = Arc::new(AtomicU64::new(record.updated_seq.get()));
-        let policy_eviction_pending = Arc::new(AtomicU64::new(0));
+        let policy_eviction_requested = Arc::new(AtomicU64::new(0));
+        let policy_eviction_settled = Arc::new(AtomicU64::new(0));
+        let policy_evicted_contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let handle = RoomHandle {
             lease: lease.clone(),
             commands,
@@ -367,7 +422,9 @@ impl Room {
             last_self_seq: Arc::clone(&last_self_seq),
             pending_note_seq: Arc::new(AtomicU64::new(0)),
             pending_broad_change: Arc::new(AtomicBool::new(false)),
-            policy_eviction_pending: Arc::clone(&policy_eviction_pending),
+            policy_eviction_requested: Arc::clone(&policy_eviction_requested),
+            policy_eviction_settled: Arc::clone(&policy_eviction_settled),
+            policy_evicted_contexts: Arc::clone(&policy_evicted_contexts),
             opening_space_epoch,
         };
         let dirty = record.carrier_dirty.then(Instant::now);
@@ -378,7 +435,9 @@ impl Room {
             lease,
             slug,
             last_self_seq,
-            policy_eviction_pending,
+            policy_eviction_requested,
+            policy_eviction_settled,
+            policy_evicted_contexts,
             twin: prepared.twin,
             carrier: prepared.carrier,
             last_seq: 0,
@@ -531,18 +590,13 @@ impl Room {
                         continue;
                     }
                     () = handle.peers_changed.notified() => {
-                        let eviction_gen = self.policy_eviction_pending.load(Ordering::Acquire);
+                        let eviction_gen = self.policy_eviction_requested.load(Ordering::Acquire);
                         if self.reap_peers() {
                             self.carrier.last_writer_auth = None;
                             self.carrier.last_writer_peer = None;
                             self.checkpoint(&self.budget()).await?;
                         } else if self.first_dirty.is_none() && eviction_gen != 0 {
-                            let _ = self.policy_eviction_pending.compare_exchange(
-                                eviction_gen,
-                                0,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            );
+                            self.advance_policy_eviction_settled(eviction_gen);
                         }
                         continue;
                     }
@@ -1358,7 +1412,9 @@ mod tests {
             last_self_seq: Arc::new(AtomicU64::new(0)),
             pending_note_seq: Arc::new(AtomicU64::new(0)),
             pending_broad_change: Arc::new(AtomicBool::new(false)),
-            policy_eviction_pending: Arc::new(AtomicU64::new(0)),
+            policy_eviction_requested: Arc::new(AtomicU64::new(0)),
+            policy_eviction_settled: Arc::new(AtomicU64::new(0)),
+            policy_evicted_contexts: Arc::new(std::sync::Mutex::new(Vec::new())),
             opening_space_epoch: 0,
         }
     }

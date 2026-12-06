@@ -52,6 +52,7 @@ struct PrefixWindow {
         crate::blobs::PreparedBlobRead,
     >,
     has_tail: bool,
+    pending_taint: notarium_core::auth::PendingTaint,
 }
 
 #[derive(sqlx::FromRow)]
@@ -770,7 +771,6 @@ async fn oldest_prefix(
                         &selected_seqs,
                     )
                     .await?;
-                    taint.finish(Ok::<(), PortError>(()))?;
                     let mut retained: Vec<(ChatEntry, content::PayloadRow)> =
                         Vec::with_capacity(selected_seqs.len() + usize::from(checkpoint.is_some()));
                     if let Some(cp) = checkpoint {
@@ -837,6 +837,7 @@ async fn oldest_prefix(
                         egress_scopes,
                         blob_reads,
                         has_tail,
+                        pending_taint: taint.into_pending(),
                     })
                 })
             },
@@ -872,6 +873,7 @@ pub(super) async fn hydrated_prefix(
         window.branch.entries.truncate(kept_len);
         window.has_tail = true;
     }
+    window.pending_taint.commit(ctx.auth());
     Ok(notarium_core::ports::ChatCompactionPrefix {
         branch: window.branch,
         contents,

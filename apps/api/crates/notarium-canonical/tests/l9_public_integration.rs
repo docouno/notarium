@@ -465,9 +465,124 @@ async fn l9_live_s3_acceptance_passes_against_offline_pg_and_minio_fixtures() {
         .fetch_one(&mut conn)
         .await
         .expect("check pg_namespace cleanup");
-    let _ = sqlx::Connection::close(conn).await;
     assert_eq!(
         remaining, 0,
         "live_s3_acceptance must drop its disposable PG schema '{schema}'"
+    );
+
+    // 2. Verify `never_versioned` bucket mode reports accurate versionless-overwrite check name
+    //    and also drops its disposable PG schema.
+    let nv_bucket = live_fixtures.fresh_s3_bucket("live-acc-nv");
+    let nv_cfg = live_fixtures.s3_config(
+        &nv_bucket,
+        notarium_canonical::S3BucketModePolicy::ExplicitNeverVersioned,
+    );
+    notarium_canonical::blobs::s3::admin_ensure_bucket(&nv_cfg, None)
+        .await
+        .expect("ensure disposable non-versioned MinIO bucket");
+    let nv_out = Command::new(&runner)
+        .env("NOTARIUM_LIVE_S3_PROVIDER", "minio-ce-fixture")
+        .env("NOTARIUM_LIVE_S3_ENDPOINT", &live_fixtures.s3_endpoint)
+        .env("NOTARIUM_LIVE_S3_REGION", &live_fixtures.s3_region)
+        .env("NOTARIUM_LIVE_S3_BUCKET", &nv_bucket)
+        .env(
+            "NOTARIUM_LIVE_S3_ACCESS_KEY_ID",
+            &live_fixtures.s3_access_key,
+        )
+        .env(
+            "NOTARIUM_LIVE_S3_SECRET_ACCESS_KEY",
+            &live_fixtures.s3_secret_key,
+        )
+        .env("NOTARIUM_LIVE_S3_BUCKET_MODE", "never_versioned")
+        .env("NOTARIUM_LIVE_S3_ADDRESSING", "path")
+        .env("NOTARIUM_LIVE_S3_UNIX_SOCKET", &live_fixtures.s3_socket)
+        .env("NOTARIUM_LIVE_S3_PG_URL", &pg_url)
+        .output()
+        .expect("execute live_s3_acceptance never_versioned PASS run");
+    assert!(
+        nv_out.status.success(),
+        "live_s3_acceptance never_versioned failed (code={:?})\nstdout={}\nstderr={}",
+        nv_out.status.code(),
+        String::from_utf8_lossy(&nv_out.stdout),
+        String::from_utf8_lossy(&nv_out.stderr),
+    );
+    let nv_report: serde_json::Value =
+        serde_json::from_slice(&nv_out.stdout).expect("parse never_versioned PASS JSON report");
+    assert_eq!(nv_report["status"].as_str(), Some("PASS"));
+    let nv_checks: Vec<&str> = nv_report["checks_executed"]
+        .as_array()
+        .expect("never_versioned checks_executed array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        nv_checks,
+        vec![
+            "bucket_versioning_policy_probe",
+            "s3_chunked_v1_multipart_conditional_put",
+            "s3_chunked_v1_verified_readback",
+            "three_step_purge_terminal_markers_versionless_overwrite",
+        ]
+    );
+    let nv_schema = nv_report["pg_schema"]
+        .as_str()
+        .expect("never_versioned pg_schema");
+    let nv_remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pg_namespace WHERE nspname = $1")
+            .bind(nv_schema)
+            .fetch_one(&mut conn)
+            .await
+            .expect("check never_versioned pg_namespace cleanup");
+    assert_eq!(
+        nv_remaining, 0,
+        "live_s3_acceptance never_versioned must drop its disposable PG schema '{nv_schema}'"
+    );
+
+    // 3. Verify pre-purge failure path (missing bucket) exits 1 with `"status": "FAIL"`
+    //    and cleans up its disposable PG schema (zero leaked `test_live_s3_*` schema).
+    let missing_bucket = live_fixtures.fresh_s3_bucket("live-acc-missing");
+    let fail_out = Command::new(&runner)
+        .env("NOTARIUM_LIVE_S3_PROVIDER", "minio-ce-fixture")
+        .env("NOTARIUM_LIVE_S3_ENDPOINT", &live_fixtures.s3_endpoint)
+        .env("NOTARIUM_LIVE_S3_REGION", &live_fixtures.s3_region)
+        .env("NOTARIUM_LIVE_S3_BUCKET", &missing_bucket)
+        .env(
+            "NOTARIUM_LIVE_S3_ACCESS_KEY_ID",
+            &live_fixtures.s3_access_key,
+        )
+        .env(
+            "NOTARIUM_LIVE_S3_SECRET_ACCESS_KEY",
+            &live_fixtures.s3_secret_key,
+        )
+        .env("NOTARIUM_LIVE_S3_BUCKET_MODE", "versioning_enabled")
+        .env("NOTARIUM_LIVE_S3_ADDRESSING", "path")
+        .env("NOTARIUM_LIVE_S3_UNIX_SOCKET", &live_fixtures.s3_socket)
+        .env("NOTARIUM_LIVE_S3_PG_URL", &pg_url)
+        .output()
+        .expect("execute live_s3_acceptance FAIL run");
+    assert_eq!(
+        fail_out.status.code(),
+        Some(1),
+        "live_s3_acceptance pre-purge failure must exit 1, stdout={}, stderr={}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr),
+    );
+    let fail_report: serde_json::Value =
+        serde_json::from_slice(&fail_out.stdout).expect("parse FAIL JSON report");
+    assert_eq!(fail_report["status"].as_str(), Some("FAIL"));
+    let fail_schema = fail_report["pg_schema"]
+        .as_str()
+        .expect("pg_schema reported in FAIL JSON");
+    assert!(fail_schema.starts_with("test_live_s3_"));
+    let fail_remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pg_namespace WHERE nspname = $1")
+            .bind(fail_schema)
+            .fetch_one(&mut conn)
+            .await
+            .expect("check FAIL pg_namespace cleanup");
+    let _ = sqlx::Connection::close(conn).await;
+    assert_eq!(
+        fail_remaining, 0,
+        "pre-purge live_s3_acceptance failure must drop its disposable PG schema '{fail_schema}'"
     );
 }

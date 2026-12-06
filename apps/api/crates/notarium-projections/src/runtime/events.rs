@@ -274,14 +274,14 @@ impl EventBusPort for SpaceEventBus {
             // Never hold `engine.publication.read()` across `.await` of canonical
             // fence admission, so generation rotation cannot starve readers.
             let activation = engine.activation.subscribe();
-            let (generation, history_ended) = {
+            let generation = {
                 let current_generation = engine.generation.load_full();
                 let generation = current_generation.store.generation();
                 let _pre = engine.current_admission(generation)?;
-                let slot = current_generation
+                let _slot = current_generation
                     .slot(&scope.space_id)
                     .ok_or_else(|| DomainError::validation(ValidationReason::NotReady))?;
-                (generation, slot.history_ended.clone())
+                generation
             };
             // Register on the verified Space channel before reading the live
             // permit so any concurrent event published during admission is queued.
@@ -292,8 +292,25 @@ impl EventBusPort for SpaceEventBus {
                 .read_verified_for_projection(scope, &ctx.budget)
                 .await?;
             let _admission = engine.current_admission(generation)?;
-            authorize_subscription(&ctx, &permit, seq)?;
+            // Re-load the slot AFTER `read_verified_for_projection` so a Space
+            // restore (`I1 -> I2`) in the same generation cannot attach the
+            // already-cancelled `slot_I1.history_ended` to a live `(S, I2)` stream.
+            let history_ended = {
+                let current_generation = engine.generation.load_full();
+                let slot = current_generation
+                    .slot(&scope.space_id)
+                    .ok_or_else(|| DomainError::validation(ValidationReason::NotReady))?;
+                if slot.is_detached()
+                    || slot
+                        .admitted_cut()
+                        .is_some_and(|cut| cut.cut.scope != *scope)
+                {
+                    return Err(DomainError::validation(ValidationReason::NotReady).into());
+                }
+                slot.history_ended.clone()
+            };
             let initial = admitted_seq(&engine, scope);
+            authorize_subscription(&ctx, &permit, seq)?;
             let pending = match initial {
                 Some(projected) if projected > seq => Some(PendingEvent::Initial(projected)),
                 Some(_) => None,
@@ -793,11 +810,11 @@ fn authorize_subscription(
     permit: &LiveReadPermit,
     seq: SpaceSeq,
 ) -> Result<(), PortError> {
-    authorize_entry(ctx, permit)?;
+    can_view_entry(ctx, permit)?;
     if seq > permit.head() {
         return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
     }
-    Ok(())
+    authorize_entry(ctx, permit)
 }
 
 pub(super) fn authorize_entry(

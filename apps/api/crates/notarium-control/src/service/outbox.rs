@@ -222,10 +222,19 @@ impl ControlService {
         let outbox_delivery = Arc::clone(&self.outbox_delivery);
         let shutdown = self.shutdown.clone();
         let handle = tokio::spawn(async move {
-            tx.commit().await?;
             let batch_deadline = tokio::time::Instant::now() + DETACHED_DELIVERY_BUDGET;
             let remaining =
                 || batch_deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining(), tx.commit()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    return Err(unavailable(
+                        "control revocation commit timed out",
+                        CommitEffect::Unknown,
+                    ));
+                }
+            }
             let gate_request = to_revoke
                 .first()
                 .map(|(_, req, ..)| req.clone())

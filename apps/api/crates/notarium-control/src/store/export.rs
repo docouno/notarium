@@ -178,13 +178,17 @@ impl TargetExport {
                 CommitEffect::NotCommitted,
             )
             .await;
-        if result.is_err() {
-            self.lease.mark_closed();
-            let _ = active.rollback().await;
-        } else {
-            self.lease.restore(active).await;
+        match result {
+            Ok(page) => {
+                self.lease.restore(active).await?;
+                Ok(page)
+            }
+            Err(err) => {
+                self.lease.mark_closed();
+                let _ = active.rollback_bounded().await;
+                Err(err)
+            }
         }
-        result
     }
     pub async fn close(mut self) -> Result<(), PortError> {
         self.lease.close().await

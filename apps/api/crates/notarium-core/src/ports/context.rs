@@ -346,6 +346,20 @@ impl SpaceContext {
             budget: self.budget.clone(),
         }
     }
+    pub fn with_staged_taint(&self) -> Self {
+        Self {
+            auth: self.auth.with_staged_taint(),
+            scope: self.scope.clone(),
+            confirmed_chat_step: self.confirmed_chat_step.clone(),
+            canonical_effect: self.canonical_effect.clone(),
+            budget: self.budget.clone(),
+        }
+    }
+    pub fn commit_staged_taint(&self, staged: &Self) {
+        if staged.auth.taint().is_tainted() {
+            self.auth.taint().mark_external_read();
+        }
+    }
     pub fn check_current(&self, current: &HistoryScope) -> DomainResult<()> {
         current.check(&self.scope)
     }

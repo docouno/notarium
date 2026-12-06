@@ -69,13 +69,32 @@ impl ProjectionEngine {
         query: GraphQuery,
     ) -> Result<GraphResult, PortError> {
         query.validate()?;
-        match self.graph_at_current_cut(ctx, &query).await {
-            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                if diagnostic.reason == ValidationReason::CursorStale =>
-            {
-                self.graph_at_current_cut(ctx, &query).await
+        let mut attempt = 0u8;
+        loop {
+            let staged = ctx.with_staged_taint();
+            let result = self.graph_at_current_cut(&staged, &query).await;
+            match result {
+                Ok(graph) => {
+                    ctx.commit_staged_taint(&staged);
+                    return Ok(graph);
+                }
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == ValidationReason::CursorStale && attempt == 0 =>
+                {
+                    attempt = 1;
+                    continue;
+                }
+                Err(err) => {
+                    if matches!(
+                        &err,
+                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                            if diagnostic.reason == ValidationReason::InvalidQuery
+                    ) {
+                        ctx.commit_staged_taint(&staged);
+                    }
+                    return Err(err);
+                }
             }
-            result => result,
         }
     }
 
@@ -163,14 +182,19 @@ impl ProjectionEngine {
             self.published_cut(ctx.scope())?
         };
         let index = self.open_index_async(&cut).await?;
-        let (head, authorized, lens, lens_tags_need_exact) = {
+        let (head, authorized, lens, lens_tags_need_exact, lens_taint) = {
             let permit = cut.live.try_read()?;
             if cut.cut.projected_seq < permit.required_erasure_seq() {
                 return Err(stale());
             }
             can_view_graph_query(&permit, ctx, &cut.root_folder_id, &query.tier)?;
-            authorize_graph_entry(&permit, ctx, &cut)?;
-            query.filter.validate_declared(&cut.fields)?;
+            // Validate declared schema BEFORE mutating branch taint for non-schema
+            // errors, while still committing taint when an authorized cross-space
+            // caller receives a schema-disclosing `InvalidQuery`.
+            if let Err(err) = query.filter.validate_declared(&cut.fields) {
+                authorize_graph_entry(&permit, ctx, &cut)?;
+                return Err(err.into());
+            }
             let universe = structural_universe(&index, permit.space(), ctx.auth())?;
             let (authorized, permit) = current_bitmap(
                 &index,
@@ -182,8 +206,9 @@ impl ProjectionEngine {
                 true,
             )
             .await?;
-            let (lens, tags_exact) = lens_scope(&index, ctx, &permit, &query.tier, &authorized)?;
-            (permit.head(), authorized, lens, tags_exact)
+            let (lens, tags_exact, lens_taint) =
+                lens_scope(&index, ctx, &permit, &query.tier, &authorized)?;
+            (permit.head(), authorized, lens, tags_exact, lens_taint)
         };
         let lens = match (lens, lens_tags_need_exact) {
             (Some(scope_bm), Some(req_tags)) => {
@@ -268,11 +293,13 @@ impl ProjectionEngine {
             }
         }
         let permit = cut.live.try_read()?;
-        authorize_graph_entry(&permit, ctx, &cut)?;
         if permit.head() != head {
+            lens_taint.discard();
             return Err(stale());
         }
         let _admission = self.current_admission(cut.cut.generation)?;
+        authorize_graph_entry(&permit, ctx, &cut)?;
+        lens_taint.commit(ctx.auth());
         Ok(plan.result)
     }
 
@@ -285,11 +312,21 @@ impl ProjectionEngine {
         after: Option<&NoteLinkCursor>,
         limit: PageLimit,
     ) -> Result<NoteLinkPage, PortError> {
-        within_budget(
-            &ctx.budget,
-            self.note_links_at_current_cut(&ctx, note, direction, after, limit),
+        let staged = ctx.with_staged_taint();
+        let result = within_budget(
+            &staged.budget,
+            self.note_links_at_current_cut(&staged, note, direction, after, limit),
         )
-        .await
+        .await;
+        if result.is_ok()
+            || matches!(
+                result,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            )
+        {
+            ctx.commit_staged_taint(&staged);
+        }
+        result
     }
 
     async fn note_links_at_current_cut(
@@ -484,17 +521,24 @@ fn has_full_plain_graph_access(ctx: &SpaceContext) -> bool {
             .all(|class| grant.read_classes.contains(class))
 }
 
+type LensScope = (
+    Option<Bitmap>,
+    Option<std::collections::BTreeSet<String>>,
+    notarium_core::auth::PendingTaint,
+);
+
 fn lens_scope(
     index: &IndexView,
     ctx: &SpaceContext,
     permit: &LiveReadPermit,
     tier: &GraphTier,
     universe: &Bitmap,
-) -> Result<(Option<Bitmap>, Option<std::collections::BTreeSet<String>>), PortError> {
+) -> Result<LensScope, PortError> {
     let GraphTier::Lens { project, tags, .. } = tier else {
-        return Ok((None, None));
+        return Ok((None, None, notarium_core::auth::PendingTaint::CLEAN));
     };
     let mut scope = universe.clone();
+    let mut pending_taint = notarium_core::auth::PendingTaint::CLEAN;
     if let Some(project) = project {
         let facts = permit
             .active_folder_facts(project, true)
@@ -506,7 +550,7 @@ fn lens_scope(
             folder_taint.discard();
             return Err(DomainError::ResourceNotFound.into());
         };
-        folder_taint.commit(ctx.auth());
+        pending_taint.merge(folder_taint);
         scope.and_inplace(
             &index
                 .posting(&PostingKey::FolderSubtree(dense))
@@ -533,7 +577,7 @@ fn lens_scope(
             }
         }
     }
-    Ok((Some(scope), exact_tags))
+    Ok((Some(scope), exact_tags, pending_taint))
 }
 
 async fn exact_tag_filter(

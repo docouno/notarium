@@ -153,9 +153,15 @@ pub(crate) struct HubInner {
     space_room_counts: Mutex<HashMap<SpaceId, usize>>,
     peer_capacity: Arc<Semaphore>,
     peers: Mutex<HashMap<u64, PeerRegistration>>,
-    unsettled_shutdown_rooms: Mutex<HashSet<(HistoryScope, NoteId)>>,
+    unsettled_shutdown_rooms: Mutex<HashMap<(HistoryScope, NoteId), UnsettledRoomMeta>>,
     accept_closed: Cancellation,
     shutdown: Cancellation,
+}
+
+#[derive(Clone, Debug, Default)]
+struct UnsettledRoomMeta {
+    policy_evicted_contexts: Vec<SpaceContext>,
+    opening_space_epoch: AuthorityVersion,
 }
 
 struct PeerRegistration {
@@ -320,12 +326,14 @@ impl CollabHub {
         }
         // A failed close or unresolved open can outlive its actor. Confirm its
         // durable outcome before a later shutdown call reports success.
-        let unsettled = self
+        let unsettled: Vec<(HistoryScope, NoteId)> = self
             .0
             .unsettled_shutdown_rooms
             .lock()
             .expect("shutdown rooms")
-            .clone();
+            .keys()
+            .cloned()
+            .collect();
         for (scope, note) in unsettled {
             let slot = self.0.slot(&scope, &note);
             let mut remaining = budget.clone();
@@ -464,7 +472,7 @@ impl CollabHub {
         let deadline = Instant::now()
             .checked_add(ctx.budget.remaining)
             .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
-        let mut affected = self.0.evict_matching(selector, authority_version);
+        let affected = self.0.evict_matching(selector, authority_version);
         let close_space = match (selector, reason) {
             (RevocationSelector::Space(space), RevocationReason::SpaceClosed) => Some(space),
             _ => None,
@@ -502,8 +510,12 @@ impl CollabHub {
                     stale_space_close = true;
                 }
                 let close = is_target_space && room.opening_space_epoch() < authority_version;
-                let eviction_gen = room.policy_eviction_gen();
-                let targeted = close || affected.remove(&key) || eviction_gen != 0;
+                let eviction_gen = room
+                    .policy_eviction_matching(|evicted_ctx| {
+                        matches_selector_versioned(evicted_ctx, selector, authority_version)
+                    })
+                    .unwrap_or(0);
+                let targeted = close || affected.contains(&key) || eviction_gen != 0;
                 targeted.then_some((room, close, eviction_gen))
             })
             .collect();
@@ -583,7 +595,7 @@ impl CollabHub {
                     }
                 }
             }
-            room.clear_policy_eviction_pending(eviction_gen);
+            room.mark_policy_eviction_settled(eviction_gen);
             Ok(())
         };
 
@@ -641,16 +653,29 @@ impl CollabHub {
             return Err(error);
         }
 
-        // Recover any room that recently exited without settling cleanly (for
-        // example after a storage lease fence during a policy eviction).
+        // Recover only unsettled rooms affected by this revocation (matching
+        // Space close, newly evicted peer, or previously recorded policy eviction
+        // for this selector/version). Unrelated rooms that failed idle shutdown
+        // are recovered via maintenance / hub shutdown instead of blocking
+        // unrelated logouts.
         let unsettled: Vec<(HistoryScope, NoteId)> = self
             .0
             .unsettled_shutdown_rooms
             .lock()
             .expect("shutdown rooms")
             .iter()
-            .filter(|(scope, _)| close_space.is_none_or(|space| space == &scope.space_id))
-            .cloned()
+            .filter(|((scope, note), meta)| {
+                let matches_space_close = close_space.is_some_and(|space| {
+                    space == &scope.space_id && meta.opening_space_epoch < authority_version
+                });
+                let matches_evicted_now =
+                    affected.contains(&(scope.space_id.clone(), note.clone()));
+                let matches_prior_policy = meta.policy_evicted_contexts.iter().any(|evicted_ctx| {
+                    matches_selector_versioned(evicted_ctx, selector, authority_version)
+                });
+                matches_space_close || matches_evicted_now || matches_prior_policy
+            })
+            .map(|(key, _)| key.clone())
             .collect();
         for (scope, note) in unsettled {
             let slot = self.0.slot(&scope, &note);
@@ -834,7 +859,7 @@ impl HubInner {
             let key = (peer.ctx.scope().space_id.clone(), peer.note.clone());
             let active = self.active.lock().expect("active rooms");
             if let Some(room) = active.get(&key) {
-                room.mark_policy_eviction_pending();
+                room.record_policy_eviction(peer.ctx.clone());
             }
         }
         peers.remove(&id);
@@ -947,10 +972,14 @@ impl HubInner {
         {
             active.remove(&key);
             if !settled {
+                let meta = UnsettledRoomMeta {
+                    policy_evicted_contexts: room.unsettled_policy_evictions(),
+                    opening_space_epoch: room.opening_space_epoch(),
+                };
                 self.unsettled_shutdown_rooms
                     .lock()
                     .expect("shutdown rooms")
-                    .insert((room.scope().clone(), room.note().clone()));
+                    .insert((room.scope().clone(), room.note().clone()), meta);
             } else {
                 self.unsettled_shutdown_rooms
                     .lock()
@@ -1010,7 +1039,7 @@ impl HubInner {
                 .filter_map(|peer| {
                     let key = (peer.ctx.scope().space_id.clone(), peer.note.clone());
                     if let Some(room) = active.get(&key) {
-                        room.mark_policy_eviction_pending();
+                        room.record_policy_eviction(peer.ctx.clone());
                     }
                     Some((key, peer.guard.upgrade()?))
                 })
@@ -1510,7 +1539,10 @@ impl HubInner {
                         self.unsettled_shutdown_rooms
                             .lock()
                             .expect("shutdown rooms")
-                            .insert((admission.scope.clone(), note.clone()));
+                            .insert(
+                                (admission.scope.clone(), note.clone()),
+                                UnsettledRoomMeta::default(),
+                            );
                         return Err(rec_err);
                     }
                     return Err(error);
@@ -1778,7 +1810,7 @@ async fn watch_storage(
                 let unsettled_candidates: Vec<(HistoryScope, NoteId)> = {
                     let unsettled = hub.unsettled_shutdown_rooms.lock().expect("shutdown rooms");
                     unsettled
-                        .iter()
+                        .keys()
                         .filter(|(scope, _)| {
                             scope.space_id == new_scope.space_id && scope != new_scope
                         })
@@ -1829,7 +1861,7 @@ async fn watch_storage(
                 };
                 let unsettled_candidates: Vec<(HistoryScope, NoteId)> = {
                     let unsettled = hub.unsettled_shutdown_rooms.lock().expect("shutdown rooms");
-                    unsettled.iter().cloned().collect()
+                    unsettled.keys().cloned().collect()
                 };
                 let mut unique_spaces: HashSet<SpaceId> = peer_scopes
                     .iter()
@@ -1994,6 +2026,10 @@ impl RevocationSubscriber for CollabRevocationSubscriber {
             }
             Ok(())
         })
+    }
+
+    fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
     }
 }
 
@@ -2299,7 +2335,7 @@ mod tests {
                 .unsettled_shutdown_rooms
                 .lock()
                 .unwrap()
-                .contains(&(scope_v1.clone(), note.clone()))
+                .contains_key(&(scope_v1.clone(), note.clone()))
         );
 
         // 2. Starting a genuine replacement R2 clears the stale unsettled marker
@@ -2312,7 +2348,7 @@ mod tests {
                 .unsettled_shutdown_rooms
                 .lock()
                 .unwrap()
-                .contains(&(scope_v1.clone(), note.clone()))
+                .contains_key(&(scope_v1.clone(), note.clone()))
         );
         assert!(hub.0.is_live_replacement(&r2, &scope_v1));
 
@@ -2325,7 +2361,7 @@ mod tests {
                 .unsettled_shutdown_rooms
                 .lock()
                 .unwrap()
-                .contains(&(scope_v1.clone(), note.clone()))
+                .contains_key(&(scope_v1.clone(), note.clone()))
         );
         hub.0.room_stopped(&r1, true);
         assert!(
@@ -2333,7 +2369,7 @@ mod tests {
                 .unsettled_shutdown_rooms
                 .lock()
                 .unwrap()
-                .contains(&(scope_v1.clone(), note.clone())),
+                .contains_key(&(scope_v1.clone(), note.clone())),
             "stale R1 settled exit must not erase R2's unsettled record"
         );
         let r3 =
@@ -2345,7 +2381,7 @@ mod tests {
                 .unsettled_shutdown_rooms
                 .lock()
                 .unwrap()
-                .contains(&(scope_v1.clone(), note.clone())),
+                .contains_key(&(scope_v1.clone(), note.clone())),
             "stale R1 unsettled exit must not pollute live R3"
         );
         hub.0.room_stopped(&r3, false);
@@ -2422,7 +2458,7 @@ mod tests {
                 .unsettled_shutdown_rooms
                 .lock()
                 .unwrap()
-                .contains(&(scope_v1.clone(), note.clone())),
+                .contains_key(&(scope_v1.clone(), note.clone())),
             "recover_fenced_room Ok(false) over unhosted Active must preserve unsettled marker"
         );
 
@@ -2443,32 +2479,37 @@ mod tests {
         let note_c = NoteId::from_bytes([48; 16]);
         {
             let mut unsettled = hub.0.unsettled_shutdown_rooms.lock().unwrap();
-            unsettled.insert((other_scope.clone(), note.clone()));
-            unsettled.insert((scope_v2.clone(), note_b.clone()));
+            unsettled.insert(
+                (other_scope.clone(), note.clone()),
+                UnsettledRoomMeta::default(),
+            );
+            unsettled.insert(
+                (scope_v2.clone(), note_b.clone()),
+                UnsettledRoomMeta::default(),
+            );
         }
         let candidates: Vec<_> = hub
             .0
             .unsettled_shutdown_rooms
             .lock()
             .unwrap()
-            .iter()
+            .keys()
             .cloned()
             .collect();
         // Simulate a concurrent restore to `scope_v3` + unsettled exit AFTER
         // candidates were snapshotted and `current_scopes` read `scope_v2`.
-        hub.0
-            .unsettled_shutdown_rooms
-            .lock()
-            .unwrap()
-            .insert((scope_v3.clone(), note_c.clone()));
+        hub.0.unsettled_shutdown_rooms.lock().unwrap().insert(
+            (scope_v3.clone(), note_c.clone()),
+            UnsettledRoomMeta::default(),
+        );
         let current = HashMap::from([(space_id.clone(), scope_v2.clone())]);
         hub.0
             .prune_unsettled_for_current_scopes(&candidates, &current);
         let remaining = hub.0.unsettled_shutdown_rooms.lock().unwrap().clone();
-        assert!(!remaining.contains(&(scope_v1, note.clone())));
-        assert!(remaining.contains(&(scope_v2, note_b)));
-        assert!(remaining.contains(&(other_scope, note)));
-        assert!(remaining.contains(&(scope_v3, note_c)));
+        assert!(!remaining.contains_key(&(scope_v1, note.clone())));
+        assert!(remaining.contains_key(&(scope_v2, note_b)));
+        assert!(remaining.contains_key(&(other_scope, note)));
+        assert!(remaining.contains_key(&(scope_v3, note_c)));
 
         drop(hub);
         runtime.shutdown().await.unwrap();

@@ -150,10 +150,8 @@ pub async fn keeper(
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let role_summary = reader.approved(role, AbilityKind::Role).await?;
-    let mut skill_summaries = Vec::with_capacity(skills.len());
-    for approved in skills {
-        let summary = reader.approved(approved, AbilityKind::Skill).await?;
+    let (role_summary, skill_summaries) = reader.approved_batch(role, skills).await?;
+    for summary in &skill_summaries {
         if !role_summary
             .reference
             .scope
@@ -161,7 +159,6 @@ pub async fn keeper(
         {
             return Err(invalid(ValidationReason::SourceMismatch));
         }
-        skill_summaries.push(summary);
     }
     let skill_refs: Vec<&AbilitySummary> = skill_summaries.iter().collect();
     if !notarium_core::ports::attached_skills_match_links(
@@ -283,12 +280,8 @@ impl<'a> Reader<'a> {
         )?)
     }
 
-    async fn approved(
-        &self,
-        reference: &AbilityRef,
-        kind: AbilityKind,
-    ) -> Result<AbilitySummary, PortError> {
-        let is_approved = match &reference.identity {
+    fn is_identity_approved(&self, identity: &AbilityIdentity) -> bool {
+        match identity {
             AbilityIdentity::System { name } => self
                 .primary
                 .auth()
@@ -297,15 +290,15 @@ impl<'a> Reader<'a> {
             AbilityIdentity::Note { note } => {
                 self.primary.auth().readonly_abilities().contains(note)
             }
-        };
-        if !is_approved {
-            return Err(DomainError::ResourceNotFound.into());
         }
-        let current = self
-            .registry
-            .catalog
-            .ability_summary(self.account(), reference.identity.clone())
-            .await?;
+    }
+
+    fn validate_approved(
+        &self,
+        reference: &AbilityRef,
+        kind: AbilityKind,
+        current: AbilitySummary,
+    ) -> Result<AbilitySummary, PortError> {
         if current.reference.identity != reference.identity {
             return Err(invalid(ValidationReason::SourceMismatch));
         }
@@ -328,6 +321,45 @@ impl<'a> Reader<'a> {
             _ => return Err(DomainError::ResourceNotFound.into()),
         }
         Ok(current)
+    }
+
+    async fn approved_batch(
+        &self,
+        role: &AbilityRef,
+        skills: &[AbilityRef],
+    ) -> Result<(AbilitySummary, Vec<AbilitySummary>), PortError> {
+        if !self.is_identity_approved(&role.identity)
+            || skills
+                .iter()
+                .any(|skill| !self.is_identity_approved(&skill.identity))
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let mut identities = Vec::with_capacity(1 + skills.len());
+        identities.push(role.identity.clone());
+        identities.extend(skills.iter().map(|skill| skill.identity.clone()));
+        let summaries = self
+            .registry
+            .catalog
+            .ability_summaries(self.account(), identities)
+            .await?;
+        if summaries.len() != 1 + skills.len() {
+            return Err(invalid(ValidationReason::SourceMismatch));
+        }
+        let mut iter = summaries.into_iter();
+        let raw_role = iter
+            .next()
+            .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
+        let role_summary = self.validate_approved(role, AbilityKind::Role, raw_role)?;
+        let mut skill_summaries = Vec::with_capacity(skills.len());
+        for (approved, raw_skill) in skills.iter().zip(iter) {
+            skill_summaries.push(self.validate_approved(
+                approved,
+                AbilityKind::Skill,
+                raw_skill,
+            )?);
+        }
+        Ok((role_summary, skill_summaries))
     }
 
     async fn resolve_role_skills(

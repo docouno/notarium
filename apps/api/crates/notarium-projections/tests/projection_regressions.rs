@@ -4281,5 +4281,59 @@ async fn shutdown_closes_event_stream_fast_and_purge_fences_hydrate() {
     canonical.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn event_bus_subscribe_rejects_inactive_space_management_context() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let installation = InstallationId::from_bytes(rand16());
+    let (store, canonical) =
+        CanonicalRuntime::open(CanonicalConfig::local_default(installation, root.clone()))
+            .await
+            .unwrap();
+    let (scope, owner) = open_space(&store, SpaceKind::Personal).await;
+    let gen1 = ProjectionGeneration::new(1).unwrap();
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root.clone(),
+        gen1,
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope).await;
+
+    let inactive_auth = EngineAuthContext::for_inactive_space_management(
+        owner.auth().principal().clone(),
+        GrantId::from_bytes(rand16()),
+        scope.space_id.clone(),
+        notarium_core::auth::AuthenticatedCredential::Session(
+            notarium_core::ids::AuthSessionId::from_bytes(rand16()),
+        ),
+        1,
+        (1, 1),
+    );
+    let inactive_ctx = SpaceContext::new(inactive_auth, scope.clone(), budget()).unwrap();
+    let res = runtime
+        .engine()
+        .event_bus()
+        .subscribe(
+            inactive_ctx,
+            notarium_core::receipt::ChangeCursor {
+                scope: scope.clone(),
+                after: SpaceSeq::ZERO,
+            },
+        )
+        .await;
+    assert!(
+        matches!(res, Err(PortError::Domain(DomainError::ResourceNotFound))),
+        "for_inactive_space_management must be rejected upfront by event_bus().subscribe with ResourceNotFound, got {:?}",
+        res.err()
+    );
+
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
 #[path = "projection_regressions/read_windows.rs"]
 mod read_windows;

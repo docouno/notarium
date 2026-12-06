@@ -104,6 +104,8 @@ pub struct ProjectionFixtures {
     lose_claim_acks: Mutex<usize>,
     lose_finish_acks: Mutex<usize>,
     pub fail_finish_once: Mutex<bool>,
+    pub list_pending_faults: Mutex<std::collections::VecDeque<Option<PortError>>>,
+    pub dismiss_calls: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -571,9 +573,31 @@ canonical_port!(ChatPort;
     read_chat_proposal(ChatProposalRead) -> CanonicalChatProposal,
     create_chat(Mutation<CreateChat>) -> Committed<ChatThread>,
     fork_chat(Mutation<ForkChat>) -> Committed<ChatThread>,
-    list_pending_chat_inputs(ChatThreadId) -> Vec<QueuedChatInput>,
-    dismiss_chat_input(DismissPending) -> bool,
     recover_active_run(ChatRunRequest) -> FinishChatRunOutcome;
+    fn list_pending_chat_inputs(
+        &self,
+        ctx: SpaceContext,
+        thread: ChatThreadId,
+    ) -> PortFuture<'_, Vec<QueuedChatInput>> {
+        Box::pin(async move {
+            if let Some(Some(err)) = self.1.list_pending_faults.lock().unwrap().pop_front() {
+                return Err(err);
+            }
+            ChatPort::list_pending_chat_inputs(&self.0, ctx, thread).await
+        })
+    }
+    fn dismiss_chat_input(
+        &self,
+        ctx: SpaceContext,
+        request: DismissPending,
+    ) -> PortFuture<'_, bool> {
+        Box::pin(async move {
+            self.1
+                .dismiss_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ChatPort::dismiss_chat_input(&self.0, ctx, request).await
+        })
+    }
     fn append_chat(
         &self,
         ctx: SpaceContext,

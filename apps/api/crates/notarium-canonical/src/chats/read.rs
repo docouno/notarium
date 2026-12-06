@@ -211,11 +211,11 @@ fn decode_and_authorize_branch_entries(
     space: &Space,
     thread: &ChatThread,
     rows: Vec<RawChatEntryRow>,
+    taint: &mut notarium_core::auth::TaintScope<'_>,
 ) -> Result<Vec<ChatEntry>, PortError> {
     if rows.is_empty() {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let mut taint = notarium_core::auth::TaintScope::new(auth);
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         let entry = decode_chat_entry(&thread.id, row)?;
@@ -231,7 +231,7 @@ fn decode_and_authorize_branch_entries(
         }
         entries.push(entry);
     }
-    taint.finish(Ok(entries))
+    Ok(entries)
 }
 
 fn finalize_branch(
@@ -561,28 +561,32 @@ pub(super) async fn read_chat_impl(
         })?;
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
-        return fast_read_pool
+        let (branch, pending_taint) = fast_read_pool
             .with_read_conn(wal, Some(&ctx.budget), move |conn| {
                 read_chat_rusqlite(conn, &scope, &auth, &request)
             })
-            .await;
+            .await?;
+        pending_taint.commit(ctx.auth());
+        return Ok(branch);
     }
 
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
 
     if request.before.is_none() && request.leaf != ThreadEntrySeq::ZERO {
-        return store
+        let (branch, pending_taint) = store
             .with_pg_autocommit_read_budget(Some(&ctx.budget), |conn| {
                 Box::pin(
                     async move { read_chat_pg_single_query(conn, &scope, &auth, &request).await },
                 )
             })
-            .await;
+            .await?;
+        pending_taint.commit(ctx.auth());
+        return Ok(branch);
     }
 
     // Multi-statement PostgreSQL `before: Some(...)` / `leaf == ZERO` path.
-    store
+    let (branch, pending_taint) = store
         .with_read_tx_budget_pg_local_sql(
             Some(&ctx.budget),
             Some("SET LOCAL enable_seqscan = off"),
@@ -608,14 +612,13 @@ pub(super) async fn read_chat_impl(
                     taint.stage(header_taint);
 
                     if let Some(empty) = handle_zero_leaf(&request, thread_out.clone())? {
-                        return taint.finish(Ok(empty));
+                        return Ok((empty, taint.into_pending()));
                     }
                     if request.before.is_none() && request.after == Some(request.leaf) {
-                        return taint.finish(Ok(finalize_branch(
-                            thread_out,
-                            Vec::new(),
-                            request.after,
-                        )));
+                        return Ok((
+                            finalize_branch(thread_out, Vec::new(), request.after),
+                            taint.into_pending(),
+                        ));
                     }
 
                     let window_tip = match request.before {
@@ -749,13 +752,19 @@ pub(super) async fn read_chat_impl(
                         &srec.space,
                         &thread_out,
                         raw_rows,
+                        &mut taint,
                     )?;
                     filter_branch_referenced_notes_tx(tx, &srec.space, &auth, &mut entries).await?;
-                    taint.finish(Ok(finalize_branch(thread_out, entries, request.after)))
+                    Ok((
+                        finalize_branch(thread_out, entries, request.after),
+                        taint.into_pending(),
+                    ))
                 })
             },
         )
-        .await
+        .await?;
+    pending_taint.commit(ctx.auth());
+    Ok(branch)
 }
 
 async fn read_chat_pg_single_query(
@@ -763,7 +772,7 @@ async fn read_chat_pg_single_query(
     scope: &HistoryScope,
     auth: &EngineAuthContext,
     request: &ChatRead,
-) -> Result<ChatBranch, PortError> {
+) -> Result<(ChatBranch, notarium_core::auth::PendingTaint), PortError> {
     if request.after.is_some_and(|after| after > request.leaf) {
         return Err(DomainError::validation(ValidationReason::InvalidRange).into());
     }
@@ -904,7 +913,10 @@ async fn read_chat_pg_single_query(
         authorize_chat_thread_header(auth, &space, th, thread_tainted)?;
     taint.stage(header_taint);
     if request.after == Some(request.leaf) {
-        return taint.finish(Ok(finalize_branch(thread_out, Vec::new(), request.after)));
+        return Ok((
+            finalize_branch(thread_out, Vec::new(), request.after),
+            taint.into_pending(),
+        ));
     }
 
     let raw_rows = rows
@@ -928,18 +940,56 @@ async fn read_chat_pg_single_query(
         })
         .collect();
 
-    let mut entries = decode_and_authorize_branch_entries(auth, &space, &thread_out, raw_rows)?;
+    let mut entries =
+        decode_and_authorize_branch_entries(auth, &space, &thread_out, raw_rows, &mut taint)?;
     let mut backend = BackendConn::Postgres(conn);
     filter_branch_referenced_notes_tx(&mut backend, &space, auth, &mut entries).await?;
-    taint.finish(Ok(finalize_branch(thread_out, entries, request.after)))
+    Ok((
+        finalize_branch(thread_out, entries, request.after),
+        taint.into_pending(),
+    ))
 }
+
+#[cfg(feature = "test-support")]
+pub const SQLITE_READ_CHAT_WIN_SQL: &str = SQLITE_READ_CHAT_WIN_SQL_INNER;
+
+const SQLITE_READ_CHAT_WIN_SQL_INNER: &str = "WITH RECURSIVE win(
+                 entry_seq, parent_seq, kind, tool_call_id, author_id,
+                 agent_run_id, inline_text, payload_blake3, referenced_notes_json,
+                 ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq,
+                 compacts_through, n
+             ) AS (
+                 SELECT entry_seq, parent_seq,
+                        CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END, tool_call_id, author_id,
+                        agent_run_id, inline_text, payload_blake3, referenced_notes_json,
+                        ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq,
+                        CASE WHEN checkpoint_stale <> 0 THEN NULL ELSE compacts_through END, 1
+                 FROM chat_entries
+                 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3
+                 UNION ALL
+                 SELECT e.entry_seq, e.parent_seq,
+                        CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END, e.tool_call_id, e.author_id,
+                        e.agent_run_id, e.inline_text, e.payload_blake3, e.referenced_notes_json,
+                        e.ext_space_tainted, e.is_chain_node, e.branch_depth, e.anc_16_seq, e.anc_256_seq,
+                        CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END, w.n + 1
+                 FROM win w
+                 CROSS JOIN chat_entries e
+                 WHERE e.space_id = ?1 AND e.thread_id = ?2 AND e.entry_seq = w.parent_seq
+                   AND w.parent_seq IS NOT NULL AND w.parent_seq > ?5 AND w.n < ?4
+             )
+             SELECT entry_seq, parent_seq, kind, tool_call_id, author_id,
+                    agent_run_id, inline_text, payload_blake3, referenced_notes_json,
+                    ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq,
+                    compacts_through
+             FROM win
+             ORDER BY branch_depth ASC";
 
 fn read_chat_rusqlite(
     conn: &rusqlite::Connection,
     scope: &HistoryScope,
     auth: &EngineAuthContext,
     request: &ChatRead,
-) -> Result<ChatBranch, PortError> {
+) -> Result<(ChatBranch, notarium_core::auth::PendingTaint), PortError> {
     use rusqlite::{OptionalExtension, params};
 
     let srec = crate::sqlite_fast::load_space_record_rusqlite(conn, &scope.space_id)?;
@@ -1019,10 +1069,13 @@ fn read_chat_rusqlite(
     taint.stage(header_taint);
 
     if let Some(empty) = handle_zero_leaf(request, thread_out.clone())? {
-        return taint.finish(Ok(empty));
+        return Ok((empty, taint.into_pending()));
     }
     if request.before.is_none() && request.after == Some(request.leaf) {
-        return taint.finish(Ok(finalize_branch(thread_out, Vec::new(), request.after)));
+        return Ok((
+            finalize_branch(thread_out, Vec::new(), request.after),
+            taint.into_pending(),
+        ));
     }
 
     let load_depth_rusqlite = |seq: ThreadEntrySeq| -> Result<Option<u32>, PortError> {
@@ -1113,38 +1166,7 @@ fn read_chat_rusqlite(
     };
 
     let mut wstmt = conn
-        .prepare_cached(
-            "WITH RECURSIVE win(
-                 entry_seq, parent_seq, kind, tool_call_id, author_id,
-                 agent_run_id, inline_text, payload_blake3, referenced_notes_json,
-                 ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq,
-                 compacts_through, n
-             ) AS (
-                 SELECT entry_seq, parent_seq,
-                        CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END, tool_call_id, author_id,
-                        agent_run_id, inline_text, payload_blake3, referenced_notes_json,
-                        ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq,
-                        CASE WHEN checkpoint_stale <> 0 THEN NULL ELSE compacts_through END, 1
-                 FROM chat_entries
-                 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3
-                 UNION ALL
-                 SELECT e.entry_seq, e.parent_seq,
-                        CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END, e.tool_call_id, e.author_id,
-                        e.agent_run_id, e.inline_text, e.payload_blake3, e.referenced_notes_json,
-                        e.ext_space_tainted, e.is_chain_node, e.branch_depth, e.anc_16_seq, e.anc_256_seq,
-                        CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END, w.n + 1
-                 FROM win w
-                 CROSS JOIN chat_entries e
-                 WHERE e.space_id = ?1 AND e.thread_id = ?2 AND e.entry_seq = w.parent_seq
-                   AND w.parent_seq IS NOT NULL AND w.parent_seq > ?5 AND w.n < ?4
-             )
-             SELECT entry_seq, parent_seq, kind, tool_call_id, author_id,
-                    agent_run_id, inline_text, payload_blake3, referenced_notes_json,
-                    ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq,
-                    compacts_through
-             FROM win
-             ORDER BY branch_depth ASC",
-        )
+        .prepare_cached(SQLITE_READ_CHAT_WIN_SQL_INNER)
         .map_err(|err| internal_not_committed("sqlite_read_chat_win", err.to_string()))?;
 
     let rows = wstmt
@@ -1188,7 +1210,10 @@ fn read_chat_rusqlite(
     }
 
     let mut entries =
-        decode_and_authorize_branch_entries(auth, &srec.space, &thread_out, raw_rows)?;
+        decode_and_authorize_branch_entries(auth, &srec.space, &thread_out, raw_rows, &mut taint)?;
     filter_branch_referenced_notes_rusqlite(conn, &srec.space, auth, &mut entries)?;
-    taint.finish(Ok(finalize_branch(thread_out, entries, request.after)))
+    Ok((
+        finalize_branch(thread_out, entries, request.after),
+        taint.into_pending(),
+    ))
 }

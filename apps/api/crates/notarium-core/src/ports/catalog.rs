@@ -177,17 +177,59 @@ pub fn attached_skills_match_links(
                 }
                 matched[winners[0]] = true;
             }
-            AbilitySkillLink::Note { .. } | AbilitySkillLink::System(_) => {
-                let mut found = false;
-                for (idx, skill) in skills.iter().copied().enumerate() {
-                    if ability_link_matches_summary(role, link, skill, instance_space) {
-                        matched[idx] = true;
-                        found = true;
-                    }
-                }
-                if !found {
+            AbilitySkillLink::Note { space_id, .. } => {
+                let matching: Vec<(usize, &AbilitySummary)> = skills
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(_, skill)| {
+                        ability_link_matches_summary(role, link, skill, instance_space)
+                    })
+                    .collect();
+                if matching.is_empty() {
                     return false;
                 }
+                // Unqualified note links resolve deterministically to the role's
+                // own Space before falling back to the Instance Space (matching
+                // `resolve_attached_skills` and schedule approval resolution).
+                let preferred_space = space_id.as_ref().or_else(|| {
+                    role.reference
+                        .note_ref()
+                        .map(|note| &note.space_id)
+                        .filter(|role_space| {
+                            matching.iter().any(|(_, skill)| {
+                                skill.reference.note_ref().map(|n| &n.space_id) == Some(*role_space)
+                            })
+                        })
+                });
+                let winners: Vec<usize> = matching
+                    .into_iter()
+                    .filter(|(_, skill)| {
+                        preferred_space.is_none_or(|want| {
+                            skill.reference.note_ref().map(|n| &n.space_id) == Some(want)
+                        })
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if winners.len() != 1 {
+                    return false;
+                }
+                matched[winners[0]] = true;
+            }
+            AbilitySkillLink::System(_) => {
+                let winners: Vec<usize> = skills
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(_, skill)| {
+                        ability_link_matches_summary(role, link, skill, instance_space)
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if winners.len() != 1 {
+                    return false;
+                }
+                matched[winners[0]] = true;
             }
         }
     }

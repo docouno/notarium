@@ -192,8 +192,23 @@ impl ProjectionEngine {
                 Err(cancelled_not_committed("chat_backlinks", "caller cancelled"))
             }
             result = tokio::time::timeout(remaining, async {
-                let (verified, has_more) = self.visible_backlinks(&ctx, note, &target_cut, after, limit).await?;
-                let _admission = after.is_none().then(|| self.current_admission(generation)).transpose()?;
+                let (mut verified, has_more) =
+                    self.visible_backlinks(&ctx, note, &target_cut, after, limit).await?;
+                let _admission = after
+                    .is_none()
+                    .then(|| self.current_admission(generation))
+                    .transpose()?;
+                // Commit target-Space and delivered source-Space taint strictly
+                // after final admission succeeds right before delivery.
+                let target = &verified
+                    .permits
+                    .get(&scope.space_id)
+                    .ok_or(DomainError::ResourceNotFound)?
+                    .permit;
+                authorize_entry(&ctx, target)?;
+                super::read::ensure_active(target, &ctx, note)?;
+                apply_delivered_taint(&ctx, &verified);
+                verified.visible.truncate(usize::from(limit.get()));
                 Ok(visible_page(scope, generation, note, has_more, verified))
             }) => {
                 result.map_err(|_| deadline_not_committed("chat_backlinks", "source authority verification exceeded deadline"))?
@@ -227,11 +242,10 @@ impl ProjectionEngine {
             let mut verified = self.verify_chat_backlinks(ctx, note, &candidates).await?;
             if pending.is_empty() && (complete || verified.visible.len() >= want) {
                 let has_more = verified.visible.len() > capacity;
-                // Apply taint across delivered rows AND the single lookahead
-                // witness that determined `has_more` (`page.next`) before truncating.
+                // Retain the lookahead witness (`want = capacity + 1`) so
+                // `chat_backlinks_page` commits taint across delivered rows AND
+                // the `has_more` witness right after final admission succeeds.
                 verified.visible.truncate(want);
-                apply_delivered_taint(ctx, &verified);
-                verified.visible.truncate(capacity);
                 return Ok((verified, has_more));
             }
             let room = want - pending.len();
@@ -251,8 +265,6 @@ impl ProjectionEngine {
                 if exhausted || reverified.visible.len() >= want {
                     let has_more = reverified.visible.len() > capacity;
                     reverified.visible.truncate(want);
-                    apply_delivered_taint(ctx, &reverified);
-                    reverified.visible.truncate(capacity);
                     return Ok((reverified, has_more));
                 }
                 // Concurrent redaction or revocation shrank the batch; keep
@@ -446,8 +458,8 @@ impl ProjectionEngine {
                     .get(&scope.space_id)
                     .ok_or(DomainError::ResourceNotFound)?
                     .permit;
-                authorize_entry(ctx, target)?;
-                super::read::ensure_active(target, ctx, note)?;
+                super::read::can_view_space_entry(target, ctx, target.root_folder_id(), true)?;
+                super::read::can_view_active(target, ctx, note)?;
                 permits
                     .into_iter()
                     .map(|(id, read)| {
@@ -585,8 +597,8 @@ impl ProjectionEngine {
                 .get(&scope.space_id)
                 .ok_or(DomainError::ResourceNotFound)?
                 .permit;
-            authorize_entry(ctx, target)?;
-            super::read::ensure_active(target, ctx, note)?;
+            super::read::can_view_space_entry(target, ctx, target.root_folder_id(), true)?;
+            super::read::can_view_active(target, ctx, note)?;
             let unchanged = captured
                 .iter()
                 .all(|(id, (_, cap_scope, cap_head, cap_space))| {

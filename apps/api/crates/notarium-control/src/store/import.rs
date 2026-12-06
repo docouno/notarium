@@ -121,20 +121,24 @@ impl TargetImport {
                 CommitEffect::NotCommitted,
             )
             .await;
-        if result.is_err() {
-            self.lease.mark_closed();
-            let _ = active.rollback().await;
-        } else {
-            self.has_epoch = true;
-            self.lease.restore(active).await;
+        match result {
+            Ok(()) => {
+                self.lease.restore(active).await?;
+                self.has_epoch = true;
+                Ok(())
+            }
+            Err(err) => {
+                self.lease.mark_closed();
+                let _ = active.rollback_bounded().await;
+                Err(err)
+            }
         }
-        result
     }
     pub async fn finish(mut self) -> Result<(), PortError> {
         let mut active = self.lease.take_for_operation().await?;
         self.lease.mark_closed();
         if !self.has_epoch {
-            let _ = active.rollback().await;
+            let _ = active.rollback_bounded().await;
             return Err(invalid(ValidationReason::InvalidState));
         }
         let conflict = self
@@ -176,11 +180,11 @@ impl TargetImport {
         match conflict {
             Ok(0) => {}
             Ok(_) => {
-                let _ = active.rollback().await;
+                let _ = active.rollback_bounded().await;
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
             Err(error) => {
-                let _ = active.rollback().await;
+                let _ = active.rollback_bounded().await;
                 return Err(error);
             }
         }

@@ -59,19 +59,26 @@ impl Room {
         self.carrier.last_writer_peer = None;
     }
 
+    pub(super) fn advance_policy_eviction_settled(&self, eviction_gen: u64) {
+        if eviction_gen != 0 {
+            let prev = self
+                .policy_eviction_settled
+                .fetch_max(eviction_gen, Ordering::AcqRel);
+            let cur_settled = prev.max(eviction_gen);
+            let mut contexts = self
+                .policy_evicted_contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            contexts.retain(|(entry_gen, _)| *entry_gen > cur_settled);
+        }
+    }
+
     pub async fn checkpoint(&mut self, budget: &CallBudget) -> Result<(), PortError> {
-        let eviction_gen = self.policy_eviction_pending.load(Ordering::Acquire);
+        let eviction_gen = self.policy_eviction_requested.load(Ordering::Acquire);
         if self.first_dirty.is_some() {
             self.settle(budget, false).await?;
         }
-        if eviction_gen != 0 {
-            let _ = self.policy_eviction_pending.compare_exchange(
-                eviction_gen,
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        }
+        self.advance_policy_eviction_settled(eviction_gen);
         Ok(())
     }
 

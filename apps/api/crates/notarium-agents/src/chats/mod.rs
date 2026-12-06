@@ -1643,13 +1643,18 @@ impl AgentRunSupervisor {
                     }
                     empty_rechecks = 0;
                     let mut dismissed_any = false;
+                    let mut saw_retryable_err = false;
                     for item in items {
-                        if shutting_down || run.owner.check().is_err() {
+                        if run.owner.check().is_err() {
                             return ClaimSettlement::Abandoned;
                         }
                         let rem = deadline.saturating_duration_since(Instant::now());
                         if rem.is_zero() {
-                            return ClaimSettlement::Uncertain;
+                            return if shutting_down || self.inner.shutdown.is_cancelled() {
+                                ClaimSettlement::Abandoned
+                            } else {
+                                ClaimSettlement::Uncertain
+                            };
                         }
                         let key = PendingCredentialKey {
                             scope: run.scope.clone(),
@@ -1657,13 +1662,16 @@ impl AgentRunSupervisor {
                             input: item.id,
                         };
                         let Ok(dismiss_ctx) = run.settlement_context_bounded(rem) else {
-                            return if !shutting_down && run.owner.check().is_ok() {
+                            return if !shutting_down
+                                && !self.inner.shutdown.is_cancelled()
+                                && run.owner.check().is_ok()
+                            {
                                 ClaimSettlement::Uncertain
                             } else {
                                 ClaimSettlement::Abandoned
                             };
                         };
-                        if engine
+                        match engine
                             .dismiss_chat_input(
                                 dismiss_ctx,
                                 DismissPending {
@@ -1672,17 +1680,27 @@ impl AgentRunSupervisor {
                                 },
                             )
                             .await
-                            .is_ok()
                         {
-                            self.inner.revocations.finish_pending(&key);
-                            dismissed_any = true;
+                            Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                                self.inner.revocations.finish_pending(&key);
+                                dismissed_any = true;
+                            }
+                            Err(err) if queue::retry_cleanup(&err) => {
+                                saw_retryable_err = true;
+                            }
+                            Err(_) => {}
                         }
                     }
                     if dismissed_any {
                         continue;
                     }
-                    return if shutting_down {
+                    return if shutting_down
+                        || self.inner.shutdown.is_cancelled()
+                        || run.owner.check().is_err()
+                    {
                         ClaimSettlement::Abandoned
+                    } else if saw_retryable_err {
+                        ClaimSettlement::Uncertain
                     } else {
                         ClaimSettlement::Pending
                     };

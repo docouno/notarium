@@ -1270,10 +1270,7 @@ async fn create_job_impl(
                 let (detail_blob, sanitized_blob) = if !owner_notes.is_empty() {
                     let sanitized_job = ContentJob {
                         id: job_id.clone(),
-                        kind: ContentJobKind::Export {
-                            notes: Vec::new(),
-                            encrypted: false,
-                        },
+                        kind: sanitize_erased_job_kind("export")?,
                         state: JobState::Queued,
                         completed_units: 0,
                         total_units,
@@ -1978,10 +1975,7 @@ async fn cancel_job_impl(
                 let (detail_blob, sanitized_blob) = if !owner_notes.is_empty() {
                     let mut san_job = cur_job.clone();
                     if matches!(san_job.kind, ContentJobKind::Export { .. }) {
-                        san_job.kind = ContentJobKind::Export {
-                            notes: Vec::new(),
-                            encrypted: false,
-                        };
+                        san_job.kind = sanitize_erased_job_kind("export")?;
                         san_job.artifacts.clear();
                     }
                     let san_resp = StoredCommittedJobV1 {

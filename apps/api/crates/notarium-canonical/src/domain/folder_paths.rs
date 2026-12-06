@@ -85,7 +85,7 @@ async fn resolve_with_components(
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
     let confirmed = ctx.confirmed_chat_step().cloned();
-    store
+    let (resolved, pending_taint) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
@@ -109,12 +109,12 @@ async fn resolve_with_components(
                         .await,
                 )?;
                 let Some(ancestry) = ancestry else {
-                    return Ok(None);
+                    return Ok((None, notarium_core::auth::PendingTaint::CLEAN));
                 };
                 let Ok(base_taint) =
                     auth.check_folder_read(&space.space, &base, &ancestry.ancestors)
                 else {
-                    return Ok(None);
+                    return Ok((None, notarium_core::auth::PendingTaint::CLEAN));
                 };
                 let mut taint = notarium_core::auth::TaintScope::new(&auth);
                 taint.stage(base_taint);
@@ -141,13 +141,13 @@ async fn resolve_with_components(
                                     .await,
                             )?
                             else {
-                                return taint.finish(Ok(None));
+                                return Ok((None, taint.into_pending()));
                             };
                             if auth
                                 .can_view_folder(&space.space, fid, &step_anc.ancestors)
                                 .is_err()
                             {
-                                return taint.finish(Ok(None));
+                                return Ok((None, taint.into_pending()));
                             }
                             parent = fid.clone();
                         }
@@ -156,7 +156,7 @@ async fn resolve_with_components(
                             break;
                         }
                         if !aliases {
-                            return taint.finish(Ok(None));
+                            return Ok((None, taint.into_pending()));
                         }
                     }
                     let Some((found, step_taint)) = resolve_folder_component_tx(
@@ -170,7 +170,7 @@ async fn resolve_with_components(
                     )
                     .await?
                     else {
-                        return taint.finish(Ok(None));
+                        return Ok((None, taint.into_pending()));
                     };
                     taint.stage(step_taint);
                     parent = found.folder_id;
@@ -178,11 +178,17 @@ async fn resolve_with_components(
                 }
                 let result = if_visible(
                     snapshot(tx, &space, &auth, &mut folders, &parent, Some(&base), true).await,
-                );
-                taint.finish(result)
+                )?;
+                let out = result.map(|(snap, snap_taint)| {
+                    taint.stage(snap_taint);
+                    snap
+                });
+                Ok((out, taint.into_pending()))
             })
         })
-        .await
+        .await?;
+    pending_taint.commit(ctx.auth());
+    Ok(resolved)
 }
 
 pub(super) async fn list_children(
@@ -195,7 +201,7 @@ pub(super) async fn list_children(
 ) -> Result<ChildFolders, PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
-    store
+    let (children, pending_taint) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
@@ -425,10 +431,12 @@ pub(super) async fn list_children(
                 } else {
                     None
                 };
-                taint.finish(Ok(ChildFolders { items, next, cut_seq }))
+                Ok((ChildFolders { items, next, cut_seq }, taint.into_pending()))
             })
         })
-        .await
+        .await?;
+    pending_taint.commit(ctx.auth());
+    Ok(children)
 }
 
 async fn batch_readable_cover_notes_tx(
@@ -731,7 +739,7 @@ async fn snapshot(
     id: &FolderId,
     base: Option<&FolderId>,
     require_all_active: bool,
-) -> Result<FolderSnapshot, PortError> {
+) -> Result<(FolderSnapshot, notarium_core::auth::PendingTaint), PortError> {
     let ancestry = folders
         .load_ancestry_tx(tx, &space.scope.space_id, id, require_all_active)
         .await?;
@@ -763,22 +771,24 @@ async fn snapshot(
         },
         _ => None,
     };
-    folder_taint.commit(auth);
-    Ok(FolderSnapshot {
-        reference: FolderRef {
-            space_id: space.scope.space_id.clone(),
-            folder_id: row.folder_id,
+    Ok((
+        FolderSnapshot {
+            reference: FolderRef {
+                space_id: space.scope.space_id.clone(),
+                folder_id: row.folder_id,
+            },
+            history: space.scope.clone(),
+            revision: row.head_rev_id,
+            path: ancestry.folder_path,
+            ancestor_folders: ancestry.ancestors,
+            ancestor_revisions: ancestry.ancestor_revisions,
+            name: row.display_name,
+            parent: row.parent_folder_id,
+            project: ancestry.project,
+            cover_note,
         },
-        history: space.scope.clone(),
-        revision: row.head_rev_id,
-        path: ancestry.folder_path,
-        ancestor_folders: ancestry.ancestors,
-        ancestor_revisions: ancestry.ancestor_revisions,
-        name: row.display_name,
-        parent: row.parent_folder_id,
-        project: ancestry.project,
-        cover_note,
-    })
+        folder_taint,
+    ))
 }
 
 pub(super) async fn resolve_note(
@@ -787,46 +797,51 @@ pub(super) async fn resolve_note(
     parent: Option<FolderId>,
     target: String,
 ) -> Result<Option<NoteRef>, PortError> {
-    let note_id = match NoteId::parse(&target) {
-        Ok(note) => note,
-        Err(_) => {
-            let Some(found) = store
-                .resolve_note_alias(ctx.clone(), parent, &target)
-                .await?
-            else {
-                return Ok(None);
-            };
-            found.note_id
-        }
-    };
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
-    store
+    let found = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
-                let Some(head) =
-                    if_visible(load_note_head_row_tx(tx, &scope.space_id, &note_id).await)?
-                else {
-                    return Ok(None);
-                };
-                if head.doc_class == notarium_core::classes::DocClass::EncryptedNote {
-                    return Ok(None);
+                if space.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
                 }
-                let Some(read_taint) =
-                    is_note_live_readable_tx(tx, &space.space, &auth, &note_id).await?
-                else {
-                    return Ok(None);
-                };
-                read_taint.commit(&auth);
-                Ok(Some(NoteRef {
-                    space_id: scope.space_id,
-                    note_id,
-                }))
+                match NoteId::parse(&target) {
+                    Ok(note_id) => {
+                        let Some(read_taint) = super::folders::is_note_live_readable_filtered_tx(
+                            tx,
+                            &space.space,
+                            &auth,
+                            &note_id,
+                            true,
+                        )
+                        .await?
+                        else {
+                            return Ok(None);
+                        };
+                        Ok(Some((
+                            NoteRef {
+                                space_id: scope.space_id,
+                                note_id,
+                            },
+                            read_taint,
+                        )))
+                    }
+                    Err(_) => {
+                        super::folders::resolve_note_alias_tx(
+                            tx, &space, &auth, parent, &target, true,
+                        )
+                        .await
+                    }
+                }
             })
         })
-        .await
+        .await?;
+    Ok(found.map(|(note_ref, taint)| {
+        taint.commit(ctx.auth());
+        note_ref
+    }))
 }
 
 pub(super) async fn space_schema_snapshot(
@@ -836,7 +851,7 @@ pub(super) async fn space_schema_snapshot(
 ) -> Result<notarium_core::ports::SpaceSchemaSnapshot, PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
-    store
+    let (schema, pending_taint) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
@@ -864,18 +879,25 @@ pub(super) async fn space_schema_snapshot(
                     None => match load_current_space_schema_tx(tx, &scope.space_id).await? {
                         Some(schema) => schema,
                         None => {
-                            return taint
-                                .finish(Ok(notarium_core::ports::SpaceSchemaSnapshot::default()));
+                            return Ok((
+                                notarium_core::ports::SpaceSchemaSnapshot::default(),
+                                taint.into_pending(),
+                            ));
                         }
                     },
                 };
-                taint.finish(Ok(notarium_core::ports::SpaceSchemaSnapshot {
-                    revision: Some(loaded.schema_revision),
-                    fields: loaded.fields,
-                }))
+                Ok((
+                    notarium_core::ports::SpaceSchemaSnapshot {
+                        revision: Some(loaded.schema_revision),
+                        fields: loaded.fields,
+                    },
+                    taint.into_pending(),
+                ))
             })
         })
-        .await
+        .await?;
+    pending_taint.commit(ctx.auth());
+    Ok(schema)
 }
 
 pub(super) async fn ensure(
@@ -1163,7 +1185,7 @@ async fn verify_ensured_folder(
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
     let confirmed = ctx.confirmed_chat_step().cloned();
-    store
+    let (reference, pending_taint) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
@@ -1183,7 +1205,7 @@ async fn verify_ensured_folder(
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 let mut folders = FolderAncestryCache::default();
-                snapshot(
+                let (_, snap_taint) = snapshot(
                     tx,
                     &space,
                     &auth,
@@ -1193,10 +1215,12 @@ async fn verify_ensured_folder(
                     false,
                 )
                 .await?;
-                Ok(reference)
+                Ok((reference, snap_taint))
             })
         })
-        .await
+        .await?;
+    pending_taint.commit(ctx.auth());
+    Ok(reference)
 }
 
 fn invalid_destination() -> PortError {

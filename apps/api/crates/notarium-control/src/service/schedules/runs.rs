@@ -2,7 +2,7 @@ use super::*;
 
 enum ClaimedApproval {
     SpaceUnavailable,
-    RoleChanged,
+    RoleChanged(BTreeSet<AbilityIdentity>),
     Ready(Box<dyn ScheduleAbilityLease>, BTreeSet<AbilityIdentity>),
 }
 
@@ -78,7 +78,7 @@ impl ControlService {
                         )
                         .await?
                     {
-                        None => Ok(Some(ClaimedApproval::RoleChanged)),
+                        None => Ok(Some(ClaimedApproval::RoleChanged(mutes))),
                         Some(mut pin) => {
                             if let Err(error) = history.check(pin.history()) {
                                 let _ = pin.close().await;
@@ -123,10 +123,10 @@ impl ControlService {
                     (Ok(Some(Ok(snapshot))), Some(pin))
                 }
                 Ok(Some(ClaimedApproval::SpaceUnavailable)) => {
-                    (Ok(Some(Err(SchedulePauseReason::SpaceUnavailable))), None)
+                    (Ok(Some(Err((SchedulePauseReason::SpaceUnavailable, None)))), None)
                 }
-                Ok(Some(ClaimedApproval::RoleChanged)) => {
-                    (Ok(Some(Err(SchedulePauseReason::RoleChanged))), None)
+                Ok(Some(ClaimedApproval::RoleChanged(mutes))) => {
+                    (Ok(Some(Err((SchedulePauseReason::RoleChanged, Some(mutes))))), None)
                 }
                 Ok(None) => (Ok(None), None),
                 Err(error) => (Err(error), None),
@@ -192,7 +192,7 @@ impl ControlService {
                 // Control authoritatively computes the next due slot under the writer lock
                 // from its own clock, eliminating cross-clock retries on the scheduler.
                 let trusted_instant = Timestamp::from_unix_parts(locked_now.div_euclid(1000), 0)?;
-                let next_slot = calendar.next_ms(request.slot.max(trusted_instant))?;
+                let next_slot = calendar.next_ms_after_slot(request.slot, trusted_instant)?;
                 if next_slot.is_some_and(|next| next <= slot) {
                     return Err(invalid(ValidationReason::InvalidTimestamp));
                 }
@@ -222,7 +222,22 @@ impl ControlService {
                     }
                     match prechecked_claim.as_ref().map_err(|error| error.clone())? {
                         None => return Err(DomainError::ControlRevisionConflict { current: info.revision }.into()),
-                        Some(Err(reason)) => (Some(*reason), None),
+                        Some(Err((reason, prechecked_mutes))) => {
+                            if let Some(expected_mutes) = prechecked_mutes {
+                                let current_mutes =
+                                    list_ability_mutes_db(tx.inner_mut(), auth.principal()).await?;
+                                if current_mutes != *expected_mutes {
+                                    // Mute state drifted (e.g., an ability was unmuted)
+                                    // after precheck; force a fresh claim retry instead
+                                    // of persisting a stale `RoleChanged` pause.
+                                    return Err(DomainError::ControlRevisionConflict {
+                                        current: info.revision,
+                                    }
+                                    .into());
+                                }
+                            }
+                            (Some(*reason), None)
+                        }
                         Some(Ok((abilities, history, prechecked_mutes))) => {
                             let keeper = scope.keeper(
                                 &auth, run.clone(),

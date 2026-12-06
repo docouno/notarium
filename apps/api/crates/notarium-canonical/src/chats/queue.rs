@@ -27,7 +27,7 @@ async fn authorize_current_leaf(
     auth: &EngineAuthContext,
     space: &SpaceRecord,
     thread: &ThreadHeadRow,
-) -> Result<(), PortError> {
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
     let tainted = read_leaf_taint(
         tx,
         &space.scope.space_id,
@@ -43,7 +43,7 @@ async fn authorize_claim_lifecycle_leaf(
     auth: &EngineAuthContext,
     space: &SpaceRecord,
     thread: &ThreadHeadRow,
-) -> Result<(), PortError> {
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
     let tainted = read_leaf_taint(
         tx,
         &space.scope.space_id,
@@ -122,7 +122,8 @@ pub(super) async fn claim(
     let budget = ctx.budget.clone();
     let owned = store.clone();
     let effect = ctx.canonical_effect().cloned();
-    store
+    let post_auth = ctx.auth().clone();
+    let (outcome, pending_taint) = store
         .with_guarded_standalone_command(
             ctx.scope().space_id.clone(),
             None,
@@ -138,30 +139,40 @@ pub(super) async fn claim(
                     authorize_chat_write_on_space(ctx.auth(), &space.space)?;
                     let thread =
                         load_thread_head_tx(tx, &space.scope.space_id, &request.thread).await?;
-                    authorize_thread_mutation(ctx.auth(), &space.space, &thread, false)?;
+                    authorize_thread_mutation(ctx.auth(), &space.space, &thread, false)?.discard();
                     let current = thread.active_run_id.as_ref();
                     let valid_owner = use_current_claim(&thread, &owned, &space);
                     if current == Some(&request.run) && valid_owner {
-                        authorize_current_leaf(tx, ctx.auth(), &space, &thread).await?;
-                        return Ok(ClaimChatRunOutcome::Claimed);
+                        let taint = authorize_current_leaf(tx, ctx.auth(), &space, &thread).await?;
+                        return Ok((ClaimChatRunOutcome::Claimed, taint));
                     }
                     if let Some(current) = current
                         && (Some(current) != request.previous_run.as_ref() || !valid_owner)
                     {
-                        return Ok(ClaimChatRunOutcome::Busy(current.clone()));
+                        return Ok((
+                            ClaimChatRunOutcome::Busy(current.clone()),
+                            notarium_core::auth::PendingTaint::CLEAN,
+                        ));
                     }
                     if current != request.previous_run.as_ref()
                         || thread.head_leaf_seq != request.expected_leaf
                     {
-                        return Ok(ClaimChatRunOutcome::Changed);
+                        return Ok((
+                            ClaimChatRunOutcome::Changed,
+                            notarium_core::auth::PendingTaint::CLEAN,
+                        ));
                     }
-                    authorize_current_leaf(tx, ctx.auth(), &space, &thread).await?;
+                    let taint = authorize_current_leaf(tx, ctx.auth(), &space, &thread).await?;
                     if request.previous_run.is_some() {
                         let author = ctx.auth().principal();
                         let Some((base, mentions)) =
                             queued_human_leaf(tx, &space, &request, author).await?
                         else {
-                            return Ok(ClaimChatRunOutcome::Changed);
+                            taint.discard();
+                            return Ok((
+                                ClaimChatRunOutcome::Changed,
+                                notarium_core::auth::PendingTaint::CLEAN,
+                            ));
                         };
                         if thread.kind == ChatThreadKind::SpaceGroup
                             && (mentions == 0
@@ -175,7 +186,11 @@ pub(super) async fn claim(
                                 )
                                 .await?)
                         {
-                            return Ok(ClaimChatRunOutcome::Changed);
+                            taint.discard();
+                            return Ok((
+                                ClaimChatRunOutcome::Changed,
+                                notarium_core::auth::PendingTaint::CLEAN,
+                            ));
                         }
                     }
                     set_active(
@@ -186,12 +201,14 @@ pub(super) async fn claim(
                         &owned.inner.chat_run_generation,
                     )
                     .await?;
-                    Ok(ClaimChatRunOutcome::Claimed)
+                    Ok((ClaimChatRunOutcome::Claimed, taint))
                 })
             },
         )
         .await
-        .map_err(|error| crate::codec::retry_unknown_commit("claim_chat_run", error))
+        .map_err(|error| crate::codec::retry_unknown_commit("claim_chat_run", error))?;
+    pending_taint.commit(&post_auth);
+    Ok(outcome)
 }
 
 async fn queued_human_leaf(
@@ -257,15 +274,16 @@ pub(super) async fn finish(
     let budget = ctx.budget.clone();
     let owned = store.clone();
     let effect = ctx.canonical_effect().cloned();
-    store
+    let post_auth = ctx.auth().clone();
+    let (outcome, pending_taint) = store
         .with_guarded_standalone_command(
             ctx.scope().space_id.clone(),
             None,
             Some((&budget, deadline)),
             effect,
-            move |(outcome, cleanup)| {
+            move |(outcome, cleanup, taint)| {
                 drop(cleanup);
-                Ok(outcome)
+                Ok((outcome, taint))
             },
             move |tx, effect| {
                 Box::pin(async move {
@@ -279,7 +297,7 @@ pub(super) async fn finish(
                     }
                     let thread =
                         load_thread_head_tx(tx, &space.scope.space_id, &request.thread).await?;
-                    if closing {
+                    let pending_taint = if closing {
                         // Only the current active claim owner with live write authority may
                         // cancel queued inputs and clear its own claim after archival.
                         let Some(grant) = ctx.auth().spaces().get(&space.space.id) else {
@@ -307,19 +325,21 @@ pub(super) async fn finish(
                         {
                             return Err(DomainError::ResourceNotFound.into());
                         }
+                        notarium_core::auth::PendingTaint::CLEAN
                     } else if !recover {
-                        authorize_claim_lifecycle_leaf(tx, ctx.auth(), &space, &thread).await?;
+                        authorize_claim_lifecycle_leaf(tx, ctx.auth(), &space, &thread).await?
                     } else {
-                        authorize_current_leaf(tx, ctx.auth(), &space, &thread).await?;
-                    }
+                        authorize_current_leaf(tx, ctx.auth(), &space, &thread).await?
+                    };
                     if thread.active_run_id.is_none() {
-                        return Ok((FinishChatRunOutcome::Cleared, None));
+                        return Ok((FinishChatRunOutcome::Cleared, None, pending_taint));
                     }
                     if thread.active_run_id.as_ref() != Some(&request.expected_run) {
-                        return Ok((FinishChatRunOutcome::Changed, None));
+                        return Ok((FinishChatRunOutcome::Changed, None, pending_taint));
                     }
                     let valid_owner = use_current_claim(&thread, &owned, &space);
                     if recover == valid_owner {
+                        pending_taint.discard();
                         return Err(
                             DomainError::validation(ValidationReason::InvalidAuthority).into()
                         );
@@ -332,13 +352,14 @@ pub(super) async fn finish(
                             .active_run_epoch
                             .is_some_and(|epoch| epoch >= space.active_epoch)
                     {
+                        pending_taint.discard();
                         return Err(
                             DomainError::validation(ValidationReason::InvalidAuthority).into()
                         );
                     }
                     let rows = pending_rows(tx, &space.scope.space_id, &request.thread).await?;
                     if !recover && !closing && !rows.is_empty() {
-                        return Ok((FinishChatRunOutcome::Pending, None));
+                        return Ok((FinishChatRunOutcome::Pending, None, pending_taint));
                     }
                     let mut zero_refs = Vec::new();
                     for (id, _, _, _, _) in rows {
@@ -355,12 +376,14 @@ pub(super) async fn finish(
                     )
                     .await?;
                     let cleanup = cleanup_refs(&owned, tx, &space, zero_refs).await?;
-                    Ok((FinishChatRunOutcome::Cleared, cleanup))
+                    Ok((FinishChatRunOutcome::Cleared, cleanup, pending_taint))
                 })
             },
         )
         .await
-        .map_err(|error| crate::codec::retry_unknown_commit("finish_chat_run", error))
+        .map_err(|error| crate::codec::retry_unknown_commit("finish_chat_run", error))?;
+    pending_taint.commit(&post_auth);
+    Ok(outcome)
 }
 
 pub(super) async fn list_pending(
@@ -375,8 +398,9 @@ pub(super) async fn list_pending(
     let run = run.clone();
     let scope = ctx.scope().clone();
     let budget = ctx.budget.clone();
+    let auth = ctx.auth().clone();
     let owned = store.clone();
-    let rows = store
+    let (rows, pending_taint) = store
         .with_read_tx_budget(Some(&budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
@@ -384,15 +408,17 @@ pub(super) async fn list_pending(
                 owned
                     .inner
                     .check_writer_epoch(&scope.space_id, space.active_epoch)?;
-                authorize_chat_write_on_space(ctx.auth(), &space.space)?;
+                authorize_chat_write_on_space(&auth, &space.space)?;
                 let thread = load_thread_head_tx(tx, &scope.space_id, &thread_id).await?;
-                authorize_claim_lifecycle_leaf(tx, ctx.auth(), &space, &thread).await?;
+                let leaf_taint = authorize_claim_lifecycle_leaf(tx, &auth, &space, &thread).await?;
                 authorize_run_claim(&owned, &space, &thread, &run)?;
-                pending_rows(tx, &scope.space_id, &thread_id).await
+                let rows = pending_rows(tx, &scope.space_id, &thread_id).await?;
+                Ok((rows, leaf_taint))
             })
         })
         .await?;
-    rows.into_iter()
+    let queued = rows
+        .into_iter()
         .map(|(id, author, leaf, run, mentions)| {
             Ok(QueuedChatInput {
                 id: PendingInputId::parse(&id)?,
@@ -402,7 +428,9 @@ pub(super) async fn list_pending(
                 mentions_agent: mentions != 0,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, PortError>>()?;
+    pending_taint.commit(ctx.auth());
+    Ok(queued)
 }
 
 pub(super) async fn dismiss_pending(
@@ -423,15 +451,16 @@ pub(super) async fn dismiss_pending(
     let budget = ctx.budget.clone();
     let owned = store.clone();
     let effect = ctx.canonical_effect().cloned();
-    store
+    let post_auth = ctx.auth().clone();
+    let (changed, pending_taint) = store
         .with_guarded_standalone_command(
             ctx.scope().space_id.clone(),
             None,
             Some((&budget, deadline)),
             effect,
-            |(changed, cleanup)| {
+            |(changed, cleanup, taint)| {
                 drop(cleanup);
-                Ok(changed)
+                Ok((changed, taint))
             },
             move |tx, effect| {
                 Box::pin(async move {
@@ -442,19 +471,24 @@ pub(super) async fn dismiss_pending(
                     authorize_chat_write_on_space(ctx.auth(), &space.space)?;
                     let thread =
                         load_thread_head_tx(tx, &space.scope.space_id, &request.thread).await?;
-                    if let PrincipalKind::AgentRun(id) = ctx.auth().kind() {
-                        authorize_claim_lifecycle_leaf(tx, ctx.auth(), &space, &thread).await?;
-                        authorize_run_claim(&owned, &space, &thread, id)?;
+                    let pending_taint = if let PrincipalKind::AgentRun(id) = ctx.auth().kind() {
+                        let taint =
+                            authorize_claim_lifecycle_leaf(tx, ctx.auth(), &space, &thread).await?;
+                        if let Err(err) = authorize_run_claim(&owned, &space, &thread, id) {
+                            taint.discard();
+                            return Err(err);
+                        }
+                        taint
                     } else {
-                        authorize_current_leaf(tx, ctx.auth(), &space, &thread).await?;
-                    }
+                        authorize_current_leaf(tx, ctx.auth(), &space, &thread).await?
+                    };
                     let Some((_, author, _, run, _)) =
                         pending_rows(tx, &space.scope.space_id, &request.thread)
                             .await?
                             .into_iter()
                             .find(|row| row.0 == request.input.as_str())
                     else {
-                        return Ok((false, None));
+                        return Ok((false, None, pending_taint));
                     };
                     let active_id = thread.active_run_id.as_ref().map(AgentRunId::as_str);
                     let stale = active_id != Some(run.as_str());
@@ -479,6 +513,7 @@ pub(super) async fn dismiss_pending(
                         _ => false,
                     };
                     if !allowed {
+                        pending_taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
                     }
                     let zero_refs = cancel_input(
@@ -489,12 +524,14 @@ pub(super) async fn dismiss_pending(
                     )
                     .await?;
                     let cleanup = cleanup_refs(&owned, tx, &space, zero_refs).await?;
-                    Ok((true, cleanup))
+                    Ok((true, cleanup, pending_taint))
                 })
             },
         )
         .await
-        .map_err(|error| crate::codec::retry_unknown_commit("dismiss_chat_input", error))
+        .map_err(|error| crate::codec::retry_unknown_commit("dismiss_chat_input", error))?;
+    pending_taint.commit(&post_auth);
+    Ok(changed)
 }
 
 pub(super) async fn require_oldest_pending(

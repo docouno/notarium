@@ -9,6 +9,8 @@ use read::{filter_branch_referenced_notes_tx, read_chat_impl};
 
 #[cfg(feature = "test-support")]
 pub use queue::OTHER_HUMAN_ON_BRANCH_SQL;
+#[cfg(feature = "test-support")]
+pub use read::SQLITE_READ_CHAT_WIN_SQL;
 
 #[cfg(feature = "test-support")]
 pub mod preparation_test {
@@ -655,7 +657,7 @@ pub(crate) async fn authorize_chat_replay_tx(
     auth: &EngineAuthContext,
     thread: &ChatThreadId,
     leaf: Option<ThreadEntrySeq>,
-) -> Result<(), PortError> {
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
     authorize_chat_write_on_space(auth, space)?;
     let th = load_thread_head_opt_tx(tx, &space.id, thread)
         .await?
@@ -672,7 +674,7 @@ fn authorize_thread_mutation(
     space: &Space,
     th: &ThreadHeadRow,
     tainted: bool,
-) -> Result<(), PortError> {
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
     authorize_thread_mutation_inner(auth, space, th, tainted, true)
 }
 
@@ -687,7 +689,7 @@ fn authorize_thread_claim_lifecycle(
     space: &Space,
     th: &ThreadHeadRow,
     tainted: bool,
-) -> Result<(), PortError> {
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
     authorize_thread_mutation_inner(auth, space, th, tainted, false)
 }
 
@@ -697,7 +699,7 @@ fn authorize_thread_mutation_inner(
     th: &ThreadHeadRow,
     tainted: bool,
     enforce_caller_taint: bool,
-) -> Result<(), PortError> {
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
     if space.lifecycle != SpaceLifecycle::Active || !auth.spaces().contains_key(&space.id) {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -733,7 +735,7 @@ fn authorize_thread_mutation_inner(
     {
         return Err(DomainError::SpaceReadOnly.into());
     }
-    auth.can_view_chat_thread(
+    let pending_taint = auth.check_chat_thread_read(
         space,
         &th.thread_id,
         th.kind,
@@ -744,10 +746,10 @@ fn authorize_thread_mutation_inner(
     if ((enforce_caller_taint && auth.taint().is_tainted()) || tainted)
         && (th.kind == ChatThreadKind::SpaceGroup || space.kind == SpaceKind::Shared)
     {
+        pending_taint.discard();
         return Err(DomainError::CrossSpaceTainted.into());
     }
-    auth.mark_chat_read_taint(space, tainted);
-    Ok(())
+    Ok(pending_taint)
 }
 
 async fn read_leaf_taint(
@@ -1471,7 +1473,8 @@ async fn create_chat_impl(
                     load_thread_head_opt_tx(tx, &scope.space_id, &input.thread).await?
                 {
                     create_taint.discard();
-                    authorize_thread_mutation(&auth, &live_space.space, &existing, false)?;
+                    authorize_thread_mutation(&auth, &live_space.space, &existing, false)?
+                        .discard();
                     return Err(DomainError::validation(ValidationReason::DuplicateKey).into());
                 }
 
@@ -1694,7 +1697,7 @@ async fn fork_chat_impl(
                 forbid_project_agent_run(&auth, &live_space.space)?;
 
                 let th = load_thread_head_tx(tx, &scope.space_id, &input.thread).await?;
-                authorize_thread_mutation(&auth, &live_space.space, &th, false)?;
+                authorize_thread_mutation(&auth, &live_space.space, &th, false)?.discard();
                 if th.kind == ChatThreadKind::KeeperLog
                     && !matches!(auth.kind(), PrincipalKind::Keeper(_))
                 {
@@ -1727,7 +1730,6 @@ async fn fork_chat_impl(
                 {
                     return Err(DomainError::CrossSpaceTainted.into());
                 }
-                auth.mark_chat_read_taint(&live_space.space, new_tainted);
 
                 if let Some(expected_rev) = &preconditions.revision
                     && *expected_rev != th.head_rev_id
@@ -2447,7 +2449,7 @@ async fn append_chat_tx(
     authorize_chat_write_on_space(&auth, &live_space.space)?;
 
     let th = load_thread_head_tx(tx, &scope.space_id, &input.thread).await?;
-    authorize_thread_mutation(&auth, &live_space.space, &th, false)?;
+    authorize_thread_mutation(&auth, &live_space.space, &th, false)?.discard();
     if th.kind == ChatThreadKind::KeeperLog && !matches!(auth.kind(), PrincipalKind::Keeper(_)) {
         return Err(DomainError::SpaceReadOnly.into());
     }
@@ -2477,15 +2479,18 @@ async fn append_chat_tx(
         compute_skip_pointers_for_parent_tx(tx, &scope.space_id, &input.thread, input.parent)
             .await?;
 
+    let mut ref_taint = notarium_core::auth::TaintScope::new(&auth);
     let mut effective_tainted = auth.taint().is_tainted() || input.tainted || skip.parent_tainted;
     if let Some(delta) = &input.egress_delta {
-        content::authorize_recorded_egress_delta(&scope.space_id, &auth, delta)?;
-        effective_tainted |= auth.taint().is_tainted();
+        let delta_taint = content::authorize_recorded_egress_delta(&scope.space_id, &auth, delta)?;
+        if delta_taint.will_taint() {
+            effective_tainted = true;
+        }
+        ref_taint.stage(delta_taint);
     }
     let mut folder_cache = FolderAncestryCache::default();
     let mut owner_notes = Vec::new();
 
-    let mut ref_taint = notarium_core::auth::TaintScope::new(&auth);
     for nref in &input.referenced_notes {
         if nref.space_id == scope.space_id {
             if is_note_purge_fenced_tx(tx, &scope.space_id, nref.note_id.as_str()).await? {
@@ -2547,14 +2552,15 @@ async fn append_chat_tx(
     if pending_ref_taint.will_taint() || auth.taint().is_tainted() {
         effective_tainted = true;
     }
+    // Taint is applied strictly post-commit in `append_chat_impl` / `submit_user_input`,
+    // never inside the fallible writer transaction closure prior to preconditions/commit.
+    pending_ref_taint.discard();
 
     if effective_tainted
         && (th.kind == ChatThreadKind::SpaceGroup || live_space.space.kind == SpaceKind::Shared)
     {
-        pending_ref_taint.discard();
         return Err(DomainError::CrossSpaceTainted.into());
     }
-    pending_ref_taint.commit(&auth);
 
     if let Some(expected_rev) = &preconditions.revision
         && *expected_rev != th.head_rev_id
@@ -2585,9 +2591,6 @@ async fn append_chat_tx(
         .await?;
     }
 
-    if effective_tainted {
-        auth.taint().mark_external_read();
-    }
     let entry_seq = th.next_entry_seq;
     let next_entry_seq = entry_seq.checked_next()?;
     let seq = item_ctx.alloc_next_seq()?;
@@ -3295,7 +3298,7 @@ async fn consume_chat_input_impl(
                 authorize_chat_write_on_space(&auth, &live_space.space)?;
 
                 let th = load_thread_head_tx(tx, &scope.space_id, &input.thread).await?;
-                authorize_thread_mutation(&auth, &live_space.space, &th, false)?;
+                authorize_thread_mutation(&auth, &live_space.space, &th, false)?.discard();
                 if th.kind == ChatThreadKind::KeeperLog
                     && !matches!(auth.kind(), PrincipalKind::Keeper(_))
                 {
@@ -3566,15 +3569,14 @@ async fn consume_chat_input_impl(
                     return Err(DomainError::CrossSpaceTainted.into());
                 }
 
-                auth.check_chat_thread_read(
+                auth.can_view_chat_thread(
                     &live_space.space,
                     &th.thread_id,
                     th.kind,
                     &th.owner,
                     th.project_folder.as_ref(),
                     effective_tainted,
-                )?
-                .commit(&auth);
+                )?;
                 let author = PrincipalId::parse(&author_raw).map_err(|_| {
                     internal_not_committed("corrupt_pending_author", "invalid PrincipalId")
                 })?;
@@ -3903,7 +3905,7 @@ async fn redact_chat_entry_impl(
                 forbid_project_agent_run(&auth, &live_space.space)?;
 
                 let th = load_thread_head_tx(tx, &scope.space_id, &input.thread).await?;
-                authorize_thread_mutation(&auth, &live_space.space, &th, false)?;
+                authorize_thread_mutation(&auth, &live_space.space, &th, false)?.discard();
                 if input.expected_thread_revision != th.head_rev_id {
                     return Err(DomainError::RevisionConflict {
                         current: th.head_rev_id,
@@ -4598,6 +4600,50 @@ async fn walk_anc_256_spine_tx(
     Ok(map)
 }
 
+#[cfg(feature = "test-support")]
+pub const SQLITE_DESC_COMPACTIONS_DOWNWARD_SQL: &str = SQLITE_DESC_COMPACTIONS_DOWNWARD_SQL_INNER;
+
+#[cfg(feature = "test-support")]
+pub const PG_DESC_COMPACTIONS_DOWNWARD_SQL: &str = PG_DESC_COMPACTIONS_DOWNWARD_SQL_INNER;
+
+const SQLITE_DESC_COMPACTIONS_DOWNWARD_SQL_INNER: &str =
+    "WITH RECURSIVE desc_tree(entry_seq, kind, checkpoint_stale) AS (
+         SELECT entry_seq, kind, checkpoint_stale
+         FROM chat_entries
+         WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3
+         UNION ALL
+         SELECT e.entry_seq, e.kind, e.checkpoint_stale
+         FROM desc_tree d
+         CROSS JOIN chat_entries e INDEXED BY idx_chat_entries_parent
+         WHERE e.space_id = ?1 AND e.thread_id = ?2
+           AND e.parent_seq IS NOT NULL
+           AND e.parent_seq = d.entry_seq
+           AND e.entry_seq > d.entry_seq
+     )
+     SELECT entry_seq
+     FROM desc_tree
+     WHERE entry_seq > ?3 AND kind = 'compaction' AND checkpoint_stale = 0
+     ORDER BY entry_seq ASC";
+
+const PG_DESC_COMPACTIONS_DOWNWARD_SQL_INNER: &str =
+    "WITH RECURSIVE desc_tree(entry_seq, kind, checkpoint_stale) AS (
+         SELECT entry_seq, kind, checkpoint_stale
+         FROM chat_entries
+         WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3
+         UNION ALL
+         SELECT e.entry_seq, e.kind, e.checkpoint_stale
+         FROM desc_tree d
+         JOIN chat_entries e
+           ON e.space_id = $1 AND e.thread_id = $2
+          AND e.parent_seq IS NOT NULL
+          AND e.parent_seq = d.entry_seq
+          AND e.entry_seq > d.entry_seq
+     )
+     SELECT entry_seq
+     FROM desc_tree
+     WHERE entry_seq > $3 AND kind = 'compaction' AND checkpoint_stale = 0
+     ORDER BY entry_seq ASC";
+
 async fn descendant_compactions_downward_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
@@ -4605,56 +4651,22 @@ async fn descendant_compactions_downward_tx(
     target_entry_seq: i64,
 ) -> Result<Vec<i64>, PortError> {
     match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(
-            "WITH RECURSIVE desc_tree(entry_seq, kind, checkpoint_stale) AS (
-                 SELECT entry_seq, kind, checkpoint_stale
-                 FROM chat_entries
-                 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3
-                 UNION ALL
-                 SELECT e.entry_seq, e.kind, e.checkpoint_stale
-                 FROM desc_tree d
-                 CROSS JOIN chat_entries e INDEXED BY idx_chat_entries_parent
-                 WHERE e.space_id = ?1 AND e.thread_id = ?2
-                   AND e.parent_seq IS NOT NULL
-                   AND e.parent_seq = d.entry_seq
-                   AND e.entry_seq > d.entry_seq
-             )
-             SELECT entry_seq
-             FROM desc_tree
-             WHERE entry_seq > ?3 AND kind = 'compaction' AND checkpoint_stale = 0
-             ORDER BY entry_seq ASC",
-        )
-        .bind(space_id.as_str())
-        .bind(thread_id.as_str())
-        .bind(target_entry_seq)
-        .fetch_all(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("sqlite_desc_compactions_downward", err.to_string())),
-        BackendConn::Postgres(conn) => sqlx::query_scalar(
-            "WITH RECURSIVE desc_tree(entry_seq, kind, checkpoint_stale) AS (
-                 SELECT entry_seq, kind, checkpoint_stale
-                 FROM chat_entries
-                 WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3
-                 UNION ALL
-                 SELECT e.entry_seq, e.kind, e.checkpoint_stale
-                 FROM desc_tree d
-                 JOIN chat_entries e
-                   ON e.space_id = $1 AND e.thread_id = $2
-                  AND e.parent_seq IS NOT NULL
-                  AND e.parent_seq = d.entry_seq
-                  AND e.entry_seq > d.entry_seq
-             )
-             SELECT entry_seq
-             FROM desc_tree
-             WHERE entry_seq > $3 AND kind = 'compaction' AND checkpoint_stale = 0
-             ORDER BY entry_seq ASC",
-        )
-        .bind(space_id.as_str())
-        .bind(thread_id.as_str())
-        .bind(target_entry_seq)
-        .fetch_all(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("pg_desc_compactions_downward", err.to_string())),
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(SQLITE_DESC_COMPACTIONS_DOWNWARD_SQL_INNER)
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(target_entry_seq)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| {
+                internal_not_committed("sqlite_desc_compactions_downward", err.to_string())
+            }),
+        BackendConn::Postgres(conn) => sqlx::query_scalar(PG_DESC_COMPACTIONS_DOWNWARD_SQL_INNER)
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(target_entry_seq)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("pg_desc_compactions_downward", err.to_string())),
     }
 }
 
@@ -4671,14 +4683,17 @@ async fn mark_descendant_compactions_stale_tx(
     let space_id = &scope.space_id;
     let target_raw = target_entry_seq.get() as i64;
 
-    // 1. Bounded probe via `idx_chat_entries_compaction`:
-    //    - 0 active compactions after `target_entry_seq` -> O(1) immediate return.
-    //    - 1..=256 active compactions -> Align-then-Spine with shared mod-256 spine
-    //      deduplication (visits each shared spine checkpoint at most once).
-    //    - >256 active compactions -> 1-query downward recursive CTE via
+    // 1. Bounded raw index probe via `idx_chat_entries_compaction`:
+    //    Do NOT filter `branch_depth > target_depth` before `LIMIT` — the partial
+    //    index orders by `(space_id, thread_id, entry_seq)` without `branch_depth`,
+    //    so a depth predicate in SQL would linearly scan unbounded later shallower
+    //    compactions under the writer lock. Instead, take at most 257 index entries:
+    //    - 0 rows -> O(1) immediate return.
+    //    - 1..=256 rows -> filter `branch_depth > target_depth` in memory and run
+    //      Align-then-Spine with shared mod-256 spine deduplication.
+    //    - 257 rows (saturated) -> switch directly to the 1-query downward CTE via
     //      `idx_chat_entries_parent` (visits each subtree node at most once).
     let probe_limit = (FAST_COMPACTION_LIMIT + 1) as i64;
-    let target_depth_i64 = i64::from(target_depth);
     let candidates: Vec<(i64, i32)> = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(
             "SELECT entry_seq, CAST(branch_depth AS INTEGER)
@@ -4686,14 +4701,12 @@ async fn mark_descendant_compactions_stale_tx(
              WHERE space_id = ?1 AND thread_id = ?2
                AND kind = 'compaction' AND checkpoint_stale = 0
                AND entry_seq > ?3
-               AND branch_depth > ?4
              ORDER BY entry_seq ASC
-             LIMIT ?5",
+             LIMIT ?4",
         )
         .bind(space_id.as_str())
         .bind(thread_id.as_str())
         .bind(target_raw)
-        .bind(target_depth_i64)
         .bind(probe_limit)
         .fetch_all(&mut **conn)
         .await
@@ -4704,14 +4717,12 @@ async fn mark_descendant_compactions_stale_tx(
              WHERE space_id = $1 AND thread_id = $2
                AND kind = 'compaction' AND checkpoint_stale = 0
                AND entry_seq > $3
-               AND branch_depth > $4
              ORDER BY entry_seq ASC
-             LIMIT $5",
+             LIMIT $4",
         )
         .bind(space_id.as_str())
         .bind(thread_id.as_str())
         .bind(target_raw)
-        .bind(target_depth_i64)
         .bind(probe_limit)
         .fetch_all(&mut **conn)
         .await
@@ -4790,11 +4801,14 @@ async fn mark_descendant_compactions_stale_tx(
                 walk_anc_256_spine_tx(tx, space_id, thread_id, &spine_starts, spine_base).await?;
 
             // Resolve each unique aligned node down to its `spine_base` ancestor in memory,
-            // memoizing every visited intermediate spine node so shared paths run in O(|spine_edges|).
+            // memoizing only proven outcomes so an ultra-deep spine cutoff never poisons
+            // shorter paths — if any walk hits the step bound, fall back to the exact
+            // downward recursive CTE.
             let mut resolved_base: std::collections::HashMap<i64, Option<i64>> =
                 std::collections::HashMap::new();
             let mut unique_base_nodes = BTreeSet::new();
             let mut path = Vec::new();
+            let mut cutoff_hit = false;
             for &(_, aligned_seq, aligned_depth) in &cand_aligned {
                 if resolved_base.contains_key(&aligned_seq) {
                     continue;
@@ -4811,6 +4825,7 @@ async fn mark_descendant_compactions_stale_tx(
                             break cached;
                         }
                         if steps > 100_000 {
+                            cutoff_hit = true;
                             break None;
                         }
                         steps += 1;
@@ -4830,6 +4845,9 @@ async fn mark_descendant_compactions_stale_tx(
                         cur = next;
                     }
                 };
+                if cutoff_hit {
+                    break;
+                }
                 if let Some(base_seq) = landed {
                     unique_base_nodes.insert(base_seq);
                 }
@@ -4838,23 +4856,28 @@ async fn mark_descendant_compactions_stale_tx(
                 }
             }
 
-            let mut final_reqs = Vec::with_capacity(unique_base_nodes.len());
-            for base_raw in &unique_base_nodes {
-                final_reqs.push((
-                    thread_id.clone(),
-                    queue::seq_from_db(*base_raw)?,
-                    target_depth,
-                ));
-            }
-            let final_jumped =
-                search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &final_reqs).await?;
-            for (cand_raw, aligned_seq, _) in cand_aligned {
-                if let Some(Some(base_raw)) = resolved_base.get(&aligned_seq) {
-                    let base_seq = queue::seq_from_db(*base_raw)?;
-                    if final_jumped.get(&(thread_id.clone(), base_seq, target_depth))
-                        == Some(&target_entry_seq)
-                    {
-                        matched.push(cand_raw);
+            if cutoff_hit {
+                matched =
+                    descendant_compactions_downward_tx(tx, space_id, thread_id, target_raw).await?;
+            } else {
+                let mut final_reqs = Vec::with_capacity(unique_base_nodes.len());
+                for base_raw in &unique_base_nodes {
+                    final_reqs.push((
+                        thread_id.clone(),
+                        queue::seq_from_db(*base_raw)?,
+                        target_depth,
+                    ));
+                }
+                let final_jumped =
+                    search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &final_reqs).await?;
+                for (cand_raw, aligned_seq, _) in cand_aligned {
+                    if let Some(Some(base_raw)) = resolved_base.get(&aligned_seq) {
+                        let base_seq = queue::seq_from_db(*base_raw)?;
+                        if final_jumped.get(&(thread_id.clone(), base_seq, target_depth))
+                            == Some(&target_entry_seq)
+                        {
+                            matched.push(cand_raw);
+                        }
                     }
                 }
             }

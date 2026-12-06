@@ -206,7 +206,7 @@ pub(super) fn authorize_recorded_egress_delta(
     space: &SpaceId,
     auth: &EngineAuthContext,
     delta: &BranchEgressScope,
-) -> Result<(), PortError> {
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
     if !delta.note_buckets.is_empty() || !delta.folder_buckets.is_empty() {
         return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
     }
@@ -216,19 +216,21 @@ pub(super) fn authorize_recorded_egress_delta(
             return Err(DomainError::AccessDenied.into());
         }
     }
+    let mut pending = notarium_core::auth::PendingTaint::CLEAN;
     for source_space in delta.spaces() {
         if auth
             .spaces()
             .get(&source_space)
             .is_none_or(|g| g.read_classes.is_empty())
         {
+            pending.discard();
             return Err(DomainError::ResourceNotFound.into());
         }
         if &source_space != space && !auth.is_instance_space(&source_space) {
-            auth.taint().mark_external_read();
+            pending.merge(notarium_core::auth::PendingTaint::external());
         }
     }
-    Ok(())
+    Ok(pending)
 }
 
 #[derive(sqlx::FromRow)]
@@ -428,6 +430,7 @@ pub(crate) async fn load_current_chats_for_egress_batch_tx(
     space: &SpaceRecord,
     thread_id: &ChatThreadId,
     entries: &[ThreadEntrySeq],
+    taint: &mut notarium_core::auth::TaintScope<'_>,
 ) -> Result<
     HashMap<ThreadEntrySeq, (ProviderCurrentContent, Option<DerivedChatEntryMeta>)>,
     PortError,
@@ -449,7 +452,6 @@ pub(crate) async fn load_current_chats_for_egress_batch_tx(
     let anchors =
         load_egress_scopes_for_rows_tx(tx, &space.scope.space_id, thread_id, &rows).await?;
     let empty_scope = Arc::new(BranchEgressScope::default());
-    let mut taint = notarium_core::auth::TaintScope::new(auth);
     let mut out = HashMap::with_capacity(rows.len());
     for row in rows {
         if row.is_redacted() {
@@ -490,7 +492,7 @@ pub(crate) async fn load_current_chats_for_egress_batch_tx(
             return Err(DomainError::ResourceNotFound.into());
         }
     }
-    taint.finish(Ok(out))
+    Ok(out)
 }
 
 const MAX_CHAT_READ_HYDRATE_BYTES: usize = 16 * 1024 * 1024;
@@ -587,7 +589,7 @@ pub(super) async fn read_chat_contents(
     let auth = ctx.auth().clone();
     let uses_s3 = store.uses_s3_blobs();
     let deadline = CommandDeadline::start(&budget, "hydrate_chat_proof");
-    let (space, thread, payloads, egress_scopes, blob_reads) = store
+    let (space, thread, payloads, egress_scopes, blob_reads, read_taint) = store
         .with_read_tx_budget(Some(&budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
@@ -623,12 +625,18 @@ pub(super) async fn read_chat_contents(
                     uses_s3,
                 )
                 .await?;
-                read_taint.commit(&auth);
-                Ok((space, thread, payloads, egress_scopes, blob_reads))
+                Ok((
+                    space,
+                    thread,
+                    payloads,
+                    egress_scopes,
+                    blob_reads,
+                    read_taint,
+                ))
             })
         })
         .await?;
-    hydrate_payloads(
+    let hydrated = hydrate_payloads(
         store,
         ctx.auth(),
         &space,
@@ -640,7 +648,9 @@ pub(super) async fn read_chat_contents(
         started,
         deadline,
     )
-    .await
+    .await?;
+    read_taint.commit(ctx.auth());
+    Ok(hydrated)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1240,7 +1250,7 @@ pub(super) async fn read_chat_proposal(
     let started = tokio::time::Instant::now();
     let scope = ctx.scope().clone();
     let writer_auth = auth.clone();
-    let (space, thread, proposal, tool, model, anchors) = store
+    let (space, thread, proposal, tool, model, anchors, proposal_taint) = store
         .with_read_tx_budget(Some(&budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
@@ -1272,7 +1282,6 @@ pub(super) async fn read_chat_proposal(
                     proposal.meta.model_entry_seq,
                 )
                 .await?;
-                proposal_taint.commit(&writer_auth);
                 if tool.kind != "tool"
                     || tool.body_format != BodyFormat::Plain.db()
                     || tool.tool_call_id.as_deref() != Some(proposal.meta.call_id.as_str())
@@ -1297,7 +1306,15 @@ pub(super) async fn read_chat_proposal(
                     &anchor_seqs,
                 )
                 .await?;
-                Ok((space, thread, proposal, tool, model, anchors))
+                Ok((
+                    space,
+                    thread,
+                    proposal,
+                    tool,
+                    model,
+                    anchors,
+                    proposal_taint,
+                ))
             })
         })
         .await?;
@@ -1360,6 +1377,7 @@ pub(super) async fn read_chat_proposal(
         proposal_entry(&model)?,
         proposal_entry(&tool)?,
     )?;
+    proposal_taint.commit(ctx.auth());
     Ok(CanonicalChatProposal::from_canonical(
         content,
         proposal.envelope_json,

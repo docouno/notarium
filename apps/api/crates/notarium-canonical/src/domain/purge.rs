@@ -1817,19 +1817,23 @@ async fn execute_sql_erasure_for_old_note_tx(
                 BackendConn::Sqlite(conn) => {
                     sqlx::query(
                         "UPDATE content_jobs
-                         SET payload_msgpack = NULL, result_msgpack = NULL, payload_erased_by_purge = 1
+                         SET payload_msgpack = NULL, result_msgpack = NULL,
+                             artifacts_json = '[]', payload_erased_by_purge = 1
                          WHERE space_id = ? AND job_id = ?",
                     )
                     .bind(scope.space_id.as_str())
                     .bind(&pid)
                     .execute(&mut **conn)
                     .await
-                    .map_err(|err| internal_not_committed("sqlite_erase_job_pay", err.to_string()))?;
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_erase_job_pay", err.to_string())
+                    })?;
                 }
                 BackendConn::Postgres(conn) => {
                     sqlx::query(
                         "UPDATE content_jobs
-                         SET payload_msgpack = NULL, result_msgpack = NULL, payload_erased_by_purge = 1
+                         SET payload_msgpack = NULL, result_msgpack = NULL,
+                             artifacts_json = '[]', payload_erased_by_purge = 1
                          WHERE space_id = $1 AND job_id = $2",
                     )
                     .bind(scope.space_id.as_str())

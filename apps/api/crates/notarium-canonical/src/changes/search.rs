@@ -411,18 +411,20 @@ impl CanonicalStore {
             let limiter_cl = Arc::clone(&byte_limiter);
             async move {
                 let mut item_budget = budget_cl;
-                item_budget.remaining = deadline_ref.remaining(&item_budget)?;
                 let loaded = match row {
                     Some((mut pending, path)) => {
                         let permits = (pending.meta.byte_size.div_ceil(1024) as u32)
                             .clamp(1, MAX_INFLIGHT_BLOB_KIB);
-                        let _permit =
-                            limiter_cl
-                                .acquire_many_owned(permits)
-                                .await
-                                .map_err(|err| {
+                        let _permit = deadline_ref
+                            .prepare(&item_budget, || async {
+                                limiter_cl.acquire_many_owned(permits).await.map_err(|err| {
                                     internal_not_committed("search_blob_byte_sem", err.to_string())
-                                })?;
+                                })
+                            })
+                            .await?;
+                        // Recompute remaining budget after permit wait so CAS
+                        // hydration cannot overrun the canonical port deadline.
+                        item_budget.remaining = deadline_ref.remaining(&item_budget)?;
                         let fields = std::mem::take(&mut pending.meta.evaluated_fields);
                         self.load_search_carrier(&scope_cl, &item_budget, pending)
                             .await?

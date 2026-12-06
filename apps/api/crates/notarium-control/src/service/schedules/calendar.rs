@@ -38,25 +38,51 @@ impl Calendar {
         Some(zoned.to_utc())
     }
 
-    fn after(&self, instant: Timestamp) -> DomainResult<impl Iterator<Item = i64> + '_> {
+    fn after_with_floor(
+        &self,
+        instant: Timestamp,
+        floor_ms: Option<i64>,
+    ) -> DomainResult<impl Iterator<Item = i64> + '_> {
         // Cron steps through civil fields carried by UTC. Normalizing each
         // candidate independently gives one window during autumn's fold and
         // no window for a nonexistent local time in the spring. Cap raw
-        // candidates so degenerate DST gaps cannot spin indefinitely.
+        // candidates so degenerate DST gaps cannot spin indefinitely, and
+        // enforce `MIN_INTERVAL_MS` in the shared UTC slot generator so
+        // sub-minute historical timezone transitions never wedge `claim_schedule`.
         let date =
             DateTime::from_timestamp(instant.unix_seconds(), 0).ok_or_else(invalid_timestamp)?;
         let civil = date.with_timezone(&self.zone).naive_local().and_utc();
+        let mut min_next_ms = floor_ms.map(|prev| prev.saturating_add(MIN_INTERVAL_MS));
         Ok(self
             .cron
             .after_owned(civil)
             .take(MAX_CALENDAR_SCAN_CANDIDATES)
             .filter_map(move |candidate| self.utc(candidate.naive_utc()))
             .map(|candidate| candidate.timestamp_millis())
-            .filter(move |candidate| candidate.div_euclid(1000) > instant.unix_seconds()))
+            .filter(move |candidate| candidate.div_euclid(1000) > instant.unix_seconds())
+            .filter(move |&candidate| {
+                if min_next_ms.is_some_and(|floor| candidate < floor) {
+                    return false;
+                }
+                min_next_ms = Some(candidate.saturating_add(MIN_INTERVAL_MS));
+                true
+            }))
     }
 
+    #[cfg(test)]
     pub(super) fn next_ms(&self, after: Timestamp) -> DomainResult<Option<i64>> {
-        Ok(self.after(after)?.next())
+        Ok(self.after_with_floor(after, None)?.next())
+    }
+
+    pub(super) fn next_ms_after_slot(
+        &self,
+        claimed_slot: Timestamp,
+        now: Timestamp,
+    ) -> DomainResult<Option<i64>> {
+        let claimed_ms = claimed_slot.unix_seconds().saturating_mul(1000);
+        Ok(self
+            .after_with_floor(claimed_slot.max(now), Some(claimed_ms))?
+            .next())
     }
 
     /// Compare a persisted UTC due with the single UTC instant for its civil
@@ -83,7 +109,7 @@ impl Calendar {
         let at = Timestamp::from_unix_parts(slot.div_euclid(1000), 0)?;
         if active {
             let mut previous = slot;
-            for following in self.after(at)?.take(2) {
+            for following in self.after_with_floor(at, Some(slot))?.take(2) {
                 if following.saturating_sub(previous) < MIN_INTERVAL_MS {
                     return Err(DomainError::validation(ValidationReason::InvalidQuery));
                 }
@@ -107,7 +133,7 @@ pub(crate) fn compute_next_slot(
     now: Timestamp,
 ) -> DomainResult<Option<Timestamp>> {
     Calendar::parse(cron, zone)?
-        .next_ms(claimed.max(now))?
+        .next_ms_after_slot(claimed, now)?
         .map(|next| Timestamp::from_unix_parts(next.div_euclid(1000), 0))
         .transpose()
 }
@@ -203,6 +229,34 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
             "DST gap scan must remain bounded"
+        );
+
+        // Historical sub-minute offset jump (`Africa/Monrovia`, 1972-01-07):
+        // civil `23:59:30` (-00:44:30) = 00:44:00Z and `00:44:30` (+00:00) = 00:44:30Z
+        // are only 30s apart. Both `validate_slot` and `next_ms_after_slot` skip
+        // 00:44:30Z and advance to 00:45:30Z so creation and claim stay consistent.
+        let monrovia = Calendar::parse("30 * * * * * *", "Africa/Monrovia").unwrap();
+        let slot_42 = Timestamp::parse("1972-01-07T00:42:00Z").unwrap();
+        let slot_43 = Timestamp::parse("1972-01-07T00:43:00Z").unwrap();
+        let slot_44 = Timestamp::parse("1972-01-07T00:44:00Z").unwrap();
+        assert!(
+            monrovia
+                .validate_slot(slot_42.unix_seconds() * 1000, true)
+                .is_ok()
+        );
+        assert!(
+            monrovia
+                .validate_slot(slot_43.unix_seconds() * 1000, true)
+                .is_ok()
+        );
+        assert!(
+            monrovia
+                .validate_slot(slot_44.unix_seconds() * 1000, true)
+                .is_ok()
+        );
+        assert_eq!(
+            compute_next_slot("30 * * * * * *", "Africa/Monrovia", slot_44, slot_44),
+            Ok(Some(Timestamp::parse("1972-01-07T00:45:30Z").unwrap()))
         );
     }
 }

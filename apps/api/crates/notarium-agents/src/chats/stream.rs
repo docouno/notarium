@@ -791,14 +791,43 @@ fn invalid_state() -> DomainError {
 #[cfg(test)]
 mod redaction_watermark_tests {
     use super::*;
-    use crate::revocation::{RedactionWatermark, ThreadRedactionState};
-    use notarium_core::ids::{RevisionId, SpaceSeq, ThreadEntrySeq};
+    use crate::revocation::RevocationHub;
+    use notarium_core::{
+        ids::{ChatThreadId, HistoryIncarnation, RevisionId, SpaceId, SpaceSeq, ThreadEntrySeq},
+        model::HistoryScope,
+    };
 
     #[test]
     fn stale_pre_fork_redaction_watermark_never_corrupts_forked_run_head() {
         let rev_r2 = RevisionId::from_bytes([2; 16]);
         let rev_r3 = RevisionId::from_bytes([3; 16]);
         let rev_r4 = RevisionId::from_bytes([4; 16]);
+        let rev_r5 = RevisionId::from_bytes([5; 16]);
+        let hub = RevocationHub::new_local();
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([0xA1; 16]),
+            incarnation: HistoryIncarnation::from_bytes([0xA2; 16]),
+        };
+        let thread = ChatThreadId::from_bytes([0xB2; 16]);
+        let signal = hub.thread_redaction_signal(scope.clone(), thread.clone());
+        let rx = signal.subscribe();
+
+        // Drive pre-fork redaction (`seq=105, leaf=10`) through real `ThreadRedactionGuard::Drop`.
+        {
+            let mut pre_fork_guard = hub.begin_thread_redaction(&scope, &thread);
+            pre_fork_guard.record_watermark(
+                SpaceSeq::new(105).unwrap(),
+                Some(ThreadEntrySeq::new(10).unwrap()),
+                rev_r2.clone(),
+            );
+        }
+        let stale = rx.borrow().clone();
+        assert_eq!(stale.generation, 1);
+        assert_eq!(
+            stale.watermark.as_ref().and_then(|w| w.leaf),
+            Some(ThreadEntrySeq::new(10).unwrap())
+        );
+
         let mut state = StreamState {
             head: HeadCursor {
                 base_seq: SpaceSeq::new(110).unwrap(),
@@ -820,15 +849,6 @@ mod redaction_watermark_tests {
         // Pre-fork watermark from Run 1 (`seq=105, leaf=10, gen=1`) must NOT
         // overwrite Run 2's forked head (`seq=110, leaf=3`), whether delivered
         // via watch (`apply_redaction`), `advance_redaction`, or `advance_committed`.
-        let stale = ThreadRedactionState {
-            pending: 0,
-            generation: 1,
-            watermark: Some(RedactionWatermark {
-                seq: SpaceSeq::new(105).unwrap(),
-                leaf: Some(ThreadEntrySeq::new(10).unwrap()),
-                revision: rev_r2.clone(),
-            }),
-        };
         assert!(!state.apply_redaction(&stale));
         assert!(!state.advance_redaction(
             SpaceSeq::new(105).unwrap(),
@@ -843,22 +863,44 @@ mod redaction_watermark_tests {
         assert_eq!(state.head.leaf, ThreadEntrySeq::new(3).unwrap());
         assert_eq!(state.head.revision, rev_r3);
 
-        // A genuinely newer redaction on the forked branch (`gen=2, seq=115, leaf=3`)
-        // advances seq/revision without reverting to pre-fork leaf 10.
-        let fresh = ThreadRedactionState {
-            pending: 0,
-            generation: 2,
-            watermark: Some(RedactionWatermark {
-                seq: SpaceSeq::new(115).unwrap(),
-                leaf: Some(ThreadEntrySeq::new(3).unwrap()),
-                revision: rev_r4.clone(),
-            }),
-        };
-        assert!(state.apply_redaction(&fresh));
+        // Drive a strictly newer redaction on the forked branch (`seq=115, leaf=None`)
+        // through `ThreadRedactionGuard::Drop` and verify it replaces (never carries over)
+        // the prior pre-fork `leaf=10`!
+        {
+            let mut post_fork_none_guard = hub.begin_thread_redaction(&scope, &thread);
+            post_fork_none_guard.record_watermark(
+                SpaceSeq::new(115).unwrap(),
+                None,
+                rev_r4.clone(),
+            );
+        }
+        let fresh_none = rx.borrow().clone();
+        assert_eq!(fresh_none.generation, 2);
+        assert_eq!(
+            fresh_none.watermark.as_ref().and_then(|w| w.leaf),
+            None,
+            "ThreadRedactionGuard::Drop must never carry pre-fork leaf=10 onto strictly newer seq=115"
+        );
+        assert!(state.apply_redaction(&fresh_none));
         assert!(state.redacted);
         assert_eq!(state.head.seq, SpaceSeq::new(115).unwrap());
         assert_eq!(state.head.leaf, ThreadEntrySeq::new(3).unwrap());
         assert_eq!(state.head.revision, rev_r4);
+
+        // And a subsequent post-fork redaction carrying `leaf=4` advances cleanly via Drop.
+        {
+            let mut post_fork_leaf_guard = hub.begin_thread_redaction(&scope, &thread);
+            post_fork_leaf_guard.record_watermark(
+                SpaceSeq::new(120).unwrap(),
+                Some(ThreadEntrySeq::new(4).unwrap()),
+                rev_r5.clone(),
+            );
+        }
+        let fresh_leaf = rx.borrow().clone();
+        assert!(state.apply_redaction(&fresh_leaf));
+        assert_eq!(state.head.seq, SpaceSeq::new(120).unwrap());
+        assert_eq!(state.head.leaf, ThreadEntrySeq::new(4).unwrap());
+        assert_eq!(state.head.revision, rev_r5);
     }
 }
 

@@ -8212,31 +8212,30 @@ pub(crate) async fn is_live_visible_impl(
     let auth = ctx.auth().clone();
     let note_cl = note.clone();
 
-    store
+    let visible_taint = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space_rec = load_space_record(tx, &scope.space_id).await?;
                 space_rec.scope.check(&scope)?;
                 if space_rec.space.lifecycle != SpaceLifecycle::Active {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                match crate::domain::folders::is_note_live_readable_tx(
+                crate::domain::folders::is_note_live_readable_tx(
                     tx,
                     &space_rec.space,
                     &auth,
                     &note_cl,
                 )
-                .await?
-                {
-                    Some(taint) => {
-                        taint.commit(&auth);
-                        Ok(true)
-                    }
-                    None => Ok(false),
-                }
+                .await
             })
         })
-        .await
+        .await?;
+    if let Some(taint) = visible_taint {
+        taint.commit(ctx.auth());
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 pub(crate) async fn hydrate_cards_impl(

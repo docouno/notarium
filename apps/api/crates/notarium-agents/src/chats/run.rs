@@ -71,11 +71,10 @@ impl AgentRunSupervisor {
                             .await
                         {
                             ClaimSettlement::Pending | ClaimSettlement::Uncertain
-                                if pending_stalls < 6
-                                    && run.owner.check().is_ok()
+                                if run.owner.check().is_ok()
                                     && !self.inner.shutdown.is_cancelled() =>
                             {
-                                pending_stalls += 1;
+                                pending_stalls = pending_stalls.saturating_add(1);
                                 drop(admission);
                             }
                             ClaimSettlement::Changed => {
@@ -105,7 +104,38 @@ impl AgentRunSupervisor {
                                 drop(admission);
                                 return;
                             }
-                            _ => {
+                            ClaimSettlement::Abandoned => {
+                                if let Some(prev) = fallback_predecessor.take()
+                                    && prev.owner.check().is_ok()
+                                {
+                                    self.finish_and_remove_run(
+                                        &run,
+                                        result.as_ref().err().cloned().or(Some(error)),
+                                    );
+                                    self.restore_predecessor(
+                                        (prev.scope.space_id.clone(), prev.thread.clone()),
+                                        Some(Arc::clone(&prev)),
+                                    );
+                                    *tracked_run = Arc::clone(&prev);
+                                    run = prev;
+                                    result = Ok(());
+                                    unsettled = None;
+                                    pending_stalls = 0;
+                                    internal_retries = 0;
+                                    delay = Duration::from_millis(25);
+                                    drop(admission);
+                                    continue;
+                                }
+                                if !self.inner.shutdown.is_cancelled() {
+                                    let _ = self.refresh_head(&run, None, true).await;
+                                }
+                                self.finish_and_remove_run(&run, result.err().or(Some(error)));
+                                drop(admission);
+                                return;
+                            }
+                            ClaimSettlement::Cleared
+                            | ClaimSettlement::Pending
+                            | ClaimSettlement::Uncertain => {
                                 if !self.inner.shutdown.is_cancelled() {
                                     let _ = self.refresh_head(&run, None, true).await;
                                 }

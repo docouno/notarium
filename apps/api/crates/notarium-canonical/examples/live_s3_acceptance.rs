@@ -343,22 +343,43 @@ async fn execute_live_suite(
     let _ = admin.close().await;
 
     let result = run_cloud_postgres_s3_checks(&pg_connect, schema, s3_cfg).await;
-    let cleanup = drop_disposable_schema(&pg_connect, schema).await;
-    match (result, cleanup) {
-        (Ok(checks), Ok(())) => Ok(checks),
-        (Err(err), Ok(())) => Err(err),
-        (Ok(_), Err(cleanup_err)) => Err(cleanup_err),
-        (Err(err), Err(cleanup_err)) => Err(format!("{err}; cleanup failed: {cleanup_err}")),
+    match result {
+        Ok(checks) => {
+            drop_disposable_schema(&pg_connect, schema).await?;
+            Ok(checks)
+        }
+        Err(LiveSuiteError {
+            message,
+            preserve_schema_for_purge_recovery: true,
+        }) => Err(format!(
+            "{message}; disposable schema '{schema}' preserved because S3 purge recovery state may remain pending"
+        )),
+        Err(LiveSuiteError {
+            message,
+            preserve_schema_for_purge_recovery: false,
+        }) => match drop_disposable_schema(&pg_connect, schema).await {
+            Ok(()) => Err(message),
+            Err(cleanup_err) => Err(format!("{message}; cleanup failed: {cleanup_err}")),
+        },
     }
+}
+
+struct LiveSuiteError {
+    message: String,
+    preserve_schema_for_purge_recovery: bool,
 }
 
 async fn run_cloud_postgres_s3_checks(
     pg_connect: &PgConnectConfig,
     schema: &str,
     s3_cfg: S3Config,
-) -> Result<Vec<&'static str>, String> {
+) -> Result<Vec<&'static str>, LiveSuiteError> {
+    let err_no_preserve = |message: String| LiveSuiteError {
+        message,
+        preserve_schema_for_purge_recovery: false,
+    };
     let mut rand16 = [0u8; 16];
-    getrandom::fill(&mut rand16).map_err(|err| format!("CSPRNG failed: {err}"))?;
+    getrandom::fill(&mut rand16).map_err(|err| err_no_preserve(format!("CSPRNG failed: {err}")))?;
 
     let cfg = CanonicalConfig {
         installation_id: InstallationId::from_bytes(rand16),
@@ -371,9 +392,10 @@ async fn run_cloud_postgres_s3_checks(
 
     let (store, runtime) = CanonicalRuntime::open(cfg)
         .await
-        .map_err(|err| format!("open CloudPostgresS3 runtime: {err:?}"))?;
+        .map_err(|err| err_no_preserve(format!("open CloudPostgresS3 runtime: {err:?}")))?;
+    let detected_mode = store.s3_bucket_mode();
 
-    let suite_res: Result<(), String> = async {
+    let suite_res: Result<(), LiveSuiteError> = async {
         let actor = PrincipalId::from_bytes([0x51; 16]);
         let space = store
             .create_space(CreateSpaceSpec {
@@ -383,12 +405,13 @@ async fn run_cloud_postgres_s3_checks(
                 slug: "live-s3-space".to_owned(),
                 kind: SpaceKind::Personal,
                 owner: actor.clone(),
-                active_epoch: LeaseEpoch::new(1).map_err(|err| format!("lease epoch: {err:?}"))?,
+                active_epoch: LeaseEpoch::new(1)
+                    .map_err(|err| err_no_preserve(format!("lease epoch: {err:?}")))?,
                 initial_last_seq: SpaceSeq::ZERO,
                 created_at: None,
             })
             .await
-            .map_err(|err| format!("create_space: {err:?}"))?;
+            .map_err(|err| err_no_preserve(format!("create_space: {err:?}")))?;
 
         let grant = SpaceGrant {
             role: SpaceRole::Owner,
@@ -411,7 +434,7 @@ async fn run_cloud_postgres_s3_checks(
                 remaining: Duration::from_secs(60),
             },
         )
-        .map_err(|err| format!("SpaceContext::new: {err:?}"))?;
+        .map_err(|err| err_no_preserve(format!("SpaceContext::new: {err:?}")))?;
 
         // Multi-part (> 4 MiB) payload to exercise S3ChunkedV1 multi-frame PUT + readback + purge.
         let body_chunk = "LiveS3AcceptancePayloadLine-0123456789abcdef\n".repeat(110_000);
@@ -435,7 +458,7 @@ async fn run_cloud_postgres_s3_checks(
                 },
             )
             .await
-            .map_err(|err| format!("create_note: {err:?}"))?;
+            .map_err(|err| err_no_preserve(format!("create_note: {err:?}")))?;
 
         let readback_res: Result<(), String> = async {
             let snap = store
@@ -485,9 +508,15 @@ async fn run_cloud_postgres_s3_checks(
 
         match (readback_res, purge_res) {
             (Ok(()), Ok(())) => Ok(()),
-            (Err(err), Ok(())) => Err(err),
-            (Ok(()), Err(purge_err)) => Err(purge_err),
-            (Err(err), Err(purge_err)) => Err(format!("{err}; purge cleanup failed: {purge_err}")),
+            (Err(err), Ok(())) => Err(err_no_preserve(err)),
+            (Ok(()), Err(purge_err)) => Err(LiveSuiteError {
+                message: purge_err,
+                preserve_schema_for_purge_recovery: true,
+            }),
+            (Err(err), Err(purge_err)) => Err(LiveSuiteError {
+                message: format!("{err}; purge cleanup failed: {purge_err}"),
+                preserve_schema_for_purge_recovery: true,
+            }),
         }
     }
     .await;
@@ -496,14 +525,27 @@ async fn run_cloud_postgres_s3_checks(
         .shutdown()
         .await
         .map_err(|err| format!("runtime.shutdown: {err:?}"));
-    suite_res?;
-    shutdown_res?;
+    match (suite_res, shutdown_res) {
+        (Ok(()), Ok(())) => {}
+        (Err(err), Ok(())) => return Err(err),
+        (Ok(()), Err(shutdown_err)) => return Err(err_no_preserve(shutdown_err)),
+        (Err(mut err), Err(shutdown_err)) => {
+            err.message = format!("{}; {shutdown_err}", err.message);
+            return Err(err);
+        }
+    }
 
+    let purge_check = match detected_mode {
+        Some(notarium_canonical::S3BucketMode::NeverVersioned) => {
+            "three_step_purge_terminal_markers_versionless_overwrite"
+        }
+        _ => "three_step_purge_terminal_markers_and_version_cleanup",
+    };
     Ok(vec![
         "bucket_versioning_policy_probe",
         "s3_chunked_v1_multipart_conditional_put",
         "s3_chunked_v1_verified_readback",
-        "three_step_purge_terminal_markers_and_version_cleanup",
+        purge_check,
     ])
 }
 

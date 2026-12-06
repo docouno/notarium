@@ -1048,7 +1048,7 @@ pub(crate) async fn resolve_folder_alias_impl(
     let auth = ctx.auth().clone();
     let scope = ctx.scope().clone();
 
-    store
+    let found = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space_rec = load_space_record(tx, &scope.space_id).await?;
@@ -1060,18 +1060,17 @@ pub(crate) async fn resolve_folder_alias_impl(
                 let parent_id = parent.unwrap_or_else(|| space_rec.root_folder_id.clone());
                 let mut cache = FolderAncestryCache::default();
 
-                let Some((found, taint)) = resolve_folder_component_tx(
+                resolve_folder_component_tx(
                     tx, &space_rec, &auth, &parent_id, &slug_fold, true, &mut cache,
                 )
-                .await?
-                else {
-                    return Ok(None);
-                };
-                taint.commit(&auth);
-                Ok(Some(found))
+                .await
             })
         })
-        .await
+        .await?;
+    Ok(found.map(|(folder, taint)| {
+        taint.commit(ctx.auth());
+        folder
+    }))
 }
 
 pub(super) async fn resolve_folder_component_tx(
@@ -1200,15 +1199,10 @@ pub(crate) async fn resolve_note_alias_impl(
     parent: Option<FolderId>,
     slug_or_title: &str,
 ) -> Result<Option<NoteRef>, PortError> {
-    let slug_fold_opt = normalize_slug_key(slug_or_title).ok();
-    let title_norm = normalize_title_key(slug_or_title);
-    if slug_fold_opt.is_none() && title_norm.is_empty() {
-        return Ok(None);
-    }
+    let slug_or_title = slug_or_title.to_owned();
     let auth = ctx.auth().clone();
     let scope = ctx.scope().clone();
-
-    store
+    let found = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space_rec = load_space_record(tx, &scope.space_id).await?;
@@ -1216,233 +1210,256 @@ pub(crate) async fn resolve_note_alias_impl(
                 if space_rec.space.lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-
-                let parent_id = parent.unwrap_or_else(|| space_rec.root_folder_id.clone());
-
-                // 1. Exact active sibling by slug_fold in `parent_id`.
-                if let Some(sf) = &slug_fold_opt {
-                    let exact_slug: Option<String> = match tx {
-                        BackendConn::Sqlite(conn) => sqlx::query_scalar(
-                            "SELECT note_id FROM note_heads
-                             WHERE space_id = ? AND parent_folder_id = ? AND slug_fold = ?
-                               AND lifecycle_state = 'active'
-                             LIMIT 1",
-                        )
-                        .bind(scope.space_id.as_str())
-                        .bind(parent_id.as_str())
-                        .bind(sf)
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_resolve_note_slug", err.to_string())
-                        })?,
-                        BackendConn::Postgres(conn) => sqlx::query_scalar(
-                            "SELECT note_id FROM note_heads
-                             WHERE space_id = $1 AND parent_folder_id = $2 AND slug_fold = $3
-                               AND lifecycle_state = 'active'
-                             LIMIT 1",
-                        )
-                        .bind(scope.space_id.as_str())
-                        .bind(parent_id.as_str())
-                        .bind(sf)
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            crate::runtime::pg_read_error("pg_resolve_note_slug", err)
-                        })?,
-                    };
-                    if let Some(nid_raw) = exact_slug {
-                        let nid = NoteId::parse(&nid_raw).map_err(|_| {
-                            internal_not_committed("corrupt_note_id", "invalid note_id")
-                        })?;
-                        if let Some(taint) =
-                            is_note_live_readable_tx(tx, &space_rec.space, &auth, &nid).await?
-                        {
-                            taint.commit(&auth);
-                            return Ok(Some(NoteRef {
-                                space_id: scope.space_id,
-                                note_id: nid,
-                            }));
-                        }
-                        return Ok(None);
-                    }
-                }
-
-                // 2. Exact active sibling by title_fold in `parent_id`.
-                if !title_norm.is_empty() {
-                    let exact_title: Vec<String> = match tx {
-                        BackendConn::Sqlite(conn) => {
-                            let rows = sqlx::query(
-                                "SELECT note_id FROM note_heads
-                                 WHERE space_id = ? AND parent_folder_id = ?
-                                   AND substr(title_fold, 1, 256) = substr(?, 1, 256)
-                                   AND title_fold = ?
-                                   AND lifecycle_state = 'active'
-                                 ORDER BY updated_seq DESC, note_id ASC
-                                 LIMIT 16",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(parent_id.as_str())
-                            .bind(&title_norm)
-                            .bind(&title_norm)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("sqlite_resolve_note_title", err.to_string())
-                            })?;
-                            rows.into_iter().map(|r| r.get("note_id")).collect()
-                        }
-                        BackendConn::Postgres(conn) => {
-                            let rows = sqlx::query(
-                                "SELECT note_id FROM note_heads
-                                 WHERE space_id = $1 AND parent_folder_id = $2
-                                   AND (substr(title_fold, 1, 256) COLLATE \"C\") = (substr($3, 1, 256) COLLATE \"C\")
-                                   AND title_fold = $3
-                                   AND lifecycle_state = 'active'
-                                 ORDER BY updated_seq DESC, note_id COLLATE \"C\" ASC
-                                 LIMIT 16",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(parent_id.as_str())
-                            .bind(&title_norm)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                crate::runtime::pg_read_error("pg_resolve_note_title", err)
-                            })?;
-                            rows.into_iter().map(|r| r.get("note_id")).collect()
-                        }
-                    };
-                    for nid_raw in exact_title {
-                        let nid = NoteId::parse(&nid_raw).map_err(|_| {
-                            internal_not_committed("corrupt_note_id", "invalid note_id")
-                        })?;
-                        if let Some(taint) =
-                            is_note_live_readable_tx(tx, &space_rec.space, &auth, &nid).await?
-                        {
-                            taint.commit(&auth);
-                            return Ok(Some(NoteRef {
-                                space_id: scope.space_id,
-                                note_id: nid,
-                            }));
-                        }
-                    }
-                }
-
-                // 3. Historical slug alias in `parent_id` (newest first).
-                let mut candidates: Vec<String> = Vec::new();
-                if let Some(sf) = &slug_fold_opt {
-                    let slug_cands: Vec<String> = match tx {
-                        BackendConn::Sqlite(conn) => {
-                            let rows = sqlx::query(
-                                "SELECT target_note_id FROM note_aliases
-                                 WHERE space_id = ? AND old_parent_folder_id = ? AND old_slug_fold = ?
-                                 ORDER BY created_seq DESC
-                                 LIMIT 32",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(parent_id.as_str())
-                            .bind(sf)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed(
-                                    "sqlite_resolve_note_slug_alias",
-                                    err.to_string(),
-                                )
-                            })?;
-                            rows.into_iter().map(|r| r.get("target_note_id")).collect()
-                        }
-                        BackendConn::Postgres(conn) => {
-                            let rows = sqlx::query(
-                                "SELECT target_note_id FROM note_aliases
-                                 WHERE space_id = $1 AND old_parent_folder_id = $2 AND old_slug_fold = $3
-                                 ORDER BY created_seq DESC
-                                 LIMIT 32",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(parent_id.as_str())
-                            .bind(sf)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                crate::runtime::pg_read_error("pg_resolve_note_slug_alias", err)
-                            })?;
-                            rows.into_iter().map(|r| r.get("target_note_id")).collect()
-                        }
-                    };
-                    candidates.extend(slug_cands);
-                }
-
-                // 4. Historical title alias across Space (newest first).
-                if !title_norm.is_empty() {
-                    let title_cands: Vec<String> = match tx {
-                        BackendConn::Sqlite(conn) => {
-                            let rows = sqlx::query(
-                                "SELECT target_note_id FROM note_aliases
-                                 WHERE space_id = ?
-                                   AND substr(old_title_norm, 1, 256) = substr(?, 1, 256)
-                                   AND old_title_norm = ?
-                                 ORDER BY created_seq DESC
-                                 LIMIT 32",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(&title_norm)
-                            .bind(&title_norm)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed(
-                                    "sqlite_resolve_note_title_alias",
-                                    err.to_string(),
-                                )
-                            })?;
-                            rows.into_iter().map(|r| r.get("target_note_id")).collect()
-                        }
-                        BackendConn::Postgres(conn) => {
-                            let rows = sqlx::query(
-                                "SELECT target_note_id FROM note_aliases
-                                 WHERE space_id = $1
-                                   AND (substr(old_title_norm, 1, 256) COLLATE \"C\") = (substr($2, 1, 256) COLLATE \"C\")
-                                   AND old_title_norm = $2
-                                 ORDER BY created_seq DESC
-                                 LIMIT 32",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(&title_norm)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                crate::runtime::pg_read_error("pg_resolve_note_title_alias", err)
-                            })?;
-                            rows.into_iter().map(|r| r.get("target_note_id")).collect()
-                        }
-                    };
-                    candidates.extend(title_cands);
-                }
-
-                let mut visited = BTreeSet::new();
-                for cand_raw in candidates {
-                    if !visited.insert(cand_raw.clone()) {
-                        continue;
-                    }
-                    let nid = NoteId::parse(&cand_raw).map_err(|_| {
-                        internal_not_committed("corrupt_alias_note_id", "invalid target_note_id")
-                    })?;
-                    if let Some(taint) =
-                        is_note_live_readable_tx(tx, &space_rec.space, &auth, &nid).await?
-                    {
-                        taint.commit(&auth);
-                        return Ok(Some(NoteRef {
-                            space_id: scope.space_id,
-                            note_id: nid,
-                        }));
-                    }
-                }
-                Ok(None)
+                resolve_note_alias_tx(tx, &space_rec, &auth, parent, &slug_or_title, false).await
             })
         })
-        .await
+        .await?;
+    Ok(found.map(|(note_ref, taint)| {
+        taint.commit(ctx.auth());
+        note_ref
+    }))
+}
+
+pub(super) async fn resolve_note_alias_tx(
+    tx: &mut BackendConn<'_>,
+    space_rec: &crate::SpaceRecord,
+    auth: &notarium_core::auth::EngineAuthContext,
+    parent: Option<FolderId>,
+    slug_or_title: &str,
+    exclude_encrypted: bool,
+) -> Result<Option<(NoteRef, notarium_core::auth::PendingTaint)>, PortError> {
+    let slug_fold_opt = normalize_slug_key(slug_or_title).ok();
+    let title_norm = normalize_title_key(slug_or_title);
+    if slug_fold_opt.is_none() && title_norm.is_empty() {
+        return Ok(None);
+    }
+    let scope = &space_rec.scope;
+    let parent_id = parent.unwrap_or_else(|| space_rec.root_folder_id.clone());
+
+    // 1. Exact active sibling by slug_fold in `parent_id`.
+    if let Some(sf) = &slug_fold_opt {
+        let exact_slug: Option<String> = match tx {
+            BackendConn::Sqlite(conn) => sqlx::query_scalar(
+                "SELECT note_id FROM note_heads
+                 WHERE space_id = ? AND parent_folder_id = ? AND slug_fold = ?
+                   AND lifecycle_state = 'active'
+                 LIMIT 1",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(parent_id.as_str())
+            .bind(sf)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_resolve_note_slug", err.to_string()))?,
+            BackendConn::Postgres(conn) => sqlx::query_scalar(
+                "SELECT note_id FROM note_heads
+                 WHERE space_id = $1 AND parent_folder_id = $2 AND slug_fold = $3
+                   AND lifecycle_state = 'active'
+                 LIMIT 1",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(parent_id.as_str())
+            .bind(sf)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_resolve_note_slug", err))?,
+        };
+        if let Some(nid_raw) = exact_slug {
+            let nid = NoteId::parse(&nid_raw)
+                .map_err(|_| internal_not_committed("corrupt_note_id", "invalid note_id"))?;
+            if let Some(taint) = is_note_live_readable_filtered_tx(
+                tx,
+                &space_rec.space,
+                auth,
+                &nid,
+                exclude_encrypted,
+            )
+            .await?
+            {
+                return Ok(Some((
+                    NoteRef {
+                        space_id: scope.space_id.clone(),
+                        note_id: nid,
+                    },
+                    taint,
+                )));
+            }
+            return Ok(None);
+        }
+    }
+
+    // 2. Exact active sibling by title_fold in `parent_id`.
+    if !title_norm.is_empty() {
+        let exact_title: Vec<String> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let rows = sqlx::query(
+                    "SELECT note_id FROM note_heads
+                     WHERE space_id = ? AND parent_folder_id = ?
+                       AND substr(title_fold, 1, 256) = substr(?, 1, 256)
+                       AND title_fold = ?
+                       AND lifecycle_state = 'active'
+                     ORDER BY updated_seq DESC, note_id ASC
+                     LIMIT 16",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(parent_id.as_str())
+                .bind(&title_norm)
+                .bind(&title_norm)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_resolve_note_title", err.to_string())
+                })?;
+                rows.into_iter().map(|r| r.get("note_id")).collect()
+            }
+            BackendConn::Postgres(conn) => {
+                let rows = sqlx::query(
+                    "SELECT note_id FROM note_heads
+                     WHERE space_id = $1 AND parent_folder_id = $2
+                       AND (substr(title_fold, 1, 256) COLLATE \"C\") = (substr($3, 1, 256) COLLATE \"C\")
+                       AND title_fold = $3
+                       AND lifecycle_state = 'active'
+                     ORDER BY updated_seq DESC, note_id COLLATE \"C\" ASC
+                     LIMIT 16",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(parent_id.as_str())
+                .bind(&title_norm)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_resolve_note_title", err))?;
+                rows.into_iter().map(|r| r.get("note_id")).collect()
+            }
+        };
+        for nid_raw in exact_title {
+            let nid = NoteId::parse(&nid_raw)
+                .map_err(|_| internal_not_committed("corrupt_note_id", "invalid note_id"))?;
+            if let Some(taint) = is_note_live_readable_filtered_tx(
+                tx,
+                &space_rec.space,
+                auth,
+                &nid,
+                exclude_encrypted,
+            )
+            .await?
+            {
+                return Ok(Some((
+                    NoteRef {
+                        space_id: scope.space_id.clone(),
+                        note_id: nid,
+                    },
+                    taint,
+                )));
+            }
+        }
+    }
+
+    // 3. Historical slug alias in `parent_id` (newest first).
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(sf) = &slug_fold_opt {
+        let slug_cands: Vec<String> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let rows = sqlx::query(
+                    "SELECT target_note_id FROM note_aliases
+                     WHERE space_id = ? AND old_parent_folder_id = ? AND old_slug_fold = ?
+                     ORDER BY created_seq DESC
+                     LIMIT 32",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(parent_id.as_str())
+                .bind(sf)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_resolve_note_slug_alias", err.to_string())
+                })?;
+                rows.into_iter().map(|r| r.get("target_note_id")).collect()
+            }
+            BackendConn::Postgres(conn) => {
+                let rows = sqlx::query(
+                    "SELECT target_note_id FROM note_aliases
+                     WHERE space_id = $1 AND old_parent_folder_id = $2 AND old_slug_fold = $3
+                     ORDER BY created_seq DESC
+                     LIMIT 32",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(parent_id.as_str())
+                .bind(sf)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_resolve_note_slug_alias", err))?;
+                rows.into_iter().map(|r| r.get("target_note_id")).collect()
+            }
+        };
+        candidates.extend(slug_cands);
+    }
+
+    // 4. Historical title alias across Space (newest first).
+    if !title_norm.is_empty() {
+        let title_cands: Vec<String> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let rows = sqlx::query(
+                    "SELECT target_note_id FROM note_aliases
+                     WHERE space_id = ?
+                       AND substr(old_title_norm, 1, 256) = substr(?, 1, 256)
+                       AND old_title_norm = ?
+                     ORDER BY created_seq DESC
+                     LIMIT 32",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(&title_norm)
+                .bind(&title_norm)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_resolve_note_title_alias", err.to_string())
+                })?;
+                rows.into_iter().map(|r| r.get("target_note_id")).collect()
+            }
+            BackendConn::Postgres(conn) => {
+                let rows = sqlx::query(
+                    "SELECT target_note_id FROM note_aliases
+                     WHERE space_id = $1
+                       AND (substr(old_title_norm, 1, 256) COLLATE \"C\") = (substr($2, 1, 256) COLLATE \"C\")
+                       AND old_title_norm = $2
+                     ORDER BY created_seq DESC
+                     LIMIT 32",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(&title_norm)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    crate::runtime::pg_read_error("pg_resolve_note_title_alias", err)
+                })?;
+                rows.into_iter().map(|r| r.get("target_note_id")).collect()
+            }
+        };
+        candidates.extend(title_cands);
+    }
+
+    let mut visited = BTreeSet::new();
+    for cand_raw in candidates {
+        if !visited.insert(cand_raw.clone()) {
+            continue;
+        }
+        let nid = NoteId::parse(&cand_raw).map_err(|_| {
+            internal_not_committed("corrupt_alias_note_id", "invalid target_note_id")
+        })?;
+        if let Some(taint) =
+            is_note_live_readable_filtered_tx(tx, &space_rec.space, auth, &nid, exclude_encrypted)
+                .await?
+        {
+            return Ok(Some((
+                NoteRef {
+                    space_id: scope.space_id.clone(),
+                    note_id: nid,
+                },
+                taint,
+            )));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) async fn set_folder_write_lock_impl(
@@ -1662,6 +1679,16 @@ pub(crate) async fn is_note_live_readable_tx(
     auth: &notarium_core::auth::EngineAuthContext,
     note_id: &NoteId,
 ) -> Result<Option<notarium_core::auth::PendingTaint>, PortError> {
+    is_note_live_readable_filtered_tx(tx, space, auth, note_id, false).await
+}
+
+pub(super) async fn is_note_live_readable_filtered_tx(
+    tx: &mut BackendConn<'_>,
+    space: &notarium_core::auth::Space,
+    auth: &notarium_core::auth::EngineAuthContext,
+    note_id: &NoteId,
+    exclude_encrypted: bool,
+) -> Result<Option<notarium_core::auth::PendingTaint>, PortError> {
     if is_note_purge_fenced_tx(tx, &space.id, note_id.as_str()).await? {
         return Ok(None);
     }
@@ -1669,6 +1696,9 @@ pub(crate) async fn is_note_live_readable_tx(
         return Ok(None);
     };
     if head.lifecycle != Lifecycle::Active {
+        return Ok(None);
+    }
+    if exclude_encrypted && head.doc_class == DocClass::EncryptedNote {
         return Ok(None);
     }
     let Some((facts, _)) = super::common::optional_read(

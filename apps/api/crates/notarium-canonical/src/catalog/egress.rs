@@ -572,7 +572,7 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                     rows = snapshot(&mut connection, &ctx, &request, spaces) => rows,
                 }
             };
-            let (current, verified_spaces) = match snapshot_result {
+            let (current, verified_spaces, pending_taint) = match snapshot_result {
                 Ok(ok) => ok,
                 Err(error) => {
                     return Err(guard
@@ -581,6 +581,7 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 }
             };
             guard.finish_snapshot().await;
+            pending_taint.commit(ctx.auth());
             Ok(Box::new(EgressLease {
                 guard: Some(guard),
                 cancellation,
@@ -598,7 +599,14 @@ async fn snapshot(
     ctx: &AccountContext,
     request: &ProviderEgressRequest,
     spaces: BTreeSet<SpaceId>,
-) -> Result<(Vec<ProviderCurrentContent>, Vec<notarium_core::auth::Space>), PortError> {
+) -> Result<
+    (
+        Vec<ProviderCurrentContent>,
+        Vec<notarium_core::auth::Space>,
+        notarium_core::auth::PendingTaint,
+    ),
+    PortError,
+> {
     let mut records = BTreeMap::new();
     for id in spaces {
         let space = load_space_record(tx, &id).await?;
@@ -684,6 +692,7 @@ async fn snapshot(
         }
     }
 
+    let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
     let mut preloaded_chats: BTreeMap<
         (
             SpaceId,
@@ -702,6 +711,7 @@ async fn snapshot(
             record,
             &thread_id,
             &entries,
+            &mut taint,
         )
         .await?;
         for (seq, pair) in batch {
@@ -767,7 +777,6 @@ async fn snapshot(
         }
     }
 
-    let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
     let mut result = Vec::with_capacity(request.origins.len());
     let mut derived_entries: Vec<DerivedChatEntryMeta> = Vec::new();
     for origin in &request.origins {
@@ -863,7 +872,7 @@ async fn snapshot(
     verify_derived_chat_redacted_ancestors_tx(tx, &derived_entries).await?;
 
     let verified_spaces = records.into_values().map(|record| record.space).collect();
-    taint.finish(Ok((result, verified_spaces)))
+    Ok((result, verified_spaces, taint.into_pending()))
 }
 
 async fn verify_chat_branch_egress_scopes_tx(

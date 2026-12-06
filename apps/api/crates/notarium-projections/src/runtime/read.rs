@@ -371,21 +371,10 @@ impl ProjectionEngine {
         causal: &CausalBasis,
         query: Option<&RetainedQuery>,
     ) -> Result<ChosenRead, PortError> {
-        self.choose_read_with_taint(ctx, causal, query, true).await
-    }
-
-    async fn choose_read_with_taint(
-        &self,
-        ctx: &SpaceContext,
-        causal: &CausalBasis,
-        query: Option<&RetainedQuery>,
-        mark_taint: bool,
-    ) -> Result<ChosenRead, PortError> {
         let scope = ctx.scope();
         // Fail closed on unauthorized callers before waiting on projector lag
         // so `wait_for_cut` cannot act as a timing/existence oracle, without
         // committing branch taint before delivery succeeds.
-        let _ = mark_taint;
         self.preauthorize_projection_read(ctx, |permit| match query {
             Some(RetainedQuery::Notes(notes)) => can_view_query_entry(
                 permit,
@@ -973,11 +962,17 @@ impl ProjectionEngine {
             };
             let grace_wait = (ctx.budget.remaining / 4).min(PROJECT_COUNTS_WAIT_CAP);
             for attempt in 0..3 {
+                let staged = ctx.with_staged_taint();
                 let attempt_result: Result<ProjectNoteCounts, PortError> = async {
-                    let initial = match self.published_cut(ctx.scope()) {
+                    let initial = match self.published_cut(staged.scope()) {
                         Ok(cut) => cut,
                         Err(error) if registration_gap(&error) => match self
-                            .wait_for_cut(ctx.scope(), SpaceSeq::ZERO, &ctx.budget, grace_wait)
+                            .wait_for_cut(
+                                staged.scope(),
+                                SpaceSeq::ZERO,
+                                &staged.budget,
+                                grace_wait,
+                            )
                             .await
                         {
                             Ok(cut) => cut,
@@ -987,8 +982,8 @@ impl ProjectionEngine {
                         Err(error) => return Err(error),
                     };
                     let head = {
-                        let permit = initial.live.read(&ctx.budget).await?;
-                        authorize_entry(&permit, &ctx, &project.folder_id)?;
+                        let permit = initial.live.read(&staged.budget).await?;
+                        can_view_entry(&permit, &staged, &project.folder_id)?;
                         permit.head()
                     };
                     let target = head.max(required);
@@ -999,7 +994,7 @@ impl ProjectionEngine {
                         initial
                     } else {
                         match self
-                            .wait_for_cut(ctx.scope(), target, &ctx.budget, grace_wait)
+                            .wait_for_cut(staged.scope(), target, &staged.budget, grace_wait)
                             .await
                         {
                             Ok(cut) => cut,
@@ -1010,7 +1005,7 @@ impl ProjectionEngine {
                     let seq = cut.cut.projected_seq;
                     let _folder = cut
                         .store
-                        .folder_by_id(ctx.scope(), seq, &project.folder_id)
+                        .folder_by_id(staged.scope(), seq, &project.folder_id)
                         .await?
                         .filter(|row| row.is_project && row.norm_path_prefix.is_some())
                         .ok_or(DomainError::ResourceNotFound)?;
@@ -1020,13 +1015,13 @@ impl ProjectionEngine {
                     // the project subtree bitmap directly equals project membership.
                     let mut members = query::folder_notes(&index, &project.folder_id, true)?;
                     {
-                        let permit = cut.live.read(&ctx.budget).await?;
+                        let permit = cut.live.read(&staged.budget).await?;
                         ensure_active_head(&permit, seq)?;
-                        authorize_entry(&permit, &ctx, &project.folder_id)?;
+                        can_view_entry(&permit, &staged, &project.folder_id)?;
                         members.and_inplace(&query::note_universe(
                             &index,
                             permit.space(),
-                            ctx.auth(),
+                            staged.auth(),
                             LifecycleMask::Active,
                         )?);
                     }
@@ -1103,10 +1098,11 @@ impl ProjectionEngine {
                             }
                         }
                     }
-                    let permit = cut.live.read(&ctx.budget).await?;
+                    let permit = cut.live.read(&staged.budget).await?;
                     ensure_active_head(&permit, seq)?;
-                    authorize_entry(&permit, &ctx, &project.folder_id)?;
                     let _generation = self.current_admission(cut.cut.generation)?;
+                    authorize_entry(&permit, &staged, &project.folder_id)?;
+                    ctx.commit_staged_taint(&staged);
                     Ok(ProjectNoteCounts {
                         project: project.clone(),
                         cut: SnapshotCut {
@@ -2001,11 +1997,12 @@ impl ViewGraphPort for ProjectionEngine {
                 match request {
                     ReadRequest::Open { query, causal } => {
                         for attempt in 0..3 {
+                            let staged = ctx.with_staged_taint();
                             let attempt_result: Result<ViewResult, PortError> = async {
                                 let state = self
-                                    .open_read(&ctx, RetainedQuery::View(query.clone()), &causal)
+                                    .open_read(&staged, RetainedQuery::View(query.clone()), &causal)
                                     .await?;
-                                let result = self.view_page(&ctx, &state, &query, None).await?;
+                                let result = self.view_page(&staged, &state, &query, None).await?;
                                 let _admission =
                                     self.current_admission(state.read.cut.generation)?;
                                 let _live = state.cut.live.try_read()?;
@@ -2013,27 +2010,43 @@ impl ViewGraphPort for ProjectionEngine {
                                 if result.rows.next.is_some() {
                                     self.reads.insert(state)?;
                                 }
+                                ctx.commit_staged_taint(&staged);
                                 Ok(result)
                             }
                             .await;
                             match attempt_result {
                                 Err(error) if attempt < 2 && registration_gap(&error) => continue,
-                                result => return result,
+                                Err(error) => {
+                                    if matches!(
+                                        error,
+                                        PortError::Domain(DomainError::ValidationFailed {
+                                            ref diagnostic
+                                        }) if diagnostic.reason == ValidationReason::InvalidQuery
+                                    ) {
+                                        ctx.commit_staged_taint(&staged);
+                                    }
+                                    return Err(error);
+                                }
+                                Ok(result) => return Ok(result),
                             }
                         }
                         Err(stale())
                     }
                     ReadRequest::Continue { cursor } => {
-                        let state = self.reads.get(&cursor, &ctx)?;
+                        let staged = ctx.with_staged_taint();
+                        let state = self.reads.get(&cursor, &staged)?;
                         let RetainedQuery::View(query) = &state.query else {
                             return Err(stale());
                         };
-                        let result = self.view_page(&ctx, &state, query, Some(&cursor)).await?;
+                        let result = self
+                            .view_page(&staged, &state, query, Some(&cursor))
+                            .await?;
                         if self.admissions_permanently_closed() {
                             return Err(DomainError::validation(ValidationReason::NotReady).into());
                         }
                         let _live = state.cut.live.try_read()?;
                         ensure_active_head(&_live, result.rows.canonical_seq)?;
+                        ctx.commit_staged_taint(&staged);
                         Ok(result)
                     }
                 }
@@ -2066,11 +2079,16 @@ impl ProjectionEngine {
                 match request {
                     ReadRequest::Open { query, causal } => {
                         for attempt in 0..3 {
+                            let staged = ctx.with_staged_taint();
                             let attempt_result: Result<FolderPage, PortError> = async {
                                 let state = self
-                                    .open_read(&ctx, RetainedQuery::Notes(query.clone()), &causal)
+                                    .open_read(
+                                        &staged,
+                                        RetainedQuery::Notes(query.clone()),
+                                        &causal,
+                                    )
                                     .await?;
-                                let result = self.notes_page(&ctx, &state, &query, None).await?;
+                                let result = self.notes_page(&staged, &state, &query, None).await?;
                                 let _admission =
                                     self.current_admission(state.read.cut.generation)?;
                                 let _live = state.cut.live.try_read()?;
@@ -2078,27 +2096,43 @@ impl ProjectionEngine {
                                 if result.children.next.is_some() {
                                     self.reads.insert(state)?;
                                 }
+                                ctx.commit_staged_taint(&staged);
                                 Ok(result)
                             }
                             .await;
                             match attempt_result {
                                 Err(error) if attempt < 2 && registration_gap(&error) => continue,
-                                result => return result,
+                                Err(error) => {
+                                    if matches!(
+                                        error,
+                                        PortError::Domain(DomainError::ValidationFailed {
+                                            ref diagnostic
+                                        }) if diagnostic.reason == ValidationReason::InvalidQuery
+                                    ) {
+                                        ctx.commit_staged_taint(&staged);
+                                    }
+                                    return Err(error);
+                                }
+                                Ok(result) => return Ok(result),
                             }
                         }
                         Err(stale())
                     }
                     ReadRequest::Continue { cursor } => {
-                        let state = self.reads.get(&cursor, &ctx)?;
+                        let staged = ctx.with_staged_taint();
+                        let state = self.reads.get(&cursor, &staged)?;
                         let RetainedQuery::Notes(query) = &state.query else {
                             return Err(stale());
                         };
-                        let result = self.notes_page(&ctx, &state, query, Some(&cursor)).await?;
+                        let result = self
+                            .notes_page(&staged, &state, query, Some(&cursor))
+                            .await?;
                         if self.admissions_permanently_closed() {
                             return Err(DomainError::validation(ValidationReason::NotReady).into());
                         }
                         let _live = state.cut.live.try_read()?;
                         ensure_active_head(&_live, result.children.canonical_seq)?;
+                        ctx.commit_staged_taint(&staged);
                         Ok(result)
                     }
                 }
@@ -3030,25 +3064,19 @@ impl ProjectionEngine {
     ) -> PortFuture<'_, Box<dyn StructuralSnapshot>> {
         Box::pin(async move {
             within_budget(&ctx, async {
+                let staged = ctx.with_staged_taint();
                 let request_deadline = Instant::now()
-                    .checked_add(ctx.budget.remaining)
+                    .checked_add(staged.budget.remaining)
                     .ok_or_else(not_ready)?;
-                let cut = self
-                    .choose_read_with_taint(&ctx, &causal, None, mark_taint)
-                    .await?
-                    .cut;
+                let cut = self.choose_read(&staged, &causal, None).await?.cut;
                 let index = self.open_index_async(&cut).await?;
-                let permit = cut.live.read(&ctx.budget).await?;
-                if mark_taint {
-                    authorize_space_entry(&permit, &ctx, &cut.root_folder_id, true)?;
-                } else {
-                    can_view_space_entry(&permit, &ctx, &cut.root_folder_id, true)?;
-                }
-                let universe = query::structural_universe(&index, permit.space(), ctx.auth())?;
+                let permit = cut.live.read(&staged.budget).await?;
+                can_view_space_entry(&permit, &staged, &cut.root_folder_id, true)?;
+                let universe = query::structural_universe(&index, permit.space(), staged.auth())?;
                 let (visible, permit) = current_bitmap(
                     &index,
                     &cut,
-                    &ctx,
+                    &staged,
                     permit,
                     universe,
                     LifecycleMask::Active,
@@ -3058,6 +3086,13 @@ impl ProjectionEngine {
                 let _admission = self.current_admission(cut.cut.generation)?;
                 let mut snapshot_cut = cut.cut.clone();
                 snapshot_cut.canonical_seq = permit.head();
+                let expires = Instant::now()
+                    .checked_add(self.reads.lifetime)
+                    .ok_or_else(not_ready)?;
+                if mark_taint {
+                    authorize_space_entry(&permit, &staged, &cut.root_folder_id, true)?;
+                    ctx.commit_staged_taint(&staged);
+                }
                 let live = cut.live.clone();
                 let snapshot: Box<dyn StructuralSnapshot> = Box::new(Snapshot {
                     cut: snapshot_cut,
@@ -3069,9 +3104,7 @@ impl ProjectionEngine {
                     visible,
                     ctx: ctx.clone(),
                     live,
-                    expires: Instant::now()
-                        .checked_add(self.reads.lifetime)
-                        .ok_or_else(not_ready)?,
+                    expires,
                     mark_taint,
                 });
                 Ok(snapshot)
@@ -3088,6 +3121,9 @@ impl ProjectionEngine {
     ) -> PortFuture<'a, Vec<bool>> {
         Box::pin(async move {
             within_budget(ctx, async {
+                if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 drop(self.current_admission(self.active_generation())?);
                 let handle = self.live_handle_async(ctx.scope(), &ctx.budget).await?;
                 let mut results = Vec::with_capacity(notes.len());
@@ -3150,6 +3186,9 @@ impl StructuralReadPort for ProjectionEngine {
     ) -> PortFuture<'a, bool> {
         Box::pin(async move {
             within_budget(ctx, async {
+                if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 drop(self.current_admission(self.active_generation())?);
                 let handle = self.live_handle_async(ctx.scope(), &ctx.budget).await?;
                 let permit = handle.read(&ctx.budget).await?;
@@ -3191,27 +3230,32 @@ impl StructuralReadPort for ProjectionEngine {
     ) -> PortFuture<'_, Vec<Option<NoteCard>>> {
         Box::pin(async move {
             within_budget(&ctx, async {
+                if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 ctx.check_current(&snapshot.scope)?;
                 drop(self.current_admission(self.active_generation())?);
+                let staged = ctx.with_staged_taint();
                 // A retained cut can use canonical hydration while this
                 // Space is still binding the newly selected generation.
                 let live = self
                     .canonical
                     .live_visibility_fence()
-                    .read_space(ctx.scope(), &ctx.budget)
+                    .read_space(staged.scope(), &staged.budget)
                     .await?;
                 let head = {
-                    let permit = live.read(&ctx.budget).await?;
-                    authorize_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
+                    let permit = live.read(&staged.budget).await?;
+                    can_view_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
                     if snapshot.projected_seq < permit.required_erasure_seq() {
                         return Err(stale());
                     }
                     permit.head()
                 };
-                if let Ok(current) = self.published_cut(ctx.scope())
+                if let Ok(current) = self.published_cut(staged.scope())
                     && current.cut.generation == snapshot.generation
                     && current.cut.projected_seq == snapshot.projected_seq
                 {
+                    let fast_staged = ctx.with_staged_taint();
                     let hydrated = async {
                         let index = self.open_index_async(&current).await?;
                         let slots = notes
@@ -3223,7 +3267,7 @@ impl StructuralReadPort for ProjectionEngine {
                         for batch in keys.chunks(200) {
                             cards.extend(
                                 self.hydrate_cards_at(
-                                    &ctx,
+                                    &fast_staged,
                                     &current,
                                     batch,
                                     &BTreeMap::new(),
@@ -3233,7 +3277,7 @@ impl StructuralReadPort for ProjectionEngine {
                             );
                             #[cfg(any(test, feature = "test-support"))]
                             if cards.len() < keys.len() {
-                                pause_after_read_payload(&current, &ctx).await;
+                                pause_after_read_payload(&current, &fast_staged).await;
                             }
                         }
                         let mut cards = cards.into_iter();
@@ -3241,7 +3285,7 @@ impl StructuralReadPort for ProjectionEngine {
                             .into_iter()
                             .map(|slot| slot.and_then(|_| cards.next().flatten()))
                             .collect();
-                        let permit = live.read(&ctx.budget).await?;
+                        let permit = live.read(&fast_staged.budget).await?;
                         let _admission = self.current_admission(current.cut.generation)?;
                         if permit.space().lifecycle != SpaceLifecycle::Active {
                             return Err(DomainError::ResourceNotFound.into());
@@ -3249,10 +3293,17 @@ impl StructuralReadPort for ProjectionEngine {
                         if current.cut.projected_seq < permit.required_erasure_seq() {
                             return Err(stale());
                         }
+                        authorize_space_entry(
+                            &permit,
+                            &fast_staged,
+                            permit.root_folder_id(),
+                            true,
+                        )?;
                         if permit.head() != head {
-                            authorize_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
                             for (card, id) in result.iter_mut().zip(&notes) {
-                                if card.is_some() && ensure_active(&permit, &ctx, id).is_err() {
+                                if card.is_some()
+                                    && ensure_active(&permit, &fast_staged, id).is_err()
+                                {
                                     *card = None;
                                 }
                             }
@@ -3261,13 +3312,16 @@ impl StructuralReadPort for ProjectionEngine {
                     }
                     .await;
                     match hydrated {
-                        Ok(cards) => return Ok(cards),
+                        Ok(cards) => {
+                            ctx.commit_staged_taint(&fast_staged);
+                            return Ok(cards);
+                        }
                         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                             if diagnostic.reason == ValidationReason::CursorStale =>
                         {
                             // Never fall back to canonical hydration if the snapshot cut
                             // predates a hard-purge erasure fence.
-                            let permit = live.read(&ctx.budget).await?;
+                            let permit = live.read(&staged.budget).await?;
                             if snapshot.projected_seq < permit.required_erasure_seq() {
                                 return Err(stale());
                             }
@@ -3283,11 +3337,11 @@ impl StructuralReadPort for ProjectionEngine {
                 for batch in notes.chunks(200) {
                     cards.extend(
                         self.canonical
-                            .hydrate_cards(ctx.clone(), historical.clone(), batch.to_vec())
+                            .hydrate_cards(staged.clone(), historical.clone(), batch.to_vec())
                             .await?,
                     );
                 }
-                let permit = live.read(&ctx.budget).await?;
+                let permit = live.read(&staged.budget).await?;
                 let _admission = self.current_admission(self.active_generation())?;
                 if permit.space().lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
@@ -3295,14 +3349,13 @@ impl StructuralReadPort for ProjectionEngine {
                 if historical.projected_seq < permit.required_erasure_seq() {
                     return Err(stale());
                 }
-                if permit.head() != head {
-                    authorize_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
-                }
+                authorize_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
                 for (card, id) in cards.iter_mut().zip(notes) {
-                    if card.is_some() && ensure_active(&permit, &ctx, &id).is_err() {
+                    if card.is_some() && ensure_active(&permit, &staged, &id).is_err() {
                         *card = None;
                     }
                 }
+                ctx.commit_staged_taint(&staged);
                 Ok(cards)
             })
             .await

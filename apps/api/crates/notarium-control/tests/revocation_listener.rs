@@ -411,3 +411,112 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
     drop(control);
     fixture.close().await;
 }
+
+#[tokio::test]
+async fn postgres_revocation_listener_works_on_single_connection_pool_and_exits_on_close() {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let fixture = Fixture::new(true, "pg_revocation_listener_single").await;
+    let control = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let boot = control
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "listener_1conn_owner".into(),
+                email: Some("listener1conn@example.test".into()),
+                display_name: "Listener 1-Conn Owner".into(),
+                password: Some(SecretString::new("listener-1conn-password".into())),
+            },
+        )
+        .await
+        .unwrap();
+    let session = boot.session.unwrap();
+    let auth = control
+        .resolve(evidence(AuthEvidenceKind::Session, session.token.expose()))
+        .await
+        .unwrap();
+    let session_id = match auth.credential() {
+        Some(notarium_core::auth::AuthenticatedCredential::Session(id)) => id.clone(),
+        other => panic!("expected session credential, got {other:?}"),
+    };
+
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../.artifacts/control-db-fixture/active.json");
+    let descriptor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(file).expect("run with database fixture")).unwrap();
+    let socket = PathBuf::from(descriptor["socket"].as_str().unwrap());
+    let options = sqlx::postgres::PgConnectOptions::new()
+        .socket(&socket)
+        .username("postgres")
+        .database("auth_pg_revocation_listener_single");
+    let single_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+
+    let secondary = CancellationRegistry::new();
+    let shutdown = Cancellation::default();
+    let handle = spawn_pg_revocation_listener_with_fallback(
+        single_pool.clone(),
+        secondary.clone(),
+        shutdown.clone(),
+        Duration::MAX,
+    );
+
+    wait_for(
+        Duration::from_secs(5),
+        || async { !secondary.is_authority_lost() },
+        "1-conn listener initial health",
+    )
+    .await;
+
+    // Listener must own its dedicated attempt pool and never starve the caller's 1-conn pool.
+    let ping: i32 = tokio::time::timeout(
+        Duration::from_secs(2),
+        sqlx::query_scalar("SELECT 1").fetch_one(&single_pool),
+    )
+    .await
+    .expect("1-conn pool must not be starved by revocation listener")
+    .unwrap();
+    assert_eq!(ping, 1);
+
+    // Live LISTEN/NOTIFY fires cancellation even when fallback interval is Duration::MAX.
+    let cancel = Cancellation::default();
+    let _lease = secondary
+        .register(
+            maintenance_ctx(11),
+            vec![VersionedSelector::new(
+                RevocationSelector::Session(session_id.clone()),
+                0,
+            )],
+            cancel.clone(),
+        )
+        .await
+        .expect("register active session on healthy 1-conn listener");
+    control
+        .logout(evidence(AuthEvidenceKind::Session, session.token.expose()))
+        .await
+        .unwrap();
+    wait_for(
+        Duration::from_secs(5),
+        || async { cancel.is_cancelled() },
+        "1-conn live LISTEN/NOTIFY cancellation",
+    )
+    .await;
+
+    // Closing the caller's pool must prompt the listener to exit cleanly and mark authority lost
+    // even while fallback_interval == Duration::MAX.
+    single_pool.close().await;
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("listener must exit promptly when pool closes")
+        .expect("listener task must not panic on pool close");
+    assert!(
+        secondary.is_authority_lost(),
+        "listener exit on pool close must leave registry fail-closed"
+    );
+
+    drop(control);
+    fixture.close().await;
+}

@@ -381,8 +381,13 @@ pub struct WriterFaultState {
 }
 
 #[cfg(not(feature = "test-support"))]
-#[derive(Default)]
-pub(crate) struct WriterFaultState {}
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WriterFaultState;
+
+#[cfg(feature = "test-support")]
+type FaultHandle = Arc<WriterFaultState>;
+#[cfg(not(feature = "test-support"))]
+type FaultHandle = WriterFaultState;
 
 #[cfg(feature = "test-support")]
 pub struct TestPauseGate {
@@ -453,8 +458,13 @@ impl BatchCommitTelemetry {
 }
 
 #[cfg(not(feature = "test-support"))]
-#[derive(Default)]
-pub(crate) struct BatchCommitTelemetry {}
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BatchCommitTelemetry;
+
+#[cfg(feature = "test-support")]
+type TelemetryHandle = Arc<BatchCommitTelemetry>;
+#[cfg(not(feature = "test-support"))]
+type TelemetryHandle = BatchCommitTelemetry;
 
 struct StagedByteLimiter {
     max_bytes: u64,
@@ -625,8 +635,8 @@ pub struct WriteCoordinator {
     accepting: AtomicBool,
     byte_limiter: Arc<StagedByteLimiter>,
     commit_gate: Arc<RwLock<()>>,
-    faults: Arc<WriterFaultState>,
-    batch_telemetry: Arc<BatchCommitTelemetry>,
+    faults: FaultHandle,
+    batch_telemetry: TelemetryHandle,
     mode: CoordinatorMode,
 }
 
@@ -680,8 +690,8 @@ impl WriteCoordinator {
         let cfg = inner.config.writer;
         let byte_limiter = Arc::new(StagedByteLimiter::new(cfg.max_staged_bytes));
         let commit_gate = Arc::new(RwLock::new(()));
-        let faults = Arc::new(WriterFaultState::default());
-        let batch_telemetry = Arc::new(BatchCommitTelemetry::default());
+        let faults = FaultHandle::default();
+        let batch_telemetry = TelemetryHandle::default();
 
         let mode = match &inner.sql {
             SqlDriverState::Sqlite { .. } => {
@@ -690,8 +700,8 @@ impl WriteCoordinator {
                 let tracker_cl = Arc::clone(&tracker);
                 let inner_weak = Arc::downgrade(inner);
                 let gate_cl = Arc::clone(&commit_gate);
-                let faults_cl = Arc::clone(&faults);
-                let telem_cl = Arc::clone(&batch_telemetry);
+                let faults_cl = faults.clone();
+                let telem_cl = batch_telemetry.clone();
                 let worker = inner.backup_executor.spawn(async move {
                     run_batch_worker_loop(
                         inner_weak, rx, cfg, gate_cl, faults_cl, telem_cl, tracker_cl, None,
@@ -1148,8 +1158,8 @@ impl WriteCoordinator {
                 let (tx, rx) = mpsc::channel(self.cfg.mailbox_capacity.max(1));
                 let inner_weak = Arc::downgrade(inner);
                 let gate_cl = Arc::clone(&self.commit_gate);
-                let faults_cl = Arc::clone(&self.faults);
-                let telem_cl = Arc::clone(&self.batch_telemetry);
+                let faults_cl = self.faults.clone();
+                let telem_cl = self.batch_telemetry.clone();
                 let cfg = self.cfg;
                 let worker = inner.backup_executor.spawn(async move {
                     run_batch_worker_loop(
@@ -1600,10 +1610,9 @@ async fn run_batch_worker_loop(
     mut rx: mpsc::Receiver<QueuedWriteEntry>,
     cfg: WriterConfig,
     commit_gate: Arc<RwLock<()>>,
-    faults: Arc<WriterFaultState>,
-    #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] batch_telemetry: Arc<
-        BatchCommitTelemetry,
-    >,
+    faults: FaultHandle,
+    #[cfg_attr(not(feature = "test-support"), allow(unused_variables))]
+    batch_telemetry: TelemetryHandle,
     tracker: Arc<ActiveWriteOpTracker>,
     pg_space: Option<(SpaceId, std::sync::Weak<PgSpaces>)>,
 ) {

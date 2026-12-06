@@ -2203,6 +2203,13 @@ impl crate::CanonicalStore {
         matches!(self.inner.blobs, BlobBackendDriver::S3(_))
     }
 
+    pub fn s3_bucket_mode(&self) -> Option<crate::config::S3BucketMode> {
+        match &self.inner.blobs {
+            BlobBackendDriver::S3(s3) => Some(s3.bucket_mode()),
+            BlobBackendDriver::Local(_) => None,
+        }
+    }
+
     pub(crate) async fn read_prepared_blob_bounded(
         &self,
         space_id: &SpaceId,

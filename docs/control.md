@@ -95,12 +95,15 @@ import and receipt projection: whole UTC seconds within the core Timestamp range
 
 Target export pins a real read transaction and returns keyset pages of at most
 200 records, bounded to 8 MiB including record envelopes. The source snapshot
-survives intervening commits. Deadline, backend retention and cancellation checks
-close an aborted snapshot on the next call, and one active export is admitted per
-store owner. `TargetExport` and `TargetImport` move the active database
-transaction into each in-flight `page`/`append` operation, so dropping an active
-operation future or dropping the handle rolls back the database transaction
-immediately and poisons any retained handle without a background polling task.
+survives intervening commits, and one active export is admitted per store owner.
+`TargetExport` and `TargetImport` coordinate their leased database transaction
+and export/write slot through a bounded background watchdog: idle cancelled,
+expired, or retention-exceeded handles are proactively reaped via a bounded
+rollback without waiting for another caller invocation, while active `page` /
+`append` operations hold the transaction in-flight so dropping an active future
+or handle poisons it and rolls back cleanly (`close` awaits any in-progress
+reaping rollback before returning, and `Drop` allows an active reaping rollback
+to finish releasing its slot rather than aborting mid-rollback).
 The PostgreSQL idle timeout provides an additional finite process-failure fallback.
 Export counts encoded record bytes toward its budget;
 an archive writer must also account for its own framing and metadata. This is a

@@ -31,7 +31,9 @@ pub trait StructuralSnapshot: Send + Sync {
     fn outgoing(&self, node: DenseNodeId) -> DomainResult<DenseNodeIter<'_>>;
     fn incoming(&self, node: DenseNodeId) -> DomainResult<DenseNodeIter<'_>>;
     /// Compact visible note set matching `filter` that avoids `O(N)` node-vector
-    /// expansion across the projection -> search boundary. Return `None` when the
+    /// expansion across the projection -> search boundary. The default fallback
+    /// collects `filter_notes`; production snapshots and scale harnesses should
+    /// override this with a compact bitmap representation. Return `None` when the
     /// predicate does not restrict the note set.
     fn filter_note_set<'a>(
         &'a self,
@@ -45,7 +47,9 @@ pub trait StructuralSnapshot: Send + Sync {
         })
     }
     /// Compact visible note set in `folder`'s subtree that avoids `O(N)`
-    /// node-vector expansion across the projection -> search boundary.
+    /// node-vector expansion across the projection -> search boundary. The
+    /// default fallback collects `folder_subtree`; production snapshots and scale
+    /// harnesses should override this with a compact bitmap representation.
     fn folder_subtree_set<'a>(&'a self, folder: &'a FolderId) -> PortFuture<'a, DenseNodeSet> {
         Box::pin(async move {
             Ok(DenseNodeSet::Ids(
@@ -805,6 +809,12 @@ pub trait RevocationSubscriber: Send + Sync {
         ctx: MaintenanceContext,
         notice: RevocationNotice,
     ) -> PortFuture<'a, ()>;
+
+    /// Return `false` once a weak-backed subscriber's owner has been dropped so
+    /// the revocation registry can prune dead subscriptions on subsequent writes.
+    fn is_alive(&self) -> bool {
+        true
+    }
 }
 
 pub trait SessionRevocationPort: Send + Sync {

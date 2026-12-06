@@ -20428,6 +20428,563 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         "pg={pg}: page 2 via abilitiesNextCursor must return remaining abilities, got {page2}"
     );
 
+    // 26b. Dual-dialect `list_abilities` Stage 1/2/3 continuation invariants +
+    //      `space` overriding cross-Space `session` pagination + `start_session`
+    //      with >50 abilities on a `ProjectUnavailable` episode.
+    let s2_space = fixture
+        .control
+        .create_space(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 0xCC).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xC2; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Ability Cursor Target S2".into(),
+                },
+            },
+        )
+        .await
+        .expect("create secondary Shared Space s2")
+        .value;
+    let s2_rec = fixture
+        .canonical
+        .read_space(&s2_space.history.space_id)
+        .await
+        .expect("read s2 space");
+    let s2_p1_id = FolderId::from_bytes([0xC2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let s2_p2_id = FolderId::from_bytes([0xC2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    for (fid, slug, name) in [
+        (&s2_p1_id, "s2-proj-a", "S2 Proj A"),
+        (&s2_p2_id, "s2-proj-b", "S2 Proj B"),
+    ] {
+        fixture
+            .canonical
+            .create_folder(CreateFolderSpec {
+                scope: s2_rec.scope.clone(),
+                active_epoch: s2_rec.active_epoch,
+                folder_id: fid.clone(),
+                parent: None,
+                slug: slug.into(),
+                display_name: name.into(),
+                is_project: true,
+                project_slug: Some(slug.into()),
+                actor: owner_id.clone(),
+                timestamp: None,
+            })
+            .await
+            .expect("create s2 project");
+    }
+    let s2_p1_handle = format!("{}/s2-proj-a", s2_rec.slug);
+    let s2_p2_handle = format!("{}/s2-proj-b", s2_rec.slug);
+    let human_with_s2 = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .expect("refresh human auth with s2 grant"),
+        budget(),
+    );
+    let listener_26b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_26b = super::runtime_ability_cases::loopback_provider_with_output(
+        &fixture,
+        &human_with_s2,
+        &listener_26b,
+        0xB2,
+        true,
+        1024,
+    )
+    .await;
+    let s1_primary_project = FolderRef {
+        space_id: personal_scope.scope().space_id.clone(),
+        folder_id: proj_id.clone(),
+    };
+    approve_disclosure(
+        &fixture,
+        &human_with_s2,
+        &local_26b,
+        0xB6,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: personal_scope.scope().space_id.clone(),
+        },
+        BTreeSet::from([
+            DocClass::UserDoc,
+            DocClass::AgentMemory,
+            DocClass::Skill,
+            DocClass::Profile,
+        ]),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human_with_s2,
+        &local_26b,
+        0xBA,
+        ProviderAttachmentTarget::Project(s1_primary_project.clone()),
+        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human_with_s2,
+        &local_26b,
+        0xBE,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: s2_rec.scope.space_id.clone(),
+        },
+        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human_with_s2,
+        &local_26b,
+        0xC2,
+        ProviderAttachmentTarget::Space(s2_rec.scope.space_id.clone()),
+        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]),
+    )
+    .await;
+    // Create 2 Space-level abilities in s2 and 2 project-level abilities in each of s2_p1 & s2_p2.
+    for (idx, (name, scope_val)) in [
+        (
+            "s2-space-skill-a",
+            json!({ "kind": "space", "space": s2_rec.slug }),
+        ),
+        (
+            "s2-space-skill-b",
+            json!({ "kind": "space", "space": s2_rec.slug }),
+        ),
+        (
+            "s2-p1-skill-a",
+            json!({ "kind": "project", "project": s2_p1_handle }),
+        ),
+        (
+            "s2-p1-skill-b",
+            json!({ "kind": "project", "project": s2_p1_handle }),
+        ),
+        (
+            "s2-p2-skill-a",
+            json!({ "kind": "project", "project": s2_p2_handle }),
+        ),
+        (
+            "s2-p2-skill-b",
+            json!({ "kind": "project", "project": s2_p2_handle }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let created = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human_with_s2.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xC3, idx as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "create_ability",
+                json!({
+                    "kind": "skill",
+                    "name": name,
+                    "description": format!("Cursor test {name}"),
+                    "instructions": "Instructions",
+                    "scope": scope_val,
+                }),
+            )
+            .await
+            .expect("create s2 ability");
+        assert!(created.structured_content["ref"].as_str().is_some());
+    }
+
+    let make_in_app_run = |tag: u8, grants: BTreeMap<SpaceId, notarium_core::auth::SpaceGrant>| {
+        let run_auth = human_with_s2
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([0xC4, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, tag]),
+                personal_scope.scope().space_id.clone(),
+                ChatAudience::Personal,
+                grants,
+            )
+            .expect("create Personal AgentRun");
+        let run_acc = AccountContext::new(run_auth.clone(), budget());
+        (run_auth, run_acc)
+    };
+    let in_app_ctx = |acc: &AccountContext, seed: u8| McpInvocationContext {
+        account: acc.clone(),
+        target: EgressTarget::InAppProvider {
+            provider: local_26b.resource.id.clone(),
+            model: local_26b.model.clone(),
+            primary_project: Some(s1_primary_project.clone()),
+        },
+        request_key: CommandKey::from_bytes([
+            0xC5, seed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, seed,
+        ]),
+    };
+
+    // Start an episode bound to `personal_space / main-proj` (`s1`).
+    let ep_s1_boot = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human_with_s2.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xC5, 0xAA, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "start_session",
+            json!({ "project": proj_handle, "task": "s1 project session" }),
+        )
+        .await
+        .expect("start_session on s1 project")
+        .structured_content;
+    let ep_s1_id = ep_s1_boot["session"]["id"]
+        .as_str()
+        .expect("ep_s1 id")
+        .to_owned();
+
+    // (a) Valid `space: s2` overrides cross-Space `session: ep_s1` across Page 1 -> Page 2!
+    let (_auth_override, acc_override) = make_in_app_run(1, human_with_s2.auth().spaces().clone());
+    let s2_space_page1 = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_override, 1),
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "space",
+                "space": s2_rec.slug,
+                "session": ep_s1_id,
+                "limit": 1,
+            }),
+        )
+        .await
+        .expect("page 1 with explicit space overriding cross-Space session")
+        .structured_content;
+    let s2_space_cursor = s2_space_page1["nextCursor"]
+        .as_str()
+        .expect("s2 space page 1 nextCursor")
+        .to_owned();
+    let s2_space_page2 = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_override, 2),
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "space",
+                "space": s2_rec.slug,
+                "session": ep_s1_id,
+                "cursor": s2_space_cursor,
+                "limit": 1,
+            }),
+        )
+        .await
+        .expect("page 2 with explicit space overriding cross-Space session must succeed")
+        .structured_content;
+    assert_eq!(
+        s2_space_page2["items"].as_array().map(Vec::len),
+        Some(1),
+        "pg={pg}: page 2 with space overriding cross-Space session must return second item"
+    );
+
+    // (b) Stage 2 cross-Space target (omitting `space` and targeting `project: s1/main-proj`
+    //     against an `s2` cursor) fails `ResourceNotFound` BEFORE same-Space `CursorScopeMismatch`,
+    //     with ZERO taint!
+    let (auth_stage2, acc_stage2) = make_in_app_run(1, human_with_s2.auth().spaces().clone());
+    let stage2_cross_err = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_stage2, 3),
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "space",
+                "project": proj_handle,
+                "cursor": s2_space_cursor,
+                "limit": 1,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            stage2_cross_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: Stage 2 cross-Space target on explicit-space cursor must fail ResourceNotFound, got {:?}",
+        stage2_cross_err.err()
+    );
+    assert!(
+        !auth_stage2.taint().is_tainted(),
+        "pg={pg}: Stage 2 cross-Space cursor rejection must leave BranchTaint untainted"
+    );
+
+    // (c) Issue a project-scoped cursor on `s2_p1`:
+    let (_auth_p1, acc_p1) = make_in_app_run(2, human_with_s2.auth().spaces().clone());
+    let s2_p1_page1 = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_p1, 4),
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "project",
+                "project": s2_p1_handle,
+                "limit": 1,
+            }),
+        )
+        .await
+        .expect("s2_p1 page 1")
+        .structured_content;
+    let s2_p1_cursor = s2_p1_page1["nextCursor"]
+        .as_str()
+        .expect("s2_p1 nextCursor")
+        .to_owned();
+
+    // Stage 1 (zero taint): different grant / narrowed write_classes or different egress target
+    // rejects at Stage 1 with `CursorScopeMismatch` and ZERO taint!
+    let mut narrowed_grants = human_with_s2.auth().spaces().clone();
+    if let Some(g) = narrowed_grants.get_mut(&s2_rec.scope.space_id) {
+        g.write_classes.clear();
+    }
+    let (auth_stage1_grant, acc_stage1_grant) = make_in_app_run(2, narrowed_grants);
+    let stage1_grant_err = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_stage1_grant, 5),
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "project",
+                "project": s2_p2_handle,
+                "cursor": s2_p1_cursor,
+                "limit": 1,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            stage1_grant_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::CursorScopeMismatch
+        ),
+        "pg={pg}: Stage 1 grant mismatch must fail CursorScopeMismatch, got {:?}",
+        stage1_grant_err.err()
+    );
+    assert!(
+        !auth_stage1_grant.taint().is_tainted(),
+        "pg={pg}: Stage 1 grant mismatch must leave BranchTaint untainted"
+    );
+    let stage1_egress_err = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human_with_s2.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xC5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6,
+                ]),
+            },
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "project",
+                "project": s2_p1_handle,
+                "cursor": s2_p1_cursor,
+                "limit": 1,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            stage1_egress_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::CursorScopeMismatch
+        ),
+        "pg={pg}: Stage 1 egress target mismatch must fail CursorScopeMismatch, got {:?}",
+        stage1_egress_err.err()
+    );
+
+    // Stage 3a (same-Space foreign-project mismatch): same actor & grants targeting `s2_p2`
+    // passes Stage 1 & Stage 2, witnesses foreign Space `s2`, and fails `CursorScopeMismatch` WITH taint!
+    let (auth_stage3, acc_stage3) = make_in_app_run(2, human_with_s2.auth().spaces().clone());
+    let stage3_proj_err = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_stage3, 7),
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "project",
+                "project": s2_p2_handle,
+                "cursor": s2_p1_cursor,
+                "limit": 1,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            stage3_proj_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::CursorScopeMismatch
+        ),
+        "pg={pg}: Stage 3 same-Space foreign-project mismatch must fail CursorScopeMismatch, got {:?}",
+        stage3_proj_err.err()
+    );
+    assert!(
+        auth_stage3.taint().is_tainted(),
+        "pg={pg}: Stage 3 same-Space foreign-project mismatch must commit BranchTaint"
+    );
+
+    // Stage 3b (Space incarnation rotation): rotate `s2`'s incarnation via `restore_cursors`,
+    // then replay `s2_p1_cursor` -> must fail `HistoryIncarnationMismatch`!
+    let s2_latest = fixture
+        .canonical
+        .read_space(&s2_rec.scope.space_id)
+        .await
+        .expect("read s2 before incarnation rotation");
+    fixture
+        .canonical
+        .restore_cursors(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Restore),
+                budget: budget(),
+            },
+            vec![notarium_core::receipt::ChangeCursor {
+                scope: notarium_core::model::HistoryScope {
+                    space_id: s2_latest.scope.space_id.clone(),
+                    incarnation: HistoryIncarnation::from_bytes([0xC9; 16]),
+                },
+                after: s2_latest.last_seq,
+            }],
+        )
+        .await
+        .expect("rotate s2 incarnation");
+    let (_auth_rot, acc_rot) = make_in_app_run(2, human_with_s2.auth().spaces().clone());
+    let rot_err = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_rot, 8),
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "project",
+                "project": s2_p1_handle,
+                "cursor": s2_p1_cursor,
+                "limit": 1,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            rot_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+        ),
+        "pg={pg}: replaying list_abilities cursor after Space incarnation rotation must fail HistoryIncarnationMismatch, got {:?}",
+        rot_err.err()
+    );
+
+    // (d) `start_session` with >50 abilities on a `ProjectUnavailable` episode must return
+    //     `abilitiesTruncated == true` with `abilitiesNextCursor` omitted (and must not insert
+    //     or evict active cursors).
+    let gone_proj_id = FolderId::from_bytes([0xC6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let personal_latest = fixture
+        .canonical
+        .read_space(&personal_scope.scope().space_id)
+        .await
+        .expect("read personal space for gone_proj");
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal_latest.scope.clone(),
+            active_epoch: personal_latest.active_epoch,
+            folder_id: gone_proj_id.clone(),
+            parent: None,
+            slug: "temp-gone-ab-proj".into(),
+            display_name: "Temp Gone Ability Proj".into(),
+            is_project: true,
+            project_slug: Some("temp-gone-ab-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .expect("create temporary project for ProjectUnavailable bootstrap test");
+    let gone_proj_handle = format!("{}/temp-gone-ab-proj", personal_latest.slug);
+    let gone_start = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: ability_owner.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xC6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                ]),
+            },
+            "start_session",
+            json!({
+                "project": gone_proj_handle,
+                "task": "session bound to soon-trashed project",
+                "session": { "name": "proj-unavail-paging-ep" },
+            }),
+        )
+        .await
+        .expect("start_session on temporary project")
+        .structured_content;
+    let gone_ep_id = gone_start["session"]["id"]
+        .as_str()
+        .expect("gone episode id")
+        .to_owned();
+    let trashed_rows = fixture
+        .canonical
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE folder_heads SET lifecycle_state='trashed' WHERE space_id='{}' AND folder_id='{}'",
+            personal_latest.scope.space_id.as_str(),
+            gone_proj_id.as_str(),
+        ))
+        .await
+        .expect("trash temp-gone-ab-proj");
+    assert_eq!(trashed_rows, 1);
+
+    let unavail_boot = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: ability_owner.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xC6, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                ]),
+            },
+            "start_session",
+            json!({
+                "task": "resume ProjectUnavailable session with >50 abilities",
+                "session": { "id": gone_ep_id },
+            }),
+        )
+        .await
+        .expect("start_session on ProjectUnavailable episode must succeed")
+        .structured_content;
+    assert_eq!(
+        unavail_boot["abilitiesTruncated"].as_bool(),
+        Some(true),
+        "pg={pg}: ProjectUnavailable start_session with >50 abilities must report abilitiesTruncated=true"
+    );
+    assert!(
+        unavail_boot.get("abilitiesNextCursor").is_none(),
+        "pg={pg}: ProjectUnavailable start_session must omit abilitiesNextCursor, got {:?}",
+        unavail_boot.get("abilitiesNextCursor")
+    );
+
     // 27. `edit_ability(muted: false)` (`MutePlanMode::MissingUnmute`) verifies
     //     `NoteSpaceAnchor`: (a) replaying a MissingUnmute plan after rotating
     //     the Space's `HistoryIncarnation` fails `HistoryIncarnationMismatch`,

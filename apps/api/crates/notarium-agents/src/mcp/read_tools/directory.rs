@@ -35,6 +35,49 @@ struct Args {
     fields: Filters,
 }
 
+fn note_static_fingerprint(
+    call: &ToolCallContext<'_>,
+    filter_key: &impl serde::Serialize,
+    tag: Option<&str>,
+) -> Result<ContentDigest, PortError> {
+    let auth = &call.auth;
+    let receiver = match &call.target {
+        EgressTarget::ExternalMcp => None,
+        EgressTarget::InAppProvider {
+            provider,
+            model,
+            primary_project,
+        } => Some((provider, model, primary_project)),
+    };
+    let grants: Vec<_> = auth
+        .spaces()
+        .iter()
+        .map(|(space_id, grant)| {
+            (
+                space_id,
+                grant.role,
+                &grant.read_classes,
+                &grant.project_root,
+            )
+        })
+        .collect();
+    let encoded = serde_json::to_vec(&(
+        "notarium.mcp.list_notes.cursor.v2",
+        auth.principal(),
+        command_actor(auth),
+        auth.bearer_scope(),
+        auth.pinned_write_space(),
+        grants,
+        receiver,
+        filter_key,
+        tag,
+    ))
+    .map_err(|_| invalid(ValidationReason::InvalidState))?;
+    Ok(ContentDigest::from_bytes(
+        *blake3::hash(&encoded).as_bytes(),
+    ))
+}
+
 pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<Value, PortError> {
     let args: Args = decode(args)?;
     let external = matches!(call.target, EgressTarget::ExternalMcp);
@@ -42,14 +85,24 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     // limits, paths, or cursors cannot become zero-taint project-slug oracles.
     let limit = PageLimit::new(args.limit.unwrap_or(50))?;
     let cleaned_path = note_tools::clean_path(args.path.as_deref().unwrap_or_default())?;
+    let filter_key = args.fields.canonical_key();
+    let tag = args.tag.map(|tag| lookup_key(&tag));
     let previous = args
         .cursor
         .as_deref()
         .map(|raw| call.registry.note_cursors.open(call.auth.principal(), raw))
         .transpose()?;
-    // Reject cross-Space cursors before `targets(...)` invokes `resolve_project`
-    // so mismatched foreign project slugs cannot taint while valid ones stay untainted.
+    let static_fingerprint = note_static_fingerprint(call, &filter_key, tag.as_deref())?;
+    // Stage 1 (zero DB/catalog I/O, zero taint): verify caller authority,
+    // credentials, grants, egress target, and pure filter arguments up front
+    // so mismatched grants/filters cannot probe the cursor's Space at Stage 2.
     if let Some(prev) = &previous {
+        if prev.static_fingerprint != static_fingerprint {
+            return Err(invalid(ValidationReason::CursorScopeMismatch));
+        }
+        // Stage 2 (zero taint): reject cross-Space cursors before `targets(...)`
+        // invokes `resolve_project` so mismatched foreign project slugs cannot
+        // taint while valid ones stay untainted.
         if let Some(handle) = args.project.as_deref() {
             let (space_slug, _) = session::project_handle(handle)?;
             let resolved_space = session::space_by_slug(call, space_slug).await?;
@@ -241,8 +294,6 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     if foreign_space && (!args.fields.is_empty() || args.path.is_some()) {
         call.commit_external_read();
     }
-    let filter_key = args.fields.canonical_key();
-    let tag = args.tag.map(|tag| lookup_key(&tag));
     let auth = scope.auth();
     let grant = auth
         .spaces()
@@ -688,6 +739,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             NoteContinuation {
                 folder: folder.reference.clone(),
                 scope: folder.history.clone(),
+                static_fingerprint,
                 fingerprint,
                 notes: next_notes,
                 folders: next_folders,
@@ -928,6 +980,7 @@ async fn folder_page(
             .authorize_direct_write(&resource, &resource)
             .is_ok()
         {
+            call.mark_disclosed_write_capability();
             page["createWith"] =
                 json!({ "project": handle, "path": folder_info["path"], "folderPage": true });
         }

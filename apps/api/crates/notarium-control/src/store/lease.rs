@@ -176,16 +176,23 @@ impl LeaseCheck {
 /// Active in-flight operation ownership moved out of `TransactionLease`.
 /// Field drop order is significant: `tx` drops before `slot` so a dropped
 /// future begins rolling back its transaction and immediately releases any
-/// export semaphore permit; explicit `rollback()` awaits rollback completion
-/// strictly before dropping `slot`.
+/// export semaphore permit; explicit `rollback_bounded()` awaits bounded
+/// rollback completion strictly before dropping `slot`.
 pub(super) struct InFlightLease {
     pub tx: LeasedTransaction,
     slot: Option<OwnedSemaphorePermit>,
 }
 impl InFlightLease {
-    pub async fn rollback(self) -> Result<(), PortError> {
+    pub async fn rollback_bounded(self) -> Result<(), PortError> {
         let Self { tx, slot } = self;
-        let result = tx.rollback().await;
+        let result = tokio::time::timeout(WATCHDOG_ROLLBACK_TIMEOUT, tx.rollback())
+            .await
+            .unwrap_or_else(|_| {
+                Err(crate::error::unavailable(
+                    "control lease rollback",
+                    CommitEffect::NotCommitted,
+                ))
+            });
         drop(slot);
         result
     }
@@ -350,8 +357,8 @@ impl TransactionLease {
         }
         taken
     }
-    pub async fn restore(&mut self, active: InFlightLease) {
-        let to_rollback = {
+    pub async fn restore(&mut self, active: InFlightLease) -> Result<(), PortError> {
+        let closed = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(guard.lifecycle, LeaseLifecycle::InFlight) && guard.closed_reason.is_none()
             {
@@ -362,16 +369,23 @@ impl TransactionLease {
                 None
             } else {
                 guard.lifecycle = LeaseLifecycle::Closed;
-                Some(active)
+                let reason = guard
+                    .closed_reason
+                    .clone()
+                    .unwrap_or_else(|| invalid(ValidationReason::InvalidState));
+                Some((active, reason))
             }
         };
-        if let Some(active) = to_rollback {
+        if let Some((active, reason)) = closed {
             self.shutdown.notify_one();
-            let _ = tokio::time::timeout(WATCHDOG_ROLLBACK_TIMEOUT, active.rollback()).await;
-            if let Some(handle) = self.watchdog.take() {
+            let _ = active.rollback_bounded().await;
+            if let Some(handle) = self.watchdog.as_mut() {
                 let _ = handle.await;
+                self.watchdog = None;
             }
+            return Err(reason);
         }
+        Ok(())
     }
     pub fn mark_closed(&mut self) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -410,21 +424,24 @@ impl TransactionLease {
                         ))
                     });
                 drop(slot);
-                if let Some(handle) = self.watchdog.take() {
+                if let Some(handle) = self.watchdog.as_mut() {
                     let _ = handle.await;
+                    self.watchdog = None;
                 }
                 result
             }
             Action::AwaitReaping => {
-                if let Some(handle) = self.watchdog.take() {
+                if let Some(handle) = self.watchdog.as_mut() {
                     let _ = handle.await;
+                    self.watchdog = None;
                 }
                 Ok(())
             }
             Action::Done => {
                 self.shutdown.notify_one();
-                if let Some(handle) = self.watchdog.take() {
+                if let Some(handle) = self.watchdog.as_mut() {
                     let _ = handle.await;
+                    self.watchdog = None;
                 }
                 Ok(())
             }
@@ -450,5 +467,145 @@ impl Drop for TransactionLease {
             drop(tx);
             drop(slot);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notarium_core::ids::RequestId;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use tokio::sync::Semaphore;
+
+    async fn sqlite_read_tx(pool: &sqlx::SqlitePool) -> LeasedTransaction {
+        let tx = pool.begin().await.unwrap();
+        LeasedTransaction::Read(Transaction::Sqlite(tx))
+    }
+
+    fn test_budget(remaining: Duration, cancellation: Cancellation) -> OperationBudget {
+        OperationBudget::new(CallBudget {
+            request: RequestId::from_bytes([0x51; 16]),
+            cancellation,
+            remaining,
+        })
+    }
+
+    #[tokio::test]
+    async fn restore_after_inflight_cancellation_fails_rolls_back_and_releases_slot() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let sem = Arc::new(Semaphore::new(1));
+        let slot = sem.clone().acquire_owned().await.unwrap();
+        let cancel = Cancellation::default();
+        let mut lease = TransactionLease::new(
+            sqlite_read_tx(&pool).await,
+            test_budget(Duration::from_secs(30), cancel.clone()),
+            Arc::new(|| Ok(())),
+            Some(slot),
+        );
+
+        let active = lease.take_for_operation().await.expect("take in-flight");
+        assert_eq!(sem.available_permits(), 0);
+
+        // Cancel while `InFlight`: watchdog records `closed_reason` without touching the active tx.
+        cancel.cancel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let has_reason = lease
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .closed_reason
+                .is_some();
+            if has_reason {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "watchdog must record closed_reason while InFlight"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // `restore()` must surface the cancellation error, roll back `active`, and release `slot`.
+        let err = lease.restore(active).await.unwrap_err();
+        assert!(
+            matches!(err, PortError::Cancelled(_)),
+            "expected Cancelled from restore after in-flight cancellation, got {err:?}"
+        );
+        assert_eq!(
+            sem.available_permits(),
+            1,
+            "semaphore permit must be released after failed restore"
+        );
+        // Pool connection must also be returned cleanly.
+        let one: i64 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(one, 1);
+    }
+
+    #[tokio::test]
+    async fn close_and_drop_racing_with_reaping_state_preserve_slot_release() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        // Case 1: `close()` while `LeaseLifecycle::Reaping` awaits watchdog completion cleanly.
+        let sem1 = Arc::new(Semaphore::new(1));
+        let slot1 = sem1.clone().acquire_owned().await.unwrap();
+        let cancel1 = Cancellation::default();
+        let mut lease1 = TransactionLease::new(
+            sqlite_read_tx(&pool).await,
+            test_budget(Duration::from_secs(30), cancel1.clone()),
+            Arc::new(|| Ok(())),
+            Some(slot1),
+        );
+        cancel1.cancel();
+        lease1.close().await.expect("close during/after reaping");
+        assert_eq!(
+            sem1.available_permits(),
+            1,
+            "close() must wait for reaping rollback and release semaphore permit"
+        );
+
+        // Case 2: `Drop` while explicitly in `LeaseLifecycle::Reaping` leaves reaping intact
+        // so the background task releases the permit cleanly without panicking.
+        let sem2 = Arc::new(Semaphore::new(1));
+        let slot2 = sem2.clone().acquire_owned().await.unwrap();
+        let state2 = Arc::new(std::sync::Mutex::new(LeaseSlot {
+            lifecycle: LeaseLifecycle::Reaping,
+            closed_reason: None,
+        }));
+        let shutdown2 = Arc::new(tokio::sync::Notify::new());
+        let state_bg = Arc::clone(&state2);
+        let bg = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            drop(slot2);
+            state_bg.lock().unwrap().lifecycle = LeaseLifecycle::Closed;
+        });
+        let lease2 = TransactionLease {
+            state: state2,
+            shutdown: shutdown2,
+            budget: test_budget(Duration::from_secs(30), Cancellation::default()),
+            retention: Arc::new(|| Ok(())),
+            watchdog: Some(bg),
+        };
+        drop(lease2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while sem2.available_permits() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "reaping task must still release semaphore permit after TransactionLease::drop"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sem2.available_permits(), 1);
     }
 }

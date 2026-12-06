@@ -239,12 +239,12 @@ async fn authorize_input_thread_tx(
     authorize_chat_write_on_space(auth, &space.space)?;
     forbid_project_agent_run(auth, &space.space)?;
     let head = load_thread_head_tx(tx, &space.scope.space_id, thread).await?;
-    authorize_thread_mutation(auth, &space.space, &head, false)?;
+    authorize_thread_mutation(auth, &space.space, &head, false)?.discard();
     if head.kind == ChatThreadKind::KeeperLog {
         return Err(DomainError::SpaceReadOnly.into());
     }
     let tainted = read_leaf_taint(tx, &space.scope.space_id, thread, leaf).await?;
-    authorize_thread_mutation(auth, &space.space, &head, tainted)?;
+    authorize_thread_mutation(auth, &space.space, &head, tainted)?.discard();
     Ok(head)
 }
 

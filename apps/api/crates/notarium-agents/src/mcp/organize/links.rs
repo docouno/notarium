@@ -402,25 +402,17 @@ async fn plan_link_located(
             let parent = source_snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.parent.clone());
-            if let Some(normalized) = notarium_syntax::extract::normalize_wikilink_leaf(name) {
-                let mut probes: Vec<String> = Vec::with_capacity(2);
-                probes.push(name.to_owned());
-                if normalized != name.as_str() {
-                    probes.push(normalized);
-                }
-                for probe in probes {
-                    if call
-                        .registry
-                        .engine
-                        .resolve_note_target(call.refresh_space(&scope)?, parent.clone(), probe)
-                        .await?
-                        .is_some_and(|found| {
-                            found.space_id == scope.scope().space_id && found.note_id == source
-                        })
-                    {
-                        return Err(invalid(ValidationReason::InvalidQuery));
-                    }
-                }
+            if let Some(normalized) = notarium_syntax::extract::normalize_wikilink_leaf(name)
+                && call
+                    .registry
+                    .engine
+                    .resolve_note_target(call.refresh_space(&scope)?, parent, normalized)
+                    .await?
+                    .is_some_and(|found| {
+                        found.space_id == scope.scope().space_id && found.note_id == source
+                    })
+            {
+                return Err(invalid(ValidationReason::InvalidQuery));
             }
         }
         Target::Stable { .. } => (),

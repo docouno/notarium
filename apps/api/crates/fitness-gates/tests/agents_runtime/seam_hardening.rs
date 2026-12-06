@@ -18319,8 +18319,10 @@ async fn foreign_oracle_and_management_seams(
     }
     assert!(!auth_ora.taint().is_tainted());
 
-    // Valid foreign-Space cursor probed against a different foreign project commits
-    // external-read taint on CursorScopeMismatch.
+    // Valid foreign-Space cursor replayed by a DIFFERENT AgentRun rejects at Stage 1
+    // with CursorScopeMismatch and zero taint (no cross-actor cursor-Space oracle),
+    // while replaying the SAME AgentRun's cursor against a different foreign project
+    // in the same foreign Space commits external-read taint at Stage 3.
     let (_auth_cur_a, acc_cur_a) = make_s1_run(2);
     let page_s2 = local
         .registry
@@ -18336,13 +18338,31 @@ async fn foreign_oracle_and_management_seams(
         .as_str()
         .expect("s2_p1 has >=2 items for cursor")
         .to_owned();
-    let (auth_cur_b, acc_cur_b) = make_s1_run(3);
+    let (auth_cur_other_run, acc_cur_other_run) = make_s1_run(3);
+    let cross_run_err = local
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_cur_other_run, 21),
+            "list_notes",
+            json!({ "project": s2_p3_handle, "cursor": s2_p1_cursor, "limit": 1 }),
+        )
+        .await;
+    assert!(matches!(
+        cross_run_err,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::CursorScopeMismatch
+    ));
+    assert!(
+        !auth_cur_other_run.taint().is_tainted(),
+        "cross-actor cursor replay must reject at Stage 1 with zero taint"
+    );
+    let (auth_cur_b, acc_cur_b) = make_s1_run(2);
     let mismatch_err = local
         .registry
         .call_tool(
-            in_app_ctx(&acc_cur_b, 21),
+            in_app_ctx(&acc_cur_b, 22),
             "list_notes",
-            json!({ "project": s2_p3_handle, "cursor": s2_p1_cursor }),
+            json!({ "project": s2_p3_handle, "cursor": s2_p1_cursor, "limit": 1 }),
         )
         .await;
     assert!(matches!(
@@ -18352,7 +18372,7 @@ async fn foreign_oracle_and_management_seams(
     ));
     assert!(
         auth_cur_b.taint().is_tainted(),
-        "foreign project CursorScopeMismatch must commit BranchTaint"
+        "same-actor foreign project CursorScopeMismatch must commit BranchTaint"
     );
 
     // Search targeting foreign project with empty class intersection still taints.

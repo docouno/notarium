@@ -4325,7 +4325,7 @@ async fn recall_hydration_honors_max_note_tokens_across_batches() {
 
     struct MaxNoteRecipient {
         framing: u32,
-        budget: u32,
+        budget: Option<u32>,
     }
     impl SearchRecipient for MaxNoteRecipient {
         fn admit<'a>(
@@ -4341,7 +4341,7 @@ async fn recall_hydration_honors_max_note_tokens_across_batches() {
             self.framing
         }
         fn max_note_tokens(&self) -> Option<u32> {
-            Some(self.budget)
+            self.budget
         }
     }
 
@@ -4378,8 +4378,9 @@ async fn recall_hydration_honors_max_note_tokens_across_batches() {
     let mut batch = Vec::new();
     let mut small_id = NoteId::from_bytes([0u8; 16]);
     // 18 notes with high lexical score ("recallbatchneedle" repeated) whose chunk
-    // costs ~60 tokens (<= max_per_source 80, but ~60 + framing 42 = ~102 > budget 80),
-    // plus 2 short notes (chunk cost <= 20 tokens, <= 62 <= budget 80) that land in Batch 2.
+    // fits within `max_per_source: 80` on its own (~55 tokens <= 80), yet exceeds
+    // `max_note_tokens: 80` once `framing: 42` is included (~97 > 80); plus 2 short
+    // notes whose chunk + framing fits inside 80 and therefore land in Batch 2.
     for i in 0u16..20 {
         let mut raw = [0u8; 16];
         raw[0] = 0xB2;
@@ -4388,7 +4389,7 @@ async fn recall_hydration_honors_max_note_tokens_across_batches() {
         let body = if i < 18 {
             format!(
                 "recallbatchneedle recallbatchneedle recallbatchneedle {}",
-                "longfillerword ".repeat(18)
+                "longfillerword ".repeat(7)
             )
         } else {
             small_id = nid.clone();
@@ -4425,9 +4426,51 @@ async fn recall_hydration_honors_max_note_tokens_across_batches() {
         token_budget: 131_072,
         max_per_source: Some(80),
     };
+
+    // Control without `max_note_tokens`: Batch-1 notes satisfy `max_per_source: 80`
+    // on their own (`cost <= 80`), so Pass-1 early-stop saturates `top_k = 2` from
+    // Batch 1 before Batch 2 (`small_id`) is hydrated.
+    let without_cap = MaxNoteRecipient {
+        framing: 42,
+        budget: None,
+    };
+    let control = engine
+        .recall_for(context(&scope, &owner), req.clone(), Some(&without_cap))
+        .await
+        .unwrap();
+    assert!(
+        !control.hits.is_empty(),
+        "control recall without max_note_tokens must admit Batch-1 long notes"
+    );
+    assert!(
+        control
+            .hits
+            .iter()
+            .all(|h| h.card.document.provenance().reference().note_id != small_id),
+        "control recall must stop on Batch-1 notes before reaching Batch-2 small_id"
+    );
+    for hit in &control.hits {
+        let chunk_tokens = hit
+            .chunks
+            .first()
+            .expect("Batch-1 long note must carry a hydrated chunk")
+            .part()
+            .tokens();
+        assert!(
+            chunk_tokens <= 80,
+            "Batch-1 chunk ({chunk_tokens} tokens) must fit max_per_source=80 alone so the test proves framing+max_note_tokens is what rejects it"
+        );
+        assert!(
+            chunk_tokens + 42 > 80,
+            "Batch-1 chunk ({chunk_tokens} tokens) + framing (42) must exceed max_note_tokens=80"
+        );
+    }
+
+    // Treatment with `max_note_tokens: Some(80)`: Batch-1 notes fail `cost + framing <= 80`
+    // in Pass-1 early-stop, so hydration advances into Batch 2 and returns `small_id`.
     let recipient = MaxNoteRecipient {
         framing: 42,
-        budget: 80,
+        budget: Some(80),
     };
     let result = engine
         .recall_for(context(&scope, &owner), req, Some(&recipient))

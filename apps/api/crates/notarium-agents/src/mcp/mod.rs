@@ -767,6 +767,26 @@ impl ToolRegistry {
         {
             call.abort_tentative_plans().await;
         }
+        // Pre-telemetry release gate for ExternalMcp: re-check live credential
+        // and grant validity BEFORE recording write-once `agent_calls` telemetry
+        // so a mid-call revocation records `Failed` + `0` `output_bytes` instead
+        // of `Succeeded` with withheld payload bytes or canonical `Conflict`.
+        let mut pre_telemetry_rejected = false;
+        if matches!(call.target, EgressTarget::ExternalMcp)
+            && (result.is_ok() || result.as_ref().is_err_and(should_revalidate_external_error))
+            && let Err(error) = box_tool(|| call.revalidate_external_reads()).await
+        {
+            let mapped = if !tool.read_only_hint() && call.has_committed() {
+                note_tools::batch_operational_error(tool.name(), error, true)
+            } else {
+                error
+            };
+            if should_abort_tentative_plans(&mapped) {
+                call.abort_tentative_plans().await;
+            }
+            result = Err(mapped);
+            pre_telemetry_rejected = true;
+        }
 
         let (outcome, failure) = match &result {
             Ok(_) => (AgentOutcome::Succeeded, None),
@@ -799,11 +819,10 @@ impl ToolRegistry {
         if let Err(error) = telemetry {
             tracing::warn!(code = error.code(), "agent telemetry completion failed");
         }
-        // Single authoritative release gate for ExternalMcp: re-check live
-        // credential and grant validity AFTER telemetry completion so a revoked
-        // PAT/grant can never receive payload bytes or canonical-state-disclosing
-        // DomainErrors (e.g., RevisionConflict / PathConflict / SpaceReadOnly).
-        if matches!(call.target, EgressTarget::ExternalMcp)
+        // Post-telemetry release gate for ExternalMcp: catch any late revocation
+        // that landed while `finish_agent_call` was writing telemetry.
+        if !pre_telemetry_rejected
+            && matches!(call.target, EgressTarget::ExternalMcp)
             && (result.is_ok() || result.as_ref().is_err_and(should_revalidate_external_error))
             && let Err(error) = box_tool(|| call.revalidate_external_reads()).await
         {
@@ -966,6 +985,11 @@ impl<'a> ToolCallContext<'a> {
             .catalog
             .ability_summary(self.account(), identity)
             .await
+    }
+
+    pub(super) fn mark_disclosed_write_capability(&self) {
+        self.check_writes
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(super) fn mark_disclosed_editable_ability(&self) {

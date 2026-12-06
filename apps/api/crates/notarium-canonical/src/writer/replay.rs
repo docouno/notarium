@@ -303,9 +303,9 @@ impl CommandIdentitySpec {
                 }
             }
             ReplayPolicy::Chat(thread, leaf, reads) => {
-                crate::chats::authorize_chat_replay_tx(tx, &srec.space, auth, thread, *leaf)
-                    .await?;
-                let mut taint = notarium_core::auth::PendingTaint::CLEAN;
+                let mut taint =
+                    crate::chats::authorize_chat_replay_tx(tx, &srec.space, auth, thread, *leaf)
+                        .await?;
                 for note in reads {
                     if note.space_id == srec.space.id {
                         taint.merge(

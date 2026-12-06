@@ -366,7 +366,25 @@ async fn prepare_local(
                             .min(Duration::from_secs(5));
                         let observed = match coordinator.coordinator_state_for_update(left).await {
                             Ok(state) => state,
-                            Err(_) => return Err(error),
+                            Err(_) => {
+                                // Coordinator session disconnected after a potentially
+                                // committed reservation; recover and cancel so `planned`
+                                // is not left stranded until process restart.
+                                if let Err(cancel_error) = cancel_candidate_recovering(
+                                    &engine.control,
+                                    coordinator,
+                                    &planned,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        error = ?cancel_error,
+                                        generation = planned.generation.get(),
+                                        "failed to recover disconnected candidate reservation"
+                                    );
+                                }
+                                return Err(error);
+                            }
                         };
                         if observed.active.as_ref() != Some(old)
                             || observed.candidate.as_ref() != Some(&planned)

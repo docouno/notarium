@@ -28,6 +28,7 @@ impl Default for NoteCursors {
 pub(super) struct NoteContinuation {
     pub folder: FolderRef,
     pub scope: HistoryScope,
+    pub static_fingerprint: ContentDigest,
     pub fingerprint: ContentDigest,
     pub notes: Option<KeysetCursor>,
     pub folders: Option<FolderId>,
@@ -81,6 +82,7 @@ mod tests {
                 NoteContinuation {
                     folder: folder.clone(),
                     scope: scope.clone(),
+                    static_fingerprint: ContentDigest::from_bytes([4; 32]),
                     fingerprint: ContentDigest::from_bytes([5; 32]),
                     notes: None,
                     folders: Some(child.clone()),
@@ -116,6 +118,7 @@ mod tests {
                     NoteContinuation {
                         folder: folder.clone(),
                         scope: scope.clone(),
+                        static_fingerprint: ContentDigest::from_bytes([4; 32]),
                         fingerprint: ContentDigest::from_bytes([6; 32]),
                         notes: None,
                         folders: None,

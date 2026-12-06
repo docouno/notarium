@@ -84,6 +84,7 @@ pub(super) struct CandidateLease {
     control: GenerationControl,
     coordinator: GenerationControl,
     candidate: Option<GenerationDescriptor>,
+    pending_reserve: Option<tokio::task::JoinHandle<()>>,
     local_owner: Option<Arc<std::fs::File>>,
     postgres_runtime_guard: Option<Arc<PostgresRuntimeGuard>>,
 }
@@ -99,13 +100,24 @@ impl CandidateLease {
             control,
             coordinator,
             candidate: None,
+            pending_reserve: None,
             local_owner,
             postgres_runtime_guard,
         }
     }
 
-    fn arm(&mut self, candidate: GenerationDescriptor) {
+    fn arm_pending(
+        &mut self,
+        candidate: GenerationDescriptor,
+        reserve_handle: tokio::task::JoinHandle<()>,
+    ) {
         self.candidate = Some(candidate);
+        self.pending_reserve = Some(reserve_handle);
+    }
+
+    fn confirm_reserved(&mut self, candidate: GenerationDescriptor) {
+        self.candidate = Some(candidate);
+        self.pending_reserve = None;
     }
 
     pub(super) fn candidate(&self) -> Option<&GenerationDescriptor> {
@@ -113,17 +125,24 @@ impl CandidateLease {
     }
 
     pub(super) fn disarm(&mut self) -> Option<GenerationDescriptor> {
+        self.pending_reserve = None;
         self.candidate.take()
     }
 
     pub(super) async fn cancel(mut self) {
-        let Some(candidate) = self.candidate.take() else {
+        // Keep `pending_reserve`, `candidate`, and ownership guards in `self`
+        // across `.await` so dropping/cancelling `cancel()` still hands off
+        // strict reserve-then-cancel cleanup to `Drop`.
+        if let Some(handle) = self.pending_reserve.as_mut() {
+            let _ = handle.await;
+            self.pending_reserve = None;
+        }
+        let Some(candidate) = self.candidate.as_ref() else {
             return;
         };
-        let _local_owner = self.local_owner.take();
-        let _pg_guard = self.postgres_runtime_guard.take();
-        let _ = rotation::cancel_candidate_recovering(&self.control, &self.coordinator, &candidate)
+        let _ = rotation::cancel_candidate_recovering(&self.control, &self.coordinator, candidate)
             .await;
+        self.candidate = None;
     }
 }
 
@@ -132,12 +151,16 @@ impl Drop for CandidateLease {
         if let Some(candidate) = self.candidate.take() {
             let control = self.control.clone();
             let coordinator = self.coordinator.clone();
+            let pending_reserve = self.pending_reserve.take();
             let local_owner = self.local_owner.take();
             let postgres_runtime_guard = self.postgres_runtime_guard.take();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     let _local_owner = local_owner;
                     let _pg_guard = postgres_runtime_guard;
+                    if let Some(reserve_handle) = pending_reserve {
+                        let _ = reserve_handle.await;
+                    }
                     let _ =
                         rotation::cancel_candidate_recovering(&control, &coordinator, &candidate)
                             .await;
@@ -197,24 +220,41 @@ pub(super) async fn select(
                     .ok_or_else(|| DomainError::validation(ValidationReason::SequenceOverflow))?,
                 cut_fingerprint: rotation::fingerprint(catalog)?,
             };
-            // Construct and arm the RAII lease BEFORE awaiting reservation so
-            // cancellation while SQLite's `spawn_blocking` write is in flight
-            // still cancels any durably written candidate under cache ownership.
+            // Run `reserve_candidate` inside a tracked task holding cache ownership
+            // guards so cancellation while SQLite's `spawn_blocking` write is in
+            // flight strictly awaits reservation completion BEFORE calling
+            // `cancel_candidate_recovering` and releasing `local_owner`.
             let mut lease = CandidateLease::new(
                 control.clone(),
                 coordinator.clone(),
                 local_owner.clone(),
                 postgres_runtime_guard.clone(),
             );
-            lease.arm(planned.clone());
-            let candidate = match reserve_candidate(coordinator, &old, &planned).await {
-                Ok(candidate) => {
-                    lease.arm(candidate.clone());
+            let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+            let res_coordinator = coordinator.clone();
+            let res_old = old.clone();
+            let res_planned = planned.clone();
+            let res_local = local_owner.clone();
+            let res_pg = postgres_runtime_guard.clone();
+            let reserve_handle = tokio::spawn(async move {
+                let _local = res_local;
+                let _pg = res_pg;
+                let outcome = reserve_candidate(&res_coordinator, &res_old, &res_planned).await;
+                let _ = res_tx.send(outcome);
+            });
+            lease.arm_pending(planned.clone(), reserve_handle);
+            let candidate = match res_rx.await {
+                Ok(Ok(candidate)) => {
+                    lease.confirm_reserved(candidate.clone());
                     candidate
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     lease.cancel().await;
                     return Err(error);
+                }
+                Err(_) => {
+                    lease.cancel().await;
+                    return Err(not_ready());
                 }
             };
             let open_candidate = async {
