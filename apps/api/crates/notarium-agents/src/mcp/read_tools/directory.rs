@@ -8,10 +8,10 @@ use super::{
 };
 use notarium_core::{
     DomainError,
-    auth::ResourceFacts,
+    auth::{ChatAudience, ResourceFacts},
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{ContentDigest, EpisodeId},
+    ids::{ContentDigest, EpisodeId, SpaceId},
     model::{Lifecycle, LifecycleMask},
     ports::{FolderSnapshot, GetNote, NoteQuery, PageLimit, SpaceContext},
     query::{ReadRequest, SortSpec},
@@ -37,8 +37,10 @@ struct Args {
 
 fn note_static_fingerprint(
     call: &ToolCallContext<'_>,
+    space_id: &SpaceId,
     filter_key: &impl serde::Serialize,
     tag: Option<&str>,
+    limit: PageLimit,
 ) -> Result<ContentDigest, PortError> {
     let auth = &call.auth;
     let receiver = match &call.target {
@@ -49,28 +51,32 @@ fn note_static_fingerprint(
             primary_project,
         } => Some((provider, model, primary_project)),
     };
-    let grants: Vec<_> = auth
-        .spaces()
-        .iter()
-        .map(|(space_id, grant)| {
-            (
-                space_id,
-                grant.role,
-                &grant.read_classes,
-                &grant.project_root,
-            )
-        })
-        .collect();
+    let audience_tag = match auth.chat_audience() {
+        None => 0u8,
+        Some(ChatAudience::Personal) => 1u8,
+        Some(ChatAudience::Shared) => 2u8,
+    };
+    let grant = auth.spaces().get(space_id).map(|grant| {
+        (
+            grant.role,
+            &grant.read_classes,
+            &grant.write_classes,
+            &grant.project_root,
+        )
+    });
     let encoded = serde_json::to_vec(&(
-        "notarium.mcp.list_notes.cursor.v2",
+        "notarium.mcp.list_notes.cursor.v3",
         auth.principal(),
         command_actor(auth),
         auth.bearer_scope(),
         auth.pinned_write_space(),
-        grants,
+        audience_tag,
+        space_id,
+        grant,
         receiver,
         filter_key,
         tag,
+        limit.get(),
     ))
     .map_err(|_| invalid(ValidationReason::InvalidState))?;
     Ok(ContentDigest::from_bytes(
@@ -92,11 +98,18 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         .as_deref()
         .map(|raw| call.registry.note_cursors.open(call.auth.principal(), raw))
         .transpose()?;
-    let static_fingerprint = note_static_fingerprint(call, &filter_key, tag.as_deref())?;
     // Stage 1 (zero DB/catalog I/O, zero taint): verify caller authority,
-    // credentials, grants, egress target, and pure filter arguments up front
-    // so mismatched grants/filters cannot probe the cursor's Space at Stage 2.
+    // credentials, cursor-Space grant (including write classes), chat audience,
+    // egress target, limit, and pure filter arguments up front so mismatched
+    // grants/filters/limits cannot probe the cursor's Space at Stage 2.
     if let Some(prev) = &previous {
+        let static_fingerprint = note_static_fingerprint(
+            call,
+            &prev.scope.space_id,
+            &filter_key,
+            tag.as_deref(),
+            limit,
+        )?;
         if prev.static_fingerprint != static_fingerprint {
             return Err(invalid(ValidationReason::CursorScopeMismatch));
         }
@@ -307,13 +320,20 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             primary_project,
         } => Some((provider, model, primary_project)),
     };
+    let audience_tag = match auth.chat_audience() {
+        None => 0u8,
+        Some(ChatAudience::Personal) => 1u8,
+        Some(ChatAudience::Shared) => 2u8,
+    };
     let encoded = serde_json::to_vec(&(
         auth.principal(),
         command_actor(auth),
         auth.bearer_scope(),
+        audience_tag,
         receiver,
         grant.role,
         &grant.read_classes,
+        &grant.write_classes,
         &grant.project_root,
         &target.project,
         &folder.reference,
@@ -323,20 +343,13 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     ))
     .map_err(|_| invalid(ValidationReason::InvalidState))?;
     let fingerprint = ContentDigest::from_bytes(*blake3::hash(&encoded).as_bytes());
-    if let Some(previous) = &previous {
-        if let Err(error) = scope.scope().check(&previous.scope) {
-            if foreign_space && targeted_project && !matches!(error, DomainError::ResourceNotFound)
-            {
-                call.commit_external_read();
-            }
-            return Err(error.into());
+    if let Some(previous) = &previous
+        && (previous.folder != folder.reference || previous.fingerprint != fingerprint)
+    {
+        if foreign_space && targeted_project {
+            call.commit_external_read();
         }
-        if previous.folder != folder.reference || previous.fingerprint != fingerprint {
-            if foreign_space && targeted_project {
-                call.commit_external_read();
-            }
-            return Err(invalid(ValidationReason::CursorScopeMismatch));
-        }
+        return Err(invalid(ValidationReason::CursorScopeMismatch));
     }
     let folder_info = match corpus::folder_metadata(call, &scope, &folder).await {
         Ok(info) => info,
@@ -378,7 +391,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 classes: [DocClass::UserDoc].into(),
                 lifecycle: LifecycleMask::Active,
                 filter,
-                tag,
+                tag: tag.clone(),
                 sort: SortSpec::default(),
                 limit,
             },
@@ -734,6 +747,19 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         output["total"] = json!(total);
     }
     if next_notes.is_some() || next_folders.is_some() {
+        let static_fingerprint = match note_static_fingerprint(
+            call,
+            &folder.reference.space_id,
+            &filter_key,
+            tag.as_deref(),
+            limit,
+        ) {
+            Ok(fp) => fp,
+            Err(error) => {
+                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
+                return Err(error);
+            }
+        };
         let token = match call.registry.note_cursors.insert(
             call.auth.principal().clone(),
             NoteContinuation {

@@ -588,7 +588,7 @@ async fn purge_note_inner(
         Err(PortError::Unavailable(failure))
             if failure.effect() == notarium_core::error::CommitEffect::NotCommitted =>
         {
-            if let Some((pending, response)) = deadline
+            if let Some((pending, response, pending_taint)) = deadline
                 .prepare(&ctx.budget, || {
                     load_pending_purge_for_idempotency(store, &space_rec.scope, &idemp)
                 })
@@ -604,6 +604,7 @@ async fn purge_note_inner(
                     rmp_serde::from_slice(&response).map_err(|err| {
                         unknown_commit_outcome("decode_resumed_purge_resp", err.to_string())
                     })?;
+                pending_taint.commit(ctx.auth());
                 return Ok(stored.into_committed());
             }
             if let Some(receipt) = deadline
@@ -622,6 +623,7 @@ async fn purge_note_inner(
                     committed.receipt.seq(),
                     true,
                 );
+                receipt.pending_taint.commit(ctx.auth());
                 return Ok(committed);
             }
             Err(unavailable_retryable(
@@ -754,6 +756,7 @@ pub(crate) async fn mint_and_purge_impl(
                         .await?
                 {
                     if receipt.command_hash != check_id.command_hash {
+                        receipt.pending_taint.discard();
                         return Err(DomainError::IdempotencyKeyReused.into());
                     }
                     return Ok(Some(receipt));
@@ -794,7 +797,8 @@ pub(crate) async fn mint_and_purge_impl(
     let existing = deadline.prepare(&ctx.budget, read_existing).await?;
     if let Some(mut receipt) = existing {
         if receipt.status != "completed" {
-            if let Some((pending, _)) = deadline
+            let mut delivery_taint = receipt.pending_taint;
+            if let Some((pending, _, resume_taint)) = deadline
                 .prepare(&ctx.budget, || {
                     load_pending_purge_for_idempotency(store, &space_rec.scope, &idemp)
                 })
@@ -804,12 +808,14 @@ pub(crate) async fn mint_and_purge_impl(
                     err => unknown_commit_outcome("lookup_pending_mint_purge", err.to_string()),
                 })?
             {
+                delivery_taint.merge(resume_taint);
                 store.inner.live_visibility.record_erasure(
                     &pending.scope,
                     pending.canonical_seq,
                     true,
                 );
                 finish_committed_purge(store, &pending, &ctx.budget, &deadline).await?;
+                receipt.pending_taint = delivery_taint;
             } else if let Some(completed) = deadline
                 .prepare(&ctx.budget, || {
                     load_completed_receipt_for_idempotency(store, &space_rec.scope, &idemp)
@@ -820,8 +826,10 @@ pub(crate) async fn mint_and_purge_impl(
                     err => unknown_commit_outcome("lookup_completed_mint_purge", err.to_string()),
                 })?
             {
+                delivery_taint.discard();
                 receipt = completed;
             } else {
+                delivery_taint.discard();
                 return Err(unknown_commit_outcome(
                     "missing_pending_purge",
                     "unfinished receipt missing purge state",
@@ -840,6 +848,7 @@ pub(crate) async fn mint_and_purge_impl(
                 true,
             );
         }
+        receipt.pending_taint.commit(ctx.auth());
         return Ok(committed);
     }
     let staged_ticket = deadline
@@ -1277,7 +1286,7 @@ pub(crate) async fn mint_and_purge_impl(
         Err(PortError::Unavailable(failure))
             if failure.effect() == notarium_core::error::CommitEffect::NotCommitted =>
         {
-            if let Some((pending, response)) = deadline
+            if let Some((pending, response, pending_taint)) = deadline
                 .prepare(&ctx.budget, || {
                     load_pending_purge_for_idempotency(store, &space_rec.scope, &idemp)
                 })
@@ -1293,6 +1302,7 @@ pub(crate) async fn mint_and_purge_impl(
                     .map_err(|err| {
                         unknown_commit_outcome("decode_resumed_mint_purge_resp", err.to_string())
                     })?;
+                pending_taint.commit(ctx.auth());
                 return Ok(stored.into_committed());
             }
             if let Some(receipt) = deadline
@@ -1311,6 +1321,7 @@ pub(crate) async fn mint_and_purge_impl(
                     committed.receipt.seq(),
                     true,
                 );
+                receipt.pending_taint.commit(ctx.auth());
                 return Ok(committed);
             }
             Err(unavailable_retryable(
@@ -2106,7 +2117,14 @@ async fn load_pending_purge_for_idempotency(
     store: &CanonicalStore,
     scope: &HistoryScope,
     idemp: &CommandIdentitySpec,
-) -> Result<Option<(PendingPurgeExecution, Vec<u8>)>, PortError> {
+) -> Result<
+    Option<(
+        PendingPurgeExecution,
+        Vec<u8>,
+        notarium_core::auth::PendingTaint,
+    )>,
+    PortError,
+> {
     if let Some(guard) = idemp.canonical_effect() {
         guard.check()?;
     }
@@ -2182,8 +2200,9 @@ async fn load_pending_purge_for_idempotency(
                 let Some((purge_id, hash_bytes, old_note_raw, ret_json, resp_msgpack, seq)) = raw else {
                     return Ok(None);
                 };
-                idemp_cl.authorize_replay(tx, &scope_cl).await?;
+                let pending_taint = idemp_cl.authorize_replay(tx, &scope_cl).await?;
                 if idemp_cl.command_hash.as_bytes() != hash_bytes.as_slice() {
+                    pending_taint.discard();
                     return Err(DomainError::IdempotencyKeyReused.into());
                 }
                 let old_note_id = NoteId::parse(&old_note_raw).map_err(|_| {
@@ -2194,16 +2213,20 @@ async fn load_pending_purge_for_idempotency(
                         internal_not_committed("corrupt_pending_purge_ret", err.to_string())
                     })?;
 
-                Ok(Some((PendingPurgeExecution {
-                    purge_id,
-                    scope: scope_cl,
-                    active_epoch: space_rec.active_epoch,
-                    actor_id: idemp_cl.actor.as_str().to_owned(),
-                    idempotency_key: idemp_cl.command_key.as_str().to_owned(),
-                    old_note_id,
-                    canonical_seq: crate::codec::i64_to_space_seq(seq)?,
-                    retirement_ids,
-                }, resp_msgpack)))
+                Ok(Some((
+                    PendingPurgeExecution {
+                        purge_id,
+                        scope: scope_cl,
+                        active_epoch: space_rec.active_epoch,
+                        actor_id: idemp_cl.actor.as_str().to_owned(),
+                        idempotency_key: idemp_cl.command_key.as_str().to_owned(),
+                        old_note_id,
+                        canonical_seq: crate::codec::i64_to_space_seq(seq)?,
+                        retirement_ids,
+                    },
+                    resp_msgpack,
+                    pending_taint,
+                )))
             })
         })
         .await?;
@@ -2233,11 +2256,13 @@ async fn load_completed_receipt_for_idempotency(
                     return Ok(None);
                 };
                 if receipt.command_hash != idemp_cl.command_hash {
+                    receipt.pending_taint.discard();
                     return Err(DomainError::IdempotencyKeyReused.into());
                 }
                 if receipt.status == "completed" {
                     Ok(Some(receipt))
                 } else {
+                    receipt.pending_taint.discard();
                     Ok(None)
                 }
             })

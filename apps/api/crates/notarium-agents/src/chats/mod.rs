@@ -1470,8 +1470,14 @@ impl AgentRunSupervisor {
         };
 
         state.cancellation.cancel();
+        let mut launch_internal_retries = 0u8;
         match self
-            .settle_unpublished_claim(&state, launch_deadline, SettlementPolicy::PreservePending)
+            .settle_unpublished_claim(
+                &state,
+                launch_deadline,
+                SettlementPolicy::PreservePending,
+                &mut launch_internal_retries,
+            )
             .await
         {
             ClaimSettlement::Pending => {
@@ -1562,7 +1568,22 @@ impl AgentRunSupervisor {
         run: &ActiveRun,
         deadline: Instant,
         policy: SettlementPolicy,
+        internal_retries: &mut u8,
     ) -> ClaimSettlement {
+        const MAX_DRAIN_INTERNAL_RETRIES: u8 = 8;
+        fn should_retry_cleanup(error: &PortError, internal_retries: &mut u8) -> bool {
+            if !queue::retry_cleanup(error) {
+                return false;
+            }
+            if matches!(error, PortError::Internal(_)) {
+                if *internal_retries >= MAX_DRAIN_INTERNAL_RETRIES {
+                    return false;
+                }
+                *internal_retries = internal_retries.saturating_add(1);
+            }
+            true
+        }
+
         let engine = self.inner.registry.engine();
         let request = ChatRunRequest {
             thread: run.thread.clone(),
@@ -1573,10 +1594,9 @@ impl AgentRunSupervisor {
         let mut empty_rechecks = 0u8;
         loop {
             let owner_live = run.owner.check().is_ok();
-            let shutting_down = self.inner.shutdown.is_cancelled();
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return if owner_live && !shutting_down {
+                return if owner_live && !self.inner.shutdown.is_cancelled() {
                     ClaimSettlement::Uncertain
                 } else {
                     ClaimSettlement::Abandoned
@@ -1593,7 +1613,7 @@ impl AgentRunSupervisor {
                 Ok(FinishChatRunOutcome::Changed) => return ClaimSettlement::Changed,
                 Ok(FinishChatRunOutcome::Pending)
                     if owner_live
-                        && !shutting_down
+                        && !self.inner.shutdown.is_cancelled()
                         && policy == SettlementPolicy::PreservePending =>
                 {
                     return ClaimSettlement::Pending;
@@ -1606,131 +1626,138 @@ impl AgentRunSupervisor {
                     let Ok(list_ctx) = run.settlement_context_bounded(
                         deadline.saturating_duration_since(Instant::now()),
                     ) else {
-                        return if !shutting_down && run.owner.check().is_ok() {
+                        return if !self.inner.shutdown.is_cancelled() && run.owner.check().is_ok() {
                             ClaimSettlement::Uncertain
                         } else {
                             ClaimSettlement::Abandoned
                         };
                     };
-                    let items = match engine
+                    let (items, list_succeeded) = match engine
                         .list_pending_chat_inputs(list_ctx, run.thread.clone())
                         .await
                     {
-                        Ok(items) => items,
+                        Ok(items) => (items, true),
                         Err(error) => {
-                            return if queue::retry_cleanup(&error)
-                                && !shutting_down
+                            if should_retry_cleanup(&error, internal_retries)
                                 && run.owner.check().is_ok()
                             {
-                                ClaimSettlement::Uncertain
+                                if !self.inner.shutdown.is_cancelled() {
+                                    // Release the thread gate so `run_task` backs off
+                                    // and retries `drain_locked` before dismissing.
+                                    return ClaimSettlement::Uncertain;
+                                }
+                                // During shutdown, `run_task` does not retry `Uncertain`;
+                                // fall through to bounded backoff retry until `deadline`.
+                                (Vec::new(), false)
                             } else {
-                                ClaimSettlement::Abandoned
-                            };
+                                return ClaimSettlement::Abandoned;
+                            }
                         }
                     };
-                    if items.is_empty() {
-                        // Queue just emptied between `finish_run_if_queue_empty` and
-                        // `list_pending_chat_inputs`; re-check finish instead of abandoning.
+                    if !list_succeeded {
+                        // Fall through to bounded exponential backoff below.
+                    } else if items.is_empty() {
                         if empty_rechecks < 2 {
                             empty_rechecks += 1;
                             continue;
                         }
-                        return if shutting_down {
-                            ClaimSettlement::Abandoned
-                        } else {
-                            ClaimSettlement::Uncertain
-                        };
-                    }
-                    empty_rechecks = 0;
-                    let mut dismissed_any = false;
-                    let mut saw_retryable_err = false;
-                    for item in items {
                         if run.owner.check().is_err() {
                             return ClaimSettlement::Abandoned;
                         }
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            return if shutting_down || self.inner.shutdown.is_cancelled() {
-                                ClaimSettlement::Abandoned
-                            } else {
-                                ClaimSettlement::Uncertain
-                            };
+                        if !self.inner.shutdown.is_cancelled() {
+                            return ClaimSettlement::Uncertain;
                         }
-                        let key = PendingCredentialKey {
-                            scope: run.scope.clone(),
-                            thread: run.thread.clone(),
-                            input: item.id,
-                        };
-                        let Ok(dismiss_ctx) = run.settlement_context_bounded(rem) else {
-                            return if !shutting_down
-                                && !self.inner.shutdown.is_cancelled()
-                                && run.owner.check().is_ok()
-                            {
-                                ClaimSettlement::Uncertain
-                            } else {
-                                ClaimSettlement::Abandoned
-                            };
-                        };
-                        match engine
-                            .dismiss_chat_input(
-                                dismiss_ctx,
-                                DismissPending {
-                                    thread: run.thread.clone(),
-                                    input: key.input.clone(),
-                                },
-                            )
-                            .await
-                        {
-                            Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                                self.inner.revocations.finish_pending(&key);
-                                dismissed_any = true;
-                            }
-                            Err(err) if queue::retry_cleanup(&err) => {
-                                saw_retryable_err = true;
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    if dismissed_any {
-                        continue;
-                    }
-                    return if shutting_down
-                        || self.inner.shutdown.is_cancelled()
-                        || run.owner.check().is_err()
-                    {
-                        ClaimSettlement::Abandoned
-                    } else if saw_retryable_err {
-                        ClaimSettlement::Uncertain
                     } else {
-                        ClaimSettlement::Pending
-                    };
+                        empty_rechecks = 0;
+                        let mut dismissed_any = false;
+                        let mut saw_retryable_err = false;
+                        for item in items {
+                            if run.owner.check().is_err() {
+                                return ClaimSettlement::Abandoned;
+                            }
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                return if self.inner.shutdown.is_cancelled() {
+                                    ClaimSettlement::Abandoned
+                                } else {
+                                    ClaimSettlement::Uncertain
+                                };
+                            }
+                            let key = PendingCredentialKey {
+                                scope: run.scope.clone(),
+                                thread: run.thread.clone(),
+                                input: item.id,
+                            };
+                            let Ok(dismiss_ctx) = run.settlement_context_bounded(rem) else {
+                                return if !self.inner.shutdown.is_cancelled()
+                                    && run.owner.check().is_ok()
+                                {
+                                    ClaimSettlement::Uncertain
+                                } else {
+                                    ClaimSettlement::Abandoned
+                                };
+                            };
+                            match engine
+                                .dismiss_chat_input(
+                                    dismiss_ctx,
+                                    DismissPending {
+                                        thread: run.thread.clone(),
+                                        input: key.input.clone(),
+                                    },
+                                )
+                                .await
+                            {
+                                Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                                    self.inner.revocations.finish_pending(&key);
+                                    dismissed_any = true;
+                                }
+                                Err(err) if should_retry_cleanup(&err, internal_retries) => {
+                                    saw_retryable_err = true;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if dismissed_any {
+                            continue;
+                        }
+                        if !saw_retryable_err || run.owner.check().is_err() {
+                            // Every remaining pending item failed with a non-retryable (or
+                            // internal-retry-exhausted) error; abandon instead of looping
+                            // indefinitely on `Pending`.
+                            return ClaimSettlement::Abandoned;
+                        }
+                        if !self.inner.shutdown.is_cancelled() {
+                            return ClaimSettlement::Uncertain;
+                        }
+                    }
                 }
                 Ok(FinishChatRunOutcome::Pending) => {
-                    return if shutting_down || !owner_live {
+                    return if self.inner.shutdown.is_cancelled() || !owner_live {
                         ClaimSettlement::Abandoned
                     } else {
                         ClaimSettlement::Pending
                     };
                 }
-                Err(error) if !queue::retry_cleanup(&error) => {
+                Err(error) if !should_retry_cleanup(&error, internal_retries) || !owner_live => {
                     return ClaimSettlement::Abandoned;
                 }
-                _ if !owner_live || shutting_down => {
-                    return ClaimSettlement::Abandoned;
-                }
-                _ => (),
+                Err(_) => (),
             }
             let wait = delay.min(deadline.saturating_duration_since(Instant::now()));
             if wait.is_zero() {
-                return if owner_live && !self.inner.shutdown.is_cancelled() {
+                return if run.owner.check().is_ok() && !self.inner.shutdown.is_cancelled() {
                     ClaimSettlement::Uncertain
                 } else {
                     ClaimSettlement::Abandoned
                 };
             }
-            tokio::select! {
-                () = tokio::time::sleep(wait) => (),
-                () = self.inner.shutdown.cancelled() => continue,
+            if self.inner.shutdown.is_cancelled() {
+                tokio::time::sleep(wait).await;
+            } else {
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => (),
+                    () = self.inner.shutdown.cancelled() => continue,
+                }
             }
             delay = (delay * 2).min(Duration::from_secs(2));
         }

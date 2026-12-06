@@ -101,21 +101,12 @@ impl Calendar {
             .ok_or_else(invalid_timestamp)
     }
 
-    pub(super) fn validate_slot(&self, slot: i64, active: bool) -> DomainResult<()> {
+    pub(super) fn validate_slot(&self, slot: i64) -> DomainResult<()> {
         let normalized = self.civil_slot_ms(slot)?;
         if normalized != slot {
             return Err(invalid_timestamp());
         }
-        let at = Timestamp::from_unix_parts(slot.div_euclid(1000), 0)?;
-        if active {
-            let mut previous = slot;
-            for following in self.after_with_floor(at, Some(slot))?.take(2) {
-                if following.saturating_sub(previous) < MIN_INTERVAL_MS {
-                    return Err(DomainError::validation(ValidationReason::InvalidQuery));
-                }
-                previous = following;
-            }
-        }
+        let _ = Timestamp::from_unix_parts(slot.div_euclid(1000), 0)?;
         Ok(())
     }
 }
@@ -142,11 +133,10 @@ pub(crate) fn validate_stored_calendar(
     cron: &str,
     zone: &str,
     slot: Option<i64>,
-    active: bool,
 ) -> DomainResult<()> {
     let calendar = Calendar::parse(cron, zone)?;
     if let Some(slot) = slot {
-        calendar.validate_slot(slot, active)?;
+        calendar.validate_slot(slot)?;
     }
     Ok(())
 }
@@ -177,7 +167,7 @@ mod tests {
             calendar.civil_slot_ms(fold),
             Ok(first.unix_seconds() * 1000)
         );
-        assert!(calendar.validate_slot(fold, true).is_err());
+        assert!(calendar.validate_slot(fold).is_err());
         let before = tick("2026-03-01T07:30:00Z");
         assert_eq!(
             compute_next_slot("0 30 2 * * Sun *", "America/New_York", before, before),
@@ -218,7 +208,7 @@ mod tests {
             .unwrap()
             .unix_seconds()
             * 1000;
-        assert!(cal.validate_slot(slot, true).is_ok());
+        assert!(cal.validate_slot(slot).is_ok());
 
         // Degenerate spring-forward DST gap scan stays bounded (hits MAX_CALENDAR_SCAN_CANDIDATES
         // across 60 candidates/year x 75 years = 4500 > 4096 inside the 2nd-Sunday gap and stops).
@@ -241,17 +231,17 @@ mod tests {
         let slot_44 = Timestamp::parse("1972-01-07T00:44:00Z").unwrap();
         assert!(
             monrovia
-                .validate_slot(slot_42.unix_seconds() * 1000, true)
+                .validate_slot(slot_42.unix_seconds() * 1000)
                 .is_ok()
         );
         assert!(
             monrovia
-                .validate_slot(slot_43.unix_seconds() * 1000, true)
+                .validate_slot(slot_43.unix_seconds() * 1000)
                 .is_ok()
         );
         assert!(
             monrovia
-                .validate_slot(slot_44.unix_seconds() * 1000, true)
+                .validate_slot(slot_44.unix_seconds() * 1000)
                 .is_ok()
         );
         assert_eq!(

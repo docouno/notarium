@@ -20,7 +20,7 @@ use crate::{
         target::*,
     },
 };
-use approvals::{ApprovalDbCheck, ScheduleScope, note_refs, system_names};
+use approvals::{ApprovalDbCheck, PinnedScheduleApproval, ScheduleScope, note_refs, system_names};
 use calendar::Calendar;
 pub(crate) use calendar::validate_stored_calendar;
 use notarium_core::{
@@ -83,7 +83,7 @@ fn validate(
     }
     let calendar = Calendar::parse(&def.cron, &def.timezone)?;
     if let Some(slot) = next_slot {
-        calendar.validate_slot(ms(slot)?, true)?;
+        calendar.validate_slot(ms(slot)?)?;
     }
     Ok(())
 }

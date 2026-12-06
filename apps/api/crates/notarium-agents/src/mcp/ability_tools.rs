@@ -556,6 +556,7 @@ async fn resolve_ability_target_scope(
     explicit_project: Option<&str>,
     project_ref: Option<&FolderRef>,
     episode: Option<&EpisodeId>,
+    preloaded_episode: Option<&notarium_core::ports::AgentEpisode>,
     include_all_projects: bool,
 ) -> Result<AbilityTargetScope, PortError> {
     let external = matches!(call.target, EgressTarget::ExternalMcp);
@@ -564,15 +565,19 @@ async fn resolve_ability_target_scope(
     let explicit_project_constraint = project_ref.is_some() || explicit_project.is_some();
 
     if !explicit_project_constraint && let Some(sp) = explicit_space {
-        let loaded_episode = match episode {
-            Some(id) => Some(
+        let fetched_episode = if preloaded_episode.is_none()
+            && let Some(id) = episode
+        {
+            Some(
                 call.registry
                     .control
                     .get_episode(call.account(), id.clone())
                     .await?,
-            ),
-            None => None,
+            )
+        } else {
+            None
         };
+        let loaded_episode = preloaded_episode.or(fetched_episode.as_ref());
         let resolved = session::resolve_space_raw(call, sp).await?;
         let space_id = resolved.scope().space_id.clone();
         space_cache.insert(space_id.clone(), Some(resolved.clone()));
@@ -602,7 +607,6 @@ async fn resolve_ability_target_scope(
             grant_root.or(in_app_primary)
         } else {
             let same_space_hint = loaded_episode
-                .as_ref()
                 .filter(|ep| {
                     !ep.diagnostics
                         .contains(&EpisodeDiagnostic::ProjectUnavailable)
@@ -631,6 +635,9 @@ async fn resolve_ability_target_scope(
     }
     let project = match project_ref {
         Some(proj) => Some(proj.clone()),
+        None if preloaded_episode.is_some() => {
+            session::selected_project_for_episode(call, explicit_project, preloaded_episode).await?
+        }
         None => session::selected_project(call, explicit_project, episode).await?,
     };
     let explicit_space_id = match explicit_space {
@@ -913,15 +920,17 @@ async fn list_with_project(
     )?;
     // Stage 1 (zero DB/catalog I/O, zero taint): verify caller authority,
     // credentials, grants, egress target, and pure filter arguments up front.
+    let mut preloaded_episode: Option<notarium_core::ports::AgentEpisode> = None;
     if let Some(saved) = &continuation {
         if saved.static_fingerprint != static_fingerprint {
             return Err(invalid(ValidationReason::CursorScopeMismatch));
         }
         // Stage 2 (zero taint, before `resolve_project` or foreign admission):
         // check ALL cross-Space target mismatches first (`ResourceNotFound`),
-        // matching `resolve_ability_target_scope` precedence (`space`/`project`
-        // override `session`), and only then enforce same-Space presence checks
-        // (`CursorScopeMismatch`).
+        // matching `resolve_ability_target_scope` precedence (`space`/`project_ref`/
+        // `project` override `session` and `InAppProvider.primary_project`), and
+        // pass any loaded episode snapshot into `resolve_ability_target_scope`
+        // so Stage 2 and Stage 3 observe the exact same episode state.
         let cross_space_mismatch = |space_id: &SpaceId| {
             saved
                 .target_space
@@ -942,7 +951,12 @@ async fn list_with_project(
             None
         };
         let mut has_project_target = false;
-        if let Some(handle) = args.project.as_deref() {
+        if let Some(proj) = project_ref {
+            if cross_space_mismatch(&proj.space_id) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            has_project_target = true;
+        } else if let Some(handle) = args.project.as_deref() {
             let (space_slug, _) = session::project_handle(handle)?;
             let resolved_space = session::space_by_slug(call, space_slug).await?;
             let space_id = resolved_space.scope().space_id.clone();
@@ -950,31 +964,39 @@ async fn list_with_project(
                 return Err(DomainError::ResourceNotFound.into());
             }
             has_project_target = true;
-        } else if let Some(proj) = project_ref {
-            if cross_space_mismatch(&proj.space_id) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            has_project_target = true;
-        } else if resolved_explicit_space.is_none()
-            && let Some(ep_id) = args.session.as_ref()
-        {
+        } else if let Some(ep_id) = args.session.as_ref() {
             let loaded = call
                 .registry
                 .control
                 .get_episode(call.account(), ep_id.clone())
                 .await?;
-            if loaded
-                .diagnostics
-                .contains(&EpisodeDiagnostic::ProjectUnavailable)
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            if let Some(hint) = loaded.project_hint.as_ref() {
-                if cross_space_mismatch(&hint.space_id) {
+            if resolved_explicit_space.is_none() {
+                if loaded
+                    .diagnostics
+                    .contains(&EpisodeDiagnostic::ProjectUnavailable)
+                {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                has_project_target = true;
+                if let Some(hint) = loaded.project_hint.as_ref() {
+                    if cross_space_mismatch(&hint.space_id) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    has_project_target = true;
+                }
             }
+            preloaded_episode = Some(loaded);
+        }
+        if resolved_explicit_space.is_none()
+            && !has_project_target
+            && let EgressTarget::InAppProvider {
+                primary_project: Some(pp),
+                ..
+            } = &call.target
+        {
+            if cross_space_mismatch(&pp.space_id) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            has_project_target = true;
         }
         if resolved_explicit_space != saved.explicit_space_id {
             return Err(invalid(ValidationReason::CursorScopeMismatch));
@@ -993,6 +1015,7 @@ async fn list_with_project(
         args.project.as_deref(),
         project_ref,
         args.session.as_ref(),
+        preloaded_episode.as_ref(),
         include_all_projects,
     )
     .await?;
@@ -1418,6 +1441,7 @@ async fn resolve_ability(
         explicit_project,
         project_ref,
         episode,
+        None,
         false,
     )
     .await?;

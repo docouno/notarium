@@ -807,33 +807,62 @@ pub(super) async fn resolve_note(
                 if space.space.lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                match NoteId::parse(&target) {
-                    Ok(note_id) => {
-                        let Some(read_taint) = super::folders::is_note_live_readable_filtered_tx(
-                            tx,
-                            &space.space,
-                            &auth,
-                            &note_id,
-                            true,
-                        )
-                        .await?
-                        else {
-                            return Ok(None);
-                        };
-                        Ok(Some((
+                // Mirror projection wikilink classification:
+                // - v1 `NoteId` (`note_...`): stable ID lookup only.
+                // - legacy `NoteId` (raw 32-hex): try ID lookup first, then alias/slug fallback.
+                // - other authored targets (including `.md`-suffixed legacy-ID-shaped names):
+                //   normalize leaf (stripping `.md` when no `/` is present) and resolve strictly
+                //   by alias/slug/title, never by `NoteId`.
+                if let Ok(note_id) = NoteId::parse_v1(&target) {
+                    let Some(read_taint) = super::folders::is_note_live_readable_filtered_tx(
+                        tx,
+                        &space.space,
+                        &auth,
+                        &note_id,
+                        true,
+                    )
+                    .await?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(Some((
+                        NoteRef {
+                            space_id: scope.space_id,
+                            note_id,
+                        },
+                        read_taint,
+                    )))
+                } else if let Ok(note_id) = NoteId::parse(&target) {
+                    if let Some(read_taint) = super::folders::is_note_live_readable_filtered_tx(
+                        tx,
+                        &space.space,
+                        &auth,
+                        &note_id,
+                        true,
+                    )
+                    .await?
+                    {
+                        return Ok(Some((
                             NoteRef {
                                 space_id: scope.space_id,
                                 note_id,
                             },
                             read_taint,
-                        )))
+                        )));
                     }
-                    Err(_) => {
-                        super::folders::resolve_note_alias_tx(
-                            tx, &space, &auth, parent, &target, true,
-                        )
+                    super::folders::resolve_note_alias_tx(tx, &space, &auth, parent, &target, true)
                         .await
-                    }
+                } else {
+                    let lookup = if target.contains('/') {
+                        target
+                    } else {
+                        match notarium_syntax::extract::normalize_wikilink_leaf(&target) {
+                            Some(normalized) => normalized,
+                            None => return Ok(None),
+                        }
+                    };
+                    super::folders::resolve_note_alias_tx(tx, &space, &auth, parent, &lookup, true)
+                        .await
                 }
             })
         })
@@ -1247,16 +1276,15 @@ async fn existing_prefix_tx(
     let base_ancestry = folders
         .load_ancestry_tx(tx, &space.scope.space_id, &parent, true)
         .await?;
-    let mut taint = notarium_core::auth::TaintScope::new(auth);
-    taint.stage(auth.check_folder_read(&space.space, &parent, &base_ancestry.ancestors)?);
+    auth.can_view_folder(&space.space, &parent, &base_ancestry.ancestors)?;
     for (index, (_, folded)) in parts.iter().enumerate() {
         let Some((found, step_taint)) =
             resolve_folder_component_tx(tx, space, auth, &parent, folded, false, &mut folders)
                 .await?
         else {
-            return taint.finish(Ok((parent, index)));
+            return Ok((parent, index));
         };
-        taint.stage(step_taint);
+        step_taint.discard();
         if let Some(confirmation) = confirmation {
             let head = load_folder_head_row(tx, &space.scope.space_id, &found.folder_id).await?;
             let revision = read_immutable_revision_tx(
@@ -1272,16 +1300,16 @@ async fn existing_prefix_tx(
                     && matches!(revision.metadata.payload, RevisionMetadataPayload::Folder(folder)
                         if folder.confirmation == Some(confirmation))
             }) {
-                return taint.finish(Err(DomainError::RevisionConflict {
+                return Err(DomainError::RevisionConflict {
                     current: head.head_rev_id,
                     lineage: None,
                 }
-                .into()));
+                .into());
             }
         }
         parent = found.folder_id;
     }
-    taint.finish(Ok((parent, parts.len())))
+    Ok((parent, parts.len()))
 }
 
 async fn confirmed_prefix_tx(
@@ -1296,20 +1324,19 @@ async fn confirmed_prefix_tx(
     let ancestry = FolderAncestryCache::default()
         .load_ancestry_tx(tx, &space.scope.space_id, id, true)
         .await?;
-    let mut taint = notarium_core::auth::TaintScope::new(auth);
-    taint.stage(auth.check_folder_read(&space.space, id, &ancestry.ancestors)?);
+    auth.can_view_folder(&space.space, id, &ancestry.ancestors)?;
     let anchor = load_folder_head_row(tx, &space.scope.space_id, id).await?;
     if anchor.head_rev_id != approved.anchor_revision
         || ancestry.folder_path != approved.anchor_path
         || ancestry.ancestors != approved.anchor_ancestors
     {
-        return taint.finish(Err(DomainError::RevisionConflict {
+        return Err(DomainError::RevisionConflict {
             current: anchor.head_rev_id,
             lineage: None,
         }
-        .into()));
+        .into());
     }
-    let result = existing_prefix_tx(
+    existing_prefix_tx(
         tx,
         space,
         auth,
@@ -1317,8 +1344,7 @@ async fn confirmed_prefix_tx(
         parts,
         Some(confirmation_marker(step)),
     )
-    .await;
-    taint.finish(result)
+    .await
 }
 
 async fn confirmed_existing(

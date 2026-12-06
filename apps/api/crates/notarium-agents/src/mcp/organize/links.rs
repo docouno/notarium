@@ -397,16 +397,19 @@ async fn plan_link_located(
         }
         Target::Authored { name } => {
             // `validate_authored_link_name` already forbids `/` and path traversal,
-            // so authored targets always resolve in the source note's parent folder
-            // using the canonical wikilink leaf normalizer.
+            // so authored targets always resolve in the source note's parent folder.
+            // Pass the raw authored `name` (not `.md`-stripped) so targets ending in
+            // `.md` (such as a legacy-ID-shaped filename `0123...md`) classify as
+            // `TARGET_NAME` and resolve by filename/alias rather than by `NoteId`,
+            // matching `notarium-projections`'s wikilink resolver.
             let parent = source_snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.parent.clone());
-            if let Some(normalized) = notarium_syntax::extract::normalize_wikilink_leaf(name)
+            if notarium_syntax::extract::normalize_wikilink_leaf(name).is_some()
                 && call
                     .registry
                     .engine
-                    .resolve_note_target(call.refresh_space(&scope)?, parent, normalized)
+                    .resolve_note_target(call.refresh_space(&scope)?, parent, name.clone())
                     .await?
                     .is_some_and(|found| {
                         found.space_id == scope.scope().space_id && found.note_id == source

@@ -11284,6 +11284,7 @@ async fn exercise_mcp_cursor_proposal_ability_seams(pg: bool) {
             "list_notes",
             json!({
                 "project": format!("{}/missing-foreign-slug", skill_only_s.slug),
+                "limit": 1,
                 "cursor": personal_cursor,
             }),
         )
@@ -18538,13 +18539,13 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_mcp_schema_fence_mute_cas_and_recent_activity_pagination() {
     let _guard = support::AUTH_TEST_LOCK.lock().await;
-    exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(false).await;
+    Box::pin(exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_mcp_schema_fence_mute_cas_and_recent_activity_pagination() {
     let _guard = support::AUTH_TEST_LOCK.lock().await;
-    exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(true).await;
+    Box::pin(exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(true)).await;
 }
 
 async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: bool) {
@@ -20297,6 +20298,176 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         "pg={pg}: revoked PAT must receive AuthenticationFailed instead of state-disclosing RevisionConflict, got {:?}",
         revoked_conflict.err()
     );
+    // 25b. Mid-execution ExternalMcp PAT revocation (before `finish_agent_call`)
+    //      must fail closed with `AuthenticationFailed` AND record telemetry as
+    //      `AgentOutcome::Failed` with `output_bytes == 0`.
+    Box::pin(async {
+        struct RevokeDuringTelemetryBegin {
+            inner: Arc<dyn notarium_core::ports::AgentTelemetryPort>,
+            control: Arc<ControlService>,
+            owner: AccountContext,
+            pat_id: notarium_core::ids::CredentialTokenId,
+            identity: notarium_core::receipt::AccountCommandIdentity,
+            revoked: std::sync::atomic::AtomicBool,
+        }
+        impl notarium_core::ports::AgentTelemetryPort for RevokeDuringTelemetryBegin {
+            fn telemetry_settings(
+                &self,
+                ctx: AccountContext,
+            ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::TelemetrySettings>
+            {
+                self.inner.telemetry_settings(ctx)
+            }
+            fn update_telemetry_settings(
+                &self,
+                ctx: AccountContext,
+                request: AccountMutation<notarium_core::ports::TelemetrySettings>,
+            ) -> notarium_core::ports::PortFuture<
+                '_,
+                ControlCommit<notarium_core::ports::TelemetrySettings>,
+            > {
+                self.inner.update_telemetry_settings(ctx, request)
+            }
+            fn begin_agent_call(
+                &self,
+                ctx: AccountContext,
+                request: notarium_core::ports::BeginAgentCall,
+            ) -> notarium_core::ports::PortFuture<'_, ()> {
+                let inner = Arc::clone(&self.inner);
+                let control = Arc::clone(&self.control);
+                let owner = self.owner.clone();
+                let pat_id = self.pat_id.clone();
+                let identity = self.identity.clone();
+                let should_revoke = !self.revoked.swap(true, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    inner.begin_agent_call(ctx, request).await?;
+                    if should_revoke {
+                        control
+                            .revoke_pat(
+                                owner.clone(),
+                                AccountMutation {
+                                    identity,
+                                    input: notarium_core::ports::RevokePat {
+                                        account: owner.auth().principal().clone(),
+                                        token: pat_id,
+                                    },
+                                },
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    Ok(())
+                })
+            }
+            fn finish_agent_call(
+                &self,
+                ctx: MaintenanceContext,
+                request: notarium_core::ports::FinishAgentCall,
+            ) -> notarium_core::ports::PortFuture<'_, ()> {
+                self.inner.finish_agent_call(ctx, request)
+            }
+            fn record_agent_retrieval(
+                &self,
+                ctx: AccountContext,
+                request: notarium_core::ports::AgentRetrieval,
+            ) -> notarium_core::ports::PortFuture<'_, ()> {
+                self.inner.record_agent_retrieval(ctx, request)
+            }
+            fn get_agent_call(
+                &self,
+                ctx: AccountContext,
+                call: RequestId,
+            ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::AgentCallInfo>
+            {
+                self.inner.get_agent_call(ctx, call)
+            }
+            fn list_agent_calls(
+                &self,
+                ctx: AccountContext,
+                page: ControlPageRequest,
+            ) -> notarium_core::ports::PortFuture<
+                '_,
+                ControlPage<notarium_core::ports::AgentCallInfo>,
+            > {
+                self.inner.list_agent_calls(ctx, page)
+            }
+            fn cleanup_telemetry(
+                &self,
+                ctx: MaintenanceContext,
+                limit: u16,
+            ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::TelemetryCleanup>
+            {
+                self.inner.cleanup_telemetry(ctx, limit)
+            }
+        }
+        let mid_pat = fixture.pat(BearerScope::Read, false).await;
+        let mid_pat_id = match mid_pat.auth().credential() {
+            Some(notarium_core::auth::AuthenticatedCredential::Pat(id)) => id.clone(),
+            other => panic!("expected PAT credential, got {other:?}"),
+        };
+        let mid_req_id = RequestId::from_bytes([0xE2; 16]);
+        let mut mid_pat_with_req = mid_pat.clone();
+        mid_pat_with_req.budget.request = mid_req_id.clone();
+        let revoke_mid_identity = identity(&fixture, &human, 0xCE).await;
+        let revoking_mid_registry = notarium_agents::mcp::ToolRegistry::new(
+            fixture.control_plane.clone(),
+            Arc::new(SystemAbilityCatalog::new(Arc::new(
+                fixture.canonical.clone(),
+            ))),
+            Arc::new(TestEngine(
+                fixture.canonical.clone(),
+                fixture.projections.clone(),
+            )),
+            Arc::new(RevokeDuringTelemetryBegin {
+                inner: fixture.control.clone(),
+                control: fixture.control.clone(),
+                owner: human.clone(),
+                pat_id: mid_pat_id,
+                identity: revoke_mid_identity,
+                revoked: std::sync::atomic::AtomicBool::new(false),
+            }),
+        );
+        let mid_revoked_res = revoking_mid_registry
+            .call_tool(
+                McpInvocationContext {
+                    account: mid_pat_with_req,
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([0xE2; 16]),
+                },
+                "get_note",
+                json!({ "ref": note_a_id }),
+            )
+            .await;
+        assert!(
+            matches!(
+                mid_revoked_res,
+                Err(PortError::Domain(DomainError::AuthenticationFailed))
+            ),
+            "pg={pg}: mid-call revoked PAT must fail AuthenticationFailed, got {:?}",
+            mid_revoked_res.err()
+        );
+        let calls_page = fixture
+            .control
+            .list_agent_calls(human.clone(), ControlPageRequest::new(50, None).unwrap())
+            .await
+            .expect("list_agent_calls after mid-call PAT revocation");
+        let mid_call_rec = calls_page
+            .items
+            .iter()
+            .find(|item| item.start.request == mid_req_id)
+            .expect("mid-call revoked ExternalMcp call must be recorded in list_agent_calls");
+        assert_eq!(
+            mid_call_rec.outcome,
+            Some(notarium_core::ports::AgentOutcome::Failed),
+            "pg={pg}: mid-call revoked ExternalMcp call must record AgentOutcome::Failed"
+        );
+        assert_eq!(
+            mid_call_rec.output_bytes,
+            Some(0),
+            "pg={pg}: mid-call revoked ExternalMcp call must record output_bytes == 0"
+        );
+    })
+    .await;
 
     // 26. `start_session` with >50 abilities returns `abilitiesTruncated: true`
     //     and an opaque `ab_` `abilitiesNextCursor` that continues cleanly via
@@ -20431,7 +20602,8 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     // 26b. Dual-dialect `list_abilities` Stage 1/2/3 continuation invariants +
     //      `space` overriding cross-Space `session` pagination + `start_session`
     //      with >50 abilities on a `ProjectUnavailable` episode.
-    let s2_space = fixture
+    Box::pin(async {
+        let s2_space = fixture
         .control
         .create_space(
             human.clone(),
@@ -20500,57 +20672,69 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         1024,
     )
     .await;
+    let listener_26b_alt = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_26b_alt = super::runtime_ability_cases::loopback_provider_with_output(
+        &fixture,
+        &human_with_s2,
+        &listener_26b_alt,
+        0xB4,
+        true,
+        1024,
+    )
+    .await;
     let s1_primary_project = FolderRef {
         space_id: personal_scope.scope().space_id.clone(),
         folder_id: proj_id.clone(),
     };
-    approve_disclosure(
-        &fixture,
-        &human_with_s2,
-        &local_26b,
-        0xB6,
-        ProviderAttachmentTarget::Personal {
-            owner: owner_id.clone(),
-            space: personal_scope.scope().space_id.clone(),
-        },
-        BTreeSet::from([
-            DocClass::UserDoc,
-            DocClass::AgentMemory,
-            DocClass::Skill,
-            DocClass::Profile,
-        ]),
-    )
-    .await;
-    approve_disclosure(
-        &fixture,
-        &human_with_s2,
-        &local_26b,
-        0xBA,
-        ProviderAttachmentTarget::Project(s1_primary_project.clone()),
-        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]),
-    )
-    .await;
-    approve_disclosure(
-        &fixture,
-        &human_with_s2,
-        &local_26b,
-        0xBE,
-        ProviderAttachmentTarget::Personal {
-            owner: owner_id.clone(),
-            space: s2_rec.scope.space_id.clone(),
-        },
-        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]),
-    )
-    .await;
-    approve_disclosure(
-        &fixture,
-        &human_with_s2,
-        &local_26b,
-        0xC2,
-        ProviderAttachmentTarget::Space(s2_rec.scope.space_id.clone()),
-        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]),
-    )
-    .await;
+    for (prov, seed_base) in [(&local_26b, 0xB6u8), (&local_26b_alt, 0x70u8)] {
+        approve_disclosure(
+            &fixture,
+            &human_with_s2,
+            prov,
+            seed_base,
+            ProviderAttachmentTarget::Personal {
+                owner: owner_id.clone(),
+                space: personal_scope.scope().space_id.clone(),
+            },
+            BTreeSet::from([
+                DocClass::UserDoc,
+                DocClass::AgentMemory,
+                DocClass::Skill,
+                DocClass::Profile,
+            ]),
+        )
+        .await;
+        approve_disclosure(
+            &fixture,
+            &human_with_s2,
+            prov,
+            seed_base.wrapping_add(4),
+            ProviderAttachmentTarget::Project(s1_primary_project.clone()),
+            BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]),
+        )
+        .await;
+        approve_disclosure(
+            &fixture,
+            &human_with_s2,
+            prov,
+            seed_base.wrapping_add(8),
+            ProviderAttachmentTarget::Personal {
+                owner: owner_id.clone(),
+                space: s2_rec.scope.space_id.clone(),
+            },
+            BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]),
+        )
+        .await;
+        approve_disclosure(
+            &fixture,
+            &human_with_s2,
+            prov,
+            seed_base.wrapping_add(12),
+            ProviderAttachmentTarget::Space(s2_rec.scope.space_id.clone()),
+            BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]),
+        )
+        .await;
+    }
     // Create 2 Space-level abilities in s2 and 2 project-level abilities in each of s2_p1 & s2_p2.
     for (idx, (name, scope_val)) in [
         (
@@ -20784,12 +20968,21 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         !auth_stage1_grant.taint().is_tainted(),
         "pg={pg}: Stage 1 grant mismatch must leave BranchTaint untainted"
     );
+    // Stage 1 receiver isolation: keep the EXACT same AgentRunId and grants,
+    // changing ONLY the admitted egress receiver (`local_26b_alt`), and verify
+    // Stage 1 rejects with `CursorScopeMismatch` and ZERO taint.
+    let (auth_stage1_receiver, acc_stage1_receiver) =
+        make_in_app_run(2, human_with_s2.auth().spaces().clone());
     let stage1_egress_err = fixture
         .registry
         .call_tool(
             McpInvocationContext {
-                account: human_with_s2.clone(),
-                target: EgressTarget::ExternalMcp,
+                account: acc_stage1_receiver,
+                target: EgressTarget::InAppProvider {
+                    provider: local_26b_alt.resource.id.clone(),
+                    model: local_26b_alt.model.clone(),
+                    primary_project: None,
+                },
                 request_key: CommandKey::from_bytes([
                     0xC5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6,
                 ]),
@@ -20810,8 +21003,12 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                 if diagnostic.reason == ValidationReason::CursorScopeMismatch
         ),
-        "pg={pg}: Stage 1 egress target mismatch must fail CursorScopeMismatch, got {:?}",
+        "pg={pg}: Stage 1 receiver-only mismatch must fail CursorScopeMismatch, got {:?}",
         stage1_egress_err.err()
+    );
+    assert!(
+        !auth_stage1_receiver.taint().is_tainted(),
+        "pg={pg}: Stage 1 receiver-only mismatch must leave BranchTaint untainted"
     );
 
     // Stage 3a (same-Space foreign-project mismatch): same actor & grants targeting `s2_p2`
@@ -20955,6 +21152,38 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .expect("trash temp-gone-ab-proj");
     assert_eq!(trashed_rows, 1);
 
+    // Fill the per-principal `ContinuationStore` quota (64 active cursors) for
+    // `ability_owner` BEFORE `ProjectUnavailable` `start_session`, then verify
+    // the oldest active cursor still opens (proving zero cursor insertion/eviction).
+    let mut oldest_active_cursor: Option<String> = None;
+    for q in 0u16..64 {
+        let mut key_bytes = [0xC6u8; 16];
+        key_bytes[13] = 0xAA;
+        key_bytes[14..16].copy_from_slice(&q.to_be_bytes());
+        let page = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: ability_owner.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes(key_bytes),
+                },
+                "list_abilities",
+                json!({ "limit": 1 }),
+            )
+            .await
+            .expect("fill ability cursor quota")
+            .structured_content;
+        let cur = page["nextCursor"]
+            .as_str()
+            .expect("quota fill nextCursor")
+            .to_owned();
+        if oldest_active_cursor.is_none() {
+            oldest_active_cursor = Some(cur);
+        }
+    }
+    let oldest_active_cursor = oldest_active_cursor.expect("captured oldest active cursor");
+
     let unavail_boot = fixture
         .registry
         .call_tool(
@@ -20984,6 +21213,107 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         "pg={pg}: ProjectUnavailable start_session must omit abilitiesNextCursor, got {:?}",
         unavail_boot.get("abilitiesNextCursor")
     );
+    let survived_page = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: ability_owner.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xC6, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,
+                ]),
+            },
+            "list_abilities",
+            json!({ "cursor": oldest_active_cursor, "limit": 1 }),
+        )
+        .await
+        .expect("oldest active ability cursor must survive ProjectUnavailable start_session without eviction")
+        .structured_content;
+    assert_eq!(
+        survived_page["items"].as_array().map(Vec::len),
+        Some(1),
+        "pg={pg}: oldest active cursor must still return its next page"
+    );
+
+    // (e) `list_notes` Stage-1 cursor invariants: limit mismatch and Editor->Viewer
+    //     write-class downgrade (affecting `folderPage.createWith`) fail Stage 1
+    //     `CursorScopeMismatch` with zero taint, while unrelated Space grant edits
+    //     preserve valid pagination.
+    let (_ln_auth, ln_acc) = make_in_app_run(9, human_with_s2.auth().spaces().clone());
+    let ln_page1 = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&ln_acc, 40),
+            "list_notes",
+            json!({ "project": proj_handle, "limit": 1 }),
+        )
+        .await
+        .expect("list_notes page 1 for Stage-1 checks")
+        .structured_content;
+    if let Some(ln_cursor) = ln_page1["nextCursor"].as_str() {
+        let (auth_lim, acc_lim) = make_in_app_run(9, human_with_s2.auth().spaces().clone());
+        let lim_err = fixture
+            .registry
+            .call_tool(
+                in_app_ctx(&acc_lim, 41),
+                "list_notes",
+                json!({ "project": proj_handle, "limit": 2, "cursor": ln_cursor }),
+            )
+            .await;
+        assert!(
+            matches!(
+                lim_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::CursorScopeMismatch
+            ),
+            "pg={pg}: list_notes limit mismatch must fail Stage 1 CursorScopeMismatch, got {:?}",
+            lim_err.err()
+        );
+        assert!(!auth_lim.taint().is_tainted());
+
+        let mut downgraded = human_with_s2.auth().spaces().clone();
+        if let Some(g) = downgraded.get_mut(&personal_scope.scope().space_id) {
+            g.write_classes.clear();
+        }
+        let (auth_ro, acc_ro) = make_in_app_run(9, downgraded);
+        let ro_err = fixture
+            .registry
+            .call_tool(
+                in_app_ctx(&acc_ro, 42),
+                "list_notes",
+                json!({ "project": proj_handle, "limit": 1, "cursor": ln_cursor }),
+            )
+            .await;
+        assert!(
+            matches!(
+                ro_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::CursorScopeMismatch
+            ),
+            "pg={pg}: list_notes write_classes downgrade must fail Stage 1 CursorScopeMismatch, got {:?}",
+            ro_err.err()
+        );
+        assert!(!auth_ro.taint().is_tainted());
+
+        let mut unrelated_changed = human_with_s2.auth().spaces().clone();
+        unrelated_changed.remove(&s2_rec.scope.space_id);
+        let (_auth_unrel, acc_unrel) = make_in_app_run(9, unrelated_changed);
+        let ok_page2 = fixture
+            .registry
+            .call_tool(
+                in_app_ctx(&acc_unrel, 43),
+                "list_notes",
+                json!({ "project": proj_handle, "limit": 1, "cursor": ln_cursor }),
+            )
+            .await;
+            assert!(
+                ok_page2.is_ok(),
+                "pg={pg}: changing an unrelated Space grant must not break list_notes pagination, got {:?}",
+                ok_page2.err()
+            );
+        }
+    })
+    .await;
 
     // 27. `edit_ability(muted: false)` (`MutePlanMode::MissingUnmute`) verifies
     //     `NoteSpaceAnchor`: (a) replaying a MissingUnmute plan after rotating

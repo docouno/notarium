@@ -13,12 +13,16 @@ use std::{
 use notarium_canonical::{CanonicalStore, CollabRoomState, CollabSessionRecord, RoomWalEntry};
 use notarium_core::{
     DomainError,
+    auth::AuthenticatedCredential,
     error::{CommitEffect, PortError, ValidationReason},
-    ids::{LeaseEpoch, LineageEpoch, NoteId},
+    ids::{
+        AuthSessionId, CredentialTokenId, GrantId, LeaseEpoch, LineageEpoch, NoteId, OAuthFamilyId,
+        OAuthGrantId, PrincipalId, SpaceId,
+    },
     model::HistoryScope,
     ports::{
         AuthorityVersion, CallBudget, Cancellation, InterceptedMutation, InterceptionResult,
-        SpaceContext,
+        RevocationSelector, SpaceContext,
     },
 };
 use tokio::{
@@ -91,6 +95,99 @@ pub(crate) enum RoomCommand {
     },
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum EvictedCredential {
+    None,
+    Session(AuthSessionId),
+    Pat(String),
+    OAuth {
+        token: CredentialTokenId,
+        grant: OAuthGrantId,
+        family: Option<OAuthFamilyId>,
+    },
+}
+
+/// Compact deduplicated snapshot of the revocation-matching fields for an
+/// evicted peer, avoiding `SpaceContext` cloning and `O(N^2)` eviction scans.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct EvictedPeerScope {
+    pub space_id: SpaceId,
+    pub principal: PrincipalId,
+    pub grant: GrantId,
+    pub credential: EvictedCredential,
+    pub principal_version: AuthorityVersion,
+    pub space_admission_epoch: AuthorityVersion,
+}
+
+impl EvictedPeerScope {
+    pub(crate) fn from_context(ctx: &SpaceContext) -> Self {
+        let auth = ctx.auth();
+        let space_id = ctx.scope().space_id.clone();
+        let credential = match auth.credential() {
+            Some(AuthenticatedCredential::Session(id)) => EvictedCredential::Session(id.clone()),
+            Some(AuthenticatedCredential::Pat(token)) => {
+                EvictedCredential::Pat(token.as_str().to_owned())
+            }
+            Some(AuthenticatedCredential::OAuth {
+                token,
+                grant,
+                family,
+            }) => EvictedCredential::OAuth {
+                token: token.clone(),
+                grant: grant.clone(),
+                family: family.clone(),
+            },
+            _ => EvictedCredential::None,
+        };
+        Self {
+            space_admission_epoch: auth.space_admission_epoch(&space_id),
+            space_id,
+            principal: auth.principal().clone(),
+            grant: auth.grant().clone(),
+            credential,
+            principal_version: auth.principal_version(),
+        }
+    }
+
+    pub(crate) fn matches_selector_versioned(
+        &self,
+        selector: &RevocationSelector,
+        authority_version: AuthorityVersion,
+    ) -> bool {
+        let observed = match selector {
+            RevocationSelector::Space(space) if space == &self.space_id => {
+                Some(self.space_admission_epoch)
+            }
+            RevocationSelector::Principal(principal) if principal == &self.principal => {
+                Some(self.principal_version)
+            }
+            RevocationSelector::Grant(grant) if grant == &self.grant => Some(0),
+            RevocationSelector::Membership { space, principal }
+                if space == &self.space_id && principal == &self.principal =>
+            {
+                Some(self.space_admission_epoch)
+            }
+            RevocationSelector::Session(session) if matches!(&self.credential, EvictedCredential::Session(id) if id == session) => {
+                Some(0)
+            }
+            RevocationSelector::Credential(id) if matches!(&self.credential, EvictedCredential::Pat(token) if token == id.as_str()) => {
+                Some(0)
+            }
+            RevocationSelector::OAuthAccess(id) if matches!(&self.credential, EvictedCredential::OAuth { token, .. } if token == id) => {
+                Some(0)
+            }
+            RevocationSelector::OAuthGrant(id) if matches!(&self.credential, EvictedCredential::OAuth { grant, .. } if grant == id) => {
+                Some(0)
+            }
+            RevocationSelector::OAuthFamily(id) if matches!(&self.credential, EvictedCredential::OAuth { family: Some(family), .. } if family == id) => {
+                Some(0)
+            }
+            _ => None,
+        };
+        observed.is_some_and(|version| version < authority_version)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RoomHandle {
     lease: Arc<RoomLease>,
@@ -105,7 +202,7 @@ pub(crate) struct RoomHandle {
     pending_broad_change: Arc<AtomicBool>,
     policy_eviction_requested: Arc<AtomicU64>,
     policy_eviction_settled: Arc<AtomicU64>,
-    policy_evicted_contexts: Arc<std::sync::Mutex<Vec<(u64, SpaceContext)>>>,
+    policy_evicted_scopes: Arc<std::sync::Mutex<HashMap<EvictedPeerScope, u64>>>,
     opening_space_epoch: AuthorityVersion,
 }
 
@@ -114,55 +211,59 @@ impl RoomHandle {
         self.opening_space_epoch
     }
 
-    pub fn record_policy_eviction(&self, ctx: SpaceContext) -> u64 {
+    pub fn record_policy_eviction(&self, evicted: EvictedPeerScope) -> u64 {
         let eviction_gen = self
             .policy_eviction_requested
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
-        let settled = self.policy_eviction_settled.load(Ordering::Acquire);
-        let mut contexts = self
-            .policy_evicted_contexts
+        let mut scopes = self
+            .policy_evicted_scopes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        contexts.retain(|(entry_gen, _)| *entry_gen > settled);
-        contexts.push((eviction_gen, ctx));
+        let settled = self.policy_eviction_settled.load(Ordering::Acquire);
+        if eviction_gen > settled {
+            scopes
+                .entry(evicted)
+                .and_modify(|entry_gen| *entry_gen = (*entry_gen).max(eviction_gen))
+                .or_insert(eviction_gen);
+        }
         eviction_gen
     }
 
     pub fn policy_eviction_matching<F>(&self, mut predicate: F) -> Option<u64>
     where
-        F: FnMut(&SpaceContext) -> bool,
+        F: FnMut(&EvictedPeerScope) -> bool,
     {
         let settled = self.policy_eviction_settled.load(Ordering::Acquire);
         let req = self.policy_eviction_requested.load(Ordering::Acquire);
         if req <= settled {
             return None;
         }
-        let contexts = self
-            .policy_evicted_contexts
+        let scopes = self
+            .policy_evicted_scopes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        contexts
+        scopes
             .iter()
-            .filter(|(entry_gen, ctx)| *entry_gen > settled && predicate(ctx))
-            .map(|(entry_gen, _)| *entry_gen)
+            .filter(|(scope, entry_gen)| **entry_gen > settled && predicate(scope))
+            .map(|(_, entry_gen)| *entry_gen)
             .max()
     }
 
-    pub fn unsettled_policy_evictions(&self) -> Vec<SpaceContext> {
+    pub fn unsettled_policy_evictions(&self) -> std::collections::HashSet<EvictedPeerScope> {
         let settled = self.policy_eviction_settled.load(Ordering::Acquire);
         let req = self.policy_eviction_requested.load(Ordering::Acquire);
         if req <= settled {
-            return Vec::new();
+            return std::collections::HashSet::new();
         }
-        let contexts = self
-            .policy_evicted_contexts
+        let scopes = self
+            .policy_evicted_scopes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        contexts
+        scopes
             .iter()
-            .filter(|(entry_gen, _)| *entry_gen > settled)
-            .map(|(_, ctx)| ctx.clone())
+            .filter(|(_, entry_gen)| **entry_gen > settled)
+            .map(|(scope, _)| scope.clone())
             .collect()
     }
 
@@ -172,11 +273,11 @@ impl RoomHandle {
                 .policy_eviction_settled
                 .fetch_max(seen_gen, Ordering::AcqRel);
             let cur_settled = prev.max(seen_gen);
-            let mut contexts = self
-                .policy_evicted_contexts
+            let mut scopes = self
+                .policy_evicted_scopes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            contexts.retain(|(entry_gen, _)| *entry_gen > cur_settled);
+            scopes.retain(|_, entry_gen| *entry_gen > cur_settled);
         }
     }
 
@@ -331,7 +432,7 @@ impl RoomHandle {
             pending_broad_change: Arc::new(AtomicBool::new(false)),
             policy_eviction_requested: Arc::new(AtomicU64::new(0)),
             policy_eviction_settled: Arc::new(AtomicU64::new(0)),
-            policy_evicted_contexts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            policy_evicted_scopes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             opening_space_epoch: 0,
         }
     }
@@ -373,7 +474,7 @@ pub(crate) struct Room {
     last_self_seq: Arc<AtomicU64>,
     policy_eviction_requested: Arc<AtomicU64>,
     policy_eviction_settled: Arc<AtomicU64>,
-    policy_evicted_contexts: Arc<std::sync::Mutex<Vec<(u64, SpaceContext)>>>,
+    policy_evicted_scopes: Arc<std::sync::Mutex<HashMap<EvictedPeerScope, u64>>>,
     twin: TwinDoc,
     carrier: RoomCarrierState,
     last_seq: u64,
@@ -410,7 +511,7 @@ impl Room {
         let last_self_seq = Arc::new(AtomicU64::new(record.updated_seq.get()));
         let policy_eviction_requested = Arc::new(AtomicU64::new(0));
         let policy_eviction_settled = Arc::new(AtomicU64::new(0));
-        let policy_evicted_contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let policy_evicted_scopes = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let handle = RoomHandle {
             lease: lease.clone(),
             commands,
@@ -424,7 +525,7 @@ impl Room {
             pending_broad_change: Arc::new(AtomicBool::new(false)),
             policy_eviction_requested: Arc::clone(&policy_eviction_requested),
             policy_eviction_settled: Arc::clone(&policy_eviction_settled),
-            policy_evicted_contexts: Arc::clone(&policy_evicted_contexts),
+            policy_evicted_scopes: Arc::clone(&policy_evicted_scopes),
             opening_space_epoch,
         };
         let dirty = record.carrier_dirty.then(Instant::now);
@@ -437,7 +538,7 @@ impl Room {
             last_self_seq,
             policy_eviction_requested,
             policy_eviction_settled,
-            policy_evicted_contexts,
+            policy_evicted_scopes,
             twin: prepared.twin,
             carrier: prepared.carrier,
             last_seq: 0,
@@ -1414,7 +1515,7 @@ mod tests {
             pending_broad_change: Arc::new(AtomicBool::new(false)),
             policy_eviction_requested: Arc::new(AtomicU64::new(0)),
             policy_eviction_settled: Arc::new(AtomicU64::new(0)),
-            policy_evicted_contexts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            policy_evicted_scopes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             opening_space_epoch: 0,
         }
     }

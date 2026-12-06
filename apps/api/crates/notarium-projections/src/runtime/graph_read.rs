@@ -341,13 +341,28 @@ impl ProjectionEngine {
             super::read::can_view_space_entry(permit, ctx, permit.root_folder_id(), true)
         })
         .await?;
+        // Validate cursor scope/target/direction BEFORE inspecting note visibility
+        // or staging graph-entry taint so mismatched cursors cannot probe notes or taint.
+        if after.is_some_and(|cursor| {
+            cursor.cut.scope != *ctx.scope()
+                || cursor.note != *note
+                || cursor.direction != direction
+        }) {
+            return Err(stale());
+        }
         let cut = self.published_cut(ctx.scope())?;
         let index = self.open_index_async(&cut).await?;
         // Authorize Space entry BEFORE looking up dense_id so cross-space
-        // probing triggers BranchTaint even when the note ID is absent.
-        let (head, dense, recorded_visible) = {
+        // probing triggers BranchTaint even when the note ID is absent, while
+        // still validating the cursor cut first so stale cursors never taint.
+        let (issued_cut, dense, recorded_visible) = {
             let permit = cut.live.try_read()?;
             if cut.cut.projected_seq < permit.required_erasure_seq() {
+                return Err(stale());
+            }
+            let mut issued_cut = cut.cut.clone();
+            issued_cut.canonical_seq = permit.head();
+            if after.is_some_and(|cursor| cursor.cut != issued_cut) {
                 return Err(stale());
             }
             authorize_graph_entry(&permit, ctx, &cut)?;
@@ -357,15 +372,8 @@ impl ProjectionEngine {
                 return Err(DomainError::ResourceNotFound.into());
             }
             authorize_plain_note(&permit, ctx, note)?;
-            (permit.head(), dense, recorded_visible)
+            (issued_cut, dense, recorded_visible)
         };
-        let mut issued_cut = cut.cut.clone();
-        issued_cut.canonical_seq = head;
-        if after.is_some_and(|cursor| {
-            cursor.cut != issued_cut || cursor.note != *note || cursor.direction != direction
-        }) {
-            return Err(stale());
-        }
         let address = match direction {
             NoteLinkDirection::Outgoing => LinkAddress::Source(dense),
             NoteLinkDirection::Incoming => LinkAddress::Target(dense),
@@ -397,7 +405,7 @@ impl ProjectionEngine {
             }
             authorize_graph_entry(&permit, ctx, &cut)?;
             authorize_plain_note(&permit, ctx, note)?;
-            if permit.head() != head {
+            if permit.head() != issued_cut.canonical_seq {
                 return Err(stale());
             }
             for row in rows {

@@ -352,7 +352,7 @@ async fn execute_live_suite(
             message,
             preserve_schema_for_purge_recovery: true,
         }) => Err(format!(
-            "{message}; disposable schema '{schema}' preserved because S3 purge recovery state may remain pending"
+            "{message}; disposable schema '{schema}' preserved because S3 staging or purge recovery state may remain pending"
         )),
         Err(LiveSuiteError {
             message,
@@ -458,7 +458,10 @@ async fn run_cloud_postgres_s3_checks(
                 },
             )
             .await
-            .map_err(|err| err_no_preserve(format!("create_note: {err:?}")))?;
+            .map_err(|err| LiveSuiteError {
+                message: format!("create_note: {err:?}"),
+                preserve_schema_for_purge_recovery: true,
+            })?;
 
         let readback_res: Result<(), String> = async {
             let snap = store

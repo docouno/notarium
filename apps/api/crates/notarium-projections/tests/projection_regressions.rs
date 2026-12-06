@@ -4301,7 +4301,6 @@ async fn event_bus_subscribe_rejects_inactive_space_management_context() {
     )
     .await
     .unwrap();
-    sync(&store, &runtime, &scope).await;
 
     let inactive_auth = EngineAuthContext::for_inactive_space_management(
         owner.auth().principal().clone(),
@@ -4314,6 +4313,28 @@ async fn event_bus_subscribe_rejects_inactive_space_management_context() {
         (1, 1),
     );
     let inactive_ctx = SpaceContext::new(inactive_auth, scope.clone(), budget()).unwrap();
+    // Before sync (no published slot yet): must still fail closed with ResourceNotFound.
+    let pre_sync_res = runtime
+        .engine()
+        .event_bus()
+        .subscribe(
+            inactive_ctx.clone(),
+            notarium_core::receipt::ChangeCursor {
+                scope: scope.clone(),
+                after: SpaceSeq::ZERO,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            pre_sync_res,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "for_inactive_space_management must be rejected before sync with ResourceNotFound, got {:?}",
+        pre_sync_res.err()
+    );
+
+    sync(&store, &runtime, &scope).await;
     let res = runtime
         .engine()
         .event_bus()
@@ -4327,8 +4348,349 @@ async fn event_bus_subscribe_rejects_inactive_space_management_context() {
         .await;
     assert!(
         matches!(res, Err(PortError::Domain(DomainError::ResourceNotFound))),
-        "for_inactive_space_management must be rejected upfront by event_bus().subscribe with ResourceNotFound, got {:?}",
+        "for_inactive_space_management must be rejected after sync by event_bus().subscribe with ResourceNotFound, got {:?}",
         res.err()
+    );
+
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_taint() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let installation = InstallationId::from_bytes(rand16());
+    let (store, canonical) =
+        CanonicalRuntime::open(CanonicalConfig::local_default(installation, root.clone()))
+            .await
+            .unwrap();
+    let (scope_a, owner_a) = open_space(&store, SpaceKind::Personal).await;
+    let (scope_b, owner_b) = open_space(&store, SpaceKind::Shared).await;
+
+    // Define a numeric field (`weight`) so type-mismatched filter triggers `InvalidQuery`
+    // and a non-sortable list field (`tags_list`) so `UnsupportedSortType` is reachable.
+    let weight_schema = FieldSchema {
+        kind: FieldType::Scalar(ScalarType::Number),
+        nullable: false,
+    };
+    let list_schema = FieldSchema {
+        kind: FieldType::List(ScalarType::String),
+        nullable: true,
+    };
+    store
+        .update_space_schema(
+            owner_b.clone(),
+            mutation(
+                &owner_b,
+                UpdateSpaceSchema {
+                    schema_note: NoteId::from_bytes(rand16()),
+                    parent: None,
+                    slug: "schema".to_owned(),
+                    carrier: "---\ntitle: Schema\n---\n".to_owned(),
+                    schema: BTreeMap::from([
+                        ("weight".to_owned(), weight_schema),
+                        ("tags_list".to_owned(), list_schema.clone()),
+                    ]),
+                    expected_schema_revision: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    let valid_view_key = ViewKey::from_bytes(rand16());
+    let broken_view_key = ViewKey::from_bytes(rand16());
+    let view_note_id = NoteId::from_bytes(rand16());
+    let view_carrier = format!(
+        "---\ntitle: Board Views\n---\n\n\
+         ```nota\nid: {valid_view_key}\ntype: table\nsource: {{scope: space}}\n```\n\n\
+         ```nota\nid: {broken_view_key}\ntype: matrix\n```\n"
+    );
+    store
+        .create_note(
+            owner_b.clone(),
+            mutation(
+                &owner_b,
+                CreateNote {
+                    folder_page: false,
+                    note: view_note_id.clone(),
+                    parent: None,
+                    slug: "board-views".to_owned(),
+                    class: DocClass::UserDoc,
+                    carrier: view_carrier,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    let gen1 = ProjectionGeneration::new(1).unwrap();
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root.clone(),
+        gen1,
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope_a).await;
+    sync(&store, &runtime, &scope_b).await;
+
+    let make_cross_agent = || {
+        let principal = owner_a.auth().principal().clone();
+        let grant = SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        };
+        let grants = BTreeMap::from([
+            (scope_a.space_id.clone(), grant.clone()),
+            (scope_b.space_id.clone(), grant),
+        ]);
+        let human = EngineAuthContext::for_human(VerifiedHuman::attest(
+            principal,
+            GrantId::from_bytes(rand16()),
+            grants.clone(),
+            true,
+        ));
+        let auth = human
+            .for_agent_run(
+                AgentRunId::from_bytes(rand16()),
+                scope_a.space_id.clone(),
+                ChatAudience::Personal,
+                grants,
+            )
+            .unwrap();
+        let ctx_b = SpaceContext::new(auth.clone(), scope_b.clone(), budget()).unwrap();
+        (auth, ctx_b)
+    };
+
+    // 1. Admitted cross-Space `event_bus().subscribe` ahead of head must fail
+    //    `InvalidCutoff` and keep `BranchTaint` clean.
+    let (auth_sub, ctx_b_sub) = make_cross_agent();
+    let sub_err = runtime
+        .engine()
+        .event_bus()
+        .subscribe(
+            ctx_b_sub,
+            ChangeCursor {
+                scope: scope_b.clone(),
+                after: SpaceSeq::new(999).unwrap(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            sub_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidCutoff
+        ),
+        "ahead-of-head subscribe must fail InvalidCutoff, got {:?}",
+        sub_err.err()
+    );
+    assert!(
+        !auth_sub.taint().is_tainted(),
+        "ahead-of-head subscribe InvalidCutoff must not taint BranchTaint"
+    );
+
+    // 2. Cross-Space `query_view(Open)` with `InvalidQuery` and `InvalidView` must
+    //    commit `BranchTaint` (no zero-taint schema/view diagnostic oracle).
+    let (auth_iq, ctx_b_iq) = make_cross_agent();
+    let iq_err = runtime
+        .engine()
+        .query_view(
+            ctx_b_iq,
+            ReadRequest::Open {
+                query: ViewQuery {
+                    view: ViewRef {
+                        note: view_note_id.clone(),
+                        key: valid_view_key.clone(),
+                    },
+                    filter: FieldFilterAstV1 {
+                        version: 1,
+                        predicate: Predicate::Eq {
+                            key: "weight".to_owned(),
+                            value: ScalarValue::String("wrong-type".to_owned()),
+                        },
+                    },
+                    sort: None,
+                    group_by: None,
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            iq_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidQuery
+        ),
+        "query_view unknown filter field must fail InvalidQuery, got {:?}",
+        iq_err.err()
+    );
+    assert!(
+        auth_iq.taint().is_tainted(),
+        "query_view(Open) InvalidQuery on foreign Space must commit BranchTaint"
+    );
+
+    let (auth_iv, ctx_b_iv) = make_cross_agent();
+    let iv_err = runtime
+        .engine()
+        .query_view(
+            ctx_b_iv,
+            ReadRequest::Open {
+                query: ViewQuery {
+                    view: ViewRef {
+                        note: view_note_id.clone(),
+                        key: broken_view_key,
+                    },
+                    filter: empty_filter(),
+                    sort: None,
+                    group_by: None,
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            iv_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidView
+        ),
+        "query_view broken view block must fail InvalidView, got {:?}",
+        iv_err.err()
+    );
+    assert!(
+        auth_iv.taint().is_tainted(),
+        "query_view(Open) InvalidView on foreign Space must commit BranchTaint"
+    );
+
+    // 3. Cross-Space `list_notes(Open)` and `query_view(Open)` with `UnsupportedSortType`
+    //    must commit `BranchTaint` (caller passes a scalar sort schema for `tags_list`,
+    //    which Space B's live schema declares as `List(String)`).
+    let unsupported_sort = SortSpec::new(vec![SortKey {
+        column: SortColumn::Field {
+            key: "tags_list".to_owned(),
+            schema: FieldSchema {
+                kind: FieldType::Scalar(ScalarType::String),
+                nullable: true,
+            },
+        },
+        direction: Direction::Asc,
+    }])
+    .unwrap();
+    let (auth_ln_sort, ctx_b_ln_sort) = make_cross_agent();
+    let ln_sort_err = runtime
+        .engine()
+        .list_notes(
+            ctx_b_ln_sort,
+            ReadRequest::Open {
+                query: NoteQuery {
+                    tag: None,
+                    folder: None,
+                    recursive: true,
+                    classes: DocClass::all(),
+                    lifecycle: LifecycleMask::Active,
+                    filter: empty_filter(),
+                    sort: unsupported_sort.clone(),
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            ln_sort_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::UnsupportedSortType
+        ),
+        "list_notes sorting by list field must fail UnsupportedSortType, got {:?}",
+        ln_sort_err.err()
+    );
+    assert!(
+        auth_ln_sort.taint().is_tainted(),
+        "list_notes(Open) UnsupportedSortType on foreign Space must commit BranchTaint"
+    );
+
+    let (auth_qv_sort, ctx_b_qv_sort) = make_cross_agent();
+    let qv_sort_err = runtime
+        .engine()
+        .query_view(
+            ctx_b_qv_sort,
+            ReadRequest::Open {
+                query: ViewQuery {
+                    view: ViewRef {
+                        note: view_note_id.clone(),
+                        key: valid_view_key,
+                    },
+                    filter: empty_filter(),
+                    sort: Some(unsupported_sort),
+                    group_by: None,
+                    limit: PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            qv_sort_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::UnsupportedSortType
+        ),
+        "query_view sorting by list field must fail UnsupportedSortType, got {:?}",
+        qv_sort_err.err()
+    );
+    assert!(
+        auth_qv_sort.taint().is_tainted(),
+        "query_view(Open) UnsupportedSortType on foreign Space must commit BranchTaint"
+    );
+
+    // 4. Cross-Space `note_links` with mismatched cursor (`cursor.note != note`) must fail
+    //    `CursorStale` BEFORE checking note visibility and leave `BranchTaint` clean.
+    let (auth_nl, ctx_b_nl) = make_cross_agent();
+    let mismatched_cursor = notarium_projections::NoteLinkCursor {
+        cut: notarium_core::model::SnapshotCut {
+            scope: scope_b.clone(),
+            generation: gen1,
+            canonical_seq: SpaceSeq::new(1).unwrap(),
+            projected_seq: SpaceSeq::new(1).unwrap(),
+        },
+        note: NoteId::from_bytes(rand16()),
+        direction: NoteLinkDirection::Outgoing,
+        src_dense_id: 0,
+        link_ord: 0,
+    };
+    let nl_err = runtime
+        .engine()
+        .note_links(
+            ctx_b_nl,
+            &NoteId::from_bytes(rand16()),
+            NoteLinkDirection::Outgoing,
+            Some(&mismatched_cursor),
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            nl_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+        ),
+        "note_links with mismatched cursor target must fail CursorStale, got {:?}",
+        nl_err.err()
+    );
+    assert!(
+        !auth_nl.taint().is_tainted(),
+        "note_links mismatched cursor rejection must not taint BranchTaint"
     );
 
     runtime.shutdown().await.unwrap();

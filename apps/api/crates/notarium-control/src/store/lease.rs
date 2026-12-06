@@ -551,61 +551,125 @@ mod tests {
 
     #[tokio::test]
     async fn close_and_drop_racing_with_reaping_state_preserve_slot_release() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(2)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        // Case 1: `close()` while `LeaseLifecycle::Reaping` awaits watchdog completion cleanly.
+        // Case 1: `close()` while explicitly in `LeaseLifecycle::Reaping` MUST
+        // enter `Action::AwaitReaping` and wait for the watchdog barrier; cancelling
+        // a first `close()` mid-await must preserve `Reaping` and the permit until
+        // the reaping task completes on a subsequent `close()`.
         let sem1 = Arc::new(Semaphore::new(1));
         let slot1 = sem1.clone().acquire_owned().await.unwrap();
-        let cancel1 = Cancellation::default();
-        let mut lease1 = TransactionLease::new(
-            sqlite_read_tx(&pool).await,
-            test_budget(Duration::from_secs(30), cancel1.clone()),
-            Arc::new(|| Ok(())),
-            Some(slot1),
+        let state1 = Arc::new(std::sync::Mutex::new(LeaseSlot {
+            lifecycle: LeaseLifecycle::Reaping,
+            closed_reason: None,
+        }));
+        let release_reap1 = Arc::new(tokio::sync::Notify::new());
+        let reap_done1 = Arc::new(AtomicBool::new(false));
+        let state_bg1 = Arc::clone(&state1);
+        let release_bg1 = Arc::clone(&release_reap1);
+        let done_bg1 = Arc::clone(&reap_done1);
+        let bg1 = tokio::spawn(async move {
+            release_bg1.notified().await;
+            drop(slot1);
+            state_bg1.lock().unwrap().lifecycle = LeaseLifecycle::Closed;
+            done_bg1.store(true, Ordering::SeqCst);
+        });
+        let mut lease1 = TransactionLease {
+            state: Arc::clone(&state1),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+            budget: test_budget(Duration::from_secs(30), Cancellation::default()),
+            retention: Arc::new(|| Ok(())),
+            watchdog: Some(bg1),
+        };
+        // First `close()` must block while `Reaping` is held and remain cancel-safe.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), lease1.close())
+                .await
+                .is_err(),
+            "close() must wait on Action::AwaitReaping while watchdog holds Reaping"
         );
-        cancel1.cancel();
-        lease1.close().await.expect("close during/after reaping");
         assert_eq!(
             sem1.available_permits(),
-            1,
-            "close() must wait for reaping rollback and release semaphore permit"
+            0,
+            "permit must stay held while Reaping barrier has not released"
         );
+        assert!(!reap_done1.load(Ordering::SeqCst));
+        assert!(
+            matches!(state1.lock().unwrap().lifecycle, LeaseLifecycle::Reaping),
+            "cancelling close() mid-AwaitReaping must keep lifecycle in Reaping"
+        );
+        // Second `close()` resumes waiting and finishes once the barrier releases.
+        let close_fut = lease1.close();
+        tokio::pin!(close_fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut close_fut)
+                .await
+                .is_err(),
+            "resumed close() must still await reaping completion before release"
+        );
+        release_reap1.notify_one();
+        close_fut
+            .await
+            .expect("close() after barrier release must complete cleanly");
+        assert!(reap_done1.load(Ordering::SeqCst));
+        assert_eq!(sem1.available_permits(), 1);
+        assert!(matches!(
+            state1.lock().unwrap().lifecycle,
+            LeaseLifecycle::Closed
+        ));
 
-        // Case 2: `Drop` while explicitly in `LeaseLifecycle::Reaping` leaves reaping intact
-        // so the background task releases the permit cleanly without panicking.
+        // Case 2: `Drop` while explicitly in `LeaseLifecycle::Reaping` leaves reaping
+        // intact so the background task holds the permit until its barrier releases
+        // and then transitions cleanly to `Closed`.
         let sem2 = Arc::new(Semaphore::new(1));
         let slot2 = sem2.clone().acquire_owned().await.unwrap();
         let state2 = Arc::new(std::sync::Mutex::new(LeaseSlot {
             lifecycle: LeaseLifecycle::Reaping,
             closed_reason: None,
         }));
-        let shutdown2 = Arc::new(tokio::sync::Notify::new());
-        let state_bg = Arc::clone(&state2);
-        let bg = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        let release_reap2 = Arc::new(tokio::sync::Notify::new());
+        let reap_done2 = Arc::new(AtomicBool::new(false));
+        let state_bg2 = Arc::clone(&state2);
+        let release_bg2 = Arc::clone(&release_reap2);
+        let done_bg2 = Arc::clone(&reap_done2);
+        let bg2 = tokio::spawn(async move {
+            release_bg2.notified().await;
             drop(slot2);
-            state_bg.lock().unwrap().lifecycle = LeaseLifecycle::Closed;
+            state_bg2.lock().unwrap().lifecycle = LeaseLifecycle::Closed;
+            done_bg2.store(true, Ordering::SeqCst);
         });
         let lease2 = TransactionLease {
-            state: state2,
-            shutdown: shutdown2,
+            state: Arc::clone(&state2),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
             budget: test_budget(Duration::from_secs(30), Cancellation::default()),
             retention: Arc::new(|| Ok(())),
-            watchdog: Some(bg),
+            watchdog: Some(bg2),
         };
         drop(lease2);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            sem2.available_permits(),
+            0,
+            "Drop must not prematurely release permit while watchdog is Reaping"
+        );
+        assert!(!reap_done2.load(Ordering::SeqCst));
+        assert!(
+            matches!(state2.lock().unwrap().lifecycle, LeaseLifecycle::Reaping),
+            "Drop while Reaping must preserve Reaping state for the background task"
+        );
+        release_reap2.notify_one();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while sem2.available_permits() == 0 {
+        while !reap_done2.load(Ordering::SeqCst) {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "reaping task must still release semaphore permit after TransactionLease::drop"
+                "reaping task must complete and release permit after TransactionLease::drop"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(sem2.available_permits(), 1);
+        assert!(matches!(
+            state2.lock().unwrap().lifecycle,
+            LeaseLifecycle::Closed
+        ));
     }
 }

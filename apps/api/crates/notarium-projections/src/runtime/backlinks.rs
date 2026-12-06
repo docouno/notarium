@@ -158,6 +158,11 @@ impl ProjectionEngine {
                 .read_verified_for_projection(scope, &ctx.budget)
                 .await?;
             super::read::can_view_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
+            // Reject mismatched cursor scope/note BEFORE checking note visibility or
+            // awaiting/tainting on any foreign causal watermarks.
+            if after.is_some_and(|cursor| cursor.scope != *scope || &cursor.note != note) {
+                return Err(DomainError::validation(ValidationReason::CursorStale).into());
+            }
             super::read::can_view_active(&permit, &ctx, note)?;
         }
 
@@ -168,17 +173,12 @@ impl ProjectionEngine {
             }
             result = tokio::time::timeout(
                 ctx.budget.remaining.saturating_sub(started.elapsed()),
-                self.chat_backlink_cut(&ctx, &causal, started),
+                self.chat_backlink_cut(&ctx, &causal, after, started),
             ) => {
                 result.map_err(|_| deadline_not_committed("chat_backlinks", "causal cut unavailable"))?
             }
         }?;
         let generation = target_cut.cut.generation;
-        if after.is_some_and(|cursor| {
-            cursor.scope != *scope || cursor.generation != generation || &cursor.note != note
-        }) {
-            return Err(DomainError::validation(ValidationReason::CursorStale).into());
-        }
         // Hide raw pagination state, including pages containing only private
         // threads. No source permit is held while scanning derived pages.
         let remaining = ctx
@@ -287,6 +287,7 @@ impl ProjectionEngine {
         &self,
         ctx: &SpaceContext,
         causal: &CausalBasis,
+        after: Option<&ChatBacklinkCursor>,
         started: Instant,
     ) -> Result<Arc<PublishedCut>, PortError> {
         let target = ctx.scope();
@@ -332,6 +333,9 @@ impl ProjectionEngine {
         let target_cut = self
             .wait_for_cut(target, required, &ctx.budget, remaining)
             .await?;
+        if after.is_some_and(|cursor| cursor.generation != target_cut.cut.generation) {
+            return Err(DomainError::validation(ValidationReason::CursorStale).into());
+        }
         for (scope, seq) in watermarks {
             let mut projection = self.projection_context_for(ctx);
             projection.budget.remaining = ctx.budget.remaining.saturating_sub(started.elapsed());

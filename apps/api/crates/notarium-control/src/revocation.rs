@@ -679,6 +679,7 @@ pub fn spawn_pg_revocation_listener_with_fallback(
 ) -> tokio::task::JoinHandle<()> {
     const MAX_FALLBACK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
     const LISTENER_POOL_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
+    const MAX_INFLIGHT_ATTEMPT_TEARDOWNS: usize = 2;
     let fallback_interval =
         fallback_interval.clamp(Duration::from_millis(1), MAX_FALLBACK_INTERVAL);
     // Fail closed immediately on startup until LISTEN is attached and the
@@ -691,17 +692,25 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                 self.0.mark_authority_lost();
             }
         }
-        async fn close_attempt_pool(attempt_pool: sqlx::PgPool) {
-            // `Pool::close()` synchronously marks the pool closed before returning
-            // its future, so any detached `PgListener::drop` `UNLISTEN *` task
-            // immediately closes its socket on return without stalling reconnects
-            // or hanging task shutdown indefinitely.
-            let close_fut = attempt_pool.close();
-            let _ = tokio::time::timeout(LISTENER_POOL_CLOSE_TIMEOUT, close_fut).await;
+        async fn close_attempt_pool(
+            attempt_pool: sqlx::PgPool,
+            teardown_permit: tokio::sync::OwnedSemaphorePermit,
+        ) {
+            // `Pool::close()` closes the pool and awaits any detached
+            // `PgListener::drop` `UNLISTEN *` task. Bound the inline wait while
+            // holding `teardown_permit` in the background finisher until the
+            // socket actually closes so stalled `UNLISTEN *` tasks cannot
+            // accumulate unbounded pools or sockets.
+            let close_task = tokio::spawn(async move {
+                attempt_pool.close().await;
+                drop(teardown_permit);
+            });
+            let _ = tokio::time::timeout(LISTENER_POOL_CLOSE_TIMEOUT, close_task).await;
         }
         // Fail closed unconditionally on any task exit (shutdown, close, abort,
         // or panic) so admissions can never stay open without a live listener.
         let _exit_guard = AuthorityLossGuard(registry.clone());
+        let teardown_slots = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_ATTEMPT_TEARDOWNS));
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
@@ -709,6 +718,21 @@ pub fn spawn_pg_revocation_listener_with_fallback(
         let mut watermark_ms = now_ms.saturating_sub(PG_LISTENER_LOOKBACK_MS);
         let mut seen_events: HashMap<String, i64> = HashMap::new();
         'outer: while !shutdown.is_cancelled() && !registry.is_closed() && !pool.is_closed() {
+            let teardown_permit = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {
+                    registry.mark_authority_lost();
+                    break 'outer;
+                }
+                () = pool_closed(&pool) => {
+                    registry.mark_authority_lost();
+                    break 'outer;
+                }
+                res = Arc::clone(&teardown_slots).acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => break 'outer,
+                },
+            };
             // Dedicate a fresh single-connection lazy pool per reconnect attempt so
             // listening never consumes a slot from `pool` (even when `pool` has
             // `max_connections == 1`) and a stalled `PgListener::drop` `UNLISTEN *`
@@ -721,12 +745,12 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                 biased;
                 () = shutdown.cancelled() => {
                     registry.mark_authority_lost();
-                    close_attempt_pool(attempt_pool).await;
+                    close_attempt_pool(attempt_pool, teardown_permit).await;
                     break 'outer;
                 }
-                () = pool.close_event() => {
+                () = pool_closed(&pool) => {
                     registry.mark_authority_lost();
-                    close_attempt_pool(attempt_pool).await;
+                    close_attempt_pool(attempt_pool, teardown_permit).await;
                     break 'outer;
                 }
                 res = tokio::time::timeout(
@@ -739,11 +763,11 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                 Ok(Err(_)) | Err(_) => {
                     registry.record_listener_failure();
                     registry.mark_authority_lost();
-                    close_attempt_pool(attempt_pool).await;
+                    close_attempt_pool(attempt_pool, teardown_permit).await;
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => break 'outer,
-                        () = pool.close_event() => break 'outer,
+                        () = pool_closed(&pool) => break 'outer,
                         () = tokio::time::sleep(PG_RECONNECT_BACKOFF) => continue,
                     }
                 }
@@ -757,13 +781,13 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                 () = shutdown.cancelled() => {
                     registry.mark_authority_lost();
                     drop(listener);
-                    close_attempt_pool(attempt_pool).await;
+                    close_attempt_pool(attempt_pool, teardown_permit).await;
                     break 'outer;
                 }
-                () = pool.close_event() => {
+                () = pool_closed(&pool) => {
                     registry.mark_authority_lost();
                     drop(listener);
-                    close_attempt_pool(attempt_pool).await;
+                    close_attempt_pool(attempt_pool, teardown_permit).await;
                     break 'outer;
                 }
                 res = tokio::time::timeout(
@@ -775,11 +799,11 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                 registry.record_listener_failure();
                 registry.mark_authority_lost();
                 drop(listener);
-                close_attempt_pool(attempt_pool).await;
+                close_attempt_pool(attempt_pool, teardown_permit).await;
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break 'outer,
-                    () = pool.close_event() => break 'outer,
+                    () = pool_closed(&pool) => break 'outer,
                     () = tokio::time::sleep(PG_RECONNECT_BACKOFF) => continue,
                 }
             }
@@ -795,18 +819,18 @@ pub fn spawn_pg_revocation_listener_with_fallback(
             {
                 registry.mark_authority_lost();
                 drop(listener);
-                close_attempt_pool(attempt_pool).await;
+                close_attempt_pool(attempt_pool, teardown_permit).await;
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break 'outer,
-                    () = pool.close_event() => break 'outer,
+                    () = pool_closed(&pool) => break 'outer,
                     () = tokio::time::sleep(PG_RECONNECT_BACKOFF) => continue,
                 }
             }
             if shutdown.is_cancelled() || registry.is_closed() || pool.is_closed() {
                 registry.mark_authority_lost();
                 drop(listener);
-                close_attempt_pool(attempt_pool).await;
+                close_attempt_pool(attempt_pool, teardown_permit).await;
                 break 'outer;
             }
             registry.mark_authority_healthy();
@@ -825,7 +849,7 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                         exiting = true;
                         break;
                     }
-                    () = pool.close_event() => {
+                    () = pool_closed(&pool) => {
                         exiting = true;
                         break;
                     }
@@ -864,7 +888,7 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                                                 exiting = true;
                                                 break;
                                             }
-                                            () = pool.close_event() => {
+                                            () = pool_closed(&pool) => {
                                                 exiting = true;
                                                 break;
                                             }
@@ -920,18 +944,28 @@ pub fn spawn_pg_revocation_listener_with_fallback(
             // admission window stays open if `UNLISTEN *` stalls.
             registry.mark_authority_lost();
             drop(listener);
-            close_attempt_pool(attempt_pool).await;
+            close_attempt_pool(attempt_pool, teardown_permit).await;
             if exiting || shutdown.is_cancelled() || registry.is_closed() || pool.is_closed() {
                 break 'outer;
             }
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break 'outer,
-                () = pool.close_event() => break 'outer,
+                () = pool_closed(&pool) => break 'outer,
                 () = tokio::time::sleep(PG_RECONNECT_BACKOFF) => {}
             }
         }
     })
+}
+
+/// Closes the lost-wakeup TOCTOU in `sqlx-core 0.9.0` `Pool::close_event()` by
+/// registering the listener first and re-checking `is_closed()` before awaiting.
+async fn pool_closed(pool: &sqlx::PgPool) {
+    let closed = pool.close_event();
+    if pool.is_closed() {
+        return;
+    }
+    closed.await;
 }
 
 async fn poll_pg_events(
@@ -971,7 +1005,7 @@ async fn poll_pg_events(
         let rows = tokio::select! {
             biased;
             () = shutdown.cancelled() => return Err(()),
-            () = pool.close_event() => return Err(()),
+            () = pool_closed(pool) => return Err(()),
             res = tokio::time::timeout(PG_LISTENER_OP_TIMEOUT, query_fut) => res,
         };
         let rows = match rows {
@@ -1015,7 +1049,7 @@ async fn poll_pg_events(
             let revoke_outcome = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return Err(()),
-                () = pool.close_event() => return Err(()),
+                () = pool_closed(pool) => return Err(()),
                 res = registry.revoke(
                     MaintenanceContext {
                         authority: ServiceAuthority::admit(ServicePurpose::Revocation),
@@ -1403,6 +1437,44 @@ mod tests {
         assert!(
             registry.inner.subscribers.read().unwrap().is_empty(),
             "dead weak subscribers must be pruned on revoke"
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_is_alive_subscribers_are_pruned_on_revoke() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleAliveSub(Arc<AtomicBool>);
+        impl RevocationSubscriber for ToggleAliveSub {
+            fn on_revocation<'a>(
+                &'a self,
+                _ctx: MaintenanceContext,
+                _notice: RevocationNotice,
+            ) -> PortFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn is_alive(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+        }
+        let registry = CancellationRegistry::new();
+        let alive = Arc::new(AtomicBool::new(true));
+        let sub: Arc<dyn RevocationSubscriber> = Arc::new(ToggleAliveSub(Arc::clone(&alive)));
+        registry.subscribe(Arc::clone(&sub));
+        assert_eq!(registry.inner.subscribers.read().unwrap().len(), 1);
+        alive.store(false, Ordering::Release);
+        registry
+            .revoke(
+                ctx(10),
+                RevocationSelector::Space(SpaceId::from_bytes([0x56; 16])),
+                1,
+                RevocationReason::PermissionChanged,
+            )
+            .await
+            .unwrap();
+        assert!(
+            registry.inner.subscribers.read().unwrap().is_empty(),
+            "strong subscriber returning is_alive() == false must be pruned on revoke"
         );
     }
 }

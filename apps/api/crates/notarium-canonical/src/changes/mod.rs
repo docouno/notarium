@@ -998,50 +998,54 @@ impl CanonicalStore {
             ChangeCaller::Maintenance(_) => None,
         };
 
-        self.with_read_tx_budget(Some(budget), |tx| {
-            Box::pin(async move {
-                let space_rec = load_space_record(tx, &after.scope.space_id).await?;
-                // History check BEFORE comparing any SpaceSeq!
-                space_rec.scope.check(&after.scope)?;
-                if space_auth.is_some()
-                    && space_rec.space.lifecycle != notarium_core::auth::SpaceLifecycle::Active
-                {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
+        let (page, page_taint) = self
+            .with_read_tx_budget(Some(budget), |tx| {
+                Box::pin(async move {
+                    let space_rec = load_space_record(tx, &after.scope.space_id).await?;
+                    // History check BEFORE comparing any SpaceSeq!
+                    space_rec.scope.check(&after.scope)?;
+                    if space_auth.is_some()
+                        && space_rec.space.lifecycle != notarium_core::auth::SpaceLifecycle::Active
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
 
-                if after.after > space_rec.last_seq {
-                    return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
-                }
-                // `Log.through` MUST be `0` or an exact complete command-end (`change_commands.last_seq`), never mid-range!
-                let validated_through =
-                    validate_snapshot_cutoff_tx(tx, &after.scope, Some(through)).await?;
-                if validated_through < after.after {
-                    return Err(DomainError::validation(ValidationReason::InvalidRange).into());
-                }
+                    if after.after > space_rec.last_seq {
+                        return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
+                    }
+                    // `Log.through` MUST be `0` or an exact complete command-end (`change_commands.last_seq`), never mid-range!
+                    let validated_through =
+                        validate_snapshot_cutoff_tx(tx, &after.scope, Some(through)).await?;
+                    if validated_through < after.after {
+                        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+                    }
 
-                if after.after == validated_through {
-                    let safe_ack =
-                        last_complete_command_end_at_or_below_tx(tx, &after.scope, after.after)
-                            .await?;
-                    return Ok(ChangePage {
-                        changes: Vec::new(),
-                        next: after,
-                        safe_ack_end: safe_ack,
-                        cutoff: validated_through,
-                        complete: true,
-                    });
-                }
+                    if after.after == validated_through {
+                        let safe_ack =
+                            last_complete_command_end_at_or_below_tx(tx, &after.scope, after.after)
+                                .await?;
+                        return Ok((
+                            ChangePage {
+                                changes: Vec::new(),
+                                next: after,
+                                safe_ack_end: safe_ack,
+                                cutoff: validated_through,
+                                complete: true,
+                            },
+                            notarium_core::auth::PendingTaint::CLEAN,
+                        ));
+                    }
 
-                // Fetch up to `limit + 1` rows so we know deterministically whether `complete` is true.
-                let fetch_cap = i64::from(limit.get()) + 1;
-                let after_i64 = after.after.get() as i64;
-                let through_i64 = validated_through.get() as i64;
+                    // Fetch up to `limit + 1` rows so we know deterministically whether `complete` is true.
+                    let fetch_cap = i64::from(limit.get()) + 1;
+                    let after_i64 = after.after.get() as i64;
+                    let through_i64 = validated_through.get() as i64;
 
-                let preload_revisions = space_auth.is_some() || with_provenance;
-                let raw_rows: Vec<RawChangeLogRow> = match tx {
-                    BackendConn::Sqlite(conn) => {
-                        let sql = if preload_revisions {
-                            "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
+                    let preload_revisions = space_auth.is_some() || with_provenance;
+                    let raw_rows: Vec<RawChangeLogRow> = match tx {
+                        BackendConn::Sqlite(conn) => {
+                            let sql = if preload_revisions {
+                                "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
                                     cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
                                     cl.lifecycle_state, cl.doc_class, cl.payload_id,
                                     cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
@@ -1068,8 +1072,8 @@ impl CanonicalStore {
                                AND cl.space_seq > ? AND cl.space_seq <= ?
                              ORDER BY cl.space_seq ASC
                              LIMIT ?"
-                        } else {
-                            "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
+                            } else {
+                                "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
                                     cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
                                     cl.lifecycle_state, cl.doc_class, cl.payload_id,
                                     cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
@@ -1091,34 +1095,38 @@ impl CanonicalStore {
                                AND cl.space_seq > ? AND cl.space_seq <= ?
                              ORDER BY cl.space_seq ASC
                              LIMIT ?"
-                        };
-                        let rows = sqlx::query(sql)
-                            .bind(after.scope.space_id.as_str())
-                            .bind(after.scope.incarnation.as_bytes().as_slice())
-                            .bind(after_i64)
-                            .bind(through_i64)
-                            .bind(fetch_cap)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("sqlite_read_change_log", err.to_string())
-                            })?;
+                            };
+                            let rows = sqlx::query(sql)
+                                .bind(after.scope.space_id.as_str())
+                                .bind(after.scope.incarnation.as_bytes().as_slice())
+                                .bind(after_i64)
+                                .bind(through_i64)
+                                .bind(fetch_cap)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|err| {
+                                    internal_not_committed(
+                                        "sqlite_read_change_log",
+                                        err.to_string(),
+                                    )
+                                })?;
 
-                        rows.into_iter()
-                            .map(|r| {
-                                let payload = r.get::<Option<String>, _>("cp_codec").map(|codec| {
-                                    RawChangePayload {
-                                        codec,
-                                        erased_by_purge: r
-                                            .get::<Option<i64>, _>("cp_erased")
-                                            .unwrap_or(0)
-                                            as i32,
-                                        effect_msgpack: r.get("cp_msgpack"),
-                                    }
-                                });
-                                let preloaded_rev =
-                                    r.get::<Option<String>, _>("rev_hit_id").map(|rev_id| {
-                                        RawRevisionHit {
+                            rows.into_iter()
+                                .map(|r| {
+                                    let payload =
+                                        r.get::<Option<String>, _>("cp_codec").map(|codec| {
+                                            RawChangePayload {
+                                                codec,
+                                                erased_by_purge: r
+                                                    .get::<Option<i64>, _>("cp_erased")
+                                                    .unwrap_or(0)
+                                                    as i32,
+                                                effect_msgpack: r.get("cp_msgpack"),
+                                            }
+                                        });
+                                    let preloaded_rev = r
+                                        .get::<Option<String>, _>("rev_hit_id")
+                                        .map(|rev_id| RawRevisionHit {
                                             rev_id,
                                             space_seq: r.get("rev_space_seq"),
                                             visibility_seq: r.get("rev_vis_seq"),
@@ -1129,28 +1137,27 @@ impl CanonicalStore {
                                             restored_from_rev_id: r.get("rev_restored"),
                                             created_at_sec: r.get("rev_sec"),
                                             created_at_nsec: r.get::<i64, _>("rev_nsec") as i32,
-                                        }
-                                    });
-                                RawChangeLogRow {
-                                    space_seq: r.get("space_seq"),
-                                    command_first_seq: r.get("command_first_seq"),
-                                    command_last_seq: r.get("command_last_seq"),
-                                    entity_type: r.get("entity_type"),
-                                    entity_id: r.get("entity_id"),
-                                    op_kind: r.get("op_kind"),
-                                    rev_id: r.get("rev_id"),
-                                    lifecycle_state: r.get("lifecycle_state"),
-                                    doc_class: r.get("doc_class"),
-                                    payload_id: r.get("payload_id"),
-                                    payload,
-                                    preloaded_rev,
-                                }
-                            })
-                            .collect()
-                    }
-                    BackendConn::Postgres(conn) => {
-                        let sql = if preload_revisions {
-                            "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
+                                        });
+                                    RawChangeLogRow {
+                                        space_seq: r.get("space_seq"),
+                                        command_first_seq: r.get("command_first_seq"),
+                                        command_last_seq: r.get("command_last_seq"),
+                                        entity_type: r.get("entity_type"),
+                                        entity_id: r.get("entity_id"),
+                                        op_kind: r.get("op_kind"),
+                                        rev_id: r.get("rev_id"),
+                                        lifecycle_state: r.get("lifecycle_state"),
+                                        doc_class: r.get("doc_class"),
+                                        payload_id: r.get("payload_id"),
+                                        payload,
+                                        preloaded_rev,
+                                    }
+                                })
+                                .collect()
+                        }
+                        BackendConn::Postgres(conn) => {
+                            let sql = if preload_revisions {
+                                "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
                                     cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
                                     cl.lifecycle_state, cl.doc_class, cl.payload_id,
                                     cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
@@ -1177,8 +1184,8 @@ impl CanonicalStore {
                                AND cl.space_seq > $3 AND cl.space_seq <= $4
                              ORDER BY cl.space_seq ASC
                              LIMIT $5"
-                        } else {
-                            "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
+                            } else {
+                                "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
                                     cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
                                     cl.lifecycle_state, cl.doc_class, cl.payload_id,
                                     cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
@@ -1200,33 +1207,34 @@ impl CanonicalStore {
                                AND cl.space_seq > $3 AND cl.space_seq <= $4
                              ORDER BY cl.space_seq ASC
                              LIMIT $5"
-                        };
-                        let rows = sqlx::query(sql)
-                            .bind(after.scope.space_id.as_str())
-                            .bind(after.scope.incarnation.as_bytes().as_slice())
-                            .bind(after_i64)
-                            .bind(through_i64)
-                            .bind(fetch_cap)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                crate::runtime::pg_read_error("pg_read_change_log", err)
-                            })?;
+                            };
+                            let rows = sqlx::query(sql)
+                                .bind(after.scope.space_id.as_str())
+                                .bind(after.scope.incarnation.as_bytes().as_slice())
+                                .bind(after_i64)
+                                .bind(through_i64)
+                                .bind(fetch_cap)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|err| {
+                                    crate::runtime::pg_read_error("pg_read_change_log", err)
+                                })?;
 
-                        rows.into_iter()
-                            .map(|r| {
-                                let payload = r.get::<Option<String>, _>("cp_codec").map(|codec| {
-                                    RawChangePayload {
-                                        codec,
-                                        erased_by_purge: r
-                                            .get::<Option<i32>, _>("cp_erased")
-                                            .unwrap_or(0),
-                                        effect_msgpack: r.get("cp_msgpack"),
-                                    }
-                                });
-                                let preloaded_rev =
-                                    r.get::<Option<String>, _>("rev_hit_id").map(|rev_id| {
-                                        RawRevisionHit {
+                            rows.into_iter()
+                                .map(|r| {
+                                    let payload =
+                                        r.get::<Option<String>, _>("cp_codec").map(|codec| {
+                                            RawChangePayload {
+                                                codec,
+                                                erased_by_purge: r
+                                                    .get::<Option<i32>, _>("cp_erased")
+                                                    .unwrap_or(0),
+                                                effect_msgpack: r.get("cp_msgpack"),
+                                            }
+                                        });
+                                    let preloaded_rev = r
+                                        .get::<Option<String>, _>("rev_hit_id")
+                                        .map(|rev_id| RawRevisionHit {
                                             rev_id,
                                             space_seq: r.get("rev_space_seq"),
                                             visibility_seq: r.get("rev_vis_seq"),
@@ -1237,276 +1245,286 @@ impl CanonicalStore {
                                             restored_from_rev_id: r.get("rev_restored"),
                                             created_at_sec: r.get("rev_sec"),
                                             created_at_nsec: r.get("rev_nsec"),
-                                        }
-                                    });
-                                RawChangeLogRow {
-                                    space_seq: r.get("space_seq"),
-                                    command_first_seq: r.get("command_first_seq"),
-                                    command_last_seq: r.get("command_last_seq"),
-                                    entity_type: r.get("entity_type"),
-                                    entity_id: r.get("entity_id"),
-                                    op_kind: r.get("op_kind"),
-                                    rev_id: r.get("rev_id"),
-                                    lifecycle_state: r.get("lifecycle_state"),
-                                    doc_class: r.get("doc_class"),
-                                    payload_id: r.get("payload_id"),
-                                    payload,
-                                    preloaded_rev,
-                                }
-                            })
-                            .collect()
-                    }
-                };
-
-                let has_more = raw_rows.len() > usize::from(limit.get());
-                let page_rows = if has_more {
-                    &raw_rows[..usize::from(limit.get())]
-                } else {
-                    &raw_rows[..]
-                };
-
-                let mut access = if let Some(auth) = space_auth.as_ref() {
-                    let vis =
-                        crate::domain::change_visibility::ChangeVisibility::new(&space_rec, auth);
-                    let mut preloaded_notes = std::collections::HashSet::new();
-                    let mut note_id_list = Vec::new();
-                    for row in page_rows {
-                        if row.entity_type == "note"
-                            && let Ok(nid) = NoteId::parse(&row.entity_id)
-                            && preloaded_notes.insert(nid.clone())
-                        {
-                            note_id_list.push(nid);
+                                        });
+                                    RawChangeLogRow {
+                                        space_seq: r.get("space_seq"),
+                                        command_first_seq: r.get("command_first_seq"),
+                                        command_last_seq: r.get("command_last_seq"),
+                                        entity_type: r.get("entity_type"),
+                                        entity_id: r.get("entity_id"),
+                                        op_kind: r.get("op_kind"),
+                                        rev_id: r.get("rev_id"),
+                                        lifecycle_state: r.get("lifecycle_state"),
+                                        doc_class: r.get("doc_class"),
+                                        payload_id: r.get("payload_id"),
+                                        payload,
+                                        preloaded_rev,
+                                    }
+                                })
+                                .collect()
                         }
-                    }
-                    let folder_cuts: Vec<i64> = match (page_rows.first(), page_rows.last()) {
-                        (Some(first), Some(last))
-                            if first.command_last_seq < last.command_last_seq =>
-                        {
-                            load_folder_cuts_tx(
-                                tx,
-                                &after.scope,
-                                first.command_last_seq,
-                                last.command_last_seq,
-                            )
-                            .await?
-                        }
-                        _ => Vec::new(),
                     };
-                    let fenced_notes = crate::runtime::purge_fenced_note_ids_tx(
-                        tx,
-                        &after.scope.space_id,
-                        &note_id_list,
-                    )
-                    .await?;
-                    let note_heads = if !vis.all_notes_visible() && !note_id_list.is_empty() {
-                        Some(
-                            crate::domain::common::load_note_heads_batch_tx(
-                                tx,
-                                &after.scope.space_id,
-                                &note_id_list,
-                            )
-                            .await?,
+
+                    let has_more = raw_rows.len() > usize::from(limit.get());
+                    let page_rows = if has_more {
+                        &raw_rows[..usize::from(limit.get())]
+                    } else {
+                        &raw_rows[..]
+                    };
+
+                    let mut access = if let Some(auth) = space_auth.as_ref() {
+                        let vis = crate::domain::change_visibility::ChangeVisibility::new(
+                            &space_rec, auth,
+                        );
+                        let mut preloaded_notes = std::collections::HashSet::new();
+                        let mut note_id_list = Vec::new();
+                        for row in page_rows {
+                            if row.entity_type == "note"
+                                && let Ok(nid) = NoteId::parse(&row.entity_id)
+                                && preloaded_notes.insert(nid.clone())
+                            {
+                                note_id_list.push(nid);
+                            }
+                        }
+                        let folder_cuts: Vec<i64> = match (page_rows.first(), page_rows.last()) {
+                            (Some(first), Some(last))
+                                if first.command_last_seq < last.command_last_seq =>
+                            {
+                                load_folder_cuts_tx(
+                                    tx,
+                                    &after.scope,
+                                    first.command_last_seq,
+                                    last.command_last_seq,
+                                )
+                                .await?
+                            }
+                            _ => Vec::new(),
+                        };
+                        let fenced_notes = crate::runtime::purge_fenced_note_ids_tx(
+                            tx,
+                            &after.scope.space_id,
+                            &note_id_list,
                         )
+                        .await?;
+                        let note_heads = if !vis.all_notes_visible() && !note_id_list.is_empty() {
+                            Some(
+                                crate::domain::common::load_note_heads_batch_tx(
+                                    tx,
+                                    &after.scope.space_id,
+                                    &note_id_list,
+                                )
+                                .await?,
+                            )
+                        } else {
+                            None
+                        };
+                        Some(vis.with_preload(
+                            crate::domain::change_visibility::ChangePagePreload {
+                                folder_cuts,
+                                preloaded_notes,
+                                fenced_notes,
+                                note_heads,
+                            },
+                        ))
                     } else {
                         None
                     };
-                    Some(
-                        vis.with_preload(crate::domain::change_visibility::ChangePagePreload {
-                            folder_cuts,
-                            preloaded_notes,
-                            fenced_notes,
-                            note_heads,
-                        }),
-                    )
-                } else {
-                    None
-                };
-                let mut payload_cache: HashMap<String, MutationEffect> = HashMap::new();
-                let mut changes = Vec::with_capacity(page_rows.len());
-                let mut latest_complete_in_page: Option<SpaceSeq> = None;
-                let mut page_taint = notarium_core::auth::PendingTaint::CLEAN;
+                    let mut payload_cache: HashMap<String, MutationEffect> = HashMap::new();
+                    let mut changes = Vec::with_capacity(page_rows.len());
+                    let mut latest_complete_in_page: Option<SpaceSeq> = None;
+                    let mut page_taint = notarium_core::auth::PendingTaint::CLEAN;
 
-                for row in page_rows {
-                    let seq = i64_to_space_seq(row.space_seq)?;
-                    let first_seq = i64_to_space_seq(row.command_first_seq)?;
-                    let last_seq = i64_to_space_seq(row.command_last_seq)?;
-                    let command_range = CommandSeqRange::new(first_seq, last_seq)?;
+                    for row in page_rows {
+                        let seq = i64_to_space_seq(row.space_seq)?;
+                        let first_seq = i64_to_space_seq(row.command_first_seq)?;
+                        let last_seq = i64_to_space_seq(row.command_last_seq)?;
+                        let command_range = CommandSeqRange::new(first_seq, last_seq)?;
 
-                    if seq == last_seq {
-                        latest_complete_in_page = Some(seq);
-                    }
-
-                    let entity = parse_change_entity(&row.entity_type, &row.entity_id)?;
-                    let kind = parse_change_kind(&row.op_kind)?;
-                    let revision = RevisionId::parse(&row.rev_id).map_err(|_| {
-                        internal_not_committed("corrupt_change_rev", "invalid rev_id in change_log")
-                    })?;
-                    let lifecycle = lifecycle_from_db(&row.lifecycle_state)?;
-                    let class = match &row.doc_class {
-                        Some(s) => Some(doc_class_from_db(s)?),
-                        None => None,
-                    };
-
-                    let effect = match &row.payload_id {
-                        None => default_effect_for_op(&row.entity_type, &row.op_kind),
-                        Some(pid) => {
-                            if let Some(cached) = payload_cache.get(pid) {
-                                cached.clone()
-                            } else {
-                                let loaded = match decode_change_payload_row(
-                                    &after.scope,
-                                    pid,
-                                    row.payload.as_ref().map(|p| {
-                                        (
-                                            p.codec.as_str(),
-                                            p.erased_by_purge,
-                                            p.effect_msgpack.as_deref(),
-                                        )
-                                    }),
-                                    command_range,
-                                    None,
-                                ) {
-                                    // Activity can still show independently authorized revision metadata
-                                    // from this command, including siblings of a purged note.
-                                    Err(PortError::Domain(DomainError::ValidationFailed {
-                                        diagnostic,
-                                    })) if with_provenance
-                                        && diagnostic.reason == ValidationReason::PurgeResync =>
-                                    {
-                                        MutationEffect::AwaitProjection {
-                                            reason: AwaitReason::UnavailableVersion,
-                                        }
-                                    }
-                                    result => result?,
-                                };
-                                payload_cache.insert(pid.clone(), loaded.clone());
-                                loaded
-                            }
+                        if seq == last_seq {
+                            latest_complete_in_page = Some(seq);
                         }
-                    };
 
-                    let mut change = Change {
-                        cursor: ChangeCursor {
-                            scope: after.scope.clone(),
-                            after: seq,
-                        },
-                        command_range,
-                        entity,
-                        kind,
-                        revision,
-                        lifecycle,
-                        class,
-                        effect,
-                        provenance: None,
-                    };
-                    let preloaded_rev = row
-                        .preloaded_rev
-                        .as_ref()
-                        .map(|hit| {
-                            crate::runtime::decode_stored_revision_row(
-                                &hit.rev_id,
-                                hit.space_seq,
-                                hit.visibility_seq,
-                                hit.content_blake3.clone(),
-                                &hit.metadata_msgpack,
-                                &hit.actor_id,
-                                hit.agent_run_id.as_deref(),
-                                hit.restored_from_rev_id.as_deref(),
-                                hit.created_at_sec,
-                                hit.created_at_nsec,
+                        let entity = parse_change_entity(&row.entity_type, &row.entity_id)?;
+                        let kind = parse_change_kind(&row.op_kind)?;
+                        let revision = RevisionId::parse(&row.rev_id).map_err(|_| {
+                            internal_not_committed(
+                                "corrupt_change_rev",
+                                "invalid rev_id in change_log",
                             )
-                        })
-                        .transpose()?;
-                    if let Some(access) = &mut access {
-                        let Some(change_taint) = access
-                            .filter_page_change(
+                        })?;
+                        let lifecycle = lifecycle_from_db(&row.lifecycle_state)?;
+                        let class = match &row.doc_class {
+                            Some(s) => Some(doc_class_from_db(s)?),
+                            None => None,
+                        };
+
+                        let effect = match &row.payload_id {
+                            None => default_effect_for_op(&row.entity_type, &row.op_kind),
+                            Some(pid) => {
+                                if let Some(cached) = payload_cache.get(pid) {
+                                    cached.clone()
+                                } else {
+                                    let loaded = match decode_change_payload_row(
+                                        &after.scope,
+                                        pid,
+                                        row.payload.as_ref().map(|p| {
+                                            (
+                                                p.codec.as_str(),
+                                                p.erased_by_purge,
+                                                p.effect_msgpack.as_deref(),
+                                            )
+                                        }),
+                                        command_range,
+                                        None,
+                                    ) {
+                                        // Activity can still show independently authorized revision metadata
+                                        // from this command, including siblings of a purged note.
+                                        Err(PortError::Domain(DomainError::ValidationFailed {
+                                            diagnostic,
+                                        })) if with_provenance
+                                            && diagnostic.reason
+                                                == ValidationReason::PurgeResync =>
+                                        {
+                                            MutationEffect::AwaitProjection {
+                                                reason: AwaitReason::UnavailableVersion,
+                                            }
+                                        }
+                                        result => result?,
+                                    };
+                                    payload_cache.insert(pid.clone(), loaded.clone());
+                                    loaded
+                                }
+                            }
+                        };
+
+                        let mut change = Change {
+                            cursor: ChangeCursor {
+                                scope: after.scope.clone(),
+                                after: seq,
+                            },
+                            command_range,
+                            entity,
+                            kind,
+                            revision,
+                            lifecycle,
+                            class,
+                            effect,
+                            provenance: None,
+                        };
+                        let preloaded_rev = row
+                            .preloaded_rev
+                            .as_ref()
+                            .map(|hit| {
+                                crate::runtime::decode_stored_revision_row(
+                                    &hit.rev_id,
+                                    hit.space_seq,
+                                    hit.visibility_seq,
+                                    hit.content_blake3.clone(),
+                                    &hit.metadata_msgpack,
+                                    &hit.actor_id,
+                                    hit.agent_run_id.as_deref(),
+                                    hit.restored_from_rev_id.as_deref(),
+                                    hit.created_at_sec,
+                                    hit.created_at_nsec,
+                                )
+                            })
+                            .transpose()?;
+                        if let Some(access) = &mut access {
+                            let Some(change_taint) = access
+                                .filter_page_change(
+                                    tx,
+                                    &mut change,
+                                    preloaded_rev.as_ref(),
+                                    with_provenance,
+                                )
+                                .await?
+                            else {
+                                continue;
+                            };
+                            page_taint.merge(change_taint);
+                        } else if with_provenance
+                            && change.lifecycle != Lifecycle::Purged
+                            && change.class != Some(notarium_core::classes::DocClass::EncryptedNote)
+                            && let EntityId::Note(note) = &change.entity
+                        {
+                            let record = match read_immutable_revision_tx(
                                 tx,
-                                &mut change,
-                                preloaded_rev.as_ref(),
-                                with_provenance,
-                            )
-                            .await?
-                        else {
-                            continue;
-                        };
-                        page_taint.merge(change_taint);
-                    } else if with_provenance
-                        && change.lifecycle != Lifecycle::Purged
-                        && change.class != Some(notarium_core::classes::DocClass::EncryptedNote)
-                        && let EntityId::Note(note) = &change.entity
-                    {
-                        let record = match read_immutable_revision_tx(
-                            tx,
-                            &after.scope,
-                            "note",
-                            note.as_str(),
-                            last_seq,
-                        )
-                        .await
-                        {
-                            Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
-                            result => result?,
-                        };
-                        if let Some(record) = record
-                            && record.revision_id == change.revision
-                            && let RevisionMetadataPayload::Note(meta) = record.metadata.payload
-                        {
-                            let ancestry = crate::domain::common::FolderAncestryCache::at_cut(
                                 &after.scope,
+                                "note",
+                                note.as_str(),
                                 last_seq,
                             )
-                            .load_ancestry_tx(
-                                tx,
-                                &after.scope.space_id,
-                                &meta.parent_folder_id,
-                                false,
-                            )
-                            .await?;
-                            change.provenance = Some(ancestry.note_provenance(
-                                note,
-                                &meta.slug,
-                                meta.title,
-                                record.actor_id,
-                                meta.logical_updated_at.unwrap_or(record.created_at),
-                            ));
+                            .await
+                            {
+                                Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
+                                result => result?,
+                            };
+                            if let Some(record) = record
+                                && record.revision_id == change.revision
+                                && let RevisionMetadataPayload::Note(meta) = record.metadata.payload
+                            {
+                                let ancestry = crate::domain::common::FolderAncestryCache::at_cut(
+                                    &after.scope,
+                                    last_seq,
+                                )
+                                .load_ancestry_tx(
+                                    tx,
+                                    &after.scope.space_id,
+                                    &meta.parent_folder_id,
+                                    false,
+                                )
+                                .await?;
+                                change.provenance = Some(ancestry.note_provenance(
+                                    note,
+                                    &meta.slug,
+                                    meta.title,
+                                    record.actor_id,
+                                    meta.logical_updated_at.unwrap_or(record.created_at),
+                                ));
+                            }
                         }
+                        changes.push(change);
                     }
-                    changes.push(change);
-                }
 
-                let complete = !has_more;
-                let next_seq = if complete {
-                    validated_through
-                } else {
-                    i64_to_space_seq(page_rows.last().expect("nonempty limited page").space_seq)?
-                };
+                    let complete = !has_more;
+                    let next_seq = if complete {
+                        validated_through
+                    } else {
+                        i64_to_space_seq(
+                            page_rows.last().expect("nonempty limited page").space_seq,
+                        )?
+                    };
 
-                let safe_ack_end = match latest_complete_in_page {
-                    Some(end_seq) => end_seq,
-                    None => {
-                        last_complete_command_end_at_or_below_tx(tx, &after.scope, next_seq).await?
-                    }
-                };
+                    let safe_ack_end = match latest_complete_in_page {
+                        Some(end_seq) => end_seq,
+                        None => {
+                            last_complete_command_end_at_or_below_tx(tx, &after.scope, next_seq)
+                                .await?
+                        }
+                    };
 
-                if let Some(auth) = &space_auth {
-                    page_taint.commit(auth);
-                } else {
-                    page_taint.discard();
-                }
-
-                Ok(ChangePage {
-                    changes,
-                    next: ChangeCursor {
-                        scope: after.scope,
-                        after: next_seq,
-                    },
-                    safe_ack_end,
-                    cutoff: validated_through,
-                    complete,
+                    Ok((
+                        ChangePage {
+                            changes,
+                            next: ChangeCursor {
+                                scope: after.scope,
+                                after: next_seq,
+                            },
+                            safe_ack_end,
+                            cutoff: validated_through,
+                            complete,
+                        },
+                        page_taint,
+                    ))
                 })
             })
-        })
-        .await
+            .await?;
+        if let ChangeCaller::Space(ctx) | ChangeCaller::Activity(ctx) = caller {
+            page_taint.commit(ctx.auth());
+        } else {
+            page_taint.discard();
+        }
+        Ok(page)
     }
 
     async fn read_seed_page(
@@ -1882,73 +1900,82 @@ impl CanonicalStore {
         }
 
         let cutoff = pinned_cutoff.clone();
-        self.with_read_tx_budget(Some(budget), |tx| {
-            Box::pin(async move {
-                let space = load_space_record(tx, &cutoff.scope.space_id).await?;
-                space.scope.check(&cutoff.scope)?;
-                if space_auth.is_some()
-                    && space.space.lifecycle != notarium_core::auth::SpaceLifecycle::Active
-                {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                if has_post_cutoff_purge_of_prior_note_tx(
-                    tx,
-                    &cutoff.scope,
-                    cutoff.after,
-                    space.last_seq,
-                )
-                .await?
-                {
-                    return Err(DomainError::validation(ValidationReason::CursorStale).into());
-                }
-                let mut current = crate::domain::common::FolderAncestryCache::default();
-                let mut seed_taint = notarium_core::auth::PendingTaint::CLEAN;
-                for note in &mut hydrated_notes {
-                    let (facts, lifecycle) = current
-                        .live_note_facts(
-                            tx,
-                            &space.space,
-                            &note.document.reference().note_id,
-                            false,
-                        )
-                        .await?
-                        .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?;
+        let (seed, seed_taint) = self
+            .with_read_tx_budget(Some(budget), |tx| {
+                Box::pin(async move {
+                    let space = load_space_record(tx, &cutoff.scope.space_id).await?;
+                    space.scope.check(&cutoff.scope)?;
+                    if space_auth.is_some()
+                        && space.space.lifecycle != notarium_core::auth::SpaceLifecycle::Active
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    if has_post_cutoff_purge_of_prior_note_tx(
+                        tx,
+                        &cutoff.scope,
+                        cutoff.after,
+                        space.last_seq,
+                    )
+                    .await?
+                    {
+                        return Err(DomainError::validation(ValidationReason::CursorStale).into());
+                    }
+                    let mut current = crate::domain::common::FolderAncestryCache::default();
+                    let mut seed_taint = notarium_core::auth::PendingTaint::CLEAN;
+                    for note in &mut hydrated_notes {
+                        let (facts, lifecycle) = current
+                            .live_note_facts(
+                                tx,
+                                &space.space,
+                                &note.document.reference().note_id,
+                                false,
+                            )
+                            .await?
+                            .ok_or_else(|| {
+                                DomainError::validation(ValidationReason::CursorStale)
+                            })?;
+                        if let Some(auth) = &space_auth {
+                            seed_taint.merge(auth.check_read(&facts)?);
+                        }
+                        note.document.bind_current(facts, lifecycle)?;
+                    }
                     if let Some(auth) = &space_auth {
-                        seed_taint.merge(auth.check_read(&facts)?);
+                        for thread in &thread_items {
+                            let tainted = crate::chats::can_view_live_thread_tx(
+                                tx,
+                                &space.space,
+                                auth,
+                                &thread.id,
+                            )
+                            .await?;
+                            seed_taint.merge(auth.check_chat_thread_read(
+                                &space.space,
+                                &thread.id,
+                                thread.kind,
+                                &thread.owner,
+                                thread.project_folder.as_ref(),
+                                tainted || thread.tainted,
+                            )?);
+                        }
                     }
-                    note.document.bind_current(facts, lifecycle)?;
-                }
-                if let Some(auth) = &space_auth {
-                    for thread in &thread_items {
-                        let tainted = crate::chats::can_view_live_thread_tx(
-                            tx,
-                            &space.space,
-                            auth,
-                            &thread.id,
-                        )
-                        .await?;
-                        seed_taint.merge(auth.check_chat_thread_read(
-                            &space.space,
-                            &thread.id,
-                            thread.kind,
-                            &thread.owner,
-                            thread.project_folder.as_ref(),
-                            tainted || thread.tainted,
-                        )?);
-                    }
-                    seed_taint.commit(auth);
-                } else {
-                    seed_taint.discard();
-                }
-                Ok(ChangeSeed {
-                    notes: hydrated_notes,
-                    threads: thread_items,
-                    cutoff: pinned_cutoff,
-                    next: next_cursor,
+                    Ok((
+                        ChangeSeed {
+                            notes: hydrated_notes,
+                            threads: thread_items,
+                            cutoff: pinned_cutoff,
+                            next: next_cursor,
+                        },
+                        seed_taint,
+                    ))
                 })
             })
-        })
-        .await
+            .await?;
+        if let ChangeCaller::Space(ctx) | ChangeCaller::Activity(ctx) = caller {
+            seed_taint.commit(ctx.auth());
+        } else {
+            seed_taint.discard();
+        }
+        Ok(seed)
     }
 }
 

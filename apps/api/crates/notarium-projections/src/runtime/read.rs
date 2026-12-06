@@ -752,6 +752,9 @@ impl ProjectionEngine {
         if location.trashed || !recorded_visible(&permit, ctx, row, &location) {
             return Err(DomainError::ResourceNotFound.into());
         }
+        // Stage taint on authorized view-note access so subsequent view compilation
+        // diagnostics or schema-dependent `plan_view` rejections commit taint.
+        ensure_active(&permit, ctx, &row.note_id)?;
         Ok(())
     }
 
@@ -2017,12 +2020,22 @@ impl ViewGraphPort for ProjectionEngine {
                             match attempt_result {
                                 Err(error) if attempt < 2 && registration_gap(&error) => continue,
                                 Err(error) => {
-                                    if matches!(
-                                        error,
+                                    let should_commit = match &error {
+                                        PortError::Domain(DomainError::ResourceNotFound) => true,
                                         PortError::Domain(DomainError::ValidationFailed {
-                                            ref diagnostic
-                                        }) if diagnostic.reason == ValidationReason::InvalidQuery
-                                    ) {
+                                            diagnostic,
+                                        }) => matches!(
+                                            diagnostic.reason,
+                                            ValidationReason::InvalidQuery
+                                                | ValidationReason::UnsupportedSortType
+                                                | ValidationReason::InvalidView
+                                                | ValidationReason::PendingView
+                                                | ValidationReason::UnsupportedQueryVersion
+                                                | ValidationReason::InvalidLimit
+                                        ),
+                                        _ => false,
+                                    };
+                                    if should_commit {
                                         ctx.commit_staged_taint(&staged);
                                     }
                                     return Err(error);
@@ -2107,7 +2120,13 @@ impl ProjectionEngine {
                                         error,
                                         PortError::Domain(DomainError::ValidationFailed {
                                             ref diagnostic
-                                        }) if diagnostic.reason == ValidationReason::InvalidQuery
+                                        }) if matches!(
+                                            diagnostic.reason,
+                                            ValidationReason::InvalidQuery
+                                                | ValidationReason::UnsupportedSortType
+                                                | ValidationReason::UnsupportedQueryVersion
+                                                | ValidationReason::InvalidLimit
+                                        )
                                     ) {
                                         ctx.commit_staged_taint(&staged);
                                     }

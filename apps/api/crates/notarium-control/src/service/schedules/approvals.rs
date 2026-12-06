@@ -227,22 +227,51 @@ impl ApprovalRefs<'_> {
             return false;
         }
         // A project-pinned caller cannot observe Space-root `.abilities/` and therefore
-        // cannot attest that a `Project`-scoped role's `Slug` link resolving below `Project`
-        // precedence (`Instance` or `System`) is not shadowed by an invisible `Space` skill
-        // at claim time. Fail closed deterministically independent of Space-root contents.
+        // cannot attest that a `Project`-scoped role's `Slug` or unqualified `Note` link
+        // resolving below `Project` precedence (`Instance` or `System`) is not shadowed
+        // by an invisible `Space` skill at claim time. Fail closed deterministically
+        // independent of Space-root contents.
         if project_only_abilities && matches!(role.reference.scope, AbilityScope::Project(_)) {
             for link in &role.skill_links {
-                if let AbilitySkillLink::Slug(slug) = link {
-                    let winners = notarium_core::ports::select_best_slug_matches(
-                        role,
-                        slug,
-                        &skill_summaries,
-                    );
-                    if winners.len() != 1
-                        || !matches!(winners[0].reference.scope, AbilityScope::Project(_))
-                    {
-                        return false;
+                match link {
+                    AbilitySkillLink::Slug(slug) => {
+                        let winners = notarium_core::ports::select_best_slug_matches(
+                            role,
+                            slug,
+                            &skill_summaries,
+                        );
+                        if winners.len() != 1
+                            || !matches!(winners[0].reference.scope, AbilityScope::Project(_))
+                        {
+                            return false;
+                        }
                     }
+                    AbilitySkillLink::Note {
+                        space_id: None,
+                        note_id,
+                    } => {
+                        let matching: Vec<&AbilitySummary> = skill_summaries
+                            .iter()
+                            .copied()
+                            .filter(|skill| {
+                                matches!(
+                                    &skill.reference.identity,
+                                    AbilityIdentity::Note { note } if &note.note_id == note_id
+                                ) && notarium_core::ports::ability_link_matches_summary(
+                                    role,
+                                    link,
+                                    skill,
+                                    instance_space,
+                                )
+                            })
+                            .collect();
+                        if matching.len() != 1
+                            || !matches!(matching[0].reference.scope, AbilityScope::Project(_))
+                        {
+                            return false;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -384,7 +413,19 @@ impl ControlService {
                                         Err(error) => return Err(error),
                                     }
                                 }
-                                found.ok_or(DomainError::ResourceNotFound)?
+                                let resolved = found.ok_or(DomainError::ResourceNotFound)?;
+                                let project_pinned = auth
+                                    .spaces()
+                                    .get(scope.space)
+                                    .is_some_and(|grant| grant.project_root.is_some());
+                                if space_id.is_none()
+                                    && project_pinned
+                                    && matches!(role.reference.scope, AbilityScope::Project(_))
+                                    && !matches!(resolved.reference.scope, AbilityScope::Project(_))
+                                {
+                                    return Err(DomainError::ResourceNotFound.into());
+                                }
+                                resolved
                             }
                             AbilitySkillLink::Slug(slug) => {
                                 let sys_cand = if AbilityIdentity::validate_system_name(slug) {
@@ -474,7 +515,7 @@ impl ControlService {
                     )?;
                     let reviewer =
                         AccountContext::new(reviewer, budget.context(ctx.budget.request.clone()));
-                    let lease = self
+                    let lease = match self
                         .pin_schedule_approval(
                             reviewer,
                             scope,
@@ -483,7 +524,16 @@ impl ControlService {
                             mutes.clone(),
                         )
                         .await?
-                        .ok_or(DomainError::ResourceNotFound)?;
+                    {
+                        PinnedScheduleApproval::Ready(lease) => lease,
+                        PinnedScheduleApproval::RoleChanged(Some(mut lease)) => {
+                            let _ = lease.close().await;
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        PinnedScheduleApproval::RoleChanged(None) => {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                    };
                     Ok((role.reference, skills, lease))
                 },
                 CommitEffect::NotCommitted,
@@ -565,24 +615,29 @@ impl ControlService {
         role: &AbilityRef,
         skills: &[AbilityRef],
         muted: BTreeSet<AbilityIdentity>,
-    ) -> Result<Option<Box<dyn ScheduleAbilityLease>>, PortError> {
-        if !scope.includes(&role.scope)
+    ) -> Result<PinnedScheduleApproval, PortError> {
+        let invalid_shape = !scope.includes(&role.scope)
             || !valid_skill_set(skills)
             || skills
                 .iter()
-                .any(|skill| !scope.includes(&skill.scope) || skill.identity() == role.identity())
-        {
-            return Ok(None);
+                .any(|skill| !scope.includes(&skill.scope) || skill.identity() == role.identity());
+        if invalid_shape {
+            return Ok(PinnedScheduleApproval::RoleChanged(None));
         }
         let instance_space = ctx.auth().instance_space().cloned();
         let project_only_abilities = ctx.auth().readonly_abilities_in_project_only();
-        let mut lease = match self
+        let lease = match self
             .catalog
-            .pin_schedule_abilities(ctx, ability_refs(role, skills), muted)
+            .pin_schedule_abilities_checked(ctx, ability_refs(role, skills), muted)
             .await
         {
-            Ok(lease) => lease,
-            Err(error) if hidden(&error) => return Ok(None),
+            Ok(ScheduleAbilityPin::Ready(lease)) => lease,
+            Ok(ScheduleAbilityPin::Mismatched(lease)) => {
+                return Ok(PinnedScheduleApproval::RoleChanged(Some(lease)));
+            }
+            Err(error) if hidden(&error) => {
+                return Ok(PinnedScheduleApproval::RoleChanged(None));
+            }
             Err(error) => return Err(error),
         };
         if lease.history().space_id == *scope.space
@@ -593,10 +648,9 @@ impl ControlService {
                 project_only_abilities,
             )
         {
-            Ok(Some(lease))
+            Ok(PinnedScheduleApproval::Ready(lease))
         } else {
-            let _ = lease.close().await;
-            Ok(None)
+            Ok(PinnedScheduleApproval::RoleChanged(Some(lease)))
         }
     }
 
@@ -615,14 +669,16 @@ impl ControlService {
         if any_ability_muted_db(tx, ctx.auth().principal(), &identities).await? {
             return Ok(ApprovalDbCheck::Muted);
         }
-        let has_slug_links = summaries.iter().any(|summary| {
+        let has_shadowable_links = summaries.iter().any(|summary| {
             summary.kind == AbilityKind::Role
-                && summary
-                    .skill_links
-                    .iter()
-                    .any(|link| matches!(link, AbilitySkillLink::Slug(_)))
+                && summary.skill_links.iter().any(|link| {
+                    matches!(
+                        link,
+                        AbilitySkillLink::Slug(_) | AbilitySkillLink::Note { space_id: None, .. }
+                    )
+                })
         });
-        if has_slug_links
+        if has_shadowable_links
             && let Some(expected_mutes) = prechecked_mutes
             && !expected_mutes.is_empty()
         {
@@ -676,23 +732,31 @@ impl ControlService {
         ) {
             return Err(denied());
         }
-        let has_slug_links = summaries.iter().any(|summary| {
+        let has_shadowable_links = summaries.iter().any(|summary| {
             summary.kind == AbilityKind::Role
-                && summary
-                    .skill_links
-                    .iter()
-                    .any(|link| matches!(link, AbilitySkillLink::Slug(_)))
+                && summary.skill_links.iter().any(|link| {
+                    matches!(
+                        link,
+                        AbilitySkillLink::Slug(_) | AbilitySkillLink::Note { space_id: None, .. }
+                    )
+                })
         });
-        if has_slug_links {
-            let Some(mut lease) = self
+        if has_shadowable_links {
+            match self
                 .pin_schedule_approval(ctx.clone(), scope, role, skills, mutes.clone())
                 .await?
-            else {
-                return Err(denied());
-            };
-            let _ = lease.close().await;
+            {
+                PinnedScheduleApproval::Ready(mut lease) => {
+                    let _ = lease.close().await;
+                }
+                PinnedScheduleApproval::RoleChanged(Some(mut lease)) => {
+                    let _ = lease.close().await;
+                    return Err(denied());
+                }
+                PinnedScheduleApproval::RoleChanged(None) => return Err(denied()),
+            }
         }
-        Ok((summaries, has_slug_links))
+        Ok((summaries, has_shadowable_links))
     }
 
     pub(super) async fn precheck_schedule_definition(
@@ -724,21 +788,36 @@ impl ControlService {
         let lease = budget
             .run(
                 async {
-                    self.pin_schedule_approval(
-                        limited,
-                        scope,
-                        &definition.approved_role,
-                        skills,
-                        mutes.clone(),
-                    )
-                    .await?
-                    .ok_or_else(|| invalid(ValidationReason::InvalidState))
+                    match self
+                        .pin_schedule_approval(
+                            limited,
+                            scope,
+                            &definition.approved_role,
+                            skills,
+                            mutes.clone(),
+                        )
+                        .await?
+                    {
+                        PinnedScheduleApproval::Ready(lease) => Ok(lease),
+                        PinnedScheduleApproval::RoleChanged(Some(mut lease)) => {
+                            let _ = lease.close().await;
+                            Err(invalid(ValidationReason::InvalidState))
+                        }
+                        PinnedScheduleApproval::RoleChanged(None) => {
+                            Err(invalid(ValidationReason::InvalidState))
+                        }
+                    }
                 },
                 CommitEffect::NotCommitted,
             )
             .await?;
         Ok((lease, mutes))
     }
+}
+
+pub(super) enum PinnedScheduleApproval {
+    Ready(Box<dyn ScheduleAbilityLease>),
+    RoleChanged(Option<Box<dyn ScheduleAbilityLease>>),
 }
 
 pub(super) enum ApprovalDbCheck {

@@ -293,14 +293,8 @@ impl<'a> ChangeVisibility<'a> {
         &mut self,
         tx: &mut BackendConn<'_>,
         change: &mut Change,
-    ) -> Result<bool, PortError> {
-        match self.filter_page_change(tx, change, None, false).await? {
-            Some(taint) => {
-                taint.commit(self.auth);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+    ) -> Result<Option<PendingTaint>, PortError> {
+        self.filter_page_change(tx, change, None, false).await
     }
 
     pub(crate) async fn filter_page_change(
@@ -562,18 +556,24 @@ impl CanonicalStore {
     ) -> Result<Option<Change>, PortError> {
         change.cursor.check(subscriber.scope())?;
         let auth = subscriber.auth().clone();
-        self.with_projection_read(projection, move |tx| {
-            Box::pin(async move {
-                let record = load_space_record(tx, &change.cursor.scope.space_id).await?;
-                change.cursor.check(&record.scope)?;
-                require_command_end_tx(tx, &record.scope, change.command_range.last_seq).await?;
-                let visible = ChangeVisibility::new(&record, &auth)
-                    .filter(tx, &mut change)
-                    .await?;
-                Ok(visible.then_some(change))
+        let result = self
+            .with_projection_read(projection, move |tx| {
+                Box::pin(async move {
+                    let record = load_space_record(tx, &change.cursor.scope.space_id).await?;
+                    change.cursor.check(&record.scope)?;
+                    require_command_end_tx(tx, &record.scope, change.command_range.last_seq)
+                        .await?;
+                    let taint = ChangeVisibility::new(&record, &auth)
+                        .filter(tx, &mut change)
+                        .await?;
+                    Ok(taint.map(|t| (change, t)))
+                })
             })
-        })
-        .await
+            .await?;
+        Ok(result.map(|(change, taint)| {
+            taint.commit(subscriber.auth());
+            change
+        }))
     }
 }
 

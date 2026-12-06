@@ -229,6 +229,79 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
         })
     }
 
+    fn pin_schedule_abilities_checked(
+        &self,
+        ctx: AccountContext,
+        refs: Vec<AbilityRef>,
+        muted: std::collections::BTreeSet<AbilityIdentity>,
+    ) -> PortFuture<'_, notarium_core::ports::ScheduleAbilityPin> {
+        Box::pin(async move {
+            let mut owned = Vec::new();
+            let mut abilities = Vec::with_capacity(refs.len());
+            let mut system_mismatch = false;
+            for reference in refs {
+                match &reference.identity {
+                    AbilityIdentity::System { name } => {
+                        if reference.scope != AbilityScope::System
+                            || muted.contains(&reference.identity)
+                        {
+                            system_mismatch = true;
+                            continue;
+                        }
+                        match system_ability_summary(&ctx, name) {
+                            Ok(summary) if summary.reference == reference => {
+                                abilities.push(summary);
+                            }
+                            Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                                system_mismatch = true;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    AbilityIdentity::Note { .. } => owned.push(reference),
+                }
+            }
+            if system_mismatch {
+                return match self
+                    .owned
+                    .pin_schedule_abilities_checked(ctx, Vec::new(), muted)
+                    .await?
+                {
+                    notarium_core::ports::ScheduleAbilityPin::Ready(inner)
+                    | notarium_core::ports::ScheduleAbilityPin::Mismatched(inner) => {
+                        Ok(notarium_core::ports::ScheduleAbilityPin::Mismatched(
+                            Box::new(SystemScheduleLease {
+                                inner,
+                                abilities: Vec::new(),
+                            }) as Box<dyn ScheduleAbilityLease>,
+                        ))
+                    }
+                };
+            }
+            match self
+                .owned
+                .pin_schedule_abilities_checked(ctx, owned, muted)
+                .await?
+            {
+                notarium_core::ports::ScheduleAbilityPin::Ready(inner) => {
+                    abilities.extend_from_slice(inner.abilities());
+                    Ok(notarium_core::ports::ScheduleAbilityPin::Ready(Box::new(
+                        SystemScheduleLease { inner, abilities },
+                    )
+                        as Box<dyn ScheduleAbilityLease>))
+                }
+                notarium_core::ports::ScheduleAbilityPin::Mismatched(inner) => {
+                    Ok(notarium_core::ports::ScheduleAbilityPin::Mismatched(
+                        Box::new(SystemScheduleLease {
+                            inner,
+                            abilities: Vec::new(),
+                        }) as Box<dyn ScheduleAbilityLease>,
+                    ))
+                }
+            }
+        })
+    }
+
     fn pin_ability_revision(
         &self,
         ctx: AccountContext,

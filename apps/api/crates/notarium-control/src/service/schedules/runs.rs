@@ -2,7 +2,10 @@ use super::*;
 
 enum ClaimedApproval {
     SpaceUnavailable,
-    RoleChanged(BTreeSet<AbilityIdentity>),
+    RoleChanged(
+        Option<Box<dyn ScheduleAbilityLease>>,
+        BTreeSet<AbilityIdentity>,
+    ),
     Ready(Box<dyn ScheduleAbilityLease>, BTreeSet<AbilityIdentity>),
 }
 
@@ -78,8 +81,10 @@ impl ControlService {
                         )
                         .await?
                     {
-                        None => Ok(Some(ClaimedApproval::RoleChanged(mutes))),
-                        Some(mut pin) => {
+                        PinnedScheduleApproval::RoleChanged(pin) => {
+                            Ok(Some(ClaimedApproval::RoleChanged(pin, mutes)))
+                        }
+                        PinnedScheduleApproval::Ready(mut pin) => {
                             if let Err(error) = history.check(pin.history()) {
                                 let _ = pin.close().await;
                                 return Err(error.into());
@@ -125,8 +130,8 @@ impl ControlService {
                 Ok(Some(ClaimedApproval::SpaceUnavailable)) => {
                     (Ok(Some(Err((SchedulePauseReason::SpaceUnavailable, None)))), None)
                 }
-                Ok(Some(ClaimedApproval::RoleChanged(mutes))) => {
-                    (Ok(Some(Err((SchedulePauseReason::RoleChanged, Some(mutes))))), None)
+                Ok(Some(ClaimedApproval::RoleChanged(pin, mutes))) => {
+                    (Ok(Some(Err((SchedulePauseReason::RoleChanged, Some(mutes))))), pin)
                 }
                 Ok(None) => (Ok(None), None),
                 Err(error) => (Err(error), None),

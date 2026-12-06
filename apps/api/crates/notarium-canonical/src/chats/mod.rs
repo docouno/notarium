@@ -88,7 +88,9 @@ use crate::{
             CommandDeadline, FolderAncestryCache, derive_command_identity_spec,
             extract_agent_run_from_auth, load_note_head_row_tx, validate_mutation_identity,
         },
-        notes::{read_space_and_receipt, try_replay_completed_receipt},
+        notes::{
+            read_space_and_receipt, read_space_and_receipt_staged, try_replay_completed_receipt,
+        },
     },
     runtime::{
         insert_revision_row, is_note_purge_fenced_tx, load_folder_head_row, load_space_record,
@@ -1461,18 +1463,17 @@ async fn create_chat_impl(
                 {
                     return Err(DomainError::SpaceReadOnly.into());
                 }
-                let create_taint = auth.check_chat_thread_read(
+                auth.can_view_chat_thread(
                     &live_space.space,
                     &input.thread,
                     input.kind,
                     &input.owner,
                     input.project_folder.as_ref(),
-                    tainted,
+                    false,
                 )?;
                 if let Some(existing) =
                     load_thread_head_opt_tx(tx, &scope.space_id, &input.thread).await?
                 {
-                    create_taint.discard();
                     authorize_thread_mutation(&auth, &live_space.space, &existing, false)?
                         .discard();
                     return Err(DomainError::validation(ValidationReason::DuplicateKey).into());
@@ -1481,11 +1482,9 @@ async fn create_chat_impl(
                 if let Some(pf) = &input.project_folder {
                     let frow = load_folder_head_row(tx, &scope.space_id, pf).await?;
                     if frow.lifecycle != Lifecycle::Active || frow.is_root || !frow.is_project {
-                        create_taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
                     }
                 }
-                create_taint.commit(&auth);
 
                 let seq = item_ctx.alloc_next_seq()?;
                 let rev_id = new_revision_id()?;
@@ -1992,7 +1991,7 @@ async fn append_chat_impl(
 
     let (space_rec, replayed) = deadline
         .prepare_read(&ctx.budget, || {
-            read_space_and_receipt::<StoredCommittedChatEntryV1>(
+            read_space_and_receipt_staged::<StoredCommittedChatEntryV1>(
                 store,
                 ctx.scope(),
                 &idemp,
@@ -2000,7 +1999,7 @@ async fn append_chat_impl(
             )
         })
         .await?;
-    if let Some(mut replayed) = replayed {
+    if let Some((mut replayed, replay_taint)) = replayed {
         // Older receipts can retain a compaction detail whose checkpoint was
         // already invalidated. Resolve its current visibility before returning it.
         if matches!(replayed.value.kind, StoredChatEntryKindV1::Compaction) {
@@ -2025,6 +2024,7 @@ async fn append_chat_impl(
                 replayed = replayed.sanitized_for_redaction();
             }
         }
+        replay_taint.commit(ctx.auth());
         if replayed.value.tainted {
             ctx.auth().taint().mark_external_read();
         }
@@ -2359,9 +2359,20 @@ async fn compute_entry_egress_tx(
     entry_seq: ThreadEntrySeq,
     inherited_anchor: Option<ThreadEntrySeq>,
     delta: Option<&notarium_core::ports::BranchEgressScope>,
-) -> Result<(Option<String>, Option<ThreadEntrySeq>), PortError> {
+) -> Result<
+    (
+        Option<String>,
+        Option<ThreadEntrySeq>,
+        notarium_core::auth::PendingTaint,
+    ),
+    PortError,
+> {
     let Some(delta) = delta.filter(|d| !d.is_empty()) else {
-        return Ok((None, inherited_anchor));
+        return Ok((
+            None,
+            inherited_anchor,
+            notarium_core::auth::PendingTaint::CLEAN,
+        ));
     };
     let mut merged = if let Some(anchor_seq) = inherited_anchor {
         let anchor_raw: Option<String> = match tx {
@@ -2395,8 +2406,9 @@ async fn compute_entry_egress_tx(
 
     if inherited_anchor.is_some() && merged.contains_all(delta) {
         let (covered_notes, covered_folders) = merged.witnesses_covered_by_buckets(delta);
+        let mut collapse_taint = notarium_core::auth::PendingTaint::CLEAN;
         if !covered_notes.is_empty() || !covered_folders.is_empty() {
-            let watermarks = crate::catalog::egress::verify_witnesses_for_collapse_tx(
+            let (watermarks, taint) = crate::catalog::egress::verify_witnesses_for_collapse_tx(
                 tx,
                 auth,
                 space_id,
@@ -2406,14 +2418,16 @@ async fn compute_entry_egress_tx(
             )
             .await?;
             merged.check_bucket_incarnations(&watermarks)?;
+            collapse_taint.merge(taint);
         }
-        return Ok((None, inherited_anchor));
+        return Ok((None, inherited_anchor, collapse_taint));
     }
 
     merged.merge_from(delta);
     let (collapse_notes, collapse_folders) = merged.plan_bucket_collapse();
+    let mut collapse_taint = notarium_core::auth::PendingTaint::CLEAN;
     if !collapse_notes.is_empty() || !collapse_folders.is_empty() {
-        let watermarks = crate::catalog::egress::verify_witnesses_for_collapse_tx(
+        let (watermarks, taint) = crate::catalog::egress::verify_witnesses_for_collapse_tx(
             tx,
             auth,
             space_id,
@@ -2423,9 +2437,10 @@ async fn compute_entry_egress_tx(
         )
         .await?;
         merged.collapse_oversized_buckets_with_watermarks(&watermarks)?;
+        collapse_taint.merge(taint);
     }
     let encoded = content::encode_egress_scope(&merged)?;
-    Ok((Some(encoded), Some(entry_seq)))
+    Ok((Some(encoded), Some(entry_seq), collapse_taint))
 }
 
 async fn append_chat_tx(
@@ -2635,7 +2650,7 @@ async fn append_chat_tx(
     } else {
         skip.parent_egress_anchor
     };
-    let (branch_egress_json, egress_anchor_seq) = compute_entry_egress_tx(
+    let (branch_egress_json, egress_anchor_seq, collapse_taint) = compute_entry_egress_tx(
         tx,
         &auth,
         &scope.space_id,
@@ -2646,6 +2661,12 @@ async fn append_chat_tx(
         input.egress_delta.as_ref(),
     )
     .await?;
+    if collapse_taint.will_taint() {
+        let auth_commit = auth.clone();
+        item_ctx.on_commit(move || collapse_taint.commit(&auth_commit));
+    } else {
+        collapse_taint.discard();
+    }
 
     let proposal_model_seq = if proposal.is_some() {
         Some(
@@ -4680,59 +4701,92 @@ async fn mark_descendant_compactions_stale_tx(
     zero_refs: &mut Vec<ContentDigest>,
 ) -> Result<Vec<ThreadEntrySeq>, PortError> {
     const FAST_COMPACTION_LIMIT: usize = 256;
+    const FAST_PROBE_PAGE: usize = 256;
+    const MAX_RAW_COMPACTION_PROBE: usize = 4096;
     let space_id = &scope.space_id;
     let target_raw = target_entry_seq.get() as i64;
 
-    // 1. Bounded raw index probe via `idx_chat_entries_compaction`:
-    //    Do NOT filter `branch_depth > target_depth` before `LIMIT` — the partial
-    //    index orders by `(space_id, thread_id, entry_seq)` without `branch_depth`,
-    //    so a depth predicate in SQL would linearly scan unbounded later shallower
-    //    compactions under the writer lock. Instead, take at most 257 index entries:
-    //    - 0 rows -> O(1) immediate return.
-    //    - 1..=256 rows -> filter `branch_depth > target_depth` in memory and run
-    //      Align-then-Spine with shared mod-256 spine deduplication.
-    //    - 257 rows (saturated) -> switch directly to the 1-query downward CTE via
-    //      `idx_chat_entries_parent` (visits each subtree node at most once).
-    let probe_limit = (FAST_COMPACTION_LIMIT + 1) as i64;
-    let candidates: Vec<(i64, i32)> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_as(
-            "SELECT entry_seq, CAST(branch_depth AS INTEGER)
-             FROM chat_entries INDEXED BY idx_chat_entries_compaction
-             WHERE space_id = ?1 AND thread_id = ?2
-               AND kind = 'compaction' AND checkpoint_stale = 0
-               AND entry_seq > ?3
-             ORDER BY entry_seq ASC
-             LIMIT ?4",
-        )
-        .bind(space_id.as_str())
-        .bind(thread_id.as_str())
-        .bind(target_raw)
-        .bind(probe_limit)
-        .fetch_all(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("sqlite_desc_compactions", err.to_string()))?,
-        BackendConn::Postgres(conn) => sqlx::query_as(
-            "SELECT entry_seq, CAST(branch_depth AS INTEGER)
-             FROM chat_entries
-             WHERE space_id = $1 AND thread_id = $2
-               AND kind = 'compaction' AND checkpoint_stale = 0
-               AND entry_seq > $3
-             ORDER BY entry_seq ASC
-             LIMIT $4",
-        )
-        .bind(space_id.as_str())
-        .bind(thread_id.as_str())
-        .bind(target_raw)
-        .bind(probe_limit)
-        .fetch_all(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("pg_desc_compactions", err.to_string()))?,
-    };
-    if candidates.is_empty() {
+    // 1. Bounded paged raw index probe via `idx_chat_entries_compaction`:
+    //    Scan at most `MAX_RAW_COMPACTION_PROBE` (4096) raw compaction entries
+    //    in pages of 256 (`entry_seq > cursor`) without filtering `branch_depth`
+    //    in SQL, and filter `branch_depth > target_depth` in Rust with a separate
+    //    deep-candidate cap (`FAST_COMPACTION_LIMIT = 256`).
+    //    - Shallower sibling-branch compactions never force a full subtree walk
+    //      unless total raw index entries exceed 4096.
+    //    - 0 deep candidates within the bounded probe -> O(1) immediate return.
+    //    - 1..=256 deep candidates -> Align-then-Spine with mod-256 deduplication.
+    //    - >256 deep candidates or >4096 raw entries -> 1-query downward CTE via
+    //      `idx_chat_entries_parent`.
+    let page_limit = FAST_PROBE_PAGE as i64;
+    let mut cursor = target_raw;
+    let mut raw_scanned = 0usize;
+    let mut deep_candidates: Vec<(i64, u32)> = Vec::new();
+    let mut use_downward_cte = false;
+    loop {
+        let page: Vec<(i64, i32)> = match tx {
+            BackendConn::Sqlite(conn) => sqlx::query_as(
+                "SELECT entry_seq, CAST(branch_depth AS INTEGER)
+                 FROM chat_entries INDEXED BY idx_chat_entries_compaction
+                 WHERE space_id = ?1 AND thread_id = ?2
+                   AND kind = 'compaction' AND checkpoint_stale = 0
+                   AND entry_seq > ?3
+                 ORDER BY entry_seq ASC
+                 LIMIT ?4",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(cursor)
+            .bind(page_limit)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_desc_compactions", err.to_string()))?,
+            BackendConn::Postgres(conn) => sqlx::query_as(
+                "SELECT entry_seq, CAST(branch_depth AS INTEGER)
+                 FROM chat_entries
+                 WHERE space_id = $1 AND thread_id = $2
+                   AND kind = 'compaction' AND checkpoint_stale = 0
+                   AND entry_seq > $3
+                 ORDER BY entry_seq ASC
+                 LIMIT $4",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(cursor)
+            .bind(page_limit)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("pg_desc_compactions", err.to_string()))?,
+        };
+        let page_len = page.len();
+        if page_len == 0 {
+            break;
+        }
+        raw_scanned += page_len;
+        if let Some(&(last_seq, _)) = page.last() {
+            cursor = last_seq;
+        }
+        for (cand_raw, cand_depth_raw) in page {
+            if cand_depth_raw >= 0 && (cand_depth_raw as u32) > target_depth {
+                deep_candidates.push((cand_raw, cand_depth_raw as u32));
+                if deep_candidates.len() > FAST_COMPACTION_LIMIT {
+                    use_downward_cte = true;
+                    break;
+                }
+            }
+        }
+        if use_downward_cte || page_len < FAST_PROBE_PAGE {
+            break;
+        }
+        if raw_scanned >= MAX_RAW_COMPACTION_PROBE {
+            use_downward_cte = true;
+            break;
+        }
+    }
+    if !use_downward_cte && deep_candidates.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut raw_seqs: Vec<i64> = if candidates.len() > FAST_COMPACTION_LIMIT {
+    let mut raw_seqs: Vec<i64> = if use_downward_cte {
         descendant_compactions_downward_tx(tx, space_id, thread_id, target_raw).await?
     } else {
         let mut matched = Vec::new();
@@ -4741,11 +4795,7 @@ async fn mark_descendant_compactions_stale_tx(
         let mut far_eligible: Vec<(i64, ThreadEntrySeq, u32)> = Vec::new();
         let mut align_reqs: Vec<(ChatThreadId, ThreadEntrySeq, u32)> = Vec::new();
 
-        for (cand_raw, cand_depth_raw) in candidates {
-            if cand_depth_raw < 0 || (cand_depth_raw as u32) <= target_depth {
-                continue;
-            }
-            let cand_depth = cand_depth_raw as u32;
+        for (cand_raw, cand_depth) in deep_candidates {
             let cand_seq = queue::seq_from_db(cand_raw)?;
             if cand_depth - target_depth < 256 {
                 near_eligible.push((cand_raw, cand_seq));

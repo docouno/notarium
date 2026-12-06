@@ -4476,3 +4476,121 @@ fn job_kind_and_ability_mute_ssot_guards_fail_closed() {
         Err(DomainError::CrossSpaceTainted)
     );
 }
+
+#[test]
+fn attached_skills_match_links_note_precedence_and_system_duplicates() {
+    use notarium_core::{
+        classes::AbilityKind,
+        ids::RevisionId,
+        model::Lifecycle,
+        ports::{
+            AbilityIdentity, AbilityRef, AbilityScope, AbilitySkillLink, AbilitySummary,
+            attached_skills_match_links,
+        },
+    };
+
+    let role_space = SpaceId::from_bytes([0x61; 16]);
+    let inst_space = SpaceId::from_bytes([0x62; 16]);
+    let shared_note_id = NoteId::from_bytes([0x63; 16]);
+
+    let make_note_skill = |space: &SpaceId, scope: AbilityScope, name: &str| AbilitySummary {
+        reference: AbilityRef {
+            identity: AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: space.clone(),
+                    note_id: shared_note_id.clone(),
+                },
+            },
+            scope,
+            revision: RevisionId::from_bytes([0x64; 16]),
+        },
+        kind: AbilityKind::Skill,
+        name: name.to_owned(),
+        description: None,
+        skill_links: Vec::new(),
+        lifecycle: Lifecycle::Active,
+        healthy: true,
+        metadata: None,
+    };
+    let make_system_skill = |name: &str| AbilitySummary {
+        reference: AbilityRef {
+            identity: AbilityIdentity::System {
+                name: name.to_owned(),
+            },
+            scope: AbilityScope::System,
+            revision: RevisionId::from_bytes([0x65; 16]),
+        },
+        kind: AbilityKind::Skill,
+        name: name.to_owned(),
+        description: None,
+        skill_links: Vec::new(),
+        lifecycle: Lifecycle::Active,
+        healthy: true,
+        metadata: None,
+    };
+
+    let role_unqualified_note = AbilitySummary {
+        reference: AbilityRef {
+            identity: AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: role_space.clone(),
+                    note_id: NoteId::from_bytes([0x60; 16]),
+                },
+            },
+            scope: AbilityScope::Space(role_space.clone()),
+            revision: RevisionId::from_bytes([0x66; 16]),
+        },
+        kind: AbilityKind::Role,
+        name: "reviewer".to_owned(),
+        description: None,
+        skill_links: vec![AbilitySkillLink::Note {
+            space_id: None,
+            note_id: shared_note_id.clone(),
+        }],
+        lifecycle: Lifecycle::Active,
+        healthy: true,
+        metadata: None,
+    };
+    let local_skill = make_note_skill(
+        &role_space,
+        AbilityScope::Space(role_space.clone()),
+        "local-skill",
+    );
+    let inst_skill = make_note_skill(&inst_space, AbilityScope::Instance, "inst-skill");
+
+    // Role's own Space matches directly.
+    assert!(attached_skills_match_links(
+        &role_unqualified_note,
+        &[&local_skill],
+        Some(&inst_space),
+    ));
+    // Instance fallback matches when only the Instance copy is present.
+    assert!(attached_skills_match_links(
+        &role_unqualified_note,
+        &[&inst_skill],
+        Some(&inst_space),
+    ));
+    // Providing BOTH role-Space and shadowed Instance-Space copies must fail.
+    assert!(!attached_skills_match_links(
+        &role_unqualified_note,
+        &[&local_skill, &inst_skill],
+        Some(&inst_space),
+    ));
+
+    // Duplicate `AbilitySkillLink::System` entries must reject duplicate summaries.
+    let role_system = AbilitySummary {
+        skill_links: vec![AbilitySkillLink::System("commit".to_owned())],
+        ..role_unqualified_note
+    };
+    let sys_skill = make_system_skill("commit");
+    assert!(attached_skills_match_links(
+        &role_system,
+        &[&sys_skill],
+        Some(&inst_space),
+    ));
+    assert!(!attached_skills_match_links(
+        &role_system,
+        &[&sys_skill, &sys_skill],
+        Some(&inst_space),
+    ));
+}

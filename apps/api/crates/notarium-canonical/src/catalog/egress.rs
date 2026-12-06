@@ -1063,7 +1063,13 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
     chat_space_seq: SpaceSeq,
     notes: &[notarium_core::ports::NoteEgressWitness],
     folders: &[notarium_core::ports::FolderEgressWitness],
-) -> Result<BTreeMap<SpaceId, (notarium_core::ids::HistoryIncarnation, SpaceSeq)>, PortError> {
+) -> Result<
+    (
+        BTreeMap<SpaceId, (notarium_core::ids::HistoryIncarnation, SpaceSeq)>,
+        notarium_core::auth::PendingTaint,
+    ),
+    PortError,
+> {
     let mut all_spaces = BTreeSet::new();
     for note in notes {
         all_spaces.insert(note.reference.space_id.clone());
@@ -1126,7 +1132,7 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
         &mut taint,
     )
     .await?;
-    taint.finish(Ok(watermarks))
+    Ok((watermarks, taint.into_pending()))
 }
 
 async fn verify_exact_witnesses_live_tx(
@@ -1770,38 +1776,41 @@ pub(super) async fn metadata(
     source: CatalogDisclosure,
 ) -> Result<CanonicalMetadataContent, PortError> {
     let budget = ctx.budget.clone();
-    store
+    let auth = ctx.auth().clone();
+    let (content, pending_taint) = store
         .with_read_tx_budget(Some(&budget), move |tx| {
             Box::pin(async move {
-                let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
+                let mut taint = notarium_core::auth::TaintScope::new(&auth);
                 let (content, item_taint) = match source {
                     CatalogDisclosure::Folder(reference) => {
                         let space = load_space_record(tx, &reference.space_id).await?;
                         let mut ancestry = FolderAncestryCache::default();
-                        folder_content(tx, ctx.auth(), &space, reference, &mut ancestry).await?
+                        folder_content(tx, &auth, &space, reference, &mut ancestry).await?
                     }
                     CatalogDisclosure::Space(scope) => {
-                        if !ctx.auth().spaces().contains_key(&scope.space_id) {
+                        if !auth.spaces().contains_key(&scope.space_id) {
                             return Err(DomainError::ResourceNotFound.into());
                         }
                         let space = load_space_record(tx, &scope.space_id).await?;
                         space.scope.check(&scope)?;
-                        space_content(ctx.auth(), &space)?
+                        space_content(&auth, &space)?
                     }
                     CatalogDisclosure::SpaceProjects(scope) => {
-                        if !ctx.auth().spaces().contains_key(&scope.space_id) {
+                        if !auth.spaces().contains_key(&scope.space_id) {
                             return Err(DomainError::ResourceNotFound.into());
                         }
                         let space = load_space_record(tx, &scope.space_id).await?;
                         space.scope.check(&scope)?;
-                        space_projects_content(tx, ctx.auth(), &space).await?
+                        space_projects_content(tx, &auth, &space).await?
                     }
                 };
                 taint.stage(item_taint);
-                taint.finish(Ok(content))
+                Ok((content, taint.into_pending()))
             })
         })
-        .await
+        .await?;
+    pending_taint.commit(ctx.auth());
+    Ok(content)
 }
 
 pub(super) async fn folder_disclosures(
@@ -1813,13 +1822,14 @@ pub(super) async fn folder_disclosures(
         return Ok(Vec::new());
     }
     let budget = ctx.budget.clone();
-    store
+    let auth = ctx.auth().clone();
+    let (out, pending_taint) = store
         .with_read_tx_budget(Some(&budget), move |tx| {
             Box::pin(async move {
                 let mut spaces = std::collections::BTreeMap::<SpaceId, SpaceRecord>::new();
                 let mut by_space = std::collections::BTreeMap::<SpaceId, Vec<FolderId>>::new();
                 for reference in &folders {
-                    if ctx.auth().spaces().contains_key(&reference.space_id) {
+                    if auth.spaces().contains_key(&reference.space_id) {
                         by_space
                             .entry(reference.space_id.clone())
                             .or_default()
@@ -1849,7 +1859,7 @@ pub(super) async fn folder_disclosures(
                         }
                     }
                 }
-                let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
+                let mut taint = notarium_core::auth::TaintScope::new(&auth);
                 let mut out = Vec::with_capacity(folders.len());
                 for reference in folders {
                     let Some(space) = spaces.get(&reference.space_id) else {
@@ -1860,15 +1870,8 @@ pub(super) async fn folder_disclosures(
                     else {
                         continue;
                     };
-                    match folder_content_with_row(
-                        tx,
-                        ctx.auth(),
-                        space,
-                        reference,
-                        row,
-                        &mut ancestry,
-                    )
-                    .await
+                    match folder_content_with_row(tx, &auth, space, reference, row, &mut ancestry)
+                        .await
                     {
                         Ok((proof, item_taint)) => {
                             taint.stage(item_taint);
@@ -1877,13 +1880,15 @@ pub(super) async fn folder_disclosures(
                         Err(PortError::Domain(
                             DomainError::ResourceNotFound | DomainError::AccessDenied,
                         )) => {}
-                        Err(error) => return taint.finish(Err(error)),
+                        Err(error) => return Err(error),
                     }
                 }
-                taint.finish(Ok(out))
+                Ok((out, taint.into_pending()))
             })
         })
-        .await
+        .await?;
+    pending_taint.commit(ctx.auth());
+    Ok(out)
 }
 
 async fn folder_content(

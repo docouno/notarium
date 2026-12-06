@@ -1052,7 +1052,7 @@ async fn authorize_export_notes_tx(
     space: &Space,
     auth: &EngineAuthContext,
     notes: &[NoteId],
-) -> Result<(), PortError> {
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
     if crate::runtime::are_any_notes_purge_fenced_tx(tx, &space.id, notes).await? {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -1079,11 +1079,11 @@ async fn authorize_export_notes_tx(
         auth.can_view_resource(&facts)?;
         verified_facts.push(facts);
     }
-    let mut taint = notarium_core::auth::TaintScope::new(auth);
+    let mut pending = notarium_core::auth::PendingTaint::CLEAN;
     for facts in &verified_facts {
-        taint.stage(auth.check_read(facts)?);
+        pending.merge(auth.check_read(facts)?);
     }
-    taint.finish(Ok(()))
+    Ok(pending)
 }
 
 async fn authorize_job_payload_tx(
@@ -1091,12 +1091,12 @@ async fn authorize_job_payload_tx(
     space: &Space,
     auth: &EngineAuthContext,
     job: &ContentJob,
-) -> Result<(), PortError> {
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
     auth.can_view_job_kind(space, &job.kind)?;
     if let ContentJobKind::Export { notes, .. } = &job.kind {
-        authorize_export_notes_tx(tx, space, auth, notes).await?;
+        return authorize_export_notes_tx(tx, space, auth, notes).await;
     }
-    Ok(())
+    Ok(notarium_core::auth::PendingTaint::CLEAN)
 }
 
 pub(crate) async fn authorize_job_replay_tx(
@@ -1106,16 +1106,18 @@ pub(crate) async fn authorize_job_replay_tx(
     job: Option<&JobId>,
     notes: &[NoteId],
     kind: Option<&ContentJobKind>,
-) -> Result<(), PortError> {
+) -> Result<notarium_core::auth::PendingTaint, PortError> {
     authorize_job_write_on_space(auth, space, kind)?;
+    let mut pending = notarium_core::auth::PendingTaint::CLEAN;
     if let Some(id) = job {
         let (current, ..) = load_job_row_opt_tx(tx, &space.id, id)
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
-        authorize_job_payload_tx(tx, space, auth, &current).await?;
+        pending.merge(authorize_job_payload_tx(tx, space, auth, &current).await?);
         authorize_job_write_on_space(auth, space, Some(&current.kind))?;
     }
-    authorize_export_notes_tx(tx, space, auth, notes).await
+    pending.merge(authorize_export_notes_tx(tx, space, auth, notes).await?);
+    Ok(pending)
 }
 
 async fn create_job_impl(
@@ -1163,7 +1165,14 @@ async fn create_job_impl(
                 let mut total_units: Option<u64> = None;
 
                 if let ContentJobKind::Export { notes, .. } = &input {
-                    authorize_export_notes_tx(tx, &live_space.space, &auth, notes).await?;
+                    let taint =
+                        authorize_export_notes_tx(tx, &live_space.space, &auth, notes).await?;
+                    if taint.will_taint() {
+                        let auth_commit = auth.clone();
+                        item_ctx.on_commit(move || taint.commit(&auth_commit));
+                    } else {
+                        taint.discard();
+                    }
                     let mut seen = BTreeSet::new();
                     owner_notes.extend(notes.iter().filter(|note| seen.insert(*note)).cloned());
                     total_units = Some(notes.len() as u64);
@@ -1341,8 +1350,8 @@ pub(crate) async fn read_visible_job_tx(
         return Err(DomainError::ResourceNotFound.into());
     };
     auth.can_view_job_kind(space, &found.kind)?;
-    authorize_job_payload_tx(tx, space, auth, &found).await?;
-    let taint = auth.check_job_read(space, Some(&found.kind))?;
+    let mut taint = authorize_job_payload_tx(tx, space, auth, &found).await?;
+    taint.merge(auth.check_job_read(space, Some(&found.kind))?);
     Ok((found, taint))
 }
 
@@ -1354,17 +1363,17 @@ async fn get_job_impl(
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
 
-    store
+    let (found, taint) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let srec = load_space_record(tx, &scope.space_id).await?;
                 srec.scope.check(&scope)?;
-                let (found, taint) = read_visible_job_tx(tx, &srec.space, &auth, &job).await?;
-                taint.commit(&auth);
-                Ok(found)
+                read_visible_job_tx(tx, &srec.space, &auth, &job).await
             })
         })
-        .await
+        .await?;
+    taint.commit(ctx.auth());
+    Ok(found)
 }
 
 fn canonicalize_job_states(states: &[JobState]) -> Vec<JobState> {
@@ -1406,7 +1415,7 @@ async fn list_jobs_impl(
     let auth = ctx.auth().clone();
     let inner = std::sync::Arc::clone(&store.inner);
 
-    store
+    let (page, page_taint) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let job_reads = &inner.job_reads;
@@ -1523,6 +1532,7 @@ async fn list_jobs_impl(
                 let mut items = Vec::with_capacity(page_cap);
                 let mut scan_after = after_key_opt.clone();
                 let mut last_seq_for_cursor = 0;
+                let mut page_taint = list_taint;
                 // Read ahead to the next visible job; hidden exports must not become cursor keys.
                 let has_more = 'pages: loop {
                     let rows = query_jobs_page_tx(
@@ -1537,14 +1547,17 @@ async fn list_jobs_impl(
                     let exhausted = rows.len() < fetch_limit as usize;
                     for (seq, job) in rows {
                         scan_after = Some((seq, job.id.as_str().to_owned()));
-                        match authorize_job_payload_tx(tx, &srec.space, &auth, &job).await {
-                            Ok(()) => {}
-                            Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
-                            Err(err) => return Err(err),
-                        }
+                        let item_taint =
+                            match authorize_job_payload_tx(tx, &srec.space, &auth, &job).await {
+                                Ok(taint) => taint,
+                                Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
+                                Err(err) => return Err(err),
+                            };
                         if items.len() == page_cap {
+                            item_taint.discard();
                             break 'pages true;
                         }
+                        page_taint.merge(item_taint);
                         last_seq_for_cursor = seq;
                         items.push(job);
                     }
@@ -1586,19 +1599,23 @@ async fn list_jobs_impl(
                     None
                 };
 
-                list_taint.commit(&auth);
-                Ok(CursorPage {
-                    items,
-                    next,
-                    scope: srec.scope,
-                    canonical_seq: base_cut,
-                    projected_seq: base_cut,
-                    incomplete: false,
-                    diagnostics: Vec::new(),
-                })
+                Ok((
+                    CursorPage {
+                        items,
+                        next,
+                        scope: srec.scope,
+                        canonical_seq: base_cut,
+                        projected_seq: base_cut,
+                        incomplete: false,
+                        diagnostics: Vec::new(),
+                    },
+                    page_taint,
+                ))
             })
         })
-        .await
+        .await?;
+    page_taint.commit(ctx.auth());
+    Ok(page)
 }
 
 /// Heartbeats can change the visible progress of a running job without a SpaceSeq.
@@ -1658,7 +1675,8 @@ async fn job_progress_digest(
             artifacts,
         )?;
         match authorize_job_payload_tx(tx, space, auth, &job).await {
-            Ok(()) => {
+            Ok(taint) => {
+                taint.discard();
                 hash.update(job_id.as_bytes());
                 hash.update(&done.to_be_bytes());
                 hash.update(&total.unwrap_or(-1).to_be_bytes());
@@ -1905,7 +1923,14 @@ async fn cancel_job_impl(
                     return Err(DomainError::ResourceNotFound.into());
                 };
 
-                authorize_job_payload_tx(tx, &live_space.space, &auth, &cur_job).await?;
+                let taint =
+                    authorize_job_payload_tx(tx, &live_space.space, &auth, &cur_job).await?;
+                if taint.will_taint() {
+                    let auth_commit = auth.clone();
+                    item_ctx.on_commit(move || taint.commit(&auth_commit));
+                } else {
+                    taint.discard();
+                }
                 authorize_job_write_on_space(&auth, &live_space.space, Some(&cur_job.kind))?;
 
                 if cur_job.lease != input.expected_lease {

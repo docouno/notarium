@@ -17040,6 +17040,7 @@ async fn authority_and_cursor_edge_seams(
                 json!({
                     "project": format!("{}/h-s2-p1", s2.slug),
                     "path": probe_path,
+                    "limit": 1,
                     "cursor": s1_cursor,
                 }),
             )

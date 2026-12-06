@@ -381,7 +381,7 @@ pub struct WriterFaultState {
 }
 
 #[cfg(not(feature = "test-support"))]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct WriterFaultState;
 
 #[cfg(feature = "test-support")]
@@ -458,7 +458,7 @@ impl BatchCommitTelemetry {
 }
 
 #[cfg(not(feature = "test-support"))]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct BatchCommitTelemetry;
 
 #[cfg(feature = "test-support")]
@@ -3193,34 +3193,54 @@ async fn execute_single_item_in_savepoint(
     if let Some(idemp) = &intent.idempotency
         && let Some(existing) = lookup_active_command_receipt_tx(tx, &intent.scope, idemp).await?
     {
-        if existing.command_hash != intent.idempotency.as_ref().unwrap().command_hash {
+        if existing.command_hash != idemp.command_hash {
+            existing.pending_taint.discard();
             return Err(DomainError::IdempotencyKeyReused.into());
         }
         #[cfg(feature = "test-support")]
         maybe_pause_active_sql(faults, item_guard.as_ref()).await;
-        if let Some(guard) = &item_guard {
-            guard.check()?;
+        if let Some(guard) = &item_guard
+            && let Err(err) = guard.check()
+        {
+            existing.pending_taint.discard();
+            return Err(err);
         }
         return match existing.status.as_str() {
-            "completed" => Ok(SingleItemSuccess {
-                response_bytes: existing.response_blob,
-                replayed: true,
-                // Replay consumes ZERO new sequence numbers!
-                new_effective_cut: current_effective_cut,
-                item_purge_seq: None,
-                committed_events: Vec::new(),
-                dir_syncs: PendingDirSyncs::default(),
-                retained_tickets: Vec::new(),
-                retained_guards: Vec::new(),
-                authority_guard: item_guard,
-                after_commit: Vec::new(),
-                item_changes: crate::projection_fence::VisibilityChanges::default(),
-            }),
-            _ => Err(unavailable_retryable(
-                "command_receipt_pending",
-                "idempotent command is currently pending crash recovery",
-                Duration::from_millis(25),
-            )),
+            "completed" => {
+                let mut after_commit: Vec<CommitAction> = Vec::new();
+                if existing.pending_taint.will_taint()
+                    && let Some(auth) = idemp.authority_auth().cloned()
+                {
+                    let pending_taint = existing.pending_taint;
+                    after_commit.push(CommitAction::Confirmed(Box::new(move || {
+                        pending_taint.commit(&auth);
+                    })));
+                } else {
+                    existing.pending_taint.discard();
+                }
+                Ok(SingleItemSuccess {
+                    response_bytes: existing.response_blob,
+                    replayed: true,
+                    // Replay consumes ZERO new sequence numbers!
+                    new_effective_cut: current_effective_cut,
+                    item_purge_seq: None,
+                    committed_events: Vec::new(),
+                    dir_syncs: PendingDirSyncs::default(),
+                    retained_tickets: Vec::new(),
+                    retained_guards: Vec::new(),
+                    authority_guard: item_guard,
+                    after_commit,
+                    item_changes: crate::projection_fence::VisibilityChanges::default(),
+                })
+            }
+            _ => {
+                existing.pending_taint.discard();
+                Err(unavailable_retryable(
+                    "command_receipt_pending",
+                    "idempotent command is currently pending crash recovery",
+                    Duration::from_millis(25),
+                ))
+            }
         };
     }
 
@@ -3386,6 +3406,7 @@ pub(crate) struct StoredReceiptRow {
     pub command_hash: ContentDigest,
     pub status: String,
     pub response_blob: Vec<u8>,
+    pub pending_taint: notarium_core::auth::PendingTaint,
 }
 
 type RawReceiptRow = (Vec<u8>, String, Option<String>, Vec<u8>, i64);
@@ -3469,7 +3490,7 @@ async fn lookup_active_command_receipt_tx(
     let Some((hash_bytes, status, resp_payload_id, sanitized_blob, _canonical_seq)) = raw else {
         return Ok(None);
     };
-    idemp.authorize_replay(tx, scope).await?;
+    let mut pending_taint = idemp.authorize_replay(tx, scope).await?;
     let arr: [u8; 32] = hash_bytes
         .try_into()
         .map_err(|_| internal_not_committed("corrupt_receipt_hash", "command_hash != 32B"))?;
@@ -3510,29 +3531,46 @@ async fn lookup_active_command_receipt_tx(
         };
         match detail_opt {
             Some((0, Some(detail))) => detail,
-            _ if require_detail => return Err(DomainError::ResourceNotFound.into()),
+            _ if require_detail => {
+                pending_taint.discard();
+                return Err(DomainError::ResourceNotFound.into());
+            }
             _ => sanitized_blob,
         }
     } else if require_detail {
+        pending_taint.discard();
         return Err(DomainError::ResourceNotFound.into());
     } else {
         sanitized_blob
     };
 
-    if hash == idemp.command_hash {
-        idemp
+    if hash == idemp.command_hash
+        && let Err(err) = idemp
             .authorize_replayed_placement(tx, scope, &status, &effective_blob)
-            .await?;
+            .await
+    {
+        pending_taint.discard();
+        return Err(err);
     }
 
-    let receipt = StoredReceiptRow {
+    let mut receipt = StoredReceiptRow {
         command_hash: hash,
         status,
         response_blob: effective_blob,
+        pending_taint: notarium_core::auth::PendingTaint::CLEAN,
     };
-    idemp
+    let rollback_taint = match idemp
         .authorize_rollback_disclosures(tx, scope, &receipt)
-        .await?;
+        .await
+    {
+        Ok(taint) => taint,
+        Err(err) => {
+            pending_taint.discard();
+            return Err(err);
+        }
+    };
+    pending_taint.merge(rollback_taint);
+    receipt.pending_taint = pending_taint;
     Ok(Some(receipt))
 }
 

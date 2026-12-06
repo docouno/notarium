@@ -3261,7 +3261,23 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
         .expect("complete_job")
         .value;
     assert_eq!(completed.state, JobState::Succeeded);
-    assert_eq!(completed.artifacts, vec![art_id]);
+    assert_eq!(completed.artifacts, vec![art_id.clone()]);
+    let pre_purge_art_rows = store
+        .execute_diagnostic_read_sql_for_test(
+            None,
+            &format!(
+                "SELECT COUNT(*) FROM content_jobs WHERE space_id = '{}' AND job_id = '{}' AND artifacts_json LIKE '%{}%'",
+                scope.space_id.as_str(),
+                job_export.id.as_str(),
+                art_id.as_str(),
+            ),
+        )
+        .await
+        .expect("check raw artifacts_json before purge");
+    assert_eq!(
+        pre_purge_art_rows, 1,
+        "persisted content_jobs.artifacts_json must contain artifact ID before purge"
+    );
 
     // Purge `secret_note` -> `job_export` payload & `command_receipts` are sanitized so `secret_note` is gone!
     store
@@ -3278,6 +3294,38 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
         )
         .await
         .expect("purge secret_note");
+
+    let post_purge_empty_rows = store
+        .execute_diagnostic_read_sql_for_test(
+            None,
+            &format!(
+                "SELECT COUNT(*) FROM content_jobs WHERE space_id = '{}' AND job_id = '{}' AND artifacts_json = '[]'",
+                scope.space_id.as_str(),
+                job_export.id.as_str(),
+            ),
+        )
+        .await
+        .expect("check raw artifacts_json = '[]' after purge");
+    assert_eq!(
+        post_purge_empty_rows, 1,
+        "hard-purge must physically overwrite persisted content_jobs.artifacts_json to '[]'"
+    );
+    let post_purge_leaked_rows = store
+        .execute_diagnostic_read_sql_for_test(
+            None,
+            &format!(
+                "SELECT COUNT(*) FROM content_jobs WHERE space_id = '{}' AND job_id = '{}' AND artifacts_json LIKE '%{}%'",
+                scope.space_id.as_str(),
+                job_export.id.as_str(),
+                art_id.as_str(),
+            ),
+        )
+        .await
+        .expect("check raw artifacts_json does not retain artifact ID after purge");
+    assert_eq!(
+        post_purge_leaked_rows, 0,
+        "hard-purge must physically erase artifact ID from content_jobs.artifacts_json"
+    );
 
     let sanitized_export = store
         .get_job(owner_ctx(&scope, owner.clone()), job_export.id.clone())

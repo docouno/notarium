@@ -26,6 +26,7 @@ impl AgentRunSupervisor {
             let mut unsettled = None;
             let mut pending_stalls = 0u8;
             let mut internal_retries = 0u8;
+            let mut ran_shutdown_dismiss = false;
             let gate = self.thread_gate(&run.scope, &run.thread);
             loop {
                 let admission = gate.lock().await;
@@ -67,14 +68,31 @@ impl AgentRunSupervisor {
                                 &run,
                                 deadline_from(MAINTENANCE_BUDGET),
                                 policy,
+                                &mut internal_retries,
                             )
                             .await
                         {
-                            ClaimSettlement::Pending | ClaimSettlement::Uncertain
-                                if run.owner.check().is_ok()
+                            ClaimSettlement::Pending
+                                if pending_stalls < 6
+                                    && run.owner.check().is_ok()
                                     && !self.inner.shutdown.is_cancelled() =>
                             {
                                 pending_stalls = pending_stalls.saturating_add(1);
+                                drop(admission);
+                            }
+                            ClaimSettlement::Pending
+                                if run.owner.check().is_ok()
+                                    && self.inner.shutdown.is_cancelled()
+                                    && !ran_shutdown_dismiss =>
+                            {
+                                ran_shutdown_dismiss = true;
+                                drop(admission);
+                                continue;
+                            }
+                            ClaimSettlement::Uncertain
+                                if run.owner.check().is_ok()
+                                    && !self.inner.shutdown.is_cancelled() =>
+                            {
                                 drop(admission);
                             }
                             ClaimSettlement::Changed => {
@@ -93,6 +111,7 @@ impl AgentRunSupervisor {
                                     unsettled = None;
                                     pending_stalls = 0;
                                     internal_retries = 0;
+                                    ran_shutdown_dismiss = false;
                                     delay = Duration::from_millis(25);
                                     drop(admission);
                                     continue;
@@ -104,7 +123,9 @@ impl AgentRunSupervisor {
                                 drop(admission);
                                 return;
                             }
-                            ClaimSettlement::Abandoned => {
+                            ClaimSettlement::Abandoned
+                            | ClaimSettlement::Uncertain
+                            | ClaimSettlement::Pending => {
                                 if let Some(prev) = fallback_predecessor.take()
                                     && prev.owner.check().is_ok()
                                 {
@@ -122,6 +143,7 @@ impl AgentRunSupervisor {
                                     unsettled = None;
                                     pending_stalls = 0;
                                     internal_retries = 0;
+                                    ran_shutdown_dismiss = false;
                                     delay = Duration::from_millis(25);
                                     drop(admission);
                                     continue;
@@ -133,9 +155,7 @@ impl AgentRunSupervisor {
                                 drop(admission);
                                 return;
                             }
-                            ClaimSettlement::Cleared
-                            | ClaimSettlement::Pending
-                            | ClaimSettlement::Uncertain => {
+                            ClaimSettlement::Cleared => {
                                 if !self.inner.shutdown.is_cancelled() {
                                     let _ = self.refresh_head(&run, None, true).await;
                                 }
@@ -161,6 +181,7 @@ impl AgentRunSupervisor {
                             unsettled = None;
                             pending_stalls = 0;
                             internal_retries = 0;
+                            ran_shutdown_dismiss = false;
                             delay = Duration::from_millis(25);
                             drop(admission);
                             continue;

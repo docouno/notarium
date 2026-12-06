@@ -580,9 +580,174 @@ async fn l9_live_s3_acceptance_passes_against_offline_pg_and_minio_fixtures() {
             .fetch_one(&mut conn)
             .await
             .expect("check FAIL pg_namespace cleanup");
-    let _ = sqlx::Connection::close(conn).await;
     assert_eq!(
         fail_remaining, 0,
         "pre-purge live_s3_acceptance failure must drop its disposable PG schema '{fail_schema}'"
     );
+
+    // 4. Verify post-staging `create_note` failure (faulting the 2nd S3 PUT after
+    //    the 1st chunk uploaded) exits 1 with `"status": "FAIL"` and PRESERVES
+    //    the disposable PG schema so pending S3 staging/retirement state is never lost.
+    {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).expect("CSPRNG for fault S3 UDS proxy");
+        let proxy_socket = env::temp_dir().join(format!(
+            "notarium-s3-fault-proxy-{:016x}.sock",
+            u64::from_le_bytes(rnd)
+        ));
+        let _proxy_cleanup = RemoveOnDrop(proxy_socket.clone());
+        let listener = tokio::net::UnixListener::bind(&proxy_socket).expect("bind fault UDS proxy");
+        let upstream_socket = live_fixtures.s3_socket.clone();
+        let put_counter = Arc::new(AtomicUsize::new(0));
+        let stop_proxy = Arc::new(tokio::sync::Notify::new());
+        let stop_rx = Arc::clone(&stop_proxy);
+        let put_counter_srv = Arc::clone(&put_counter);
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let accept = tokio::select! {
+                    () = stop_rx.notified() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut client, _)) = accept else {
+                    break;
+                };
+                let upstream_path = upstream_socket.clone();
+                let puts = Arc::clone(&put_counter_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::with_capacity(8192);
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = client.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                        if req_buf.len() > 64 * 1024 {
+                            return;
+                        }
+                    };
+                    let first_line = std::str::from_utf8(&req_buf[..header_end])
+                        .ok()
+                        .and_then(|s| s.lines().next())
+                        .unwrap_or_default();
+                    if first_line.starts_with("PUT ")
+                        && first_line.contains("/cas-v1/")
+                        && puts.fetch_add(1, Ordering::SeqCst) >= 1
+                    {
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = client.shutdown().await;
+                        return;
+                    }
+                    let Ok(mut upstream) = tokio::net::UnixStream::connect(&upstream_path).await
+                    else {
+                        return;
+                    };
+                    // Force single-request connections (`Connection` is not SigV4-signed)
+                    // so every subsequent PUT opens a fresh connection inspected above.
+                    let mut forwarded = Vec::with_capacity(req_buf.len() + 24);
+                    forwarded.extend_from_slice(&req_buf[..header_end]);
+                    forwarded.extend_from_slice(b"\r\nConnection: close");
+                    forwarded.extend_from_slice(&req_buf[header_end..]);
+                    if upstream.write_all(&forwarded).await.is_err() {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+
+        let post_stage_out = tokio::task::spawn_blocking({
+            let runner = runner.clone();
+            let endpoint = live_fixtures.s3_endpoint.clone();
+            let region = live_fixtures.s3_region.clone();
+            let bucket = nv_bucket.clone();
+            let ak = live_fixtures.s3_access_key.clone();
+            let sk = live_fixtures.s3_secret_key.clone();
+            let proxy_socket = proxy_socket.clone();
+            let pg_url = pg_url.clone();
+            move || {
+                Command::new(&runner)
+                    .env("NOTARIUM_LIVE_S3_PROVIDER", "minio-ce-fixture")
+                    .env("NOTARIUM_LIVE_S3_ENDPOINT", &endpoint)
+                    .env("NOTARIUM_LIVE_S3_REGION", &region)
+                    .env("NOTARIUM_LIVE_S3_BUCKET", &bucket)
+                    .env("NOTARIUM_LIVE_S3_ACCESS_KEY_ID", &ak)
+                    .env("NOTARIUM_LIVE_S3_SECRET_ACCESS_KEY", &sk)
+                    .env("NOTARIUM_LIVE_S3_BUCKET_MODE", "never_versioned")
+                    .env("NOTARIUM_LIVE_S3_ADDRESSING", "path")
+                    .env("NOTARIUM_LIVE_S3_UNIX_SOCKET", &proxy_socket)
+                    .env("NOTARIUM_LIVE_S3_PG_URL", &pg_url)
+                    .output()
+                    .expect("execute live_s3_acceptance post-staging FAIL run")
+            }
+        })
+        .await
+        .expect("join post-staging FAIL runner");
+        stop_proxy.notify_waiters();
+        let _ = proxy_task.await;
+
+        assert!(
+            put_counter.load(Ordering::SeqCst) >= 2,
+            "fault proxy must have observed at least 1 succeeded PUT and 1 faulted PUT"
+        );
+        assert_eq!(
+            post_stage_out.status.code(),
+            Some(1),
+            "post-staging live_s3_acceptance failure must exit 1, stdout={}, stderr={}",
+            String::from_utf8_lossy(&post_stage_out.stdout),
+            String::from_utf8_lossy(&post_stage_out.stderr),
+        );
+        let post_stage_report: serde_json::Value = serde_json::from_slice(&post_stage_out.stdout)
+            .expect("parse post-staging FAIL JSON report");
+        assert_eq!(post_stage_report["status"].as_str(), Some("FAIL"));
+        let post_stage_schema = post_stage_report["pg_schema"]
+            .as_str()
+            .expect("pg_schema reported in post-staging FAIL JSON");
+        assert!(post_stage_schema.starts_with("test_live_s3_"));
+        assert!(
+            post_stage_report["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("create_note:") && d.contains("preserved")),
+            "post-staging failure detail must report create_note failure with preserved schema, got {:?}",
+            post_stage_report["detail"]
+        );
+        let preserved_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pg_namespace WHERE nspname = $1")
+                .bind(post_stage_schema)
+                .fetch_one(&mut conn)
+                .await
+                .expect("check preserved pg_namespace count");
+        // Clean up the preserved disposable schema after verifying it was kept intact.
+        let drop_sql = format!("DROP SCHEMA IF EXISTS \"{post_stage_schema}\" CASCADE");
+        let _ = sqlx::query(sqlx::AssertSqlSafe(drop_sql))
+            .execute(&mut conn)
+            .await;
+        assert_eq!(
+            preserved_count, 1,
+            "post-staging live_s3_acceptance failure must preserve its disposable PG schema '{post_stage_schema}'"
+        );
+    }
+
+    let _ = sqlx::Connection::close(conn).await;
 }

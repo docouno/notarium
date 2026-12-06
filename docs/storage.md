@@ -387,8 +387,11 @@ PostgreSQL + S3 profile (with `--network bridge` and dedicated non-production
 `NOTARIUM_LIVE_S3_SECRET_ACCESS_KEY`, `NOTARIUM_LIVE_S3_PG_URL`, and optional
 `NOTARIUM_LIVE_S3_PREFIX` / `NOTARIUM_LIVE_S3_SESSION_TOKEN` /
 `NOTARIUM_LIVE_S3_ADDRESSING` / `NOTARIUM_LIVE_S3_UNIX_SOCKET`), run the same
-example against an isolated bucket prefix; it creates and drops a disposable
-`test_live_s3_*` PostgreSQL schema around the run.
+example against an isolated bucket prefix; it creates a disposable
+`test_live_s3_*` PostgreSQL schema for the run, drops it on clean completion or
+pre-upload failure, and preserves it if `create_note` or `delete_note(Purge)`
+fails so pending S3 staging or purge recovery journals remain inspectable and
+recoverable.
 
 ## Batch writer, WAL coordinator, domain invariants and backup
 

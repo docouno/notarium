@@ -251,15 +251,19 @@ impl CommandIdentitySpec {
         Ok(notes)
     }
 
+    pub(crate) fn authority_auth(&self) -> Option<&EngineAuthContext> {
+        self.authority.as_deref().map(|a| &a.auth)
+    }
+
     pub(crate) async fn authorize_rollback_disclosures(
         &self,
         tx: &mut BackendConn<'_>,
         scope: &HistoryScope,
         receipt: &super::StoredReceiptRow,
-    ) -> Result<(), PortError> {
+    ) -> Result<notarium_core::auth::PendingTaint, PortError> {
         let notes = self.rollback_disclosures(scope, receipt)?;
         if notes.is_empty() {
-            return Ok(());
+            return Ok(notarium_core::auth::PendingTaint::CLEAN);
         }
         let auth = &self.authority.as_ref().expect("rollback authority").auth;
         let space = load_space_record(tx, &scope.space_id).await?;
@@ -272,21 +276,21 @@ impl CommandIdentitySpec {
         for note in notes {
             taint.merge(authorize_resource(tx, &space, auth, &ReplayResource::Read(note)).await?);
         }
-        taint.commit(auth);
-        Ok(())
+        Ok(taint)
     }
 
     pub(crate) async fn authorize_replay(
         &self,
         tx: &mut BackendConn<'_>,
         scope: &HistoryScope,
-    ) -> Result<(), PortError> {
+    ) -> Result<notarium_core::auth::PendingTaint, PortError> {
         self.authorize_confirmed_chat_step(tx, scope, false).await?;
         let Some(ReplayAuthority { auth, policy, .. }) = self.authority.as_deref() else {
-            return Ok(());
+            return Ok(notarium_core::auth::PendingTaint::CLEAN);
         };
         let srec = load_space_record(tx, &scope.space_id).await?;
         srec.scope.check(scope)?;
+        let mut taint = notarium_core::auth::PendingTaint::CLEAN;
         match policy {
             ReplayPolicy::RollbackRun(run) => {
                 // `rollback_agent_run_by_id` replay intentionally enforces live active-folder
@@ -303,9 +307,10 @@ impl CommandIdentitySpec {
                 }
             }
             ReplayPolicy::Chat(thread, leaf, reads) => {
-                let mut taint =
+                taint.merge(
                     crate::chats::authorize_chat_replay_tx(tx, &srec.space, auth, thread, *leaf)
-                        .await?;
+                        .await?,
+                );
                 for note in reads {
                     if note.space_id == srec.space.id {
                         taint.merge(
@@ -352,32 +357,31 @@ impl CommandIdentitySpec {
                         }
                     }
                 }
-                taint.commit(auth);
             }
             ReplayPolicy::Job(job, notes, kind) => {
-                crate::peers::authorize_job_replay_tx(
-                    tx,
-                    &srec.space,
-                    auth,
-                    job.as_ref(),
-                    notes,
-                    kind.as_ref(),
-                )
-                .await?
+                taint.merge(
+                    crate::peers::authorize_job_replay_tx(
+                        tx,
+                        &srec.space,
+                        auth,
+                        job.as_ref(),
+                        notes,
+                        kind.as_ref(),
+                    )
+                    .await?,
+                );
             }
             ReplayPolicy::Documents(targets) | ReplayPolicy::Schema(targets) => {
                 auth.authorize_space_write(&srec.space)?;
                 if matches!(policy, ReplayPolicy::Schema(_)) {
                     authorize_schema_space(auth, &srec.space)?;
                 }
-                let mut taint = notarium_core::auth::PendingTaint::CLEAN;
                 for target in targets {
                     taint.merge(authorize_resource(tx, &srec, auth, target).await?);
                 }
-                taint.commit(auth);
             }
         }
-        Ok(())
+        Ok(taint)
     }
 
     pub(crate) async fn authorize_replayed_placement(

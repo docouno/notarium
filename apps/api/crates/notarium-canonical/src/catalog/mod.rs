@@ -1016,6 +1016,14 @@ impl ControlCatalogPort for CanonicalStore {
     ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
         Box::pin(abilities::pin_schedule(self, ctx, refs, muted))
     }
+    fn pin_schedule_abilities_checked(
+        &self,
+        ctx: AccountContext,
+        refs: Vec<AbilityRef>,
+        muted: std::collections::BTreeSet<AbilityIdentity>,
+    ) -> PortFuture<'_, notarium_core::ports::ScheduleAbilityPin> {
+        Box::pin(abilities::pin_schedule_checked(self, ctx, refs, muted))
+    }
     fn pin_ability_revision(
         &self,
         ctx: AccountContext,

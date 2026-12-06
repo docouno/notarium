@@ -850,17 +850,17 @@ pub(super) async fn load_room_note_facts_after_purge_tx(
     Ok((head, facts))
 }
 
-async fn read_note_collab_admission_meta(
+async fn read_note_collab_admission_meta_staged(
     store: &CanonicalStore,
     ctx: &SpaceContext,
     note: &NoteId,
     verify_base_rev: Option<&RevisionId>,
-) -> Result<NoteCollabAdmissionMeta, PortError> {
+) -> Result<(NoteCollabAdmissionMeta, notarium_core::auth::PendingTaint), PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
     let note = note.clone();
     let base = verify_base_rev.cloned();
-    let (head, can_write, session, verified_base_rev_id) = store
+    let (head, can_write, session, verified_base_rev_id, pending_taint) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let srec = load_space_record(tx, &scope.space_id).await?;
@@ -882,21 +882,36 @@ async fn read_note_collab_admission_meta(
                     Some(_) | None => None,
                 };
                 let room = load_collab_snapshot_tx(tx, &scope, &note).await?;
-                taint.finish(Ok((head, can_write, room, verified)))
+                Ok((head, can_write, room, verified, taint.into_pending()))
             })
         })
         .await?;
     let carrier_digest = note_carrier_digest(&head)?;
-    Ok(NoteCollabAdmissionMeta {
-        scope: ctx.scope().clone(),
-        head_rev_id: head.head_rev_id,
-        doc_class: head.doc_class,
-        slug: head.slug,
-        can_write,
-        carrier_digest,
-        session,
-        verified_base_rev_id,
-    })
+    Ok((
+        NoteCollabAdmissionMeta {
+            scope: ctx.scope().clone(),
+            head_rev_id: head.head_rev_id,
+            doc_class: head.doc_class,
+            slug: head.slug,
+            can_write,
+            carrier_digest,
+            session,
+            verified_base_rev_id,
+        },
+        pending_taint,
+    ))
+}
+
+async fn read_note_collab_admission_meta(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    note: &NoteId,
+    verify_base_rev: Option<&RevisionId>,
+) -> Result<NoteCollabAdmissionMeta, PortError> {
+    let (meta, pending_taint) =
+        read_note_collab_admission_meta_staged(store, ctx, note, verify_base_rev).await?;
+    pending_taint.commit(ctx.auth());
+    Ok(meta)
 }
 
 async fn read_note_collab_admission(
@@ -906,12 +921,14 @@ async fn read_note_collab_admission(
     verify_base_rev: Option<&RevisionId>,
 ) -> Result<NoteCollabAdmission, PortError> {
     let deadline = CommandDeadline::start(&ctx.budget, "collab_admission");
-    let meta = read_note_collab_admission_meta(store, ctx, note, verify_base_rev).await?;
+    let (meta, pending_taint) =
+        read_note_collab_admission_meta_staged(store, ctx, note, verify_base_rev).await?;
     let mut blob_budget = ctx.budget.clone();
     blob_budget.remaining = deadline.remaining(&ctx.budget)?;
     let carrier = store
         .load_collab_carrier(&meta.scope, meta.carrier_digest, Some(&blob_budget))
         .await?;
+    pending_taint.commit(ctx.auth());
     Ok(NoteCollabAdmission {
         scope: meta.scope,
         head_rev_id: meta.head_rev_id,

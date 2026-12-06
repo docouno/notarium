@@ -1376,7 +1376,7 @@ enum EditBaseRead {
 
 #[allow(clippy::large_enum_variant)]
 enum EditPhase1Read {
-    Replayed(StoredCommittedNoteRevV1),
+    Replayed(StoredCommittedNoteRevV1, notarium_core::auth::PendingTaint),
     Proceed {
         space_rec: crate::SpaceRecord,
         base_head: NoteHeadRow,
@@ -1436,21 +1436,31 @@ pub(crate) async fn edit_note_impl(
                             )
                             .await?
                             {
-                                if existing.command_hash != idemp_p1.command_hash {
+                                let crate::writer::StoredReceiptRow {
+                                    command_hash,
+                                    status,
+                                    response_blob,
+                                    pending_taint,
+                                } = existing;
+                                if command_hash != idemp_p1.command_hash {
+                                    pending_taint.discard();
                                     return Err(DomainError::IdempotencyKeyReused.into());
                                 }
-                                if existing.status == "completed" {
-                                    let decoded: StoredCommittedNoteRevV1 = rmp_serde::from_slice(
-                                        &existing.response_blob,
-                                    )
-                                    .map_err(|err| {
-                                        internal_not_committed(
-                                            "decode_replayed_receipt",
-                                            err.to_string(),
-                                        )
-                                    })?;
-                                    return Ok(EditPhase1Read::Replayed(decoded));
+                                if status == "completed" {
+                                    let decoded: StoredCommittedNoteRevV1 =
+                                        match rmp_serde::from_slice(&response_blob) {
+                                            Ok(decoded) => decoded,
+                                            Err(err) => {
+                                                pending_taint.discard();
+                                                return Err(internal_not_committed(
+                                                    "decode_replayed_receipt",
+                                                    err.to_string(),
+                                                ));
+                                            }
+                                        };
+                                    return Ok(EditPhase1Read::Replayed(decoded, pending_taint));
                                 }
+                                pending_taint.discard();
                             }
 
                             if is_note_purge_fenced_tx(tx, &scope_p1.space_id, nid_p1.as_str())
@@ -1537,7 +1547,8 @@ pub(crate) async fn edit_note_impl(
     let phase1 = phase1?;
 
     let (space_rec, base_head, base_digest, base_read) = match phase1 {
-        EditPhase1Read::Replayed(replayed) => {
+        EditPhase1Read::Replayed(replayed, pending_taint) => {
+            pending_taint.commit(ctx.auth());
             return Ok(replayed.into_replayed());
         }
         EditPhase1Read::Proceed {
@@ -5748,7 +5759,7 @@ async fn verify_observation_replay(
             let digest = store
                 .with_read_tx_budget(Some(&ctx.budget), |tx| {
                     Box::pin(async move {
-                        authority.authorize_replay(tx, &scope).await?;
+                        authority.authorize_replay(tx, &scope).await?.discard();
                         if is_note_purge_fenced_tx(tx, &scope.space_id, note.as_str()).await? {
                             return Err(DomainError::ResourceNotFound.into());
                         }
@@ -8705,12 +8716,18 @@ pub(super) async fn replay_command<R: serde::de::DeserializeOwned>(
         .await
 }
 
-pub(crate) async fn read_space_and_receipt<R: serde::de::DeserializeOwned>(
+pub(crate) async fn read_space_and_receipt_staged<R: serde::de::DeserializeOwned>(
     store: &CanonicalStore,
     scope: &notarium_core::model::HistoryScope,
     idemp: &crate::writer::CommandIdentitySpec,
     budget: Option<&notarium_core::ports::CallBudget>,
-) -> Result<(crate::SpaceRecord, Option<R>), PortError> {
+) -> Result<
+    (
+        crate::SpaceRecord,
+        Option<(R, notarium_core::auth::PendingTaint)>,
+    ),
+    PortError,
+> {
     let scope_cl = scope.clone();
     let idemp_cl = idemp.clone();
     let inner = std::sync::Arc::clone(&store.inner);
@@ -8726,12 +8743,20 @@ pub(crate) async fn read_space_and_receipt<R: serde::de::DeserializeOwned>(
                 else {
                     return Ok((srec, None));
                 };
-                if existing.command_hash != idemp_cl.command_hash {
+                let crate::writer::StoredReceiptRow {
+                    command_hash,
+                    status,
+                    response_blob,
+                    pending_taint,
+                } = existing;
+                if command_hash != idemp_cl.command_hash {
+                    pending_taint.discard();
                     return Err(DomainError::IdempotencyKeyReused.into());
                 }
-                if existing.status == "completed" {
-                    Ok((srec, Some(existing.response_blob)))
+                if status == "completed" {
+                    Ok((srec, Some((response_blob, pending_taint))))
                 } else {
+                    pending_taint.discard();
                     Ok((srec, None))
                 }
             })
@@ -8739,10 +8764,34 @@ pub(crate) async fn read_space_and_receipt<R: serde::de::DeserializeOwned>(
         .await?;
 
     match blob_opt {
-        Some(bytes) => {
-            let decoded = rmp_serde::from_slice(&bytes).map_err(|err| {
-                internal_not_committed("decode_replayed_receipt", err.to_string())
-            })?;
+        Some((bytes, pending_taint)) => match rmp_serde::from_slice(&bytes) {
+            Ok(decoded) => Ok((space, Some((decoded, pending_taint)))),
+            Err(err) => {
+                pending_taint.discard();
+                Err(internal_not_committed(
+                    "decode_replayed_receipt",
+                    err.to_string(),
+                ))
+            }
+        },
+        None => Ok((space, None)),
+    }
+}
+
+pub(crate) async fn read_space_and_receipt<R: serde::de::DeserializeOwned>(
+    store: &CanonicalStore,
+    scope: &notarium_core::model::HistoryScope,
+    idemp: &crate::writer::CommandIdentitySpec,
+    budget: Option<&notarium_core::ports::CallBudget>,
+) -> Result<(crate::SpaceRecord, Option<R>), PortError> {
+    let (space, receipt) = read_space_and_receipt_staged(store, scope, idemp, budget).await?;
+    match receipt {
+        Some((decoded, pending_taint)) => {
+            if let Some(auth) = idemp.authority_auth() {
+                pending_taint.commit(auth);
+            } else {
+                pending_taint.discard();
+            }
             Ok((space, Some(decoded)))
         }
         None => Ok((space, None)),

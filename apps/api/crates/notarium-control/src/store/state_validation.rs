@@ -516,7 +516,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 return Err(invalid(ValidationReason::InvalidState));
             }
             next_slot_utc_ms.map(schedule_timestamp).transpose()?;
-            validate_stored_calendar(cron_expr, timezone, *next_slot_utc_ms, deleted_at.is_none())?;
+            validate_stored_calendar(cron_expr, timezone, *next_slot_utc_ms)?;
         }
         TargetRecord::McpDedup {
             actor,

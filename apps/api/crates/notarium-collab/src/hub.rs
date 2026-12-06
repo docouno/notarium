@@ -13,7 +13,6 @@ use notarium_canonical::{
 };
 use notarium_core::{
     DomainError,
-    auth::AuthenticatedCredential,
     classes::DocClass,
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::{ContentDigest, LineageEpoch, NoteId, RequestId, SpaceId},
@@ -31,7 +30,7 @@ use tokio::{
 
 use crate::{
     interceptor::WeakInterceptor,
-    room::{JoinOutcome, Room, RoomCommand, RoomHandle, recover_fenced},
+    room::{EvictedPeerScope, JoinOutcome, Room, RoomCommand, RoomHandle, recover_fenced},
     session::{
         CollabPeerSession, CollabSessionAuth, OutboundAuthority, PeerGuard, PeerOutbound,
         SessionClose,
@@ -160,13 +159,14 @@ pub(crate) struct HubInner {
 
 #[derive(Clone, Debug, Default)]
 struct UnsettledRoomMeta {
-    policy_evicted_contexts: Vec<SpaceContext>,
+    policy_evicted_scopes: HashSet<EvictedPeerScope>,
     opening_space_epoch: AuthorityVersion,
 }
 
 struct PeerRegistration {
+    scope: HistoryScope,
     note: NoteId,
-    ctx: SpaceContext,
+    evicted_scope: EvictedPeerScope,
     guard: Weak<PeerGuard>,
 }
 
@@ -396,8 +396,9 @@ impl CollabHub {
         self.0.peers.lock().expect("peer registry").insert(
             id,
             PeerRegistration {
+                scope: ctx.scope().clone(),
                 note: note.clone(),
-                ctx: ctx.clone(),
+                evicted_scope: EvictedPeerScope::from_context(&ctx),
                 guard: Arc::downgrade(&guard),
             },
         );
@@ -511,8 +512,8 @@ impl CollabHub {
                 }
                 let close = is_target_space && room.opening_space_epoch() < authority_version;
                 let eviction_gen = room
-                    .policy_eviction_matching(|evicted_ctx| {
-                        matches_selector_versioned(evicted_ctx, selector, authority_version)
+                    .policy_eviction_matching(|evicted_scope| {
+                        evicted_scope.matches_selector_versioned(selector, authority_version)
                     })
                     .unwrap_or(0);
                 let targeted = close || affected.contains(&key) || eviction_gen != 0;
@@ -670,8 +671,8 @@ impl CollabHub {
                 });
                 let matches_evicted_now =
                     affected.contains(&(scope.space_id.clone(), note.clone()));
-                let matches_prior_policy = meta.policy_evicted_contexts.iter().any(|evicted_ctx| {
-                    matches_selector_versioned(evicted_ctx, selector, authority_version)
+                let matches_prior_policy = meta.policy_evicted_scopes.iter().any(|evicted_scope| {
+                    evicted_scope.matches_selector_versioned(selector, authority_version)
                 });
                 matches_space_close || matches_evicted_now || matches_prior_policy
             })
@@ -854,15 +855,40 @@ impl HubInner {
     /// Lock order across `HubInner` is strictly:
     /// `peers` -> `active` -> `unsettled_shutdown_rooms`.
     pub fn unregister_peer(&self, id: u64, revoked: bool) {
-        let mut peers = self.peers.lock().expect("peer registry");
-        if revoked && let Some(peer) = peers.get(&id) {
-            let key = (peer.ctx.scope().space_id.clone(), peer.note.clone());
-            let active = self.active.lock().expect("active rooms");
-            if let Some(room) = active.get(&key) {
-                room.record_policy_eviction(peer.ctx.clone());
-            }
+        let evicted = {
+            let mut peers = self.peers.lock().expect("peer registry");
+            peers
+                .remove(&id)
+                .and_then(|peer| revoked.then_some((peer.scope, peer.note, peer.evicted_scope)))
+        };
+        if let Some((scope, note, evicted_scope)) = evicted {
+            self.record_policy_eviction_for_key(&scope, &note, evicted_scope);
         }
-        peers.remove(&id);
+    }
+
+    fn record_policy_eviction_for_key(
+        &self,
+        scope: &HistoryScope,
+        note: &NoteId,
+        evicted: EvictedPeerScope,
+    ) {
+        let key = (scope.space_id.clone(), note.clone());
+        let active = self.active.lock().expect("active rooms");
+        if let Some(room) = active.get(&key)
+            && room.scope() == scope
+        {
+            room.record_policy_eviction(evicted);
+            return;
+        }
+        // Hold `active` while updating `unsettled_shutdown_rooms` so a racing
+        // `room_stopped` transition cannot drop the eviction record.
+        let mut unsettled = self
+            .unsettled_shutdown_rooms
+            .lock()
+            .expect("shutdown rooms");
+        if let Some(meta) = unsettled.get_mut(&(scope.clone(), note.clone())) {
+            meta.policy_evicted_scopes.insert(evicted);
+        }
     }
 
     pub fn has_live_slot(&self, scope: &HistoryScope, note: &NoteId) -> bool {
@@ -973,7 +999,7 @@ impl HubInner {
             active.remove(&key);
             if !settled {
                 let meta = UnsettledRoomMeta {
-                    policy_evicted_contexts: room.unsettled_policy_evictions(),
+                    policy_evicted_scopes: room.unsettled_policy_evictions(),
                     opening_space_epoch: room.opening_space_epoch(),
                 };
                 self.unsettled_shutdown_rooms
@@ -1032,22 +1058,31 @@ impl HubInner {
     ) -> HashSet<RoomKey> {
         let selected: Vec<_> = {
             let peers = self.peers.lock().expect("peer registry");
-            let active = self.active.lock().expect("active rooms");
             peers
                 .values()
-                .filter(|peer| matches_selector_versioned(&peer.ctx, selector, authority_version))
-                .filter_map(|peer| {
-                    let key = (peer.ctx.scope().space_id.clone(), peer.note.clone());
-                    if let Some(room) = active.get(&key) {
-                        room.record_policy_eviction(peer.ctx.clone());
-                    }
-                    Some((key, peer.guard.upgrade()?))
+                .filter(|peer| {
+                    peer.evicted_scope
+                        .matches_selector_versioned(selector, authority_version)
+                })
+                .map(|peer| {
+                    (
+                        (peer.scope.space_id.clone(), peer.note.clone()),
+                        peer.scope.clone(),
+                        peer.evicted_scope.clone(),
+                        peer.guard.upgrade(),
+                    )
                 })
                 .collect()
         };
         let mut affected = HashSet::new();
-        for (key, guard) in selected {
-            guard.close(SessionClose::POLICY);
+        for (key, scope, evicted_scope, guard) in selected {
+            // Close the peer guard BEFORE recording policy eviction so no
+            // further admission/edit can race past settlement, and always record
+            // into either the active room or `unsettled_shutdown_rooms`.
+            if let Some(guard) = guard {
+                guard.close(SessionClose::POLICY);
+            }
+            self.record_policy_eviction_for_key(&scope, &key.1, evicted_scope);
             affected.insert(key);
         }
         affected
@@ -1836,7 +1871,7 @@ async fn watch_storage(
                     peers
                         .values()
                         .filter(|peer| {
-                            let scope = peer.ctx.scope();
+                            let scope = &peer.scope;
                             scope.space_id == new_scope.space_id && scope != new_scope
                         })
                         .filter_map(|peer| peer.guard.upgrade())
@@ -1856,7 +1891,7 @@ async fn watch_storage(
                     let peers = hub.peers.lock().expect("peer registry");
                     peers
                         .values()
-                        .filter_map(|peer| Some((peer.ctx.scope().clone(), peer.guard.upgrade()?)))
+                        .filter_map(|peer| Some((peer.scope.clone(), peer.guard.upgrade()?)))
                         .collect()
                 };
                 let unsettled_candidates: Vec<(HistoryScope, NoteId)> = {
@@ -1901,44 +1936,13 @@ async fn watch_storage(
     }
 }
 
+#[cfg(test)]
 fn matches_selector_versioned(
     ctx: &SpaceContext,
     selector: &RevocationSelector,
     authority_version: AuthorityVersion,
 ) -> bool {
-    let auth = ctx.auth();
-    let credential = auth.credential();
-    let observed = match selector {
-        RevocationSelector::Space(space) if space == &ctx.scope().space_id => {
-            Some(auth.space_admission_epoch(space))
-        }
-        RevocationSelector::Principal(principal) if principal == auth.principal() => {
-            Some(auth.principal_version())
-        }
-        RevocationSelector::Grant(grant) if grant == auth.grant() => Some(0),
-        RevocationSelector::Membership { space, principal }
-            if space == &ctx.scope().space_id && principal == auth.principal() =>
-        {
-            Some(auth.space_admission_epoch(space))
-        }
-        RevocationSelector::Session(session) if matches!(credential, Some(AuthenticatedCredential::Session(id)) if id == session) => {
-            Some(0)
-        }
-        RevocationSelector::Credential(id) if matches!(credential, Some(AuthenticatedCredential::Pat(token)) if token.as_str() == id.as_str()) => {
-            Some(0)
-        }
-        RevocationSelector::OAuthAccess(id) if matches!(credential, Some(AuthenticatedCredential::OAuth { token, .. }) if token == id) => {
-            Some(0)
-        }
-        RevocationSelector::OAuthGrant(id) if matches!(credential, Some(AuthenticatedCredential::OAuth { grant, .. }) if grant == id) => {
-            Some(0)
-        }
-        RevocationSelector::OAuthFamily(id) if matches!(credential, Some(AuthenticatedCredential::OAuth { family: Some(family), .. }) if family == id) => {
-            Some(0)
-        }
-        _ => None,
-    };
-    observed.is_some_and(|version| version < authority_version)
+    EvictedPeerScope::from_context(ctx).matches_selector_versioned(selector, authority_version)
 }
 
 pub(crate) fn operation_error(operation: &[u8], effect: CommitEffect) -> PortError {
@@ -2039,7 +2043,7 @@ mod tests {
 
     use notarium_canonical::{CanonicalConfig, CanonicalRuntime};
     use notarium_core::{
-        auth::{EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
+        auth::{AuthenticatedCredential, EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
         ids::{AuthSessionId, GrantId, HistoryIncarnation, InstallationId, PrincipalId},
     };
 
@@ -2132,8 +2136,9 @@ mod tests {
         hub.0.peers.lock().unwrap().insert(
             101,
             PeerRegistration {
+                scope: ctx_a.scope().clone(),
                 note: note_a.clone(),
-                ctx: ctx_a.clone(),
+                evicted_scope: EvictedPeerScope::from_context(&ctx_a),
                 guard: Arc::downgrade(&guard_a),
             },
         );
@@ -2570,5 +2575,123 @@ mod tests {
             &RevocationSelector::Session(session),
             1
         ));
+    }
+
+    #[tokio::test]
+    async fn policy_eviction_tracking_deduplicates_without_aba_and_records_unsettled_rooms() {
+        let dir = TestDir::new("hub-policy-eviction");
+        let cfg = CanonicalConfig::local_default(
+            InstallationId::from_bytes([0x61; 16]),
+            notarium_core::epoch::DataRoot::new(&dir.0),
+        );
+        let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+        let hub = CollabHub::new(store, CollabConfig::default()).unwrap();
+        let sub = CollabRevocationSubscriber(Arc::downgrade(&hub.0));
+        assert!(
+            sub.is_alive(),
+            "CollabRevocationSubscriber must report alive while CollabHub exists"
+        );
+
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([0x62; 16]),
+            incarnation: HistoryIncarnation::from_bytes([0x63; 16]),
+        };
+        let note = NoteId::from_bytes([0x64; 16]);
+        let make_ctx = |p_byte: u8, ver: AuthorityVersion| {
+            let principal = PrincipalId::from_bytes([p_byte; 16]);
+            let grant = SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            };
+            let verified = VerifiedHuman::attest(
+                principal,
+                GrantId::from_bytes([p_byte; 16]),
+                BTreeMap::from([(scope.space_id.clone(), grant)]),
+                false,
+            )
+            .with_principal_version(ver)
+            .with_space_versions(BTreeMap::from([(scope.space_id.clone(), (ver, 1))]));
+            SpaceContext::new(
+                EngineAuthContext::for_human(verified),
+                scope.clone(),
+                CallBudget {
+                    request: RequestId::from_bytes([p_byte; 16]),
+                    cancellation: Cancellation::default(),
+                    remaining: Duration::from_secs(5),
+                },
+            )
+            .unwrap()
+        };
+
+        // 1. Overlapping policy evictions on a RoomHandle: deduplicated and ABA-free.
+        let room =
+            RoomHandle::detached_for_test(scope.clone(), note.clone(), Arc::from("test-owner"));
+        let ctx_a = make_ctx(0xA1, 1);
+        let ctx_b = make_ctx(0xB2, 1);
+        let scope_a = EvictedPeerScope::from_context(&ctx_a);
+        let scope_b = EvictedPeerScope::from_context(&ctx_b);
+        let g1 = room.record_policy_eviction(scope_a.clone());
+        let g1_dup = room.record_policy_eviction(scope_a.clone());
+        assert!(g1_dup > g1);
+        let g2 = room.record_policy_eviction(scope_b.clone());
+        assert_eq!(room.unsettled_policy_evictions().len(), 2);
+        room.mark_policy_eviction_settled(g1_dup);
+        let after_partial = room.unsettled_policy_evictions();
+        assert!(
+            !after_partial.contains(&scope_a) && after_partial.contains(&scope_b),
+            "settling gen <= g1_dup must retain newer scope_b eviction"
+        );
+        assert_eq!(
+            room.policy_eviction_matching(|s| {
+                s.matches_selector_versioned(
+                    &RevocationSelector::Principal(PrincipalId::from_bytes([0xB2; 16])),
+                    2,
+                )
+            }),
+            Some(g2)
+        );
+        room.mark_policy_eviction_settled(g2);
+        assert!(room.unsettled_policy_evictions().is_empty());
+
+        // 2. Fallback into `unsettled_shutdown_rooms` when `active` does not contain the room
+        //    (e.g., `PeerState::Ending` unregistering after `room_stopped(settled = false)`).
+        hub.0.unsettled_shutdown_rooms.lock().unwrap().insert(
+            (scope.clone(), note.clone()),
+            UnsettledRoomMeta {
+                policy_evicted_scopes: HashSet::new(),
+                opening_space_epoch: 1,
+            },
+        );
+        hub.0
+            .record_policy_eviction_for_key(&scope, &note, scope_a.clone());
+        {
+            let map = hub.0.unsettled_shutdown_rooms.lock().unwrap();
+            let meta = map.get(&(scope.clone(), note.clone())).unwrap();
+            assert!(
+                meta.policy_evicted_scopes.contains(&scope_a),
+                "eviction on unsettled room must be recorded into unsettled_shutdown_rooms"
+            );
+            assert!(meta.policy_evicted_scopes.iter().any(|s| {
+                s.matches_selector_versioned(
+                    &RevocationSelector::Principal(PrincipalId::from_bytes([0xA1; 16])),
+                    2,
+                )
+            }));
+            assert!(!meta.policy_evicted_scopes.iter().any(|s| {
+                s.matches_selector_versioned(
+                    &RevocationSelector::Principal(PrincipalId::from_bytes([0xFF; 16])),
+                    2,
+                )
+            }));
+        }
+
+        drop(hub);
+        assert!(
+            !sub.is_alive(),
+            "CollabRevocationSubscriber must report dead once CollabHub is dropped"
+        );
+        runtime.shutdown().await.unwrap();
     }
 }

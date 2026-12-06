@@ -158,8 +158,11 @@ impl ControlService {
     /// Both the SQL commit and the subsequent local revocation delivery run in a
     /// detached task once started so cancelling or dropping the caller future on
     /// the `COMMIT` boundary cannot orphan durable SQLite revocations undelivered.
-    /// Concurrency is bounded by `outbox_delivery`, shares one deadline across the
-    /// batch, and honours service shutdown cancellation.
+    /// Concurrency is bounded by `outbox_delivery`, gives commit and post-commit
+    /// delivery independent bounded budgets (never abandoning an in-flight local
+    /// SQLite `COMMIT` before completion unless shutting down, and reconciling
+    /// committed rows if a PostgreSQL commit times out), and honours service
+    /// shutdown cancellation.
     pub(super) async fn commit_revocations(
         &self,
         mut tx: crate::store::WriteTransaction,
@@ -216,26 +219,110 @@ impl ControlService {
                 ));
             }
         };
+        let is_sqlite = matches!(tx.inner_mut(), Transaction::Sqlite(_));
         let store = self.store.clone();
         let revoker = Arc::clone(&self.revoker);
         let clock = Arc::clone(&self.clock);
         let outbox_delivery = Arc::clone(&self.outbox_delivery);
         let shutdown = self.shutdown.clone();
         let handle = tokio::spawn(async move {
-            let batch_deadline = tokio::time::Instant::now() + DETACHED_DELIVERY_BUDGET;
+            let mut commit_timed_out = false;
+            if is_sqlite {
+                // On SQLite, `sqlx`'s worker thread cannot cancel a queued COMMIT
+                // once dispatched; keep owning the commit result until completion
+                // (or service shutdown) so local revocations are never left
+                // committed without delivering to `revoker`.
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {
+                        return Err(unavailable(
+                            "control revocation commit interrupted by shutdown",
+                            CommitEffect::Unknown,
+                        ));
+                    }
+                    res = tx.commit() => res?,
+                }
+            } else {
+                let commit_outcome = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {
+                        return Err(unavailable(
+                            "control revocation commit interrupted by shutdown",
+                            CommitEffect::Unknown,
+                        ));
+                    }
+                    res = tokio::time::timeout(DETACHED_DELIVERY_BUDGET, tx.commit()) => res,
+                };
+                match commit_outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => {
+                        commit_timed_out = true;
+                    }
+                }
+            }
+
+            // Grant post-commit delivery (and optional timeout reconciliation) its
+            // own bounded budget independent of how long `tx.commit()` took.
+            let delivery_deadline = tokio::time::Instant::now() + DETACHED_DELIVERY_BUDGET;
             let remaining =
-                || batch_deadline.saturating_duration_since(tokio::time::Instant::now());
-            match tokio::time::timeout(remaining(), tx.commit()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => return Err(err),
-                Err(_) => {
+                || delivery_deadline.saturating_duration_since(tokio::time::Instant::now());
+
+            let pending_to_revoke = if commit_timed_out {
+                // On an uncertain PG commit timeout, reconcile which events
+                // actually landed in `revocation_events` before touching `revoker`
+                // so rolled-back commits never advance high-water versions while
+                // committed events still get delivered.
+                let probe_request = to_revoke
+                    .first()
+                    .map(|(_, req, ..)| req.clone())
+                    .unwrap_or_else(|| RequestId::from_bytes([0u8; 16]));
+                let probe_budget = OperationBudget::new(CallBudget {
+                    request: probe_request,
+                    cancellation: shutdown.clone(),
+                    remaining: remaining(),
+                });
+                let mut confirmed = Vec::new();
+                if let Ok(mut rtx) = store.read(probe_budget.clone()).await {
+                    for item in to_revoke {
+                        let found: Result<Option<(String,)>, PortError> = probe_budget
+                            .run(
+                                async {
+                                    rows!(
+                                        rtx.inner_mut(),
+                                        (String,),
+                                        fetch_optional,
+                                        "SELECT event_id FROM revocation_events WHERE event_id=$1 AND delivered_at IS NULL",
+                                        "SELECT event_id FROM v1_control.revocation_events WHERE event_id=$1 AND delivered_at IS NULL";
+                                        item.0.as_str()
+                                    )
+                                },
+                                CommitEffect::Unknown,
+                            )
+                            .await;
+                        if matches!(found, Ok(Some(_))) {
+                            confirmed.push(item);
+                        }
+                    }
+                    let _ = probe_budget.run(rtx.finish(), CommitEffect::Unknown).await;
+                }
+                confirmed
+            } else {
+                to_revoke
+            };
+
+            if pending_to_revoke.is_empty() {
+                drop(waiter);
+                if commit_timed_out {
                     return Err(unavailable(
                         "control revocation commit timed out",
                         CommitEffect::Unknown,
                     ));
                 }
+                return Ok(());
             }
-            let gate_request = to_revoke
+
+            let gate_request = pending_to_revoke
                 .first()
                 .map(|(_, req, ..)| req.clone())
                 .unwrap_or_else(|| RequestId::from_bytes([0u8; 16]));
@@ -259,9 +346,9 @@ impl ControlService {
                 .await?;
             drop(waiter);
 
-            let mut delivered_ids = Vec::with_capacity(to_revoke.len());
+            let mut delivered_ids = Vec::with_capacity(pending_to_revoke.len());
             let mut first_error: Option<PortError> = None;
-            for (event_id, request, selector, authority_version, reason) in to_revoke {
+            for (event_id, request, selector, authority_version, reason) in pending_to_revoke {
                 let delivery_budget = OperationBudget::new(CallBudget {
                     request: request.clone(),
                     cancellation: shutdown.clone(),
@@ -332,6 +419,12 @@ impl ControlService {
                         "control revocation mark delivered",
                     ));
                 }
+            }
+            if commit_timed_out {
+                return Err(unavailable(
+                    "control revocation commit timed out",
+                    CommitEffect::Unknown,
+                ));
             }
             if let Some(error) = first_error {
                 return Err(error);

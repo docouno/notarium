@@ -247,6 +247,18 @@ pub trait ScheduleAbilityLease: Send {
 
 /// Implementations check exact identity/placement and return only admitted metadata
 /// from canonical Space, folder, and `.abilities/*.md` catalog state.
+/// Outcome of [`ControlCatalogPort::pin_schedule_abilities_checked`].
+pub enum ScheduleAbilityPin {
+    /// All requested abilities were verified, active, healthy, and unshadowed;
+    /// the lease pins the involved Spaces until dropped or closed.
+    Ready(Box<dyn ScheduleAbilityLease>),
+    /// The target Space (and project root, if scoped) is active, but the
+    /// requested role/skill set is currently missing, changed, muted, or
+    /// shadowed; the lease still pins the involved Spaces across the Control
+    /// write lock so a transient catalog edit cannot race a `RoleChanged` pause.
+    Mismatched(Box<dyn ScheduleAbilityLease>),
+}
+
 /// Cross-owner writes are idempotent on the supplied identity and exact payload.
 pub trait ControlCatalogPort: Send + Sync {
     fn disclosure(
@@ -449,6 +461,23 @@ pub trait ControlCatalogPort: Send + Sync {
         refs: Vec<AbilityRef>,
         muted: std::collections::BTreeSet<AbilityIdentity>,
     ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>>;
+    /// Pin the target Space (and Instance Space when accessible) while checking
+    /// `refs` against live catalog state and shadow precedence. Unlike
+    /// `pin_schedule_abilities`, a role/skill mismatch or shadowing condition
+    /// returns `ScheduleAbilityPin::Mismatched(lease)` with the Space pin still
+    /// held so Control can commit a `RoleChanged` pause atomically without racing
+    /// a transient catalog change.
+    fn pin_schedule_abilities_checked(
+        &self,
+        ctx: AccountContext,
+        refs: Vec<AbilityRef>,
+        muted: std::collections::BTreeSet<AbilityIdentity>,
+    ) -> PortFuture<'_, ScheduleAbilityPin> {
+        Box::pin(async move {
+            let lease = self.pin_schedule_abilities(ctx, refs, muted).await?;
+            Ok(ScheduleAbilityPin::Ready(lease))
+        })
+    }
     /// Pin one live note-backed ability at `expected` revision across a Control
     /// write transaction, failing with `RevisionConflict { current }` if the
     /// live tip moved.

@@ -65,11 +65,11 @@ impl Room {
                 .policy_eviction_settled
                 .fetch_max(eviction_gen, Ordering::AcqRel);
             let cur_settled = prev.max(eviction_gen);
-            let mut contexts = self
-                .policy_evicted_contexts
+            let mut scopes = self
+                .policy_evicted_scopes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            contexts.retain(|(entry_gen, _)| *entry_gen > cur_settled);
+            scopes.retain(|_, entry_gen| *entry_gen > cur_settled);
         }
     }
 
