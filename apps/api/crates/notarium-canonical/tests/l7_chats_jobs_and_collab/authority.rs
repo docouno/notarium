@@ -412,8 +412,10 @@ yPC8DpksHoMx+2Y=\n\
     assert_validation_err(&mask_changed_err, ValidationReason::CursorStale);
 
     // Dual-DB EXPLAIN plan verification for production `list_jobs` SQL:
-    // both first-page and continuation queries must use `idx_content_jobs_created_seq`
-    // without `TEMP B-TREE` (SQLite) or `Sort` (PostgreSQL).
+    // - unfiltered (`states = []`) uses `idx_content_jobs_created_seq` without sort;
+    // - single-state (`states = [Running]`) uses `idx_content_jobs_state_created_seq` without sort;
+    // - multi-state (`states = [Queued, Running]`) seeks `idx_content_jobs_state_created_seq`
+    //   per arm (never scanning full history via `idx_content_jobs_created_seq`).
     let head_seq = store.read_space(&scope.space_id).await.unwrap().last_seq;
     let first_plan = store
         .explain_list_jobs_plan_for_test(&scope.space_id, head_seq, 31, &[], None, 20)
@@ -444,13 +446,78 @@ yPC8DpksHoMx+2Y=\n\
             "PostgreSQL list_jobs {label} plan must not add a Sort node, got:\n{plan}"
         );
     }
+    let single_state_plan = store
+        .explain_list_jobs_plan_for_test(
+            &scope.space_id,
+            head_seq,
+            31,
+            &[JobState::Running],
+            None,
+            20,
+        )
+        .await
+        .unwrap();
+    assert!(
+        single_state_plan.contains("idx_content_jobs_state_created_seq"),
+        "single-state list_jobs must use idx_content_jobs_state_created_seq, got:\n{single_state_plan}"
+    );
+    assert!(
+        !single_state_plan.contains("TEMP B-TREE") && !single_state_plan.contains("Sort"),
+        "single-state list_jobs must not sort, got:\n{single_state_plan}"
+    );
+    let multi_state_plan = store
+        .explain_list_jobs_plan_for_test(
+            &scope.space_id,
+            head_seq,
+            31,
+            &[JobState::Queued, JobState::Running],
+            None,
+            20,
+        )
+        .await
+        .unwrap();
+    assert!(
+        multi_state_plan.contains("idx_content_jobs_state_created_seq"),
+        "multi-state list_jobs must seek idx_content_jobs_state_created_seq per arm, got:\n{multi_state_plan}"
+    );
+    assert!(
+        !multi_state_plan.contains("idx_content_jobs_created_seq"),
+        "multi-state list_jobs must not fall back to full-space idx_content_jobs_created_seq scan, got:\n{multi_state_plan}"
+    );
+    // Duplicate `states` entries must deduplicate cleanly without returning duplicate rows.
+    let dedup_page = store
+        .list_jobs(
+            admitted.clone(),
+            ReadRequest::Open {
+                query: JobQuery {
+                    states: vec![JobState::Queued, JobState::Queued, JobState::Running],
+                    limit: PageLimit::new(20).unwrap(),
+                },
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    let unique_ids: BTreeSet<JobId> = dedup_page.items.iter().map(|j| j.id.clone()).collect();
+    assert_eq!(
+        unique_ids.len(),
+        dedup_page.items.len(),
+        "duplicate JobQuery.states entries must not produce duplicate rows"
+    );
+
     let digest_plan = store
         .explain_job_progress_digest_plan_for_test(&scope.space_id, 31)
         .await
         .unwrap();
     assert!(
-        digest_plan.contains("idx_content_jobs_claim"),
-        "job_progress_digest plan must seek idx_content_jobs_claim (not scan PK), got:\n{digest_plan}"
+        digest_plan.contains("idx_content_jobs_running_lease")
+            || digest_plan.contains("idx_content_jobs_state_created_seq"),
+        "job_progress_digest plan must seek running-only or state index (not PK or queued), got:\n{digest_plan}"
+    );
+    assert!(
+        !digest_plan.contains("idx_content_jobs_queued")
+            && !digest_plan.contains("idx_content_jobs_created_seq"),
+        "job_progress_digest plan must not scan queued or full history, got:\n{digest_plan}"
     );
     assert!(
         !digest_plan.contains("TEMP B-TREE") && !digest_plan.contains("Sort"),
@@ -461,8 +528,9 @@ yPC8DpksHoMx+2Y=\n\
         .await
         .unwrap();
     assert!(
-        claim_plan.contains("idx_content_jobs_claim"),
-        "claim_next_job plan must seek idx_content_jobs_claim, got:\n{claim_plan}"
+        claim_plan.contains("idx_content_jobs_queued")
+            && claim_plan.contains("idx_content_jobs_running_lease"),
+        "claim_next_job plan must seek both idx_content_jobs_queued and idx_content_jobs_running_lease, got:\n{claim_plan}"
     );
     assert!(
         !claim_plan.contains("idx_content_jobs_created_seq"),
@@ -828,4 +896,511 @@ async fn keeper_log_visibility(store: &CanonicalStore, owner: &SpaceContext) {
         };
         assert_eq!(seed.threads.iter().any(|thread| thread.id == log), allowed);
     }
+
+    // Dual-DB regression: `acquire_egress` on redacted or absent entries of a
+    // secret-tainted Personal chat thread must preserve `TAINT_SECRET_CONTENT`
+    // on post-boundary `ResourceNotFound` without fabricating `TAINT_EXTERNAL_SPACE`.
+    use notarium_core::ports::{
+        AbilityIdentity, AbilityRef, AbilityScope, AccountContext, ApprovedAbilitiesPin,
+        ControlCatalogPort, CreateNoteAt, NoteDestination, ProviderEgressCatalogPort,
+        ProviderEgressRequest, ScheduleAbilityPin,
+    };
+    let admitted = owner.clone();
+    let owner = principal.clone();
+    let epoch = LeaseEpoch::new(1).unwrap();
+
+    let personal_scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(229),
+            incarnation: sample_incarnation(229),
+            root_folder_id: sample_folder_id(229),
+            slug: "secret-egress-personal".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let personal_admitted = owner_ctx(&personal_scope, owner.clone());
+    let secret_thread = sample_thread_id(229);
+    let secret_creator = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([0xE7; 16]),
+        personal_admitted.auth().spaces().clone(),
+        false,
+    ));
+    secret_creator
+        .taint()
+        .mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
+    let secret_ctx =
+        SpaceContext::new(secret_creator, personal_scope.clone(), make_budget()).unwrap();
+    store
+        .create_chat(
+            secret_ctx.clone(),
+            next_mutation(
+                &personal_scope,
+                &owner,
+                CreateChat {
+                    thread: secret_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner.clone(),
+                    title: "Secret egress probe".into(),
+                    project_folder: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let e1 = store
+        .append_chat(
+            secret_ctx.clone(),
+            next_mutation(
+                &personal_scope,
+                &owner,
+                AppendChat {
+                    thread: secret_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("active secret".into()),
+                    referenced_notes: Vec::new(),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value
+        .seq;
+    let e2 = store
+        .append_chat(
+            secret_ctx.clone(),
+            next_mutation(
+                &personal_scope,
+                &owner,
+                AppendChat {
+                    thread: secret_thread.clone(),
+                    parent: e1,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("redacted secret".into()),
+                    referenced_notes: Vec::new(),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value
+        .seq;
+    let before_redact = store
+        .read_chat(
+            personal_admitted.clone(),
+            ChatRead {
+                thread: secret_thread.clone(),
+                leaf: e2,
+                after: None,
+                before: None,
+                max_entries: PageLimit::new(4).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .redact_chat_entry(
+            personal_admitted.clone(),
+            next_mutation(
+                &personal_scope,
+                &owner,
+                RedactChatEntry {
+                    thread: secret_thread.clone(),
+                    entry: e2,
+                    expected_thread_revision: before_redact.thread.revision,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    for (label, probe_seq) in [
+        ("redacted", e2),
+        ("absent", ThreadEntrySeq::new(e2.get() + 5).unwrap()),
+    ] {
+        let probe_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([0xE9; 16]),
+            personal_admitted.auth().spaces().clone(),
+            false,
+        ));
+        let err = store
+            .acquire_egress(
+                AccountContext::new(probe_auth.clone(), make_budget()),
+                ProviderEgressRequest {
+                    origins: vec![notarium_core::classes::ProviderOrigin::Chat {
+                        space: personal_scope.space_id.clone(),
+                        thread: secret_thread.clone(),
+                        entry: probe_seq,
+                        digest: ContentDigest::from_bytes([0; 32]),
+                        project: None,
+                    }],
+                    primary: personal_scope.clone(),
+                    project: None,
+                    extra_spaces: BTreeSet::new(),
+                    project_folders: BTreeSet::new(),
+                    approved_abilities: None,
+                },
+                Cancellation::default(),
+            )
+            .await;
+        assert!(
+            matches!(err, Err(PortError::Domain(DomainError::ResourceNotFound))),
+            "acquire_egress on {label} entry of secret thread must return ResourceNotFound, got {:?}",
+            err.err()
+        );
+        assert_eq!(
+            probe_auth.taint().bits(),
+            notarium_core::auth::TAINT_SECRET_CONTENT,
+            "acquire_egress on {label} entry of secret thread must preserve TAINT_SECRET_CONTENT without fabricating TAINT_EXTERNAL_SPACE"
+        );
+    }
+
+    // Dual-DB regression: pinned AgentRun referencing foreign non-Instance Space
+    // from a SpaceGroup thread must return CrossSpaceTainted regardless of whether
+    // the foreign Space is Active or Archived (zero foreign lifecycle oracle).
+    let foreign_space_id = sample_space_id(230);
+    let foreign_scope = HistoryScope {
+        space_id: foreign_space_id.clone(),
+        incarnation: sample_incarnation(230),
+    };
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: foreign_space_id.clone(),
+            incarnation: foreign_scope.incarnation,
+            root_folder_id: sample_folder_id(230),
+            slug: "foreign-oracle".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let mut two_space_grants = admitted.auth().spaces().clone();
+    two_space_grants.insert(
+        foreign_space_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        },
+    );
+    let run_id = AgentRunId::from_bytes([0xEA; 16]);
+    let base_two_space = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([0xEB; 16]),
+        two_space_grants.clone(),
+        false,
+    ));
+    let pinned_run_auth = base_two_space
+        .for_agent_run(
+            run_id.clone(),
+            scope.space_id.clone(),
+            ChatAudience::Personal,
+            two_space_grants,
+        )
+        .unwrap();
+    assert!(
+        pinned_run_auth.spaces().contains_key(&foreign_space_id),
+        "test setup must retain foreign read grant on pinned run so append_chat reaches the shared_or_group gate"
+    );
+    let pinned_run_ctx =
+        SpaceContext::new(pinned_run_auth.clone(), scope.clone(), make_budget()).unwrap();
+    let oracle_thread = sample_thread_id(231);
+    store
+        .create_chat(
+            admitted.clone(),
+            next_mutation(
+                scope,
+                &owner,
+                CreateChat {
+                    thread: oracle_thread.clone(),
+                    kind: ChatThreadKind::SpaceGroup,
+                    owner: owner.clone(),
+                    title: "Oracle guard".into(),
+                    project_folder: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .claim_active_run(
+            pinned_run_ctx.clone(),
+            ClaimChatRun {
+                thread: oracle_thread.clone(),
+                run: run_id,
+                expected_leaf: ThreadEntrySeq::ZERO,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    let active_probe = store
+        .append_chat(
+            pinned_run_ctx.clone(),
+            next_mutation(
+                scope,
+                &owner,
+                AppendChat {
+                    thread: oracle_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("probe active".into()),
+                    referenced_notes: vec![NoteRef {
+                        space_id: foreign_space_id.clone(),
+                        note_id: sample_note_id(230),
+                    }],
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    tainted: false,
+                },
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            active_probe,
+            Err(PortError::Domain(DomainError::CrossSpaceTainted))
+        ),
+        "SpaceGroup foreign ref to Active Space must fail CrossSpaceTainted, got {active_probe:?}"
+    );
+    store
+        .change_lifecycle(
+            make_budget(),
+            notarium_core::receipt::AccountCommandIdentity {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                key: CommandKey::from_bytes([0xE8; 16]),
+                hash: ContentDigest::from_bytes([0xE8; 32]),
+                expected: notarium_core::ids::ControlRevision::ZERO,
+            },
+            foreign_scope,
+            notarium_core::auth::SpaceLifecycle::Archived,
+        )
+        .await
+        .unwrap();
+    let archived_probe = store
+        .append_chat(
+            pinned_run_ctx,
+            next_mutation(
+                scope,
+                &owner,
+                AppendChat {
+                    thread: oracle_thread,
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("probe archived".into()),
+                    referenced_notes: vec![NoteRef {
+                        space_id: foreign_space_id,
+                        note_id: sample_note_id(230),
+                    }],
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    tainted: false,
+                },
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            archived_probe,
+            Err(PortError::Domain(DomainError::CrossSpaceTainted))
+        ),
+        "SpaceGroup foreign ref to Archived Space must fail identically with CrossSpaceTainted (zero lifecycle oracle), got {archived_probe:?}"
+    );
+
+    // Dual-DB regression: narrowed auth keeping `instance_space == Some(inst)`
+    // while dropping `inst` from `spaces()` must fail closed in both
+    // `pin_schedule_abilities_checked` (Mismatched) and `acquire_egress`
+    // under `ApprovedAbilitiesPin { shadow_check_mutes: Some(_) }` (AccessDenied).
+    let shadow_inst_id = sample_space_id(232);
+    let shadow_inst_scope = HistoryScope {
+        space_id: shadow_inst_id.clone(),
+        incarnation: sample_incarnation(232),
+    };
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: shadow_inst_id.clone(),
+            incarnation: shadow_inst_scope.incarnation,
+            root_folder_id: sample_folder_id(232),
+            slug: "shadow-inst".into(),
+            kind: SpaceKind::Instance,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let role_note_id = sample_note_id(233);
+    let ability_writer = SpaceContext::new(
+        EngineAuthContext::for_human(
+            VerifiedHuman::attest(
+                owner.clone(),
+                GrantId::from_bytes([0xE6; 16]),
+                BTreeMap::from([(
+                    scope.space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Owner,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root: None,
+                    },
+                )]),
+                true,
+            )
+            .with_human_management(true),
+        ),
+        scope.clone(),
+        make_budget(),
+    )
+    .unwrap();
+    let role_created = store
+        .create_note_at(
+            ability_writer,
+            next_mutation(
+                scope,
+                &owner,
+                CreateNoteAt {
+                    note: role_note_id.clone(),
+                    destination: NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "ops-role".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: role\nname: ops-role\ndescription: Ops\nskills:\n  - research-evidence\n---\nBody\n"
+                        .into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let role_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: scope.space_id.clone(),
+                note_id: role_note_id,
+            },
+        },
+        scope: AbilityScope::Space(scope.space_id.clone()),
+        revision: role_created.value.revision,
+    };
+    let mut inst_grants = admitted.auth().spaces().clone();
+    inst_grants.insert(
+        shadow_inst_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Viewer,
+            read_classes: BTreeSet::from([DocClass::Skill]),
+            write_classes: BTreeSet::new(),
+            project_root: None,
+        },
+    );
+    let full_inst_human = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([0xEC; 16]),
+            inst_grants,
+            false,
+        )
+        .with_instance_space(Some(shadow_inst_id.clone())),
+    );
+    let narrowed_missing_inst =
+        full_inst_human.restrict_to_spaces(&BTreeSet::from([scope.space_id.clone()]));
+    assert_eq!(
+        narrowed_missing_inst.instance_space(),
+        Some(&shadow_inst_id)
+    );
+    assert!(!narrowed_missing_inst.spaces().contains_key(&shadow_inst_id));
+    let pin_outcome = store
+        .pin_schedule_abilities_checked(
+            AccountContext::new(narrowed_missing_inst.clone(), make_budget()),
+            vec![role_ref.clone()],
+            BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+    match pin_outcome {
+        ScheduleAbilityPin::Mismatched(mut lease) => {
+            lease.close().await.unwrap();
+        }
+        ScheduleAbilityPin::Ready(mut lease) => {
+            lease.close().await.unwrap();
+            panic!(
+                "pin_schedule_abilities_checked must fail closed (Mismatched) when slug role checks shadowing without Instance Space Skill grant"
+            );
+        }
+        ScheduleAbilityPin::ProjectUnavailable(mut lease) => {
+            lease.close().await.unwrap();
+            panic!("unexpected ProjectUnavailable");
+        }
+    }
+    let keeper_narrowed = narrowed_missing_inst
+        .for_keeper_with_abilities(
+            AgentRunId::from_bytes([0xED; 16]),
+            scope.space_id.clone(),
+            None,
+            BTreeSet::from([role_ref.note_ref().unwrap().clone()]),
+            BTreeSet::from(["research-evidence".to_owned()]),
+        )
+        .unwrap();
+    let egress_shadow_err = store
+        .acquire_egress(
+            AccountContext::new(keeper_narrowed, make_budget()),
+            ProviderEgressRequest {
+                origins: Vec::new(),
+                primary: scope.clone(),
+                project: None,
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::new(),
+                approved_abilities: Some(ApprovedAbilitiesPin {
+                    abilities: vec![role_ref],
+                    auth: None,
+                    shadow_check_mutes: Some(BTreeSet::new()),
+                }),
+            },
+            Cancellation::default(),
+        )
+        .await;
+    assert!(
+        matches!(
+            egress_shadow_err,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "acquire_egress with shadow_check_mutes must reject AccessDenied when instance_space lacks Skill grant, got {:?}",
+        egress_shadow_err.err()
+    );
 }

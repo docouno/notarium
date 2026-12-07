@@ -351,97 +351,120 @@ pub(super) async fn prepare(
     .await
     {
         call.rollback_egress(checkpoint);
-        if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-            if let Some((ref space_id, kind)) = touched_foreign {
-                call.commit_staged_taint();
-                call.witness_foreign_space_error(space_id, kind)?;
-            } else if !matches!(error, PortError::Domain(DomainError::ResourceNotFound))
-                || call.auth.taint().is_tainted()
-            {
-                call.commit_staged_taint();
-            }
+        if notarium_core::auth::PendingTaint::commits_on_error(&error)
+            && let Some((ref space_id, kind)) = touched_foreign
+        {
+            call.witness_foreign_space_error(space_id, kind)?;
         }
         return Err(error);
     }
-    // Commit staged taint (and external-read taint only when a foreign Space was
-    // targeted/observed) before planning so failed probes under detached human
-    // authority cannot leak foreign corpus or lock state while leaving the caller
-    // untainted, without fabricating `TAINT_EXTERNAL_SPACE` on secret-only runs.
-    call.commit_staged_taint();
+    // Stage external-read taint only when a foreign Space was targeted/observed
+    // so `ToolRegistry::call` commits it on `Ok` or `commits_on_error` domain
+    // failures while rolling back cleanly on transient errors, without
+    // fabricating `TAINT_EXTERNAL_SPACE` on secret-only runs.
     if let Some((ref space_id, _)) = touched_foreign
         && !call.auth.is_instance_space(space_id)
     {
-        call.commit_external_read();
+        call.auth.taint().mark_external_read();
     }
     let plan_checkpoint = call.egress_checkpoint();
-    let action_res = match call.tool {
-        ToolName::Link | ToolName::LinkMany => {
-            Box::pin(organize::plan_links(&planning, call, call.tool, args))
+    let mut plan_completed = false;
+    let mut extra_foreign_spaces: std::collections::BTreeSet<SpaceId> =
+        std::collections::BTreeSet::new();
+    let draft_res: Result<Draft, PortError> = async {
+        let action = match call.tool {
+            ToolName::Link | ToolName::LinkMany => {
+                Box::pin(organize::plan_links(&planning, call, call.tool, args))
+                    .await
+                    .map(ProposedAction::Links)?
+            }
+            ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
+                Box::pin(plan_memory(&planning, call, call.tool, args))
+                    .await
+                    .map(ProposedAction::Memory)?
+            }
+            _ => Box::pin(note_tools::plan_proposal(&planning, call, call.tool, args))
                 .await
-                .map(ProposedAction::Links)
+                .map(ProposedAction::Notes)?,
+        };
+        plan_completed = true;
+        for space_id in proposal_target_spaces(&action) {
+            if call.auth.pinned_write_space() != Some(&space_id)
+                && !call.auth.is_instance_space(&space_id)
+            {
+                extra_foreign_spaces.insert(space_id);
+            }
         }
-        ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
-            Box::pin(plan_memory(&planning, call, call.tool, args))
-                .await
-                .map(ProposedAction::Memory)
+        let id = proposal_id(&binding.thread, call_id, &action)?;
+        let preview = if let ProposedAction::Notes(notes) = &action {
+            Box::pin(note_tools::preview_proposal(call, notes)).await?
+        } else {
+            None
+        };
+        let envelope = encode(&ProposedDiffEnvelopeV1 {
+            version: 1,
+            rules: RULES_VERSION,
+            proposal_id: id,
+            source: binding.source.clone(),
+            thread: binding.thread.clone(),
+            call_id: call_id.clone(),
+            tool: call.tool.name().into(),
+            action,
+        })?;
+        if envelope.len() > notarium_core::ports::AppendChat::MAX_STRUCTURED_BODY_BYTES - 256 {
+            return Err(invalid(ValidationReason::BudgetExceeded));
         }
-        _ => Box::pin(note_tools::plan_proposal(&planning, call, call.tool, args))
-            .await
-            .map(ProposedAction::Notes),
-    };
-    let action = match action_res {
-        Ok(action) => action,
+        let payload = json!({
+            "outcome": "approvalRequired", "proposalId": id,
+            "summary": "Review the proposed change and explicitly approve it in the chat.",
+            "unifiedPreview": preview.as_ref().map(|item| item.diff.as_str()),
+            "unifiedPreviewTruncated": preview.as_ref().map(|item| item.truncated),
+        });
+        Ok(Draft {
+            #[cfg(any(test, feature = "test-support"))]
+            id,
+            envelope,
+            payload,
+        })
+    }
+    .await;
+    match draft_res {
+        Ok(draft) => Ok(draft),
         Err(error) => {
             // Preserve `EditNote` body witnesses (e.g. failed `findReplace` /
             // `replaceSection` after `corpus::note_document` read body text).
-            // For `LinkMany`, `organize::plan_links` rolls back partial `Ready`
-            // witnesses on fatal errors and emits only Space-level foreign error
-            // witnesses; for all other tools, roll back partial witnesses and
-            // emit at most a single Space-level witness for consented foreign
-            // Spaces.
+            // If `LinkMany` failed inside `organize::plan_links` (`!plan_completed`),
+            // `plan_links` already rolled back partial `Ready` witnesses and
+            // emitted Space-level foreign error witnesses. For post-plan failures
+            // (`preview_proposal`, envelope encoding, `BudgetExceeded`) and all
+            // other tools, roll back `plan_checkpoint` and emit at most Space-level
+            // witnesses for consented foreign Spaces.
             if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                if !matches!(call.tool, ToolName::EditNote | ToolName::LinkMany) {
+                let keep_plan_egress = call.tool == ToolName::EditNote
+                    || (call.tool == ToolName::LinkMany && !plan_completed);
+                if !keep_plan_egress {
                     call.rollback_egress(plan_checkpoint);
                 }
-                call.commit_staged_taint();
                 if let Some((ref space_id, kind)) = touched_foreign {
                     call.witness_foreign_space_error(space_id, kind)?;
+                }
+                for space_id in &extra_foreign_spaces {
+                    if touched_foreign
+                        .as_ref()
+                        .is_none_or(|(touched, _)| touched != space_id)
+                    {
+                        call.witness_foreign_space_error(
+                            space_id,
+                            super::ForeignSpaceWitnessKind::Metadata,
+                        )?;
+                    }
                 }
             } else {
                 call.rollback_egress(plan_checkpoint);
             }
-            return Err(error);
+            Err(error)
         }
-    };
-    call.commit_staged_taint();
-    let id = proposal_id(&binding.thread, call_id, &action)?;
-    let preview = if let ProposedAction::Notes(notes) = &action {
-        Box::pin(note_tools::preview_proposal(call, notes)).await?
-    } else {
-        None
-    };
-    let envelope = encode(&ProposedDiffEnvelopeV1 {
-        version: 1,
-        rules: RULES_VERSION,
-        proposal_id: id,
-        source: binding.source.clone(),
-        thread: binding.thread.clone(),
-        call_id: call_id.clone(),
-        tool: call.tool.name().into(),
-        action,
-    })?;
-    let payload = json!({
-        "outcome": "approvalRequired", "proposalId": id,
-        "summary": "Review the proposed change and explicitly approve it in the chat.",
-        "unifiedPreview": preview.as_ref().map(|item| item.diff.as_str()),
-        "unifiedPreviewTruncated": preview.as_ref().map(|item| item.truncated),
-    });
-    Ok(Draft {
-        #[cfg(any(test, feature = "test-support"))]
-        id,
-        envelope,
-        payload,
-    })
+    }
 }
 
 fn proposal_target_spaces(action: &ProposedAction) -> std::collections::BTreeSet<SpaceId> {

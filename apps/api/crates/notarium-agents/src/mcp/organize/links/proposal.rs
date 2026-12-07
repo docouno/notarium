@@ -234,10 +234,28 @@ pub(in crate::mcp) async fn plan_links(
                     ))
                 {
                     foreign_error_spaces.insert(space_id.clone());
-                    provider.witness_foreign_space_error(
-                        &space_id,
-                        super::super::super::ForeignSpaceWitnessKind::Metadata,
-                    )?;
+                    if provider.is_in_app()
+                        && provider.auth.pinned_write_space() != Some(&space_id)
+                        && !matches!(
+                            provider.auth.kind(),
+                            notarium_core::auth::PrincipalKind::Keeper(_)
+                        )
+                    {
+                        if !provider.auth.is_instance_space(&space_id) {
+                            provider.auth.taint().mark_external_read();
+                        }
+                        if let Err(witness_err) = provider.record_space_metadata_witness(&space_id)
+                        {
+                            provider.rollback_egress(plan_checkpoint);
+                            for foreign_space in &foreign_error_spaces {
+                                provider.witness_foreign_space_error(
+                                    foreign_space,
+                                    super::super::super::ForeignSpaceWitnessKind::Metadata,
+                                )?;
+                            }
+                            return Err(witness_err);
+                        }
+                    }
                 }
                 planned.push(ProposalLink::Rejected {
                     error: error.code().to_owned(),

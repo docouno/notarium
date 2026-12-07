@@ -27,7 +27,7 @@ pub use schema::{ToolAnnotations, ToolDescriptor};
 
 use notarium_core::{
     DomainError,
-    auth::{BranchTaint, EngineAuthContext, PrincipalKind},
+    auth::{EngineAuthContext, PrincipalKind},
     classes::{ClassifiedDocument, ClassifiedMetadata, ProviderCurrentContent},
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::*,
@@ -592,7 +592,6 @@ impl ToolRegistry {
         let mut call = ToolCallContext {
             registry: self,
             auth: auth.with_staged_taint(),
-            caller_taint: caller_taint.clone(),
             target,
             tool,
             request,
@@ -890,7 +889,6 @@ impl ToolRegistry {
                 // The tool already completed its read before retrieval logging
                 // failed: preserve staged cross-Space taint and keep `call.egress`
                 // intact for the returned `ToolCallFailure`.
-                caller_taint.merge(call.auth.taint());
                 call.preserve_egress_on_transient_error();
                 result = Err(error);
             }
@@ -932,13 +930,16 @@ impl ToolRegistry {
             let _ = call.take_egress();
         }
         result.map_err(|error| {
-            let egress = if !notarium_core::auth::PendingTaint::commits_on_error(&error)
-                && !call.preserves_error_egress()
-            {
+            let commit_error = notarium_core::auth::PendingTaint::commits_on_error(&error)
+                || call.preserves_error_egress();
+            if commit_error {
+                caller_taint.merge(call.auth.taint());
+            }
+            let egress = if commit_error {
+                call.take_egress()
+            } else {
                 let _ = call.take_egress();
                 BranchEgressScope::default()
-            } else {
-                call.take_egress()
             };
             Box::new(ToolCallFailure { error, egress })
         })
@@ -1028,7 +1029,6 @@ pub(super) enum ForeignSpaceWitnessKind {
 struct ToolCallContext<'a> {
     registry: &'a ToolRegistry,
     auth: EngineAuthContext,
-    caller_taint: BranchTaint,
     target: EgressTarget,
     tool: ToolName,
     request: RequestId,
@@ -1200,26 +1200,10 @@ impl<'a> ToolCallContext<'a> {
         Ok(())
     }
 
-    /// Mark external-read taint on both the staged tool auth and the caller's
-    /// live `BranchTaint` before crossing an irreversible probe boundary.
-    pub(super) fn commit_external_read(&self) {
-        self.auth.taint().mark_external_read();
-        self.caller_taint.mark_external_read();
-    }
-
-    /// Merge staged tool taint bits into the caller's live `BranchTaint` before
-    /// returning an informative domain error (such as ambiguity) after observing
-    /// candidate metadata.
-    pub(super) fn commit_staged_taint(&self) {
-        self.caller_taint.merge(self.auth.taint());
-    }
-
     fn detached_human(&self, auth: EngineAuthContext) -> ToolCallContext<'a> {
-        let caller_taint = auth.taint().clone();
         ToolCallContext {
             registry: self.registry,
             auth,
-            caller_taint,
             target: EgressTarget::ExternalMcp,
             tool: self.tool,
             request: self.request.clone(),
@@ -1253,11 +1237,9 @@ impl<'a> ToolCallContext<'a> {
         tool: ToolName,
         proposal: ContentDigest,
     ) -> Result<Self, PortError> {
-        let caller_taint = auth.taint().clone();
         Ok(Self {
             registry,
             auth,
-            caller_taint,
             tool,
             target: EgressTarget::ExternalMcp,
             request: budget.request,
@@ -1868,9 +1850,8 @@ impl<'a> ToolCallContext<'a> {
             || candidate.spaces().len() > MAX_PROVIDER_SOURCE_SPACES
         {
             drop(guard);
-            self.commit_staged_taint();
             if has_foreign {
-                self.commit_external_read();
+                self.auth.taint().mark_external_read();
             }
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
@@ -1923,7 +1904,8 @@ impl<'a> ToolCallContext<'a> {
 
     /// Unified Space-level error witness for consented foreign Spaces under
     /// `InAppProvider`. Never emits Space-wide witnesses on the primary Space
-    /// or on `Keeper` principals.
+    /// or on `Keeper` principals, and stages taint on `self.auth.taint()` so
+    /// `ToolRegistry::call` commits taint and egress atomically on exit.
     pub(super) fn witness_foreign_space_error(
         &self,
         space_id: &SpaceId,
@@ -1936,9 +1918,8 @@ impl<'a> ToolCallContext<'a> {
             return Ok(());
         }
         if !self.auth.is_instance_space(space_id) {
-            self.commit_external_read();
+            self.auth.taint().mark_external_read();
         }
-        self.preserve_egress_on_transient_error();
         match kind {
             ForeignSpaceWitnessKind::Metadata => self.record_space_metadata_witness(space_id),
             ForeignSpaceWitnessKind::Projects => self.record_space_projects_witness(space_id),

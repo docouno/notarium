@@ -18719,13 +18719,68 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     );
 
     // -------------------------------------------------------------------------
-    // 9. Failed project-targeted `search` after observing a foreign Space under
-    //    `InAppProvider` must record `ProviderOrigin::Space` in the returned
-    //    `ToolCallFailure.egress` alongside `BranchTaint`.
+    // 9. Failed project-targeted `search` on a consented foreign Space under
+    //    `InAppProvider`:
+    //    - A post-boundary domain error (`commits_on_error == true`, e.g.
+    //      missing foreign project slug) commits `BranchTaint` and records
+    //      the Space witness in `ToolCallFailure.egress`.
+    //    - A transient operational failure (`commits_on_error == false`, e.g.
+    //      `Cancelled` from a shut-down search runtime) rolls back both
+    //      `ToolCallFailure.egress` and `BranchTaint` cleanly.
     // -------------------------------------------------------------------------
-    search.shutdown().await;
     let primary_space_id = personal_scope.scope().space_id.clone();
     let foreign_space_id = shared_s.history.space_id.clone();
+    let domain_err_run = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xEE, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+            primary_space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let Err(domain_boxed) = local
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(domain_err_run.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xEE, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                ]),
+            },
+            "search",
+            json!({
+                "query": "foreign-error-origin",
+                "project": format!("{}/missing-foreign-project", shared_s.slug),
+            }),
+        )
+        .await
+    else {
+        panic!("pg={pg}: search targeting missing project in consented foreign Space must fail");
+    };
+    let (domain_search_err, domain_failed_egress) = *domain_boxed;
+    assert!(
+        matches!(
+            domain_search_err,
+            PortError::Domain(DomainError::ResourceNotFound)
+        ),
+        "pg={pg}: missing project in consented foreign Space must return ResourceNotFound, got {domain_search_err:?}"
+    );
+    assert!(
+        domain_err_run.taint().is_tainted(),
+        "pg={pg}: domain-error search after observing foreign Space must commit BranchTaint"
+    );
+    assert!(
+        domain_failed_egress.spaces().contains(&foreign_space_id),
+        "pg={pg}: domain-error search after observing foreign Space must record Space origin in ToolCallFailure.egress, got {domain_failed_egress:?}"
+    );
+
+    search.shutdown().await;
     let err_egress_run = human
         .auth()
         .for_agent_run(
@@ -18758,12 +18813,16 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     };
     let (search_err, failed_egress) = *boxed_err;
     assert!(
-        err_egress_run.taint().is_tainted(),
-        "pg={pg}: failed search after observing foreign Space must commit BranchTaint ({search_err:?})"
+        !notarium_core::auth::PendingTaint::commits_on_error(&search_err),
+        "pg={pg}: shut-down search runtime must return a non-committing operational error, got {search_err:?}"
     );
     assert!(
-        failed_egress.spaces().contains(&foreign_space_id),
-        "pg={pg}: failed search after observing foreign Space must record Space origin in ToolCallFailure.egress"
+        !err_egress_run.taint().is_tainted(),
+        "pg={pg}: transient/cancelled search error must not commit BranchTaint ({search_err:?})"
+    );
+    assert!(
+        failed_egress.is_empty(),
+        "pg={pg}: transient/cancelled search error must roll back ToolCallFailure.egress, got {failed_egress:?}"
     );
 
     proj_harness.shutdown().await;

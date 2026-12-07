@@ -34,7 +34,8 @@ single-CTE re-certification on SQLite, and a single-statement autocommit CTE on
 PostgreSQL). Flow control stays
 at this boundary. `SessionEvent::Close` carries the transport close code and
 reason (`1000` disconnect, `1001` shutdown, `1002` protocol error, `1008`
-policy/revocation, `1009` oversize, `1011` internal/storage unavailable, `1013`
+policy/revocation, `1009` oversize, `1011` internal/storage unavailable,
+authorization timeout, or `NotReady`, `1013`
 slow consumer or room/peer capacity limit, `4409` lineage mismatch).
 The HTTP layer supplies the WebSocket upgrade and admission credentials.
 

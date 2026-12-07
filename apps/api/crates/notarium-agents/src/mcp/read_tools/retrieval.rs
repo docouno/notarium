@@ -702,7 +702,9 @@ pub(super) async fn retrieve(
     .await;
     if let Err(err) = outcome {
         call.rollback_egress(err_checkpoint);
-        if let Some(space_id) = observed_foreign_space {
+        if let Some(space_id) = observed_foreign_space
+            && notarium_core::auth::PendingTaint::commits_on_error(&err)
+        {
             call.witness_foreign_space_error(
                 &space_id,
                 super::super::ForeignSpaceWitnessKind::Metadata,

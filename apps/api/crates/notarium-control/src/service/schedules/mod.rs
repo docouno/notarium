@@ -497,7 +497,21 @@ impl ControlService {
         } else {
             SpaceRole::Editor
         };
-        let instance_row = Self::active_instance_space(tx, lock).await?;
+        let instance_row = match Self::instance_space_state(tx, lock).await? {
+            super::authority::InstanceSpaceState::Active {
+                space_id,
+                admission_epoch,
+                revision,
+            } => Some((space_id, admission_epoch, revision)),
+            super::authority::InstanceSpaceState::Pending if lock => {
+                // Concurrent Instance Space provisioning is in flight; fail
+                // retryably without burning the schedule slot so activation
+                // can finish and the next claim pins the active Instance Space.
+                return Err(invalid(ValidationReason::NotReady));
+            }
+            super::authority::InstanceSpaceState::Pending
+            | super::authority::InstanceSpaceState::None => None,
+        };
         if instance_row
             .as_ref()
             .is_some_and(|(inst, _, _)| inst == space)

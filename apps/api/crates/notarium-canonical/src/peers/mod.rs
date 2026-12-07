@@ -1682,31 +1682,62 @@ async fn list_jobs_impl(
     boundary.finish_boundary(ctx.auth(), tx_result)
 }
 
+const ALL_JOB_STATE_COUNT: usize = 5;
+
+fn unique_job_state_strs(states: &[JobState]) -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(states.len().min(ALL_JOB_STATE_COUNT));
+    for state in states {
+        let db = job_state_to_db(*state);
+        if !out.contains(&db) {
+            out.push(db);
+        }
+    }
+    out
+}
+
 const SQLITE_JOB_PROGRESS_DIGEST_SQL: &str = "SELECT job_id, completed_units, total_units
      FROM content_jobs
      WHERE space_id = ?1
-       AND state IN ('queued', 'running')
        AND state = 'running'
        AND (required_classes_mask & ?2) = required_classes_mask";
 
 const PG_JOB_PROGRESS_DIGEST_SQL: &str = "SELECT job_id, completed_units, total_units
      FROM content_jobs
      WHERE space_id = $1
-       AND state IN ('queued', 'running')
        AND state = 'running'
        AND (required_classes_mask & $2) = required_classes_mask";
 
-const SQLITE_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM content_jobs
-     WHERE space_id = ?1
-       AND state IN ('queued', 'running')
-       AND (state = 'queued' OR (state = 'running' AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?2))
+const SQLITE_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM (
+         SELECT job_id, created_seq FROM (
+             SELECT job_id, created_seq FROM content_jobs
+             WHERE space_id = ?1 AND state = 'queued'
+             ORDER BY created_seq ASC, job_id ASC
+             LIMIT 1
+         )
+         UNION ALL
+         SELECT job_id, created_seq FROM (
+             SELECT job_id, created_seq FROM content_jobs
+             WHERE space_id = ?1 AND state = 'running'
+               AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?2
+             ORDER BY created_seq ASC, job_id ASC
+             LIMIT 1
+         )
+     )
      ORDER BY created_seq ASC, job_id ASC
      LIMIT 1";
 
-const PG_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM content_jobs
-     WHERE space_id = $1
-       AND state IN ('queued', 'running')
-       AND (state = 'queued' OR (state = 'running' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2))
+const PG_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM (
+         (SELECT job_id, created_seq FROM content_jobs
+          WHERE space_id = $1 AND state = 'queued'
+          ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
+          LIMIT 1)
+         UNION ALL
+         (SELECT job_id, created_seq FROM content_jobs
+          WHERE space_id = $1 AND state = 'running'
+            AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2
+          ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
+          LIMIT 1)
+     ) AS claim_candidates
      ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
      LIMIT 1";
 
@@ -1755,12 +1786,12 @@ async fn job_progress_digest(
     Ok(Some(ContentDigest::from_bytes(*hash.finalize().as_bytes())))
 }
 
-fn push_sqlite_jobs_page_sql(
+fn push_sqlite_jobs_arm_sql(
     qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
     space_id: &str,
     base_cut_i64: i64,
     caller_mask: i32,
-    state_strs: &[&str],
+    single_state: Option<&'static str>,
     after_key: Option<&(i64, String)>,
     fetch_limit: i64,
 ) {
@@ -1771,6 +1802,10 @@ fn push_sqlite_jobs_page_sql(
          WHERE space_id = ",
     );
     qb.push_bind(space_id);
+    if let Some(state) = single_state {
+        qb.push(" AND state = ");
+        qb.push_bind(state);
+    }
     if let Some((after_seq, after_id)) = after_key {
         let bound_seq = base_cut_i64.min(*after_seq);
         qb.push(" AND created_seq <= ");
@@ -1788,25 +1823,72 @@ fn push_sqlite_jobs_page_sql(
     }
     qb.push(" AND (required_classes_mask & ");
     qb.push_bind(caller_mask);
-    qb.push(") = required_classes_mask");
-    if !state_strs.is_empty() {
-        qb.push(" AND state IN (");
-        let mut sep = qb.separated(", ");
-        for state in state_strs {
-            sep.push_bind(*state);
-        }
-        qb.push(")");
-    }
-    qb.push(" ORDER BY created_seq DESC, job_id ASC LIMIT ");
+    qb.push(") = required_classes_mask ORDER BY created_seq DESC, job_id ASC LIMIT ");
     qb.push_bind(fetch_limit);
 }
 
-fn push_pg_jobs_page_sql(
+fn push_sqlite_jobs_page_sql(
+    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    space_id: &str,
+    base_cut_i64: i64,
+    caller_mask: i32,
+    state_strs: &[&'static str],
+    after_key: Option<&(i64, String)>,
+    fetch_limit: i64,
+) {
+    if state_strs.is_empty() || state_strs.len() >= ALL_JOB_STATE_COUNT {
+        push_sqlite_jobs_arm_sql(
+            qb,
+            space_id,
+            base_cut_i64,
+            caller_mask,
+            None,
+            after_key,
+            fetch_limit,
+        );
+    } else if state_strs.len() == 1 {
+        push_sqlite_jobs_arm_sql(
+            qb,
+            space_id,
+            base_cut_i64,
+            caller_mask,
+            Some(state_strs[0]),
+            after_key,
+            fetch_limit,
+        );
+    } else {
+        qb.push(
+            "SELECT job_id, job_kind, payload_msgpack, payload_erased_by_purge,
+                    state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
+             FROM (",
+        );
+        for (idx, state) in state_strs.iter().enumerate() {
+            if idx > 0 {
+                qb.push(" UNION ALL ");
+            }
+            qb.push("SELECT * FROM (");
+            push_sqlite_jobs_arm_sql(
+                qb,
+                space_id,
+                base_cut_i64,
+                caller_mask,
+                Some(*state),
+                after_key,
+                fetch_limit,
+            );
+            qb.push(")");
+        }
+        qb.push(") ORDER BY created_seq DESC, job_id ASC LIMIT ");
+        qb.push_bind(fetch_limit);
+    }
+}
+
+fn push_pg_jobs_arm_sql(
     qb: &mut sqlx::QueryBuilder<sqlx::Postgres>,
     space_id: &str,
     base_cut_i64: i64,
     caller_mask: i32,
-    state_strs: &[&str],
+    single_state: Option<&'static str>,
     after_key: Option<&(i64, String)>,
     fetch_limit: i64,
 ) {
@@ -1817,6 +1899,10 @@ fn push_pg_jobs_page_sql(
          WHERE space_id = ",
     );
     qb.push_bind(space_id);
+    if let Some(state) = single_state {
+        qb.push(" AND state = ");
+        qb.push_bind(state);
+    }
     if let Some((after_seq, after_id)) = after_key {
         let bound_seq = base_cut_i64.min(*after_seq);
         qb.push(" AND created_seq <= ");
@@ -1834,14 +1920,64 @@ fn push_pg_jobs_page_sql(
     }
     qb.push(" AND (required_classes_mask & ");
     qb.push_bind(caller_mask);
-    qb.push(") = required_classes_mask");
-    if !state_strs.is_empty() {
-        qb.push(" AND state = ANY(");
-        qb.push_bind(state_strs);
-        qb.push(")");
-    }
-    qb.push(" ORDER BY created_seq DESC, job_id COLLATE \"C\" ASC LIMIT ");
+    qb.push(") = required_classes_mask ORDER BY created_seq DESC, job_id COLLATE \"C\" ASC LIMIT ");
     qb.push_bind(fetch_limit);
+}
+
+fn push_pg_jobs_page_sql(
+    qb: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    space_id: &str,
+    base_cut_i64: i64,
+    caller_mask: i32,
+    state_strs: &[&'static str],
+    after_key: Option<&(i64, String)>,
+    fetch_limit: i64,
+) {
+    if state_strs.is_empty() || state_strs.len() >= ALL_JOB_STATE_COUNT {
+        push_pg_jobs_arm_sql(
+            qb,
+            space_id,
+            base_cut_i64,
+            caller_mask,
+            None,
+            after_key,
+            fetch_limit,
+        );
+    } else if state_strs.len() == 1 {
+        push_pg_jobs_arm_sql(
+            qb,
+            space_id,
+            base_cut_i64,
+            caller_mask,
+            Some(state_strs[0]),
+            after_key,
+            fetch_limit,
+        );
+    } else {
+        qb.push(
+            "SELECT job_id, job_kind, payload_msgpack, pe,
+                    state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
+             FROM (",
+        );
+        for (idx, state) in state_strs.iter().enumerate() {
+            if idx > 0 {
+                qb.push(" UNION ALL ");
+            }
+            qb.push("(");
+            push_pg_jobs_arm_sql(
+                qb,
+                space_id,
+                base_cut_i64,
+                caller_mask,
+                Some(*state),
+                after_key,
+                fetch_limit,
+            );
+            qb.push(")");
+        }
+        qb.push(") AS filtered_jobs ORDER BY created_seq DESC, job_id COLLATE \"C\" ASC LIMIT ");
+        qb.push_bind(fetch_limit);
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1865,8 +2001,7 @@ impl CanonicalStore {
         let fetch_limit = i64::from(limit) + 1;
         self.with_read_tx(|tx| {
             Box::pin(async move {
-                let state_strs: Vec<&str> =
-                    states_owned.iter().map(|s| job_state_to_db(*s)).collect();
+                let state_strs = unique_job_state_strs(&states_owned);
                 match tx {
                     BackendConn::Sqlite(conn) => {
                         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("EXPLAIN QUERY PLAN ");
@@ -2055,7 +2190,7 @@ async fn query_jobs_page_tx(
     after_key: Option<&(i64, String)>,
     fetch_limit: i64,
 ) -> Result<Vec<(i64, ContentJob)>, PortError> {
-    let state_strs: Vec<&str> = states.iter().map(|s| job_state_to_db(*s)).collect();
+    let state_strs = unique_job_state_strs(states);
 
     #[allow(clippy::type_complexity)]
     let raw_rows: Vec<(
@@ -2452,20 +2587,33 @@ async fn claim_next_job_impl(
                         .map_err(|err| {
                             internal_not_committed("sqlite_select_claim_job", err.to_string())
                         })?,
-                    BackendConn::Postgres(conn) => sqlx::query_scalar(
-                        "SELECT job_id FROM content_jobs
-                         WHERE space_id = $1
-                           AND state IN ('queued', 'running')
-                           AND (state = 'queued' OR (state = 'running' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2))
-                         ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
-                         LIMIT 1
-                         FOR UPDATE",
-                    )
-                    .bind(scope_cl.space_id.as_str())
-                    .bind(now_ms)
-                    .fetch_optional(&mut **conn)
-                    .await
-                    .map_err(|err| internal_not_committed("pg_select_claim_job", err.to_string()))?,
+                    BackendConn::Postgres(conn) => {
+                        let picked: Option<String> = sqlx::query_scalar(PG_CLAIM_NEXT_JOB_SQL)
+                            .bind(scope_cl.space_id.as_str())
+                            .bind(now_ms)
+                            .fetch_optional(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed("pg_select_claim_job", err.to_string())
+                            })?;
+                        if let Some(ref jid) = picked {
+                            let locked: Option<String> = sqlx::query_scalar(
+                                "SELECT job_id FROM content_jobs
+                                 WHERE space_id = $1 AND job_id = $2
+                                 FOR UPDATE",
+                            )
+                            .bind(scope_cl.space_id.as_str())
+                            .bind(jid.as_str())
+                            .fetch_optional(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed("pg_lock_claim_job", err.to_string())
+                            })?;
+                            locked
+                        } else {
+                            None
+                        }
+                    }
                 };
 
                 let Some(jid_raw) = next_id_opt else {

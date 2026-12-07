@@ -103,8 +103,10 @@ project-confined providers stay strictly inside their consented project (plus
 Space-root `.abilities/`, unscoped `list_abilities` and bare-name or bare-ID
 lookups stay local to the primary Space, `Instance`, and `System`, and explicit
 foreign `space`, `project`, or `note:<space>:<id>` targets require Space-wide
-`Skill` consent and commit taint and egress witness upfront before probing the
-foreign catalog. Directory browsing uses canonical folder paths and cover notes.
+`Skill` consent and stage branch taint plus `skill_spaces` witness before
+probing the foreign catalog (settling them on `Ok` or `commits_on_error` /
+foreign cursor incarnation drift and rolling back cleanly on transient
+failures). Directory browsing uses canonical folder paths and cover notes.
 Unscoped `search` and `recall` (without `project` or an episode `project_hint`)
 stay scoped to the caller's single current Space (pinned Space for runs/Keepers,
 personal Space for external callers), matching `list_notes` and `list_abilities`;
@@ -183,8 +185,11 @@ canonical effect kind recorded on the proposal row. Control revalidates
 the credential independently for read and write, so reading the tainted
 branch cannot taint the write context. Under `InAppProvider`, proposal
 preparation verifies live provider consent before reading target bodies or
-titles and commits staged taint (and external taint when a foreign Space was
-targeted or observed) prior to planning. Canonical storage checks the exact
+titles, stages taint (including external taint when a foreign Space was
+targeted or observed) on the per-call auth context so the single tool exit
+commits taint and Space-level witnesses on `Ok` or `commits_on_error` domain
+rejections while rolling back cleanly on transient failures, and validates
+previews and proposal envelope size inside the rollback boundary. Canonical storage checks the exact
 proposal and its model turn before applying each step. The observed revision
 or absence guards the effect and a repeated confirmation returns its receipt.
 Applying a proposal requires no provider call. Revocation covers the

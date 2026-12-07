@@ -725,6 +725,7 @@ async fn render_batch(
         super::super::EgressTarget::InAppProvider { .. }
     ) {
         let mut requests = Vec::with_capacity(committed_items.len());
+        let mut target_receipts: BTreeMap<NoteId, ReceiptSet> = BTreeMap::new();
         for ((_, prepared, committed), exact_rev) in committed_items.iter().zip(&exact_revs) {
             let receipts = ReceiptSet::new([committed.receipt.clone()]).map_err(|error| {
                 super::super::note_tools::post_commit_error(LABEL, error.into())
@@ -732,12 +733,82 @@ async fn render_batch(
             requests.push(GetNote {
                 note: prepared.plan.source.clone(),
                 revision: Some(exact_rev.clone()),
-                causal: CausalBasis::Exact(receipts),
+                causal: CausalBasis::Exact(receipts.clone()),
             });
+            if let Target::Stable { note, .. } = &prepared.plan.target {
+                target_receipts.entry(note.clone()).or_insert(receipts);
+            }
         }
         let batch_scope = call
             .refresh_space(scope)
             .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
+        let mut witnessed_targets: std::collections::BTreeSet<NoteId> =
+            std::collections::BTreeSet::new();
+        if !target_receipts.is_empty() {
+            let target_ids: Vec<NoteId> = target_receipts.keys().cloned().collect();
+            let target_requests: Vec<GetNote> = target_receipts
+                .into_iter()
+                .map(|(note, receipts)| GetNote {
+                    note,
+                    revision: None,
+                    causal: CausalBasis::Exact(receipts),
+                })
+                .collect();
+            match call
+                .registry
+                .engine
+                .get_note_metadata_batch(batch_scope.clone(), target_requests)
+                .await
+            {
+                Ok(target_metas) => {
+                    if target_metas.len() != target_ids.len() {
+                        return Err(super::super::note_tools::post_commit_error(
+                            LABEL,
+                            invalid(ValidationReason::SourceMismatch),
+                        ));
+                    }
+                    for (target_id, maybe_meta) in target_ids.into_iter().zip(target_metas) {
+                        let Some(current) = maybe_meta else {
+                            continue;
+                        };
+                        if current.metadata.reference().space_id != scope.scope().space_id
+                            || current.metadata.reference().note_id != target_id
+                            || super::super::note_tools::is_note_metadata_hidden(
+                                &current.metadata,
+                                true,
+                            )
+                        {
+                            continue;
+                        }
+                        match corpus::note_metadata(call, scope, &current.metadata).await {
+                            Ok(()) => {
+                                witnessed_targets.insert(target_id);
+                            }
+                            Err(error) if corpus::hidden(&error) => {
+                                tracing::debug!(
+                                    code = error.code(),
+                                    "link batch target metadata unavailable"
+                                );
+                            }
+                            Err(error) => {
+                                return Err(super::super::note_tools::post_commit_error(
+                                    LABEL, error,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(error) if corpus::hidden(&error) => {
+                    tracing::debug!(
+                        code = error.code(),
+                        "link batch target metadata unavailable"
+                    );
+                }
+                Err(error) => {
+                    return Err(super::super::note_tools::post_commit_error(LABEL, error));
+                }
+            }
+        }
         match call
             .registry
             .engine
@@ -754,11 +825,16 @@ async fn render_batch(
                 for (((index, prepared, _), exact_rev), maybe_meta) in
                     committed_items.into_iter().zip(exact_revs).zip(metas)
                 {
+                    let target_ok = match &prepared.plan.target {
+                        Target::Stable { note, .. } => witnessed_targets.contains(note),
+                        Target::Authored { .. } => true,
+                    };
                     let Some(current) = maybe_meta else {
                         results[index] = Some(json!({"index": index, "ok": true}));
                         continue;
                     };
-                    if current.metadata.reference().space_id != scope.scope().space_id
+                    if !target_ok
+                        || current.metadata.reference().space_id != scope.scope().space_id
                         || current.metadata.reference().note_id != prepared.plan.source
                         || current.metadata.revision() != &exact_rev
                         || super::super::note_tools::is_note_metadata_hidden(
@@ -818,25 +894,37 @@ async fn render_batch(
 }
 
 async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Value, PortError> {
-    let (journaled, replayed): (JournaledLinkPlan, bool) = call
-        .journal_plan("link-route", || async {
-            let source = NoteId::parse(&input.source)?;
-            let plan = plan_link(call, None, source, &input.edge, true).await?;
-            Ok(plan.to_journaled())
-        })
-        .await?;
-    let scope = call.space(journaled.scope.clone())?;
-    let plan = hydrate_journaled(call, &scope, journaled, &input.edge).await?;
-    authorize(call, &scope, &plan, replayed).await?;
-    let identity = call.command_identity(&plan.scope, "link", 0);
-    let committed = call
-        .registry
-        .engine
-        .link(
-            call.corpus_writer(scope.clone()).await?,
-            plan.mutation(identity),
-        )
-        .await?;
+    let pre_commit = call.egress_checkpoint();
+    let prepared: Result<(SpaceContext, LinkPlan, Committed<Link>), PortError> = async {
+        let (journaled, replayed): (JournaledLinkPlan, bool) = call
+            .journal_plan("link-route", || async {
+                let source = NoteId::parse(&input.source)?;
+                let plan = plan_link(call, None, source, &input.edge, true).await?;
+                Ok(plan.to_journaled())
+            })
+            .await?;
+        let scope = call.space(journaled.scope.clone())?;
+        let plan = hydrate_journaled(call, &scope, journaled, &input.edge).await?;
+        authorize(call, &scope, &plan, replayed).await?;
+        let identity = call.command_identity(&plan.scope, "link", 0);
+        let committed = call
+            .registry
+            .engine
+            .link(
+                call.corpus_writer(scope.clone()).await?,
+                plan.mutation(identity),
+            )
+            .await?;
+        Ok((scope, plan, committed))
+    }
+    .await;
+    let (scope, plan, committed) = match prepared {
+        Ok(ok) => ok,
+        Err(error) => {
+            call.rollback_egress(pre_commit);
+            return Err(error);
+        }
+    };
     call.mark_committed();
     render(call, &scope, &plan, committed).await
 }
@@ -854,6 +942,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     for input in &inputs {
         *source_counts.entry(input.source.clone()).or_default() += 1;
     }
+    let plan_checkpoint = call.egress_checkpoint();
     for (index, input) in inputs.into_iter().enumerate() {
         let ordinal = u16::try_from(index).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
         let label = format!("link-route-{ordinal}");
@@ -890,11 +979,15 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 results[index] = Some(json!({"index": index, "ok": false, "error": error.code()}));
             }
             Err(error) => {
-                call.rollback_egress(item_checkpoint);
+                call.rollback_egress(plan_checkpoint);
                 return Err(error);
             }
         }
     }
+    // Roll back pre-commit planning target witnesses before executing batches:
+    // committed items record fresh post-commit source and target witnesses in
+    // `render_batch`, while failed batches/items emit zero stale witnesses.
+    call.rollback_egress(plan_checkpoint);
     for batch in batches.into_values() {
         let prepared_batch = async {
             let scope = call.space(batch[0].plan.scope.clone())?;

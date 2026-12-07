@@ -18,6 +18,16 @@ use notarium_core::{
 };
 use std::collections::BTreeMap;
 
+pub(super) enum InstanceSpaceState {
+    Active {
+        space_id: SpaceId,
+        admission_epoch: AuthorityVersion,
+        revision: AuthorityVersion,
+    },
+    Pending,
+    None,
+}
+
 pub(super) fn denied() -> PortError {
     DomainError::AuthenticationFailed.into()
 }
@@ -323,29 +333,49 @@ impl ControlService {
             .with_space_versions(grants.space_versions),
         ))
     }
-    pub(super) async fn active_instance_space(
+    pub(super) async fn instance_space_state(
         tx: &mut Transaction,
         lock: bool,
-    ) -> Result<Option<(SpaceId, AuthorityVersion, AuthorityVersion)>, PortError> {
+    ) -> Result<InstanceSpaceState, PortError> {
         let row = if lock {
             rows!(
                 tx,
-                (String, i64, i64),
+                (String, String, i64, i64),
                 fetch_optional,
-                "SELECT i.space_id, s.admission_epoch, s.revision FROM instance_space i JOIN space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'",
-                "SELECT i.space_id, s.admission_epoch, s.revision FROM v1_control.instance_space i JOIN v1_control.space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active' FOR SHARE OF i,s";
+                "SELECT i.space_id, s.state, s.admission_epoch, s.revision FROM instance_space i JOIN space_admission s ON s.space_id=i.space_id WHERE i.singleton=1",
+                "SELECT i.space_id, s.state, s.admission_epoch, s.revision FROM v1_control.instance_space i JOIN v1_control.space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 FOR SHARE OF i,s";
             )?
         } else {
             rows!(
                 tx,
-                (String, i64, i64),
+                (String, String, i64, i64),
                 fetch_optional,
-                "SELECT i.space_id, s.admission_epoch, s.revision FROM instance_space i JOIN space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'",
-                "SELECT i.space_id, s.admission_epoch, s.revision FROM v1_control.instance_space i JOIN v1_control.space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'";
+                "SELECT i.space_id, s.state, s.admission_epoch, s.revision FROM instance_space i JOIN space_admission s ON s.space_id=i.space_id WHERE i.singleton=1",
+                "SELECT i.space_id, s.state, s.admission_epoch, s.revision FROM v1_control.instance_space i JOIN v1_control.space_admission s ON s.space_id=i.space_id WHERE i.singleton=1";
             )?
         };
-        row.map(|(id, epoch, rev)| Ok((SpaceId::parse(&id)?, epoch as u64, rev as u64)))
-            .transpose()
+        match row {
+            Some((id, state, epoch, rev)) if state == "active" => Ok(InstanceSpaceState::Active {
+                space_id: SpaceId::parse(&id)?,
+                admission_epoch: epoch as u64,
+                revision: rev as u64,
+            }),
+            Some((_id, state, _, _)) if state == "pending" => Ok(InstanceSpaceState::Pending),
+            _ => Ok(InstanceSpaceState::None),
+        }
+    }
+    pub(super) async fn active_instance_space(
+        tx: &mut Transaction,
+        lock: bool,
+    ) -> Result<Option<(SpaceId, AuthorityVersion, AuthorityVersion)>, PortError> {
+        match Self::instance_space_state(tx, lock).await? {
+            InstanceSpaceState::Active {
+                space_id,
+                admission_epoch,
+                revision,
+            } => Ok(Some((space_id, admission_epoch, revision))),
+            InstanceSpaceState::Pending | InstanceSpaceState::None => Ok(None),
+        }
     }
     pub(super) async fn active_space_grants(
         &self,

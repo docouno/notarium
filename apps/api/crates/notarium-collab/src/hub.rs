@@ -1685,7 +1685,7 @@ pub(crate) async fn lock_slot<'a>(
 ) -> Result<tokio::sync::MutexGuard<'a, Option<RoomHandle>>, PortError> {
     tokio::select! {
         biased;
-        () = budget.cancellation.cancelled() => Err(DomainError::AccessDenied.into()),
+        () = budget.cancellation.cancelled() => Err(cancelled_error(b"collab_slot")),
         result = timeout(budget.remaining, slot.state.lock()) => result.map_err(|_| deadline_error(b"collab_slot")),
     }
 }
@@ -1976,23 +1976,35 @@ async fn watch_storage(
                         .map(|(scope, _)| scope.space_id.clone()),
                 );
                 let mut current_scopes = HashMap::with_capacity(unique_spaces.len());
+                let mut scope_errors: HashMap<SpaceId, SessionClose> = HashMap::new();
                 for space_id in unique_spaces {
                     let budget = hub.budget();
-                    if let Ok(current) = hub
+                    match hub
                         .store
                         .read_current_history_scope(Some(&budget), &space_id)
                         .await
                     {
-                        current_scopes.insert(space_id, current);
+                        Ok(current) => {
+                            current_scopes.insert(space_id, current);
+                        }
+                        Err(error) => {
+                            scope_errors
+                                .insert(space_id, crate::session::close_for_auth_error(&error));
+                        }
                     }
                 }
                 hub.prune_unsettled_for_current_scopes(&unsettled_candidates, &current_scopes);
                 for (peer_scope, guard) in peer_scopes {
-                    if current_scopes
-                        .get(&peer_scope.space_id)
-                        .is_none_or(|current| current != &peer_scope)
-                    {
-                        guard.close(SessionClose::POLICY);
+                    match current_scopes.get(&peer_scope.space_id) {
+                        Some(current) if current == &peer_scope => {}
+                        Some(_) => guard.close(SessionClose::POLICY),
+                        None => {
+                            let close = scope_errors
+                                .get(&peer_scope.space_id)
+                                .copied()
+                                .unwrap_or(SessionClose::POLICY);
+                            guard.close(close);
+                        }
                     }
                 }
                 for room in hub.active_rooms() {
@@ -3156,5 +3168,33 @@ mod tests {
         }
         drop(hub);
         runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lock_slot_maps_cancellation_to_cancelled_not_access_denied() {
+        let slot = RoomSlot {
+            key: (
+                SpaceId::from_bytes([0xC0; 16]),
+                NoteId::from_bytes([0xC0; 16]),
+            ),
+            hub: Weak::new(),
+            state: tokio::sync::Mutex::new(None),
+        };
+        let held = slot.state.lock().await;
+        let cancellation = Cancellation::default();
+        cancellation.cancel();
+        let budget = CallBudget {
+            request: RequestId::from_bytes([0xC1; 16]),
+            cancellation,
+            remaining: Duration::from_secs(5),
+        };
+        match lock_slot(&slot, &budget).await {
+            Err(PortError::Cancelled(_)) => {}
+            Err(other) => panic!(
+                "cancelled lock_slot must return PortError::Cancelled (not AccessDenied), got {other:?}"
+            ),
+            Ok(_) => panic!("cancelled lock_slot must fail"),
+        }
+        drop(held);
     }
 }

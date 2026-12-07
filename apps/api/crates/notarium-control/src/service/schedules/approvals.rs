@@ -297,15 +297,29 @@ impl ControlService {
         let (mut rtx, auth) = self
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;
-        let mutes = budget
+        let read_state = budget
             .run(
-                list_ability_mutes_db(rtx.inner_mut(), auth.principal()),
+                async {
+                    let owner = user_read(rtx.inner_mut(), auth.principal().as_str()).await?;
+                    let active_instance = Self::active_instance_space(rtx.inner_mut(), false)
+                        .await?
+                        .map(|(id, _, _)| id);
+                    let mutes = list_ability_mutes_db(rtx.inner_mut(), auth.principal()).await?;
+                    Ok::<_, PortError>((owner, active_instance, mutes))
+                },
                 CommitEffect::NotCommitted,
             )
             .await;
         budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-        let mutes = mutes?;
-        scope.check(&auth)?;
+        let (owner, active_instance, mutes) = read_state?;
+        if active_instance.as_ref() != auth.instance_space() {
+            return Err(access_denied());
+        }
+        scope.check_mint(
+            &auth,
+            owner.personal_space_id.as_deref(),
+            active_instance.as_ref(),
+        )?;
         if mutes.contains(&selection.role) {
             return Err(DomainError::ResourceNotFound.into());
         }
@@ -573,7 +587,6 @@ impl ControlService {
         let candidate = budget
             .run(
                 async {
-                    scope.check(fresh_ctx.auth())?;
                     let owner =
                         user_read(rtx.inner_mut(), fresh_ctx.auth().principal().as_str()).await?;
                     let active_instance = Self::active_instance_space(rtx.inner_mut(), false)
@@ -588,6 +601,11 @@ impl ControlService {
                     if active_instance.as_ref() != fresh_ctx.auth().instance_space() {
                         return Err(access_denied());
                     }
+                    scope.check_mint(
+                        fresh_ctx.auth(),
+                        owner.personal_space_id.as_deref(),
+                        active_instance.as_ref(),
+                    )?;
                     match self
                         .verify_schedule_approval_db(
                             rtx.inner_mut(),

@@ -543,6 +543,16 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
             thread.project_folder.as_ref(),
             false,
         )?;
+        let thread_taint = auth.check_chat_thread_read_mask(
+            &space.space,
+            thread_id,
+            thread.kind,
+            &thread.owner,
+            thread.project_folder.as_ref(),
+            thread.taint_mask(),
+        )?;
+        boundary.stage_bits(thread_taint.bits());
+        taint.stage(thread_taint);
     }
     let mut distinct_pairs = BTreeSet::new();
     for (thread_id, seqs) in entries_by_thread {
@@ -566,9 +576,6 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
     for chunk in pair_vec.chunks(200) {
         let rows = load_space_payloads_chunk_tx(tx, &space.scope.space_id, chunk).await?;
         for (thread_id, row) in rows {
-            if row.is_redacted() {
-                return Err(DomainError::ResourceNotFound.into());
-            }
             let thread = heads.get(&thread_id).ok_or(DomainError::ResourceNotFound)?;
             let entry_taint_mask =
                 entry_effective_taint_mask(thread.taint_mask(), row.ext_space_tainted != 0);
@@ -582,6 +589,9 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
             )?;
             boundary.stage_bits(read_taint.bits());
             taint.stage(read_taint);
+            if row.is_redacted() {
+                return Err(DomainError::ResourceNotFound.into());
+            }
             let seq = row.seq()?;
             let is_human = row.kind == "human";
             if !is_human && let Some(anchor) = row.egress_anchor_seq {

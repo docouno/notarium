@@ -693,8 +693,10 @@ equal-precedence winners across accessible Spaces so callers can address them
 by exact `ref`, and owners may clear (`muted: false`) an existing mute entry for a deleted or purged ability by exact `ref` without requiring the note to remain active. Under in-app provider execution, unscoped `list_abilities` and
 bare-name or bare-ID lookups stay within the primary Space (and primary project
 when pinned), `Instance`, and `System`; explicit foreign `space`, `project`, or
-`note:<space>:<id>` targets require Space-wide `Skill` consent and commit taint
-and egress witness upfront before probing the foreign catalog. `list_ability_mutes`
+`note:<space>:<id>` targets require Space-wide `Skill` consent and stage branch
+taint plus `skill_spaces` witness before probing the foreign catalog, settling
+on `Ok` or `commits_on_error` / foreign cursor incarnation drift and rolling
+back cleanly on transient failures. `list_ability_mutes`
 filters muted notes to those visible within a project-pinned caller's project.
 `ControlPort` / `ControlPlane` also exposes `get_episode_by_name`,
 `ability_mutes` mutations/reads, and `mcp_dedup` idempotency lookup, recording,

@@ -4547,3 +4547,399 @@ async fn recall_hydration_honors_max_note_tokens_across_batches() {
     engine.shutdown().await;
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn keeper_search_filters_unauthorized_chats_past_max_pages_and_skips_foreign_chat_paging() {
+    let _guard = INTEGRATION_LOCK.lock().await;
+    let data = TempDataRoot::new("keeper-chat-pages-filter");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(103),
+        data.data_root(),
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(store);
+    let owner = sample_principal_id(103);
+    let other = sample_principal_id(104);
+    let primary_root = sample_folder_id(103);
+    let foreign_root = sample_folder_id(104);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let primary_scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(103),
+            incarnation: sample_incarnation(103),
+            root_folder_id: primary_root.clone(),
+            slug: "keeper-primary".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let foreign_scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(104),
+            incarnation: sample_incarnation(104),
+            root_folder_id: foreign_root.clone(),
+            slug: "keeper-foreign".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+
+    let owner_primary = context(&primary_scope, &owner);
+    let other_primary = context_with_grant(
+        &primary_scope,
+        &other,
+        SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        },
+    );
+    let owner_foreign = context(&foreign_scope, &owner);
+
+    let allowed_log = ChatThreadId::from_bytes([0x93; 16]);
+    let sibling_log = ChatThreadId::from_bytes([0x94; 16]);
+    let run_allowed = AgentRunId::from_bytes([0x95; 16]);
+    let run_sibling = AgentRunId::from_bytes([0x96; 16]);
+    let mut two_space_grants = owner_primary.auth().spaces().clone();
+    two_space_grants.insert(
+        foreign_scope.space_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        },
+    );
+    let keeper_allowed_auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner.clone(),
+            owner_primary.auth().grant().clone(),
+            two_space_grants.clone(),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::ScheduledRun {
+            schedule: ScheduleId::from_bytes([0x95; 16]),
+            run: run_allowed.clone(),
+            lease: epoch,
+        }),
+    )
+    .for_keeper(
+        run_allowed,
+        primary_scope.space_id.clone(),
+        None,
+        BTreeSet::new(),
+    )
+    .unwrap()
+    .with_verified_keeper_log(allowed_log.clone())
+    .unwrap();
+    let keeper_allowed_primary = notarium_core::ports::SpaceContext::new(
+        keeper_allowed_auth.clone(),
+        primary_scope.clone(),
+        owner_primary.budget.clone(),
+    )
+    .unwrap();
+    let keeper_sibling_auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner.clone(),
+            owner_primary.auth().grant().clone(),
+            owner_primary.auth().spaces().clone(),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::ScheduledRun {
+            schedule: ScheduleId::from_bytes([0x96; 16]),
+            run: run_sibling.clone(),
+            lease: epoch,
+        }),
+    )
+    .for_keeper(
+        run_sibling,
+        primary_scope.space_id.clone(),
+        None,
+        BTreeSet::new(),
+    )
+    .unwrap()
+    .with_verified_keeper_log(sibling_log.clone())
+    .unwrap();
+    let keeper_sibling_primary = notarium_core::ports::SpaceContext::new(
+        keeper_sibling_auth,
+        primary_scope.clone(),
+        owner_primary.budget.clone(),
+    )
+    .unwrap();
+
+    // Populate > MAX_CHAT_PAGES * top_k (= 8 * 4 = 32) unauthorized matching chats
+    // across SpaceGroup, Personal, and sibling KeeperLog threads in primary_scope.
+    for (thread, ctx, kind, count, label) in [
+        (
+            ChatThreadId::from_bytes([0x97; 16]),
+            &owner_primary,
+            ChatThreadKind::SpaceGroup,
+            16u8,
+            "group",
+        ),
+        (
+            ChatThreadId::from_bytes([0x98; 16]),
+            &other_primary,
+            ChatThreadKind::Personal,
+            16u8,
+            "personal",
+        ),
+        (
+            sibling_log.clone(),
+            &keeper_sibling_primary,
+            ChatThreadKind::KeeperLog,
+            16u8,
+            "sibling",
+        ),
+    ] {
+        let is_keeper = kind == ChatThreadKind::KeeperLog;
+        store
+            .create_chat(
+                ctx.clone(),
+                mutation(
+                    ctx,
+                    CreateChat {
+                        thread: thread.clone(),
+                        kind,
+                        owner: ctx.auth().principal().clone(),
+                        project_folder: None,
+                        title: format!("Flood {label}"),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let mut parent = ThreadEntrySeq::ZERO;
+        for idx in 0..count {
+            let appended = store
+                .append_chat(
+                    ctx.clone(),
+                    mutation(
+                        ctx,
+                        AppendChat {
+                            thread: thread.clone(),
+                            parent,
+                            kind: if is_keeper {
+                                ChatEntryKind::Model
+                            } else {
+                                ChatEntryKind::Human
+                            },
+                            body: ChatInputBody::Text(format!(
+                                "keeperneedle keeperneedle keeperneedle {label} {idx}"
+                            )),
+                            referenced_notes: Vec::new(),
+                            tool_calls: Vec::new(),
+                            compacts_through: None,
+                            egress_delta: None,
+                            interruption: None,
+                            proposed_diff: None,
+                            proposed_effect: None,
+                            tainted: false,
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            parent = appended.value.seq;
+        }
+    }
+    // Single lower-TF authorized KeeperLog hit that would be dropped past
+    // MAX_CHAT_PAGES if unauthorized threads were filtered only after Tantivy paging.
+    store
+        .create_chat(
+            keeper_allowed_primary.clone(),
+            mutation(
+                &keeper_allowed_primary,
+                CreateChat {
+                    thread: allowed_log.clone(),
+                    kind: ChatThreadKind::KeeperLog,
+                    owner: owner.clone(),
+                    project_folder: None,
+                    title: "Authorized keeper log".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let allowed_appended = store
+        .append_chat(
+            keeper_allowed_primary.clone(),
+            mutation(
+                &keeper_allowed_primary,
+                AppendChat {
+                    thread: allowed_log.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text(format!("keeperneedle {}", "filler ".repeat(40))),
+                    referenced_notes: Vec::new(),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let primary_last = allowed_appended.receipt.seq();
+
+    // Foreign Space also contains matching SpaceGroup chat entries that a Keeper
+    // pinned to `primary_scope` must never page or expose.
+    let foreign_thread = ChatThreadId::from_bytes([0x99; 16]);
+    store
+        .create_chat(
+            owner_foreign.clone(),
+            mutation(
+                &owner_foreign,
+                CreateChat {
+                    thread: foreign_thread.clone(),
+                    kind: ChatThreadKind::SpaceGroup,
+                    owner: owner.clone(),
+                    project_folder: None,
+                    title: "Foreign group".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let foreign_appended = store
+        .append_chat(
+            owner_foreign.clone(),
+            mutation(
+                &owner_foreign,
+                AppendChat {
+                    thread: foreign_thread,
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("keeperneedle foreign secret".into()),
+                    referenced_notes: Vec::new(),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let foreign_last = foreign_appended.receipt.seq();
+
+    let mut primary_view = View::new(primary_scope.clone(), primary_root);
+    primary_view.advance(primary_last);
+    let primary_proj = Arc::new(Projection {
+        store: store.clone(),
+        snapshot: RwLock::new(primary_view),
+        live: RwLock::new(BTreeSet::new()),
+    });
+    let primary_engine = SearchEngine::start(
+        SearchConfig::new(data.data_root(), VectorMode::Disabled),
+        SearchDependencies::new(store.clone(), primary_proj),
+    );
+    primary_engine.start_space(primary_scope.clone()).unwrap();
+    acknowledged(&store, &data.data_root(), &primary_scope, primary_last).await;
+
+    let mut req = query("keeperneedle");
+    req.include_chats = true;
+    req.top_k = PageLimit::new(4).unwrap();
+    req.causal = CausalBasis::Await(AwaitWatermarks::at(primary_scope.clone(), primary_last));
+    let res = primary_engine
+        .search_for(keeper_allowed_primary.clone(), req, None)
+        .await
+        .unwrap();
+    assert!(
+        !res.truncated,
+        "unauthorized SpaceGroup/Personal/sibling KeeperLog hits past MAX_CHAT_PAGES must not trigger truncated oracle"
+    );
+    assert_eq!(
+        res.chat_hits.len(),
+        1,
+        "Keeper search must return only its single authorized KeeperLog entry, got {:?}",
+        res.chat_hits
+    );
+    assert_eq!(res.chat_hits[0].thread, allowed_log);
+    assert_eq!(res.chat_hits[0].kind, ChatThreadKind::KeeperLog);
+    primary_engine.shutdown().await;
+
+    // Non-pinned foreign Space skips chat paging completely for Keeper callers
+    // (empty chat_hits, not truncated, zero unauthorized chat exposure).
+    let mut foreign_view = View::new(foreign_scope.clone(), foreign_root);
+    foreign_view.advance(foreign_last);
+    let foreign_proj = Arc::new(Projection {
+        store: store.clone(),
+        snapshot: RwLock::new(foreign_view),
+        live: RwLock::new(BTreeSet::new()),
+    });
+    let foreign_engine = SearchEngine::start(
+        SearchConfig::new(data.data_root(), VectorMode::Disabled),
+        SearchDependencies::new(store.clone(), foreign_proj),
+    );
+    foreign_engine.start_space(foreign_scope.clone()).unwrap();
+    acknowledged(&store, &data.data_root(), &foreign_scope, foreign_last).await;
+
+    let mut foreign_req = query("keeperneedle");
+    foreign_req.include_chats = true;
+    foreign_req.top_k = PageLimit::new(4).unwrap();
+    foreign_req.causal =
+        CausalBasis::Await(AwaitWatermarks::at(foreign_scope.clone(), foreign_last));
+    // Construct a fresh Keeper with read grant on foreign_scope pinned to primary_scope.
+    let foreign_keeper_auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner.clone(),
+            owner_primary.auth().grant().clone(),
+            two_space_grants,
+            false,
+        )
+        .with_credential(AuthenticatedCredential::ScheduledRun {
+            schedule: ScheduleId::from_bytes([0x9A; 16]),
+            run: AgentRunId::from_bytes([0x9A; 16]),
+            lease: epoch,
+        }),
+    )
+    .for_keeper(
+        AgentRunId::from_bytes([0x9A; 16]),
+        primary_scope.space_id.clone(),
+        None,
+        BTreeSet::new(),
+    )
+    .unwrap()
+    .with_verified_keeper_log(allowed_log)
+    .unwrap();
+    let foreign_keeper_ctx = notarium_core::ports::SpaceContext::new(
+        foreign_keeper_auth,
+        foreign_scope.clone(),
+        owner_foreign.budget.clone(),
+    );
+    // `for_keeper` already confines grants to the pinned primary Space, so
+    // non-pinned Space context admission fails closed or returns empty chats.
+    if let Ok(ctx) = foreign_keeper_ctx {
+        let foreign_res = foreign_engine
+            .search_for(ctx, foreign_req, None)
+            .await
+            .unwrap();
+        assert!(
+            foreign_res.chat_hits.is_empty() && !foreign_res.truncated,
+            "Keeper search on non-pinned Space must skip chat paging cleanly"
+        );
+    }
+
+    foreign_engine.shutdown().await;
+    runtime.shutdown().await.unwrap();
+}

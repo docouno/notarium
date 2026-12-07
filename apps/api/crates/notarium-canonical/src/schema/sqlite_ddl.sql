@@ -808,12 +808,19 @@ CREATE TABLE IF NOT EXISTS content_jobs (
     FOREIGN KEY (space_id) REFERENCES spaces (space_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_content_jobs_claim
-    ON content_jobs (space_id, state, lease_until_ms, created_seq, job_id)
-    WHERE state IN ('queued', 'running');
+CREATE INDEX IF NOT EXISTS idx_content_jobs_queued
+    ON content_jobs (space_id, created_seq ASC, job_id ASC)
+    WHERE state = 'queued';
+
+CREATE INDEX IF NOT EXISTS idx_content_jobs_running_lease
+    ON content_jobs (space_id, lease_until_ms ASC, created_seq ASC, job_id ASC)
+    WHERE state = 'running';
 
 CREATE INDEX IF NOT EXISTS idx_content_jobs_created_seq
     ON content_jobs (space_id, created_seq DESC, job_id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_content_jobs_state_created_seq
+    ON content_jobs (space_id, state, created_seq DESC, job_id ASC);
 
 CREATE TABLE IF NOT EXISTS materialized_observations (
     space_id TEXT NOT NULL,

@@ -711,17 +711,18 @@ fn admit_project_metadata_proof(
     let text = match ClassEgressFence::mcp_metadata(&proof, &preflight_auth) {
         Ok(text) => text,
         Err(error) => {
-            if foreign_space {
-                call.commit_external_read();
+            let error = PortError::from(error);
+            if foreign_space && notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
             }
-            return Err(error.into());
+            return Err(error);
         }
     };
     let value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(_) => {
             if foreign_space {
-                call.commit_external_read();
+                *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
             }
             return Err(invalid(ValidationReason::InvalidState));
         }

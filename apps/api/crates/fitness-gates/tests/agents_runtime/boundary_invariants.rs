@@ -4725,8 +4725,8 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
         let (edit_prop_conflict, edit_prop_egress) = *local
             .registry
             .call_personal_tool_with_egress_for_test(
-                make_w_ctx(tainted_ok_run, 18),
-                prop_binding_1,
+                make_w_ctx(tainted_ok_run.clone(), 18),
+                prop_binding_1.clone(),
                 "edit_note",
                 json!({
                     "ref": src_id,
@@ -5005,7 +5005,7 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
 
             // Cross-project `move_note` must emit ONLY the post-move `NoteEgressWitness`
             // so Turn 2 `acquire_egress` does not fail with `SourceMismatch` on a stale
-            // pre-move project witness; rejected `rename_note` must emit empty egress.
+            // pre-move project witness; rejected `move_note` must emit empty egress.
             let proj_b_id =
                 FolderId::from_bytes([0xD5, 8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
             fixture
@@ -5182,6 +5182,136 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                 "pg={pg}: rejected move_note must emit empty egress (no preflight NoteEgressWitness), got {move_locked_egress:?}"
             );
 
+            // Direct `create_note`, `link`, and `link_many` must roll back pre-commit
+            // target `NoteEgressWitness`es when execution fails so stale witnesses
+            // never leak into error egress or failed batch items.
+            let (create_fail_err, create_fail_egress) = *local
+                .registry
+                .call_tool_with_egress_for_test(
+                    make_w_ctx(witness_auth.clone(), 89),
+                    "create_note",
+                    json!({
+                        "project": proj_handle,
+                        "path": "locked-sub",
+                        "title": "Create Rollback Probe",
+                        "body": "fails on locked destination",
+                        "links": [{ "relation": "references", "to": emphasis_target }],
+                    }),
+                )
+                .await
+                .err()
+                .expect("create_note into locked folder must fail");
+            assert!(
+                matches!(create_fail_err, PortError::Domain(DomainError::SpaceReadOnly)),
+                "pg={pg}: expected SpaceReadOnly on create_note into locked folder, got {create_fail_err:?}"
+            );
+            assert!(
+                create_fail_egress.is_empty(),
+                "pg={pg}: failed direct create_note must roll back pre-commit target witnesses, got {create_fail_egress:?}"
+            );
+            *fixture.projections.fail_next_link_domain.lock().unwrap() = Some(
+                DomainError::RevisionConflict {
+                    current: RevisionId::from_bytes([0xEE; 16]),
+                    lineage: None,
+                },
+            );
+            let (link_fail_err, link_fail_egress) = *local
+                .registry
+                .call_tool_with_egress_for_test(
+                    make_w_ctx(witness_auth.clone(), 95),
+                    "link",
+                    json!({
+                        "from": src_id,
+                        "relation": "references",
+                        "to": emphasis_target,
+                    }),
+                )
+                .await
+                .err()
+                .expect("direct link failing inside engine.link must fail");
+            assert!(
+                matches!(
+                    link_fail_err,
+                    PortError::Domain(DomainError::RevisionConflict { .. })
+                ),
+                "pg={pg}: expected RevisionConflict on direct link engine failure, got {link_fail_err:?}"
+            );
+            assert!(
+                link_fail_egress.is_empty(),
+                "pg={pg}: failed direct link must roll back pre-commit target witness, got {link_fail_egress:?}"
+            );
+            // Direct `link_many` where item 0 succeeds and item 1 passes planning
+            // (witnessing `emphasis_target`) then fails inside `engine.link_many`
+            // with `ResourceNotFound`: item 1's failed target witness must NOT
+            // appear in returned egress.
+            *fixture
+                .projections
+                .fail_link_many_item_domain
+                .lock()
+                .unwrap() = Some((1, DomainError::ResourceNotFound));
+            let lm_exec_mixed = local
+                .registry
+                .call_tool_with_egress_for_test(
+                    make_w_ctx(witness_auth.clone(), 97),
+                    "link_many",
+                    json!({
+                        "links": [
+                            { "from": src_id, "relation": "mentions", "toTitle": "Exec Batch Item 0" },
+                            { "from": src_id, "relation": "mentions", "to": emphasis_target }
+                        ]
+                    }),
+                )
+                .await
+                .expect("mixed engine link_many must return partial results");
+            assert_eq!(lm_exec_mixed.structured_content["results"][0]["ok"], json!(true));
+            assert_eq!(lm_exec_mixed.structured_content["results"][1]["ok"], json!(false));
+            assert!(
+                lm_exec_mixed
+                    .egress
+                    .notes
+                    .iter()
+                    .any(|w| w.reference.note_id == src_id)
+                    && !lm_exec_mixed
+                        .egress
+                        .notes
+                        .iter()
+                        .any(|w| w.reference.note_id == emphasis_target),
+                "pg={pg}: link_many item failing inside engine.link_many must not leak pre-commit target witness, got {:?}",
+                lm_exec_mixed.egress.notes
+            );
+
+            // Oversized proposal envelope (`BudgetExceeded`) must roll back
+            // exact `NoteEgressWitness`es recorded during planning.
+            let oversized_body = "x".repeat(262_000);
+            let (prop_budget_err, prop_budget_egress) = *local
+                .registry
+                .call_personal_tool_with_egress_for_test(
+                    make_w_ctx(tainted_ok_run.clone(), 98),
+                    prop_binding_1.clone(),
+                    "create_note",
+                    json!({
+                        "project": proj_handle,
+                        "title": "Oversized Proposal Envelope",
+                        "body": oversized_body,
+                        "links": [{ "relation": "references", "to": emphasis_target }],
+                    }),
+                )
+                .await
+                .err()
+                .expect("oversized proposal envelope must fail BudgetExceeded");
+            assert!(
+                matches!(
+                    prop_budget_err,
+                    PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                        if diagnostic.reason == ValidationReason::BudgetExceeded
+                ),
+                "pg={pg}: oversized proposal envelope must fail BudgetExceeded, got {prop_budget_err:?}"
+            );
+            assert!(
+                prop_budget_egress.is_empty(),
+                "pg={pg}: oversized primary proposal BudgetExceeded must roll back exact link/folder witnesses, got {prop_budget_egress:?}"
+            );
+
             // (f2) `project_root`-pinned secondary foreign Space is stripped by
             //      `for_in_app_provider` before catalog access (`ResourceNotFound`,
             //      zero taint, NO `space_projects` witness), whereas an unpinned
@@ -5312,6 +5442,7 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                 succeeded_disclosures: Arc<std::sync::atomic::AtomicUsize>,
                 domain_budget_error: bool,
                 fail_abilities_space: Option<SpaceId>,
+                fail_space_lookup_after: Option<(SpaceId, usize, Arc<std::sync::atomic::AtomicUsize>)>,
             }
             impl notarium_core::ports::ControlCatalogPort for TransientFailCatalog {
                 fn disclosure(
@@ -5357,6 +5488,31 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                     budget: CallBudget,
                     space: SpaceId,
                 ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogSpace> {
+                    if let Some((ref target, threshold, ref counter)) = self.fail_space_lookup_after
+                        && target == &space
+                    {
+                        let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if n >= threshold {
+                            let domain_budget_error = self.domain_budget_error;
+                            return Box::pin(async move {
+                                if domain_budget_error {
+                                    Err(PortError::Domain(DomainError::validation(
+                                        ValidationReason::BudgetExceeded,
+                                    )))
+                                } else {
+                                    Err(PortError::Unavailable(
+                                        notarium_core::error::OperationalFailure::new(
+                                            ContentDigest::from_bytes([0xFD; 32]),
+                                            notarium_core::error::CommitEffect::NotCommitted,
+                                            notarium_core::error::RetryAdvice::Never,
+                                            false,
+                                        )
+                                        .unwrap(),
+                                    ))
+                                }
+                            });
+                        }
+                    }
                     self.inner.space(budget, space)
                 }
                 fn agent_run_has_head(
@@ -5531,6 +5687,7 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                     succeeded_disclosures: Arc::clone(&succeeded_disclosures),
                     domain_budget_error: false,
                     fail_abilities_space: Some(consented_shared.history.space_id.clone()),
+                    fail_space_lookup_after: None,
                 }),
                 Arc::new(TestEngine(
                     fixture.canonical.clone(),
@@ -5623,6 +5780,7 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                     succeeded_disclosures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     domain_budget_error: true,
                     fail_abilities_space: None,
+                    fail_space_lookup_after: None,
                 }),
                 Arc::new(TestEngine(
                     fixture.canonical.clone(),
@@ -5676,6 +5834,229 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                             .contains(&consented_shared.history.space_id)
                             && !b_egress.space_metadata.contains(&personal.scope().space_id),
                         "pg={pg}: whoami foreign BudgetExceeded must witness only foreign space_metadata, got {b_egress:?}"
+                    );
+                }
+            }
+
+            // Foreign `search` and page-1 `list_notes` transient errors must roll back
+            // egress AND avoid committing external taint; foreign `search` domain
+            // `BudgetExceeded` must roll back exact witnesses and emit `space_metadata`
+            // + external taint.
+            let foreign_proj_handle = format!("{}/shared-ep-proj", consented_shared.slug);
+            let foreign_transient_registry = ToolRegistry::new(
+                Arc::new(ControlPlane::new(local.provider.clone())),
+                Arc::new(TransientFailCatalog {
+                    inner: Arc::new(SystemAbilityCatalog::new(Arc::new(
+                        fixture.canonical.clone(),
+                    ))),
+                    fail_space: consented_shared.history.space_id.clone(),
+                    succeeded_disclosures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    domain_budget_error: false,
+                    fail_abilities_space: None,
+                    fail_space_lookup_after: None,
+                }),
+                Arc::new(TestEngine(
+                    fixture.canonical.clone(),
+                    fixture.projections.clone(),
+                )),
+                fixture.control.clone(),
+            );
+            for (tag, tool, args) in [
+                (
+                    99u8,
+                    "search",
+                    json!({ "query": "shared", "project": foreign_proj_handle }),
+                ),
+                (
+                    100u8,
+                    "list_notes",
+                    json!({ "project": foreign_proj_handle }),
+                ),
+            ] {
+                let ft_auth = human
+                    .auth()
+                    .for_agent_run(
+                        AgentRunId::from_bytes([
+                            0xD5, 9, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                        ]),
+                        personal.scope().space_id.clone(),
+                        ChatAudience::Personal,
+                        human.auth().spaces().clone(),
+                    )
+                    .unwrap();
+                let (ft_err, ft_egress) = *foreign_transient_registry
+                    .call_tool_with_egress_for_test(make_w_ctx(ft_auth.clone(), tag), tool, args)
+                    .await
+                    .err()
+                    .expect("foreign transient failure must return error");
+                assert!(
+                    matches!(ft_err, PortError::Unavailable(_)),
+                    "pg={pg}: foreign {tool} transient failure must return Unavailable, got {ft_err:?}"
+                );
+                assert!(
+                    ft_egress.is_empty(),
+                    "pg={pg}: foreign {tool} transient failure must roll back all egress, got {ft_egress:?}"
+                );
+                assert!(
+                    !ft_auth.taint().has_external_read(),
+                    "pg={pg}: foreign {tool} transient failure must not commit external taint"
+                );
+            }
+            let search_budget_auth = human
+                .auth()
+                .for_agent_run(
+                    AgentRunId::from_bytes([0xD5, 9, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+                    personal.scope().space_id.clone(),
+                    ChatAudience::Personal,
+                    human.auth().spaces().clone(),
+                )
+                .unwrap();
+            let (sb_err, sb_egress) = *budget_fail_registry
+                .call_tool_with_egress_for_test(
+                    make_w_ctx(search_budget_auth.clone(), 101),
+                    "search",
+                    json!({ "query": "shared", "project": foreign_proj_handle }),
+                )
+                .await
+                .err()
+                .expect("foreign search domain BudgetExceeded must fail");
+            assert!(
+                matches!(
+                    sb_err,
+                    PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                        if diagnostic.reason == ValidationReason::BudgetExceeded
+                ),
+                "pg={pg}: foreign search domain BudgetExceeded expected, got {sb_err:?}"
+            );
+            assert!(
+                search_budget_auth.taint().has_external_read(),
+                "pg={pg}: foreign search domain BudgetExceeded must commit external taint"
+            );
+            assert!(
+                sb_egress
+                    .space_metadata
+                    .contains(&consented_shared.history.space_id)
+                    && sb_egress.folders.is_empty()
+                    && sb_egress.notes.is_empty(),
+                "pg={pg}: foreign search domain BudgetExceeded must roll back exact witnesses and emit space_metadata, got {sb_egress:?}"
+            );
+
+            // Foreign `get_note` post-body failure (`readable_space` after `corpus::note_document`):
+            // transient `Unavailable` must leave empty egress + clean caller taint;
+            // domain `BudgetExceeded` must roll back exact `NoteEgressWitness` to `space_metadata` + taint.
+            let foreign_note_id =
+                NoteId::from_bytes([0xD5, 9, 102, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            fixture
+                .canonical
+                .create_note(
+                    SpaceContext::new(
+                        human.auth().clone(),
+                        consented_shared.history.clone(),
+                        budget(),
+                    )
+                    .unwrap(),
+                    Mutation {
+                        identity: CommandIdentity {
+                            scope: consented_shared.history.clone(),
+                            actor: actor.clone(),
+                            key: CommandKey::from_bytes([
+                                0xD5, 9, 102, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                            ]),
+                            hash: ContentDigest::from_bytes([0xDE; 32]),
+                        },
+                        preconditions: Preconditions::default(),
+                        input: notarium_core::ports::CreateNote {
+                            note: foreign_note_id.clone(),
+                            parent: Some(shared_proj.clone()),
+                            slug: "foreign-get-note-rollback".into(),
+                            class: DocClass::UserDoc,
+                            carrier: "# Foreign Rollback\n\nBody text.\n".into(),
+                            folder_page: false,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            for (tag, is_domain) in [(102u8, false), (103u8, true)] {
+                let space_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let gn_registry = ToolRegistry::new(
+                    Arc::new(ControlPlane::new(local.provider.clone())),
+                    Arc::new(TransientFailCatalog {
+                        inner: Arc::new(SystemAbilityCatalog::new(Arc::new(
+                            fixture.canonical.clone(),
+                        ))),
+                        fail_space: SpaceId::from_bytes([0xFF; 16]),
+                        succeeded_disclosures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        domain_budget_error: is_domain,
+                        fail_abilities_space: None,
+                        fail_space_lookup_after: Some((
+                            consented_shared.history.space_id.clone(),
+                            1,
+                            Arc::clone(&space_calls),
+                        )),
+                    }),
+                    Arc::new(TestEngine(
+                        fixture.canonical.clone(),
+                        fixture.projections.clone(),
+                    )),
+                    fixture.control.clone(),
+                );
+                let gn_auth = human
+                    .auth()
+                    .for_agent_run(
+                        AgentRunId::from_bytes([
+                            0xD5, 9, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                        ]),
+                        personal.scope().space_id.clone(),
+                        ChatAudience::Personal,
+                        human.auth().spaces().clone(),
+                    )
+                    .unwrap();
+                let (gn_err, gn_egress) = *gn_registry
+                    .call_tool_with_egress_for_test(
+                        make_w_ctx(gn_auth.clone(), tag),
+                        "get_note",
+                        json!({ "ref": foreign_note_id }),
+                    )
+                    .await
+                    .err()
+                    .expect("foreign get_note post-body injected failure must fail");
+                assert!(
+                    space_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+                    "pg={pg}: get_note test must hit post-body readable_space after preflight space lookup"
+                );
+                if is_domain {
+                    assert!(
+                        matches!(
+                            gn_err,
+                            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                                if diagnostic.reason == ValidationReason::BudgetExceeded
+                        ),
+                        "pg={pg}: expected BudgetExceeded on foreign get_note post-body domain failure, got {gn_err:?}"
+                    );
+                    assert!(
+                        gn_auth.taint().has_external_read(),
+                        "pg={pg}: foreign get_note post-body domain error must commit external taint"
+                    );
+                    assert!(
+                        gn_egress
+                            .space_metadata
+                            .contains(&consented_shared.history.space_id)
+                            && gn_egress.notes.is_empty(),
+                        "pg={pg}: foreign get_note post-body domain error must roll back exact note witness to space_metadata, got {gn_egress:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(gn_err, PortError::Unavailable(_)),
+                        "pg={pg}: expected Unavailable on foreign get_note post-body transient failure, got {gn_err:?}"
+                    );
+                    assert!(
+                        !gn_auth.taint().has_external_read(),
+                        "pg={pg}: foreign get_note post-body transient error must not commit external taint"
+                    );
+                    assert!(
+                        gn_egress.is_empty(),
+                        "pg={pg}: foreign get_note post-body transient error must roll back all egress, got {gn_egress:?}"
                     );
                 }
             }

@@ -3760,7 +3760,7 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
         service.claim_schedule(
             scheduler(),
             ClaimSchedule {
-                schedule: toctou_sched_id,
+                schedule: toctou_sched_id.clone(),
                 slot: exp_slot,
                 current_role: role.clone(),
                 expected: toctou_created.revision,
@@ -3869,6 +3869,108 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
         "pg={pg}: schedule_ability_candidate Some(I1)->None mid-pin drift must fail ControlRevisionConflict, got {candidate_some_to_none:?}"
     );
     fixture.observer.execute(reactivate_inst_sql).await;
+
+    // `schedule_ability_candidate` must enforce `ScheduleScope::check_mint`:
+    // callers that narrowed the active Instance Space out of `auth.spaces()`
+    // via `restrict_to_spaces` or `restrict_read_classes` must fail `AccessDenied`
+    // rather than silently omitting Instance skills from shadowing resolution.
+    let cand_no_inst_spaces = AccountContext::new(
+        ctx.auth()
+            .restrict_to_spaces(&BTreeSet::from([personal.space.id.clone()])),
+        budget(),
+    );
+    let cand_no_inst_spaces_err = service
+        .schedule_ability_candidate(
+            cand_no_inst_spaces,
+            ScheduleAbilitySelection {
+                space: personal.space.id.clone(),
+                project: None,
+                role: role.identity.clone(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            cand_no_inst_spaces_err,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "pg={pg}: schedule_ability_candidate with Instance Space narrowed out via restrict_to_spaces must fail AccessDenied, got {cand_no_inst_spaces_err:?}"
+    );
+    let cand_no_inst_classes = AccountContext::new(
+        ctx.auth()
+            .restrict_read_classes(&inst_id, &BTreeSet::new())
+            .unwrap(),
+        budget(),
+    );
+    let cand_no_inst_classes_err = service
+        .schedule_ability_candidate(
+            cand_no_inst_classes,
+            ScheduleAbilitySelection {
+                space: personal.space.id.clone(),
+                project: None,
+                role: role.identity.clone(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            cand_no_inst_classes_err,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "pg={pg}: schedule_ability_candidate with Instance Space Skill read cleared must fail AccessDenied, got {cand_no_inst_classes_err:?}"
+    );
+
+    // `claim_schedule` while singleton `instance_space` is `pending` (mid-provisioning)
+    // must fail retryably (`NotReady`) without burning the schedule slot, then
+    // succeed with `instance_space == Some(inst_id)` once activation finishes.
+    let pending_inst_sql = if pg {
+        "UPDATE v1_control.space_admission SET state = 'pending' WHERE space_id IN (SELECT space_id FROM v1_control.instance_space WHERE singleton = 1)"
+    } else {
+        "UPDATE space_admission SET state = 'pending' WHERE space_id IN (SELECT space_id FROM instance_space WHERE singleton = 1)"
+    };
+    fixture.observer.execute(pending_inst_sql).await;
+    let pending_claim_err = service
+        .claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: toctou_sched_id.clone(),
+                slot: exp_slot,
+                current_role: role.clone(),
+                expected: toctou_created.revision,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            pending_claim_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::NotReady
+        ),
+        "pg={pg}: claim_schedule during pending Instance Space provisioning must fail NotReady without burning slot, got {pending_claim_err:?}"
+    );
+    fixture.observer.execute(reactivate_inst_sql).await;
+    let post_activate_claim = service
+        .claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: toctou_sched_id,
+                slot: exp_slot,
+                current_role: role.clone(),
+                expected: toctou_created.revision,
+            },
+        )
+        .await
+        .unwrap();
+    match post_activate_claim {
+        ScheduleClaim::Claimed { context, .. } => {
+            assert_eq!(
+                context.auth().instance_space(),
+                Some(&inst_id),
+                "pg={pg}: retried claim after Instance Space activation must pin instance_space"
+            );
+        }
+        other => panic!("pg={pg}: expected Claimed after Instance Space activation, got {other:?}"),
+    }
 
     // 0c. Project-scoped `schedule_history_checked` on `sibling_proj_ref` with rotated
     //     `history.incarnation` must fail `HistoryIncarnationMismatch` BEFORE calling `Catalog::project`.

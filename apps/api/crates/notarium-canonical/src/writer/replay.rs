@@ -378,6 +378,9 @@ impl CommandIdentitySpec {
                             {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
+                            if shared_or_group && !auth.is_instance_space(&note.space_id) {
+                                return Err(DomainError::CrossSpaceTainted.into());
+                            }
                             let target_space =
                                 crate::runtime::load_space_record(tx, &note.space_id).await?;
                             if target_space.space.lifecycle
@@ -385,14 +388,15 @@ impl CommandIdentitySpec {
                             {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
+                            let mut ref_boundary =
+                                auth.check_space_boundary(&target_space.space)?;
+                            boundary.stage_bits(ref_boundary.bits());
                             if shared_or_group
                                 && target_space.space.kind
                                     != notarium_core::auth::SpaceKind::Instance
                             {
                                 return Err(DomainError::CrossSpaceTainted.into());
                             }
-                            let mut ref_boundary =
-                                auth.check_space_boundary(&target_space.space)?;
                             if target_space.space.kind != notarium_core::auth::SpaceKind::Instance {
                                 ref_boundary.merge(notarium_core::auth::PendingTaint::external());
                             }

@@ -878,19 +878,42 @@ pub(super) async fn create_one(
 ) -> Result<Value, PortError> {
     let input: CreateInput = decode(raw)?;
     validate_draft_syntax(&input.draft, input.folder_page)?;
-    let placement = placement(
-        call,
-        &input.project,
-        Some(CreatePrecheck {
-            draft_path: input.draft.path.as_deref(),
-            folder_page: input.folder_page,
-            links: &input.draft.links,
-        }),
-    )
-    .await?;
-    let prepared = PreparedDraft::new(call, &placement, input.draft, input.folder_page, 0, None)?;
-    let carrier = prepare_carrier(call, None, &placement, &prepared).await?;
-    let (committed, parent) = execute(call, &placement, &prepared, carrier).await?;
+    let pre_commit = call.egress_checkpoint();
+    let prepared_commit: Result<
+        (
+            CreatePlacement,
+            PreparedDraft,
+            Committed<NoteRevision>,
+            FolderId,
+        ),
+        PortError,
+    > = async {
+        let placement = placement(
+            call,
+            &input.project,
+            Some(CreatePrecheck {
+                draft_path: input.draft.path.as_deref(),
+                folder_page: input.folder_page,
+                links: &input.draft.links,
+            }),
+        )
+        .await?;
+        let prepared =
+            PreparedDraft::new(call, &placement, input.draft, input.folder_page, 0, None)?;
+        let carrier = prepare_carrier(call, None, &placement, &prepared).await?;
+        let (committed, parent) = execute(call, &placement, &prepared, carrier).await?;
+        Ok((placement, prepared, committed, parent))
+    }
+    .await;
+    let (placement, prepared, committed, parent) = match prepared_commit {
+        Ok(ok) => ok,
+        Err(error) => {
+            if !call.has_committed() {
+                call.rollback_egress(pre_commit);
+            }
+            return Err(error);
+        }
+    };
     result(call, &placement, &prepared, committed, parent).await
 }
 
@@ -1145,7 +1168,14 @@ pub(super) async fn create_many(
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.create-notes-batch.v1";
     let input: BatchInput = decode(raw)?;
-    let placement = placement(call, &input.project, None).await?;
+    let pre_placement = call.egress_checkpoint();
+    let placement = match placement(call, &input.project, None).await {
+        Ok(placement) => placement,
+        Err(error) => {
+            call.rollback_egress(pre_placement);
+            return Err(error);
+        }
+    };
     let mut titles: BTreeMap<String, BTreeSet<NoteId>> = BTreeMap::new();
     let mut created = Vec::with_capacity(input.notes.len());
     // Commit independently before treating any generated ID as a valid target.

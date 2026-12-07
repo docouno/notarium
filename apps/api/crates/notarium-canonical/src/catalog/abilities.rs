@@ -1240,10 +1240,20 @@ pub(super) async fn pin_schedule_checked(
                                         .iter()
                                         .any(|link| matches!(link, AbilitySkillLink::Slug(_)))
                             });
+                        let has_inst_skill_grant = inst_space.as_ref().is_some_and(|inst| {
+                            ctx.auth().spaces().get(inst).is_some_and(|grant| {
+                                grant.read_classes.contains(&DocClass::Skill)
+                                    && grant.project_root.is_none()
+                            })
+                        });
+                        if needs_slug_check && inst_space.is_some() && !has_inst_skill_grant {
+                            mismatched = true;
+                        }
                         let need_inst_for_pin = (needs_slug_check || mismatched)
-                            && inst_space.as_ref().is_some_and(|inst| {
-                                ctx.auth().spaces().contains_key(inst) && !pin_spaces.contains(inst)
-                            });
+                            && has_inst_skill_grant
+                            && inst_space
+                                .as_ref()
+                                .is_some_and(|inst| !pin_spaces.contains(inst));
                         if need_inst_for_pin {
                             (
                                 target_rec.scope.clone(),
@@ -1273,10 +1283,10 @@ pub(super) async fn pin_schedule_checked(
                                 mismatched = true;
                             }
                             if mismatched
-                                && inst_space.as_ref().is_some_and(|inst| {
-                                    ctx.auth().spaces().contains_key(inst)
-                                        && !pin_spaces.contains(inst)
-                                })
+                                && has_inst_skill_grant
+                                && inst_space
+                                    .as_ref()
+                                    .is_some_and(|inst| !pin_spaces.contains(inst))
                             {
                                 (
                                     target_rec.scope.clone(),

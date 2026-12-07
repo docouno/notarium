@@ -87,6 +87,8 @@ pub struct ProjectionFixtures {
     fail_nth_create_note_not_committed: Mutex<Option<usize>>,
     fail_next_move_note_not_committed: Mutex<bool>,
     fail_nth_link_many_not_committed: Mutex<Option<usize>>,
+    pub fail_next_link_domain: Mutex<Option<DomainError>>,
+    pub fail_link_many_item_domain: Mutex<Option<(usize, DomainError)>>,
     lose_chat_append_acks: Mutex<usize>,
     before_chat_consume: Mutex<Option<MutationPause>>,
     before_chat_hydration: Mutex<Option<MutationPause>>,
@@ -330,8 +332,20 @@ canonical_port!(NoteWritePort;
     rename_folder(Mutation<RenameFolder>) -> Committed<FolderRevision>,
     rename_project(Mutation<RenameProject>) -> Committed<FolderRevision>,
     accept_batch(AcceptBatch) -> BatchResult<NoteRevision>,
-    link(Mutation<Link>) -> Committed<Link>,
     accept_external_observation(Mutation<ExternalObservation>) -> ExternalObservationResult;
+
+    fn link(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<Link>,
+    ) -> PortFuture<'_, Committed<Link>> {
+        Box::pin(async move {
+            if let Some(err) = self.1.fail_next_link_domain.lock().unwrap().take() {
+                return Err(err.into());
+            }
+            NoteWritePort::link(&self.0, ctx, request).await
+        })
+    }
 
     fn delete_note(
         &self,
@@ -374,6 +388,21 @@ canonical_port!(NoteWritePort;
                     )
                     .unwrap(),
                 ));
+            }
+            let injected_item = self.1.fail_link_many_item_domain.lock().unwrap().take();
+            if let Some((fail_idx, domain_err)) = injected_item
+                && fail_idx < request.items.len()
+            {
+                let mut filtered = request.items;
+                filtered.remove(fail_idx);
+                let mut batch = NoteWritePort::link_many(
+                    &self.0,
+                    ctx,
+                    LinkBatch { items: filtered },
+                )
+                .await?;
+                batch.items.insert(fail_idx, Err(domain_err));
+                return Ok(batch);
             }
             NoteWritePort::link_many(&self.0, ctx, request).await
         })

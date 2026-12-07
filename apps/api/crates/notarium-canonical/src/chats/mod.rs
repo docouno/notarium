@@ -2880,18 +2880,27 @@ async fn append_chat_tx(
                     ref_taint.into_pending().discard();
                     return Err(DomainError::ResourceNotFound.into());
                 }
+                if shared_or_group && !auth.is_instance_space(&nref.space_id) {
+                    // Reject non-Instance foreign references on Shared/SpaceGroup
+                    // threads purely from auth claims before touching foreign DB rows
+                    // so live Active vs Archived Space lifecycle cannot be probed.
+                    ref_taint.into_pending().discard();
+                    return Err(DomainError::CrossSpaceTainted.into());
+                }
                 let target_space = crate::runtime::load_space_record(tx, &nref.space_id).await?;
                 if target_space.space.lifecycle != SpaceLifecycle::Active {
                     ref_taint.into_pending().discard();
                     return Err(DomainError::ResourceNotFound.into());
                 }
+                let mut ref_boundary = auth.check_space_boundary(&target_space.space)?;
+                boundary.stage_bits(ref_boundary.bits());
                 if shared_or_group && target_space.space.kind != SpaceKind::Instance {
-                    // Reject non-Instance foreign references on Shared/SpaceGroup
-                    // threads before probing foreign note rows.
+                    // Defense in depth: if DB kind disagrees with auth's instance_space
+                    // claim, reject after staging boundary taint so pinned callers cannot
+                    // probe foreign Space state without taint.
                     ref_taint.into_pending().discard();
                     return Err(DomainError::CrossSpaceTainted.into());
                 }
-                let mut ref_boundary = auth.check_space_boundary(&target_space.space)?;
                 if target_space.space.kind != SpaceKind::Instance {
                     ref_boundary.merge(notarium_core::auth::PendingTaint::external());
                     effective_tainted = true;

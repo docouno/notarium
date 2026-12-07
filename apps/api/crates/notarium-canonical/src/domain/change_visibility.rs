@@ -552,33 +552,29 @@ impl<'a> ChangeVisibility<'a> {
 impl CanonicalStore {
     /// Applies canonical change visibility before a worker publishes an event
     /// to one specific subscriber. The trusted projection context only bounds
-    /// the read. The subscriber's own authority decides the returned data.
+    /// the read. The subscriber's own authority decides the returned data, and
+    /// the caller must commit the returned `PendingTaint` only once the event
+    /// is actually admitted for delivery.
     pub async fn filter_projection_event_change(
         &self,
         projection: &MaintenanceContext,
         subscriber: &SpaceContext,
         mut change: Change,
-    ) -> Result<Option<Change>, PortError> {
+    ) -> Result<Option<(Change, notarium_core::auth::PendingTaint)>, PortError> {
         change.cursor.check(subscriber.scope())?;
         let auth = subscriber.auth().clone();
-        let result = self
-            .with_projection_read(projection, move |tx| {
-                Box::pin(async move {
-                    let record = load_space_record(tx, &change.cursor.scope.space_id).await?;
-                    change.cursor.check(&record.scope)?;
-                    require_command_end_tx(tx, &record.scope, change.command_range.last_seq)
-                        .await?;
-                    let taint = ChangeVisibility::new(&record, &auth)
-                        .filter(tx, &mut change)
-                        .await?;
-                    Ok(taint.map(|t| (change, t)))
-                })
+        self.with_projection_read(projection, move |tx| {
+            Box::pin(async move {
+                let record = load_space_record(tx, &change.cursor.scope.space_id).await?;
+                change.cursor.check(&record.scope)?;
+                require_command_end_tx(tx, &record.scope, change.command_range.last_seq).await?;
+                let taint = ChangeVisibility::new(&record, &auth)
+                    .filter(tx, &mut change)
+                    .await?;
+                Ok(taint.map(|t| (change, t)))
             })
-            .await?;
-        Ok(result.map(|(change, taint)| {
-            taint.commit(subscriber.auth());
-            change
-        }))
+        })
+        .await
     }
 }
 

@@ -1151,6 +1151,7 @@ async fn space_delivery<'engine>(
             return Ok(None);
         }
 
+        let mut pending_change_taint: Option<notarium_core::auth::PendingTaint> = None;
         let kind = if let SpaceEventKind::Changed(change) = &event.kind {
             let floor = engine.erasure_floor(&event.scope);
             if event.seq <= floor {
@@ -1178,7 +1179,7 @@ async fn space_delivery<'engine>(
                     .await?;
                 permit = live.read(&ctx.budget).await?;
                 can_view_entry(ctx, &permit)?;
-                let Some(change) = visible else {
+                let Some((change, change_taint)) = visible else {
                     if permit.head() != head && head_retries < MAX_HEAD_RETRIES {
                         head_retries += 1;
                         continue;
@@ -1188,14 +1189,18 @@ async fn space_delivery<'engine>(
                 if permit.head() != head {
                     head_retries += 1;
                     if head_retries < MAX_HEAD_RETRIES {
+                        change_taint.discard();
                         continue;
                     }
                     if can_confirm_change_at_current_head(ctx, &permit, &change)? {
+                        pending_change_taint = Some(change_taint);
                         SpaceEventKind::ResyncRequired
                     } else {
+                        change_taint.discard();
                         return Ok(None);
                     }
                 } else {
+                    pending_change_taint = Some(change_taint);
                     SpaceEventKind::Changed(change)
                 }
             }
@@ -1226,9 +1231,12 @@ async fn space_delivery<'engine>(
             event.kind.clone()
         };
         let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation)) else {
+            if let Some(change_taint) = pending_change_taint.take() {
+                change_taint.discard();
+            }
             continue;
         };
-        // Only record cross-space branch taint once the full event is admitted.
+        // Only record cross-space/secret branch taint once the full event is admitted.
         if lifecycle_closing {
             if permit.space().lifecycle == SpaceLifecycle::Active {
                 authorize_entry(ctx, &permit)?;
@@ -1237,6 +1245,9 @@ async fn space_delivery<'engine>(
             }
         } else {
             authorize_entry(ctx, &permit)?;
+        }
+        if let Some(change_taint) = pending_change_taint.take() {
+            change_taint.commit(ctx.auth());
         }
         let seq = if matches!(kind, SpaceEventKind::Lifecycle(_) | SpaceEventKind::Job(_))
             && !has_full_space_access(ctx)
@@ -1362,29 +1373,33 @@ async fn command_refresh<'engine>(
                 .await?;
             let permit = live.read(&ctx.budget).await?;
             can_view_entry(ctx, &permit)?;
-            if visible.is_none() {
+            let Some((_change, change_taint)) = visible else {
                 if permit.head() != head && head_retries < MAX_HEAD_RETRIES {
                     head_retries += 1;
                     continue;
                 }
                 command.proof = None;
                 continue;
-            }
+            };
             if permit.head() != head {
                 head_retries += 1;
                 if head_retries < MAX_HEAD_RETRIES {
+                    change_taint.discard();
                     continue;
                 }
                 if !can_confirm_change_at_current_head(ctx, &permit, proof)? {
+                    change_taint.discard();
                     command.proof = None;
                     return Ok(None);
                 }
             }
             let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation))
             else {
+                change_taint.discard();
                 continue;
             };
             authorize_entry(ctx, &permit)?;
+            change_taint.commit(ctx.auth());
             return Ok(Some(EventDelivery {
                 seq: command.range.last_seq,
                 floor: command.range.last_seq,

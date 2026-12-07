@@ -607,9 +607,15 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                         return Err(DomainError::ResourceNotFound.into());
                     }
                     ability_space_ids.insert(request.primary.space_id.clone());
-                    if let Some(inst) = resolved.auth.instance_space()
-                        && resolved.auth.spaces().contains_key(inst)
-                    {
+                    if let Some(inst) = resolved.auth.instance_space() {
+                        let has_inst_skill_grant =
+                            resolved.auth.spaces().get(inst).is_some_and(|grant| {
+                                grant.read_classes.contains(&DocClass::Skill)
+                                    && grant.project_root.is_none()
+                            });
+                        if !has_inst_skill_grant {
+                            return Err(DomainError::AccessDenied.into());
+                        }
                         if !disclosure_space_ids.contains(inst) && !ability_space_ids.contains(inst)
                         {
                             optional_shadow_instance = Some(inst.clone());

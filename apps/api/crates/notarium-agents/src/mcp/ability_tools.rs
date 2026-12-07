@@ -470,8 +470,10 @@ fn in_app_allows_system_abilities(call: &ToolCallContext<'_>) -> bool {
 }
 
 /// Fail-closed entry gate for explicit cross-Space ability access under
-/// `InAppProvider`: secondary Shared Spaces must be Space-wide
-/// consented with `DocClass::Skill`, and branch taint + egress witnesses are
+/// `InAppProvider`: secondary Shared Spaces must be Space-wide consented with
+/// `DocClass::Skill`, and branch taint + egress witnesses are staged on
+/// `call.auth.taint()` and settled only on `Ok` or `commits_on_error` /
+/// forced-cursor exits so transient failures roll back cleanly.
 #[derive(Default)]
 struct AbilityErrorWitnesses {
     skill_spaces: BTreeSet<SpaceId>,
@@ -500,6 +502,9 @@ impl AbilityErrorWitnesses {
         let should_commit =
             force_commit || notarium_core::auth::PendingTaint::commits_on_error(error);
         if should_commit {
+            if force_commit {
+                call.preserve_egress_on_transient_error();
+            }
             let (added_projects, added_skills) = call.added_space_witnesses_since(&checkpoint);
             call.rollback_egress(checkpoint);
             for space_id in added_projects {
@@ -518,7 +523,7 @@ impl AbilityErrorWitnesses {
                 call.witness_foreign_space_error(space_id, super::ForeignSpaceWitnessKind::Skill)?;
             }
             if foreign_observed {
-                call.commit_external_read();
+                call.auth.taint().mark_external_read();
             }
         } else {
             call.rollback_egress(checkpoint);
@@ -1573,22 +1578,43 @@ async fn resolve_ability(
         .or_else(|| target_scope.project.as_ref().map(|p| &p.space_id));
 
     if let Some(identity) = parse_explicit_identity_scoped(call, selector, scoped_space).await? {
-        if !external
-            && let AbilityIdentity::Note { note } = &identity
-            && is_foreign_non_instance(call, &note.space_id)
-        {
-            let matching_proj = target_scope
-                .project
-                .as_ref()
-                .filter(|p| p.space_id == note.space_id);
-            let _ = admit_and_witness_foreign_ability_target(
-                call,
-                &mut target_scope.space_cache,
-                &note.space_id,
-                matching_proj,
-                err_witnesses,
-            )
-            .await?;
+        if !external && let AbilityIdentity::Note { note } = &identity {
+            if is_foreign_non_instance(call, &note.space_id) {
+                let matching_proj = target_scope
+                    .project
+                    .as_ref()
+                    .filter(|p| p.space_id == note.space_id);
+                let _ = admit_and_witness_foreign_ability_target(
+                    call,
+                    &mut target_scope.space_cache,
+                    &note.space_id,
+                    matching_proj,
+                    err_witnesses,
+                )
+                .await?;
+            } else if call.auth.is_instance_space(&note.space_id) {
+                let inst_scope = match target_scope.space_cache.get(&note.space_id) {
+                    Some(Some(cached)) => cached.clone(),
+                    _ => {
+                        let fetched = session::space(call, &note.space_id)
+                            .await
+                            .map_err(|err| call.collapse_hidden(err))?;
+                        target_scope
+                            .space_cache
+                            .insert(note.space_id.clone(), Some(fetched.clone()));
+                        fetched
+                    }
+                };
+                match call.provider_selection(&inst_scope).await {
+                    Ok(Some(sel)) if sel.policy.allowed_classes.contains(&DocClass::Skill) => {}
+                    Ok(None) => {}
+                    Ok(_) => return Err(DomainError::ResourceNotFound.into()),
+                    Err(err) if corpus::hidden(&err) => {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         }
         if matches!(identity, AbilityIdentity::System { .. })
             && !in_app_allows_system_abilities(call)
@@ -1741,7 +1767,7 @@ async fn read_ability_body(
             };
             let foreign = is_foreign_non_instance(call, &note.space_id);
             if foreign {
-                call.commit_external_read();
+                call.auth.taint().mark_external_read();
             }
             if !matches!(call.target, EgressTarget::ExternalMcp)
                 && carrier_text.len() > MAX_IN_APP_BODY_BYTES
@@ -2293,6 +2319,7 @@ async fn pack_attached_skills(
                 } else if used_tokens.saturating_add(name_tokens) <= budget_tokens {
                     *used_tokens = used_tokens.saturating_add(name_tokens);
                     *foreign_observed |= skill_foreign;
+                    err_witnesses.record_ability_identity(call, &skill.reference.identity);
                     omitted_skills.push(json!({
                         "ref": skill.reference.identity.mute_key(),
                         "name": skill.name,
@@ -2600,7 +2627,7 @@ async fn use_ability(
         return Err(error);
     }
     if foreign_observed {
-        call.commit_external_read();
+        call.auth.taint().mark_external_read();
     }
     outcome
 }
@@ -2805,7 +2832,7 @@ async fn load_pinned_role_snapshot(
                 Ok(summary) => summary,
                 Err(err) => {
                     if foreign && notarium_core::auth::PendingTaint::commits_on_error(&err) {
-                        call.commit_external_read();
+                        call.auth.taint().mark_external_read();
                     }
                     return Err(err);
                 }
@@ -2815,7 +2842,7 @@ async fn load_pinned_role_snapshot(
                 || live.lifecycle != Lifecycle::Active
             {
                 if foreign {
-                    call.commit_external_read();
+                    call.auth.taint().mark_external_read();
                 }
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -2841,13 +2868,13 @@ async fn load_pinned_role_snapshot(
                 || metadata.current_lifecycle() != Lifecycle::Active
             {
                 if foreign {
-                    call.commit_external_read();
+                    call.auth.taint().mark_external_read();
                 }
                 return Err(DomainError::ResourceNotFound.into());
             }
             let carrier_text = corpus::note_document(call, &ctx, &snapshot.document).await?;
             if foreign {
-                call.commit_external_read();
+                call.auth.taint().mark_external_read();
             }
             if !matches!(call.target, EgressTarget::ExternalMcp)
                 && carrier_text.len() > MAX_IN_APP_BODY_BYTES
@@ -2997,7 +3024,7 @@ async fn replay_pinned_role_payload(
         return Err(error);
     }
     if foreign_observed {
-        call.commit_external_read();
+        call.auth.taint().mark_external_read();
     }
     outcome
 }

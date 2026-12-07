@@ -768,7 +768,12 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_seq", Int, false),
             col("updated_seq", Int, false),
         ],
-        indexes: &["idx_content_jobs_claim", "idx_content_jobs_created_seq"],
+        indexes: &[
+            "idx_content_jobs_queued",
+            "idx_content_jobs_running_lease",
+            "idx_content_jobs_created_seq",
+            "idx_content_jobs_state_created_seq",
+        ],
         history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {

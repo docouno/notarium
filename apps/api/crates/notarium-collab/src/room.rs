@@ -630,9 +630,13 @@ impl Room {
                 let mut room = room;
                 let result = room.run(receiver, &lifecycle, shutdown).await;
                 stop.settled = result.is_ok();
+                let close = match &result {
+                    Ok(()) => SessionClose::POLICY,
+                    Err(error) => crate::session::close_for_auth_error(error),
+                };
                 for peer in room.peers.values() {
                     if !peer.outbound.guard.stopped().is_cancelled() {
-                        peer.outbound.guard.close(SessionClose::POLICY);
+                        peer.outbound.guard.close(close);
                     }
                 }
                 if let Err(error) = result {
@@ -961,14 +965,20 @@ impl Room {
             {
                 return JoinOutcome::RoomClosing;
             }
-            Err(PortError::Domain(_)) => return JoinOutcome::Denied,
-            Err(_) => return JoinOutcome::Unavailable,
+            Err(error) => {
+                return if crate::session::close_for_auth_error(&error) == SessionClose::UNAVAILABLE
+                {
+                    JoinOutcome::Unavailable
+                } else {
+                    JoinOutcome::Denied
+                };
+            }
         };
-        if Instant::now() >= deadline
-            || !is_authorized(&ctx, role, &facts)
-            || outbound.guard.check().is_err()
-        {
+        if outbound.guard.check().is_err() || !is_authorized(&ctx, role, &facts) {
             return JoinOutcome::Denied;
+        }
+        if Instant::now() >= deadline {
+            return JoinOutcome::Unavailable;
         }
         let ready = LineageReady {
             history_incarnation: self.lease.scope.incarnation,

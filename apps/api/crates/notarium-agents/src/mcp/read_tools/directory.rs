@@ -176,7 +176,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             Err(error) if corpus::hidden(&error) => {
                 if previous.is_some() {
                     if foreign_space && targeted_project {
-                        call.commit_external_read();
+                        call.auth.taint().mark_external_read();
                     }
                     return Err(invalid(ValidationReason::CursorStale));
                 }
@@ -194,7 +194,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 {
                     if previous.is_some() {
                         if foreign_space && targeted_project {
-                            call.commit_external_read();
+                            call.auth.taint().mark_external_read();
                         }
                         return Err(invalid(ValidationReason::CursorStale));
                     }
@@ -205,7 +205,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     Err(_) => {
                         if previous.is_some() {
                             if foreign_space && targeted_project {
-                                call.commit_external_read();
+                                call.auth.taint().mark_external_read();
                             }
                             return Err(invalid(ValidationReason::CursorStale));
                         }
@@ -222,7 +222,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             Err(_) => {
                 if previous.is_some() {
                     if foreign_space && targeted_project {
-                        call.commit_external_read();
+                        call.auth.taint().mark_external_read();
                     }
                     return Err(invalid(ValidationReason::CursorStale));
                 }
@@ -627,16 +627,20 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     .await;
     if let Err(error) = outcome {
         call.rollback_egress(err_checkpoint);
-        let should_witness_space = if foreign_space {
-            targeted_project
-                || has_previous
-                || args.path.is_some()
-                || !args.fields.is_empty()
-                || notarium_core::auth::PendingTaint::commits_on_error(&error)
-        } else {
-            notarium_core::auth::PendingTaint::commits_on_error(&error)
-        };
-        if should_witness_space {
+        let foreign_cursor_incarnation = foreign_space
+            && has_previous
+            && matches!(
+                &error,
+                PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                    if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+            );
+        if foreign_space
+            && (foreign_cursor_incarnation
+                || notarium_core::auth::PendingTaint::commits_on_error(&error))
+        {
+            if foreign_cursor_incarnation {
+                call.preserve_egress_on_transient_error();
+            }
             call.witness_foreign_space_error(
                 &scope.scope().space_id,
                 super::super::ForeignSpaceWitnessKind::Metadata,
