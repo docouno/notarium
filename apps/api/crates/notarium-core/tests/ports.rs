@@ -1954,7 +1954,8 @@ fn resolve_approved_abilities_enforces_all_fail_closed_guards() {
         ));
     }
 
-    // 5. Foreign ability note AND caller/override `instance_space` spoofing -> ResourceNotFound.
+    // 5. Foreign ability note -> ResourceNotFound; override `instance_space` spoofing or
+    //    stripping -> AccessDenied (even with empty abilities or shadow_check_mutes).
     assert!(matches!(
         make_req(ApprovedAbilitiesPin {
             abilities: vec![foreign_ref.clone()],
@@ -1965,23 +1966,39 @@ fn resolve_approved_abilities_enforces_all_fail_closed_guards() {
         Err(DomainError::ResourceNotFound)
     ));
     let spoofed_inst_override = make_keeper(
+        owner.clone(),
+        grant.clone(),
+        sched_cred.clone(),
+        run.clone(),
+        primary.space_id.clone(),
+        Some(foreign_id),
+        Some(log_a.clone()),
+    );
+    let stripped_inst_override = make_keeper(
         owner,
         grant,
         sched_cred,
         run,
         primary.space_id.clone(),
-        Some(foreign_id),
+        None,
         Some(log_a),
     );
-    assert!(matches!(
-        make_req(ApprovedAbilitiesPin {
-            abilities: vec![foreign_ref],
-            auth: Some(spoofed_inst_override),
-            shadow_check_mutes: None,
-        })
-        .resolve_approved_abilities(&keeper),
-        Err(DomainError::ResourceNotFound)
-    ));
+    for bad_inst in [spoofed_inst_override, stripped_inst_override] {
+        for (abilities, shadow) in [
+            (vec![foreign_ref.clone()], None),
+            (Vec::new(), Some(BTreeSet::new())),
+        ] {
+            assert!(matches!(
+                make_req(ApprovedAbilitiesPin {
+                    abilities,
+                    auth: Some(bad_inst.clone()),
+                    shadow_check_mutes: shadow,
+                })
+                .resolve_approved_abilities(&keeper),
+                Err(DomainError::AccessDenied)
+            ));
+        }
+    }
 }
 
 #[test]
@@ -2147,13 +2164,56 @@ fn branch_taint_bitmask_preserves_secret_bits_and_finish_boundary_commits_cursor
     assert_eq!(pending.bits(), TAINT_SECRET_CONTENT);
     pending.discard();
 
-    // PendingTaint::finish_boundary MUST commit on post-boundary CursorStale (fail-closed).
-    let clean = EngineAuthContext::for_human(VerifiedHuman::attest(owner, grant, spaces, false));
-    let stale_err: Result<(), PortError> =
-        Err(DomainError::validation(ValidationReason::CursorStale).into());
-    let _ = PendingTaint::external().finish_boundary(&clean, stale_err);
-    assert!(
-        clean.taint().has_external_read(),
-        "post-boundary CursorStale must commit boundary taint"
+    // PendingTaint::finish_boundary MUST commit on post-boundary CursorStale AND
+    // CursorScopeMismatch (fail-closed).
+    for reason in [
+        ValidationReason::CursorStale,
+        ValidationReason::CursorScopeMismatch,
+    ] {
+        let clean = EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            grant.clone(),
+            spaces.clone(),
+            false,
+        ));
+        let err: Result<(), PortError> = Err(DomainError::validation(reason).into());
+        let _ = PendingTaint::external().finish_boundary(&clean, err);
+        assert!(
+            clean.taint().has_external_read(),
+            "post-boundary {reason:?} must commit boundary taint"
+        );
+    }
+
+    // ClassEgressFence::{chat_transcript, chat} must preserve exact TAINT_SECRET_CONTENT
+    // bits without fabricating TAINT_EXTERNAL_SPACE.
+    let transcript_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.clone(),
+        grant.clone(),
+        spaces.clone(),
+        false,
+    ));
+    let chat_content = CanonicalChatContent::from_canonical_mask(
+        space_obj.clone(),
+        ChatThreadId::from_bytes([0x63; 16]),
+        ThreadEntrySeq::new(1).unwrap(),
+        TAINT_SECRET_CONTENT,
+        "secret reply".into(),
+        ContentDigest::from_bytes([0x63; 32]),
+        None,
     );
+    assert_eq!(
+        ClassEgressFence::chat_transcript(&chat_content, &transcript_auth).unwrap(),
+        "secret reply"
+    );
+    assert_eq!(transcript_auth.taint().bits(), TAINT_SECRET_CONTENT);
+
+    let fence_auth =
+        EngineAuthContext::for_human(VerifiedHuman::attest(owner, grant, spaces, false));
+    let policy = ProviderPolicy {
+        provider: ProviderResourceId::from_bytes([0x64; 16]),
+        allowed_classes: BTreeSet::from([DocClass::UserDoc]),
+        audience: ProviderAudience::Personal { consented: true },
+    };
+    let _ = ClassEgressFence::chat(chat_content, &fence_auth, &policy).unwrap();
+    assert_eq!(fence_auth.taint().bits(), TAINT_SECRET_CONTENT);
 }

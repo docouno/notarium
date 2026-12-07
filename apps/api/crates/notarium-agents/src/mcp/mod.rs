@@ -1027,11 +1027,7 @@ impl<'a> ToolCallContext<'a> {
     }
 
     pub(super) fn collapse_hidden(&self, error: PortError) -> PortError {
-        if self.is_in_app() && corpus::hidden(&error) {
-            DomainError::ResourceNotFound.into()
-        } else {
-            error
-        }
+        collapse_hidden_error(self.is_in_app(), error)
     }
 
     pub(super) async fn narrowed_space(
@@ -1802,7 +1798,7 @@ impl<'a> ToolCallContext<'a> {
                 .is_some_and(|pin| space != pin && !self.auth.is_instance_space(space))
         };
         let mut guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
-        let has_foreign = self.auth.taint().is_tainted()
+        let has_foreign = self.auth.taint().has_external_read()
             || space_id.is_some_and(is_foreign)
             || guard.spaces().iter().any(is_foreign);
         let mut candidate = guard.clone();
@@ -1811,6 +1807,7 @@ impl<'a> ToolCallContext<'a> {
             || candidate.spaces().len() > MAX_PROVIDER_SOURCE_SPACES
         {
             drop(guard);
+            self.commit_staged_taint();
             if has_foreign {
                 self.commit_external_read();
             }
@@ -1942,6 +1939,14 @@ fn classify_failure(error: &PortError) -> (AgentOutcome, Option<AgentFailure>) {
     }
 }
 
+fn collapse_hidden_error(in_app: bool, error: PortError) -> PortError {
+    if in_app && corpus::hidden(&error) {
+        DomainError::ResourceNotFound.into()
+    } else {
+        error
+    }
+}
+
 fn invalid(reason: ValidationReason) -> PortError {
     DomainError::validation(reason).into()
 }
@@ -2070,5 +2075,55 @@ mod tests {
             derive_key("notarium.mcp.test.v1", &[b"ab", b"c"]),
             derive_key("notarium.mcp.test.v1", &[b"a", b"bc"])
         );
+    }
+
+    #[test]
+    fn collapse_hidden_masks_only_hidden_errors_for_in_app_provider() {
+        let hidden_cases: Vec<PortError> = vec![
+            DomainError::ResourceNotFound.into(),
+            DomainError::AccessDenied.into(),
+            DomainError::SpaceReadOnly.into(),
+            DomainError::Provider {
+                error: notarium_core::ports::ProviderErrorCode::Unavailable,
+            }
+            .into(),
+            DomainError::validation(ValidationReason::ClassEgressForbidden).into(),
+            DomainError::validation(ValidationReason::ProviderConsentRequired).into(),
+        ];
+        for err in hidden_cases {
+            assert!(
+                corpus::hidden(&err),
+                "expected error to be classified hidden: {err:?}"
+            );
+            assert!(
+                matches!(
+                    collapse_hidden_error(true, err.clone()),
+                    PortError::Domain(DomainError::ResourceNotFound)
+                ),
+                "InAppProvider must collapse hidden error {err:?} to ResourceNotFound"
+            );
+            assert_eq!(
+                collapse_hidden_error(false, err.clone()),
+                err,
+                "ExternalMcp must preserve hidden error verbatim"
+            );
+        }
+
+        let preserved_cases: Vec<PortError> = vec![
+            DomainError::AbilityWriteForbidden.into(),
+            DomainError::validation(ValidationReason::InvalidQuery).into(),
+            DomainError::validation(ValidationReason::BudgetExceeded).into(),
+            DomainError::CrossSpaceTainted.into(),
+            DomainError::RevisionConflict {
+                current: RevisionId::from_bytes([0x11; 16]),
+                lineage: None,
+            }
+            .into(),
+        ];
+        for err in preserved_cases {
+            assert!(!corpus::hidden(&err));
+            assert_eq!(collapse_hidden_error(true, err.clone()), err);
+            assert_eq!(collapse_hidden_error(false, err.clone()), err);
+        }
     }
 }

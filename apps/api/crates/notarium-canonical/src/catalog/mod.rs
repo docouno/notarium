@@ -524,23 +524,57 @@ impl ControlCatalogPort for CanonicalStore {
                     } else {
                         None
                     };
-                    let mut items = Vec::with_capacity(rows.len());
+                    let mut folder_ids = Vec::with_capacity(rows.len());
+                    for (id, _) in &rows {
+                        folder_ids.push(FolderId::parse(id)?);
+                    }
                     let mut ancestry_cache = crate::domain::common::FolderAncestryCache::default();
-                    for (id, _) in rows {
+                    let preloaded_rows = if folder_ids.is_empty() {
+                        std::collections::BTreeMap::new()
+                    } else {
+                        ancestry_cache
+                            .preload_batch_tx(tx, &rec.space.id, &folder_ids)
+                            .await?;
+                        crate::domain::common::load_folder_heads_batch_tx(
+                            tx,
+                            &rec.space.id,
+                            &folder_ids,
+                        )
+                        .await?
+                    };
+                    let mut items = Vec::with_capacity(rows.len());
+                    for folder_id in folder_ids {
+                        let Some(row) = preloaded_rows.get(&folder_id) else {
+                            continue;
+                        };
                         let reference = FolderRef {
                             space_id: rec.space.id.clone(),
-                            folder_id: FolderId::parse(&id)?,
+                            folder_id: folder_id.clone(),
                         };
-                        match folder_metadata_cached(
-                            tx,
-                            ctx.auth(),
-                            &rec,
-                            reference,
-                            &mut ancestry_cache,
-                        )
-                        .await
+                        let ancestry = match ancestry_cache
+                            .load_ancestry_tx(tx, &rec.space.id, &folder_id, true)
+                            .await
                         {
-                            Ok((folder, row)) => items.push(project_info(folder, row)?),
+                            Ok(ancestry) => ancestry,
+                            Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
+                            Err(error) => return Err(error),
+                        };
+                        if ctx
+                            .auth()
+                            .can_view_folder(&rec.space, &folder_id, &ancestry.ancestors)
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let folder = CatalogFolder {
+                            reference,
+                            space: rec.space.clone(),
+                            lifecycle: row.lifecycle,
+                            ancestor_folders: ancestry.ancestors,
+                            write_locked: ancestry.write_locked,
+                        };
+                        match project_info(folder, row.clone()) {
+                            Ok(info) => items.push(info),
                             Err(PortError::Domain(DomainError::ResourceNotFound)) => (),
                             Err(error) => return Err(error),
                         }
@@ -572,6 +606,10 @@ impl ControlCatalogPort for CanonicalStore {
         folders: Vec<FolderRef>,
     ) -> PortFuture<'_, std::collections::BTreeSet<FolderRef>> {
         Box::pin(async move {
+            const MAX_CATALOG_BATCH: usize = 2048;
+            if folders.len() > MAX_CATALOG_BATCH {
+                return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+            }
             let mut by_space: std::collections::BTreeMap<SpaceId, Vec<FolderId>> =
                 std::collections::BTreeMap::new();
             for reference in folders {
@@ -591,17 +629,20 @@ impl ControlCatalogPort for CanonicalStore {
             if by_space.is_empty() {
                 return Ok(visible);
             }
-            let budget = ctx.budget.clone();
+            let deadline =
+                crate::domain::common::CommandDeadline::start(&ctx.budget, "visible_folders_batch");
             let auth = ctx.auth().clone();
             for (space_id, mut folder_ids) in by_space {
                 folder_ids.sort();
                 folder_ids.dedup();
                 for chunk in folder_ids.chunks(200) {
+                    let mut iter_budget = ctx.budget.clone();
+                    iter_budget.remaining = deadline.remaining(&ctx.budget)?;
                     let space_id = space_id.clone();
                     let chunk = chunk.to_vec();
                     let auth = auth.clone();
                     let chunk_visible = self
-                        .with_read_tx_budget(Some(&budget), move |tx| {
+                        .with_read_tx_budget(Some(&iter_budget), move |tx| {
                             Box::pin(async move {
                                 let rec = match load_space_record(tx, &space_id).await {
                                     Ok(rec) if rec.space.lifecycle == SpaceLifecycle::Active => rec,
@@ -611,22 +652,17 @@ impl ControlCatalogPort for CanonicalStore {
                                     )) => return Ok(Vec::new()),
                                     Err(error) => return Err(error),
                                 };
-                                let rows = crate::domain::common::load_folder_heads_batch_tx(
-                                    tx, &space_id, &chunk,
-                                )
-                                .await?;
                                 let mut ancestry =
                                     crate::domain::common::FolderAncestryCache::default();
-                                let mut active_ids = Vec::with_capacity(rows.len());
-                                for (folder_id, row) in rows {
-                                    let is_active = row.lifecycle == Lifecycle::Active;
-                                    ancestry.insert_preloaded_row(space_id.clone(), row);
-                                    if is_active {
-                                        active_ids.push(folder_id);
+                                ancestry.preload_batch_tx(tx, &space_id, &chunk).await?;
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for folder_id in chunk {
+                                    if !ancestry
+                                        .cached_row(&space_id, &folder_id)
+                                        .is_some_and(|row| row.lifecycle == Lifecycle::Active)
+                                    {
+                                        continue;
                                     }
-                                }
-                                let mut out = Vec::with_capacity(active_ids.len());
-                                for folder_id in active_ids {
                                     let loaded = match ancestry
                                         .load_ancestry_tx(tx, &space_id, &folder_id, true)
                                         .await
@@ -674,22 +710,31 @@ impl ControlCatalogPort for CanonicalStore {
                     if reference.space_id != rec.space.id {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    let row =
-                        load_folder_head_row(tx, &reference.space_id, &reference.folder_id).await?;
+                    let mut ancestry_cache = crate::domain::common::FolderAncestryCache::default();
+                    ancestry_cache
+                        .preload_batch_tx(
+                            tx,
+                            &reference.space_id,
+                            std::slice::from_ref(&reference.folder_id),
+                        )
+                        .await?;
+                    let row = ancestry_cache
+                        .cached_row(&reference.space_id, &reference.folder_id)
+                        .ok_or(DomainError::ResourceNotFound)?;
                     if row.lifecycle == Lifecycle::Purged {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    let mut ancestry_cache = crate::domain::common::FolderAncestryCache::default();
-                    ancestry_cache.insert_preloaded_row(rec.space.id.clone(), row.clone());
+                    let mut has_trashed = row.lifecycle == Lifecycle::Trashed;
                     let ancestry = ancestry_cache
                         .load_ancestry_tx(tx, &reference.space_id, &reference.folder_id, false)
                         .await?;
-                    let mut has_trashed = row.lifecycle == Lifecycle::Trashed;
                     for anc_id in &ancestry.ancestors {
                         if anc_id == &reference.folder_id {
                             continue;
                         }
-                        let anc_row = load_folder_head_row(tx, &reference.space_id, anc_id).await?;
+                        let anc_row = ancestry_cache
+                            .cached_row(&reference.space_id, anc_id)
+                            .ok_or(DomainError::ResourceNotFound)?;
                         if anc_row.lifecycle == Lifecycle::Purged {
                             return Err(DomainError::ResourceNotFound.into());
                         }
@@ -787,6 +832,10 @@ impl ControlCatalogPort for CanonicalStore {
         notes: Vec<NoteRef>,
     ) -> PortFuture<'_, std::collections::BTreeSet<NoteRef>> {
         Box::pin(async move {
+            const MAX_CATALOG_BATCH: usize = 2048;
+            if notes.len() > MAX_CATALOG_BATCH {
+                return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+            }
             let mut by_space: std::collections::BTreeMap<SpaceId, Vec<NoteId>> =
                 std::collections::BTreeMap::new();
             for reference in notes {
@@ -806,17 +855,20 @@ impl ControlCatalogPort for CanonicalStore {
             if by_space.is_empty() {
                 return Ok(visible);
             }
-            let budget = ctx.budget.clone();
+            let deadline =
+                crate::domain::common::CommandDeadline::start(&ctx.budget, "visible_notes_batch");
             let auth = ctx.auth().clone();
             for (space_id, mut note_ids) in by_space {
                 note_ids.sort();
                 note_ids.dedup();
                 for chunk in note_ids.chunks(200) {
+                    let mut iter_budget = ctx.budget.clone();
+                    iter_budget.remaining = deadline.remaining(&ctx.budget)?;
                     let space_id = space_id.clone();
                     let chunk = chunk.to_vec();
                     let auth = auth.clone();
                     let chunk_visible = self
-                        .with_read_tx_budget(Some(&budget), move |tx| {
+                        .with_read_tx_budget(Some(&iter_budget), move |tx| {
                             Box::pin(async move {
                                 let rec = match load_space_record(tx, &space_id).await {
                                     Ok(rec) if rec.space.lifecycle == SpaceLifecycle::Active => rec,
@@ -848,16 +900,9 @@ impl ControlCatalogPort for CanonicalStore {
                                 let mut ancestry =
                                     crate::domain::common::FolderAncestryCache::default();
                                 if !parent_ids.is_empty() {
-                                    let folder_rows =
-                                        crate::domain::common::load_folder_heads_batch_tx(
-                                            tx,
-                                            &space_id,
-                                            &parent_ids,
-                                        )
+                                    ancestry
+                                        .preload_batch_tx(tx, &space_id, &parent_ids)
                                         .await?;
-                                    for (_, row) in folder_rows {
-                                        ancestry.insert_preloaded_row(space_id.clone(), row);
-                                    }
                                 }
                                 let mut out = Vec::with_capacity(heads.len());
                                 for (note_id, head) in heads {

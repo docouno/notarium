@@ -82,6 +82,7 @@ macro_rules! chat_fetch_scalar {
 pub struct ProjectionChatHead {
     pub thread: ChatThread,
     pub title: String,
+    pub taint_mask: u32,
 }
 
 impl ProjectionChatHead {
@@ -90,9 +91,22 @@ impl ProjectionChatHead {
         revision: RevisionId,
         updated_seq: SpaceSeq,
         meta: ThreadRevisionMetadata,
+        live_taint_mask: Option<i64>,
     ) -> Self {
+        let live_mask = live_taint_mask
+            .filter(|&raw| raw > 0)
+            .map(|raw| u32::try_from(raw).unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE))
+            .unwrap_or(0);
+        let taint_mask = if live_mask != 0 {
+            live_mask
+        } else if meta.tainted {
+            notarium_core::auth::TAINT_EXTERNAL_SPACE
+        } else {
+            0
+        };
         Self {
             title: meta.title.clone(),
+            taint_mask,
             thread: ChatThread {
                 id: meta.thread_id,
                 space: scope.space_id.clone(),
@@ -105,7 +119,7 @@ impl ProjectionChatHead {
                 head: meta.head_leaf_seq,
                 revision,
                 updated_seq,
-                tainted: meta.tainted,
+                tainted: taint_mask != 0,
             },
         }
     }
@@ -728,10 +742,13 @@ const SQLITE_READ_HEADS_BATCH: &str = "WITH picked(rev_id) AS MATERIALIZED (
     )
     FROM json_each(?4) j
 )
-SELECT r.entity_key, r.rev_id, r.visibility_seq, r.metadata_msgpack
+SELECT r.entity_key, r.rev_id, r.visibility_seq, r.metadata_msgpack,
+       COALESCE(ct.ext_space_tainted_mask, 0)
 FROM picked
 CROSS JOIN revisions r
   ON r.space_id = ?1 AND r.rev_id = picked.rev_id
+LEFT JOIN chat_threads ct
+  ON ct.space_id = ?1 AND ct.thread_id = r.entity_key
 WHERE picked.rev_id IS NOT NULL";
 
 pub(crate) async fn read_heads_batch(
@@ -746,11 +763,12 @@ pub(crate) async fn read_heads_batch(
     let space = scope.space_id.as_str();
     let incarnation = scope.incarnation.as_bytes().as_slice();
     let cut = cutoff.get() as i64;
-    let rows: Vec<(String, String, i64, Vec<u8>)> = match tx {
+    let rows: Vec<(String, String, i64, Vec<u8>, i64)> = match tx {
         BackendConn::Postgres(conn) => {
             let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
             sqlx::query_as(
-                "SELECT r.entity_key, r.rev_id, r.visibility_seq, r.metadata_msgpack
+                "SELECT r.entity_key, r.rev_id, r.visibility_seq, r.metadata_msgpack,
+                        COALESCE(ct.ext_space_tainted_mask, 0)::BIGINT
                  FROM unnest($3::text[]) AS k(entity_key)
                  CROSS JOIN LATERAL (
                      SELECT entity_key, rev_id, visibility_seq, metadata_msgpack
@@ -759,7 +777,9 @@ pub(crate) async fn read_heads_batch(
                        AND entity_key = k.entity_key AND visibility_seq <= $4
                      ORDER BY visibility_seq DESC, space_seq DESC
                      LIMIT 1
-                 ) r",
+                 ) r
+                 LEFT JOIN chat_threads ct
+                   ON ct.space_id = $1 AND ct.thread_id = r.entity_key",
             )
             .bind(space)
             .bind(incarnation)
@@ -775,7 +795,7 @@ pub(crate) async fn read_heads_batch(
                 let encoded = serde_json::to_string(chunk).map_err(|err| {
                     internal_not_committed("encode_projection_chat_head_keys", err.to_string())
                 })?;
-                let part: Vec<(String, String, i64, Vec<u8>)> =
+                let part: Vec<(String, String, i64, Vec<u8>, i64)> =
                     sqlx::query_as(SQLITE_READ_HEADS_BATCH)
                         .bind(space)
                         .bind(incarnation)
@@ -790,7 +810,7 @@ pub(crate) async fn read_heads_batch(
         }
     };
     let mut out = HashMap::with_capacity(rows.len());
-    for (entity_key, rev_id, vis_seq, meta_bytes) in rows {
+    for (entity_key, rev_id, vis_seq, meta_bytes, live_mask) in rows {
         let RevisionMetadataPayload::Thread(meta) =
             RevisionMetadataEnvelope::decode(&meta_bytes)?.payload
         else {
@@ -803,6 +823,7 @@ pub(crate) async fn read_heads_batch(
                 RevisionId::parse(&rev_id)?,
                 crate::codec::i64_to_space_seq(vis_seq)?,
                 meta,
+                Some(live_mask),
             ),
         );
     }
@@ -821,11 +842,30 @@ pub(crate) async fn read_head(
     let RevisionMetadataPayload::Thread(meta) = revision.metadata.payload else {
         return Err(corrupt("non-thread payload in a thread revision"));
     };
+    let live_mask: Option<i64> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(
+            "SELECT ext_space_tainted_mask FROM chat_threads WHERE space_id = ?1 AND thread_id = ?2",
+        )
+        .bind(scope.space_id.as_str())
+        .bind(key)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(sqlite_read_error)?,
+        BackendConn::Postgres(conn) => sqlx::query_scalar(
+            "SELECT ext_space_tainted_mask::BIGINT FROM chat_threads WHERE space_id = $1 AND thread_id = $2",
+        )
+        .bind(scope.space_id.as_str())
+        .bind(key)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(pg_chat_read_error)?,
+    };
     Ok(Some(ProjectionChatHead::at_revision(
         scope,
         revision.revision_id,
         revision.visibility_seq,
         meta,
+        live_mask,
     )))
 }
 

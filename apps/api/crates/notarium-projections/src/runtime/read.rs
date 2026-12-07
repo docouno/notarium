@@ -521,6 +521,14 @@ impl ProjectionEngine {
                     }
                 }
             };
+            if !boundary_staged {
+                let permit = cut.live.try_read()?;
+                can_view_space_entry(&permit, ctx, &cut.root_folder_id, active_only)?;
+                ctx.auth()
+                    .check_space_boundary(permit.space())?
+                    .commit(ctx.auth());
+                boundary_staged = true;
+            }
             let (selections, overlay) = if let Some(receipts) = pending {
                 match self.try_exact(ctx, &cut, receipts).await {
                     Ok(Some(overlay)) => overlay,
@@ -537,18 +545,6 @@ impl ProjectionEngine {
             } else {
                 (Vec::new(), BTreeMap::new())
             };
-            if !boundary_staged {
-                let permit = cut.live.try_read()?;
-                can_view_space_entry(
-                    &permit,
-                    ctx,
-                    &cut.root_folder_id,
-                    matches!(query, Some(RetainedQuery::View(_))),
-                )?;
-                ctx.auth()
-                    .check_space_boundary(permit.space())?
-                    .commit(ctx.auth());
-            }
             return Ok(ChosenRead {
                 cut,
                 incomplete,
@@ -2096,6 +2092,15 @@ impl ViewGraphPort for ProjectionEngine {
                                 can_view_space_entry(permit, &ctx, permit.root_folder_id(), true)
                             })
                             .await?;
+                        // Phase 0 (zero taint): validate pure caller-side cursor scope/version
+                        // before staging Space-boundary taint or probing retained-read state.
+                        ctx.scope().check(&cursor.scope)?;
+                        if cursor.version != 1 {
+                            return Err(DomainError::validation(
+                                ValidationReason::CursorScopeMismatch,
+                            )
+                            .into());
+                        }
                         let staged = ctx.with_staged_taint();
                         let res: Result<ViewResult, PortError> = async {
                             let mut boundary_staged = false;
@@ -2112,6 +2117,12 @@ impl ViewGraphPort for ProjectionEngine {
                             };
                             if !boundary_staged {
                                 let live = state.cut.live.try_read()?;
+                                can_view_space_entry(
+                                    &live,
+                                    &staged,
+                                    &state.cut.root_folder_id,
+                                    true,
+                                )?;
                                 staged
                                     .auth()
                                     .check_space_boundary(live.space())?
@@ -2196,6 +2207,15 @@ impl ProjectionEngine {
                                 can_view_space_entry(permit, &ctx, permit.root_folder_id(), false)
                             })
                             .await?;
+                        // Phase 0 (zero taint): validate pure caller-side cursor scope/version
+                        // before staging Space-boundary taint or probing retained-read state.
+                        ctx.scope().check(&cursor.scope)?;
+                        if cursor.version != 1 {
+                            return Err(DomainError::validation(
+                                ValidationReason::CursorScopeMismatch,
+                            )
+                            .into());
+                        }
                         let staged = ctx.with_staged_taint();
                         let res: Result<FolderPage, PortError> = async {
                             let mut boundary_staged = false;
@@ -2212,6 +2232,12 @@ impl ProjectionEngine {
                             };
                             if !boundary_staged {
                                 let live = state.cut.live.try_read()?;
+                                can_view_space_entry(
+                                    &live,
+                                    &staged,
+                                    &state.cut.root_folder_id,
+                                    false,
+                                )?;
                                 staged
                                     .auth()
                                     .check_space_boundary(live.space())?
@@ -3303,127 +3329,141 @@ impl StructuralReadPort for ProjectionEngine {
                 ctx.check_current(&snapshot.scope)?;
                 drop(self.current_admission(self.active_generation())?);
                 let staged = ctx.with_staged_taint();
-                // A retained cut can use canonical hydration while this
-                // Space is still binding the newly selected generation.
-                let live = self
-                    .canonical
-                    .live_visibility_fence()
-                    .read_space(staged.scope(), &staged.budget)
-                    .await?;
-                let head = {
-                    let permit = live.read(&staged.budget).await?;
-                    can_view_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
-                    if snapshot.projected_seq < permit.required_erasure_seq() {
-                        return Err(stale());
-                    }
-                    permit.head()
-                };
-                if let Ok(current) = self.published_cut(staged.scope())
-                    && current.cut.generation == snapshot.generation
-                    && current.cut.projected_seq == snapshot.projected_seq
-                {
-                    let fast_staged = ctx.with_staged_taint();
-                    let hydrated = async {
-                        let index = self.open_index_async(&current).await?;
-                        let slots = notes
-                            .iter()
-                            .map(|note| index.dense_id(note))
-                            .collect::<Vec<_>>();
-                        let keys = slots.iter().filter_map(|slot| *slot).collect::<Vec<_>>();
-                        let mut cards = Vec::with_capacity(keys.len());
-                        for batch in keys.chunks(200) {
-                            cards.extend(
-                                self.hydrate_cards_at(
-                                    &fast_staged,
-                                    &current,
-                                    batch,
-                                    &BTreeMap::new(),
-                                    None,
-                                )
-                                .await?,
-                            );
-                            #[cfg(any(test, feature = "test-support"))]
-                            if cards.len() < keys.len() {
-                                pause_after_read_payload(&current, &fast_staged).await;
-                            }
-                        }
-                        let mut cards = cards.into_iter();
-                        let mut result: Vec<Option<NoteCard>> = slots
-                            .into_iter()
-                            .map(|slot| slot.and_then(|_| cards.next().flatten()))
-                            .collect();
-                        let permit = live.read(&fast_staged.budget).await?;
-                        let _admission = self.current_admission(current.cut.generation)?;
-                        if permit.space().lifecycle != SpaceLifecycle::Active {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        if current.cut.projected_seq < permit.required_erasure_seq() {
+                let res: Result<Vec<Option<NoteCard>>, PortError> = async {
+                    // A retained cut can use canonical hydration while this
+                    // Space is still binding the newly selected generation.
+                    let live = self
+                        .canonical
+                        .live_visibility_fence()
+                        .read_space(staged.scope(), &staged.budget)
+                        .await?;
+                    let head = {
+                        let permit = live.read(&staged.budget).await?;
+                        can_view_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
+                        // Stage Space-boundary taint immediately after Space admission and
+                        // BEFORE comparing `snapshot.projected_seq` against `required_erasure_seq()`,
+                        // so erasure-fence and canonical-fallback rejections cannot act as
+                        // zero-taint oracles.
+                        staged
+                            .auth()
+                            .check_space_boundary(permit.space())?
+                            .commit(staged.auth());
+                        if snapshot.projected_seq < permit.required_erasure_seq() {
                             return Err(stale());
                         }
-                        authorize_space_entry(
-                            &permit,
-                            &fast_staged,
-                            permit.root_folder_id(),
-                            true,
-                        )?;
-                        if permit.head() != head {
-                            for (card, id) in result.iter_mut().zip(&notes) {
-                                if card.is_some()
-                                    && ensure_active(&permit, &fast_staged, id).is_err()
-                                {
-                                    *card = None;
+                        permit.head()
+                    };
+                    if let Ok(current) = self.published_cut(staged.scope())
+                        && current.cut.generation == snapshot.generation
+                        && current.cut.projected_seq == snapshot.projected_seq
+                    {
+                        let fast_staged = ctx.with_staged_taint();
+                        let hydrated = async {
+                            let index = self.open_index_async(&current).await?;
+                            let slots = notes
+                                .iter()
+                                .map(|note| index.dense_id(note))
+                                .collect::<Vec<_>>();
+                            let keys = slots.iter().filter_map(|slot| *slot).collect::<Vec<_>>();
+                            let mut cards = Vec::with_capacity(keys.len());
+                            for batch in keys.chunks(200) {
+                                cards.extend(
+                                    self.hydrate_cards_at(
+                                        &fast_staged,
+                                        &current,
+                                        batch,
+                                        &BTreeMap::new(),
+                                        None,
+                                    )
+                                    .await?,
+                                );
+                                #[cfg(any(test, feature = "test-support"))]
+                                if cards.len() < keys.len() {
+                                    pause_after_read_payload(&current, &fast_staged).await;
                                 }
                             }
-                        }
-                        Ok::<_, PortError>(result)
-                    }
-                    .await;
-                    match hydrated {
-                        Ok(cards) => {
-                            ctx.commit_staged_taint(&fast_staged);
-                            return Ok(cards);
-                        }
-                        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                            if diagnostic.reason == ValidationReason::CursorStale =>
-                        {
-                            // Never fall back to canonical hydration if the snapshot cut
-                            // predates a hard-purge erasure fence.
-                            let permit = live.read(&staged.budget).await?;
-                            if snapshot.projected_seq < permit.required_erasure_seq() {
+                            let mut cards = cards.into_iter();
+                            let mut result: Vec<Option<NoteCard>> = slots
+                                .into_iter()
+                                .map(|slot| slot.and_then(|_| cards.next().flatten()))
+                                .collect();
+                            let permit = live.read(&fast_staged.budget).await?;
+                            let _admission = self.current_admission(current.cut.generation)?;
+                            if permit.space().lifecycle != SpaceLifecycle::Active {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            if current.cut.projected_seq < permit.required_erasure_seq() {
                                 return Err(stale());
                             }
+                            authorize_space_entry(
+                                &permit,
+                                &fast_staged,
+                                permit.root_folder_id(),
+                                true,
+                            )?;
+                            if permit.head() != head {
+                                for (card, id) in result.iter_mut().zip(&notes) {
+                                    if card.is_some()
+                                        && ensure_active(&permit, &fast_staged, id).is_err()
+                                    {
+                                        *card = None;
+                                    }
+                                }
+                            }
+                            Ok::<_, PortError>(result)
                         }
-                        Err(error) => return Err(error),
+                        .await;
+                        match hydrated {
+                            Ok(cards) => {
+                                staged.commit_staged_taint(&fast_staged);
+                                return Ok(cards);
+                            }
+                            Err(PortError::Domain(DomainError::ValidationFailed {
+                                diagnostic,
+                            })) if diagnostic.reason == ValidationReason::CursorStale => {
+                                // Never fall back to canonical hydration if the snapshot cut
+                                // predates a hard-purge erasure fence.
+                                let permit = live.read(&staged.budget).await?;
+                                if snapshot.projected_seq < permit.required_erasure_seq() {
+                                    return Err(stale());
+                                }
+                            }
+                            Err(error) => {
+                                staged.commit_staged_taint(&fast_staged);
+                                return Err(error);
+                            }
+                        }
                     }
-                }
-                // The fallback reads the projected command cut. The current
-                // admission and erasure fence are rechecked after the canonical call returns.
-                let mut historical = snapshot;
-                historical.canonical_seq = historical.projected_seq;
-                let mut cards = Vec::with_capacity(notes.len());
-                for batch in notes.chunks(200) {
-                    cards.extend(
-                        self.canonical
-                            .hydrate_cards(staged.clone(), historical.clone(), batch.to_vec())
-                            .await?,
-                    );
-                }
-                let permit = live.read(&staged.budget).await?;
-                let _admission = self.current_admission(self.active_generation())?;
-                if permit.space().lifecycle != SpaceLifecycle::Active {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                if historical.projected_seq < permit.required_erasure_seq() {
-                    return Err(stale());
-                }
-                authorize_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
-                for (card, id) in cards.iter_mut().zip(notes) {
-                    if card.is_some() && ensure_active(&permit, &staged, &id).is_err() {
-                        *card = None;
+                    // The fallback reads the projected command cut. The current
+                    // admission and erasure fence are rechecked after the canonical call returns.
+                    let mut historical = snapshot;
+                    historical.canonical_seq = historical.projected_seq;
+                    let mut cards = Vec::with_capacity(notes.len());
+                    for batch in notes.chunks(200) {
+                        cards.extend(
+                            self.canonical
+                                .hydrate_cards(staged.clone(), historical.clone(), batch.to_vec())
+                                .await?,
+                        );
                     }
+                    let permit = live.read(&staged.budget).await?;
+                    let _admission = self.current_admission(self.active_generation())?;
+                    if permit.space().lifecycle != SpaceLifecycle::Active {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    if historical.projected_seq < permit.required_erasure_seq() {
+                        return Err(stale());
+                    }
+                    authorize_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
+                    for (card, id) in cards.iter_mut().zip(notes) {
+                        if card.is_some() && ensure_active(&permit, &staged, &id).is_err() {
+                            *card = None;
+                        }
+                    }
+                    Ok(cards)
                 }
-                ctx.commit_staged_taint(&staged);
-                Ok(cards)
+                .await;
+                finish_staged_boundary(&ctx, &staged, res)
             })
             .await
         })

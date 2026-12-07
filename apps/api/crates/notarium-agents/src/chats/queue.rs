@@ -429,7 +429,7 @@ impl AgentRunSupervisor {
         let engine = self.inner.registry.engine();
         for _ in 0..32 {
             if unsettled.is_none() {
-                match engine
+                let finished = engine
                     .finish_run_if_queue_empty(
                         run.cleanup_context()?,
                         ChatRunRequest {
@@ -437,11 +437,22 @@ impl AgentRunSupervisor {
                             expected_run: run.id.clone(),
                         },
                     )
-                    .await?
-                {
-                    // Queue is empty and every consumed/dismissed entry already retired
-                    // its own pending credential; do not clear newer submissions on the
-                    // same thread that may have raced in on another supervisor after
+                    .await?;
+                if finished.outcome == FinishChatRunOutcome::Cleared {
+                    for input in finished.cancelled_inputs {
+                        self.inner
+                            .revocations
+                            .finish_pending(&PendingCredentialKey {
+                                scope: run.scope.clone(),
+                                thread: run.thread.clone(),
+                                input,
+                            });
+                    }
+                }
+                match finished.outcome {
+                    // Queue is empty and every consumed/dismissed/closing-cancelled entry
+                    // retired its own pending credential; do not clear newer submissions on
+                    // the same thread that may have raced in on another supervisor after
                     // `active_run_id` cleared.
                     FinishChatRunOutcome::Cleared => return Ok(DrainOutcome::Settled),
                     FinishChatRunOutcome::Changed => return Ok(DrainOutcome::Changed),
@@ -615,7 +626,11 @@ impl AgentRunSupervisor {
                                     )
                                     .await
                                 {
-                                    Ok(LaunchOutcome::Started(_) | LaunchOutcome::Draining(_)) => {
+                                    Ok(
+                                        LaunchOutcome::Started(_)
+                                        | LaunchOutcome::Draining(_)
+                                        | LaunchOutcome::Cleared(_),
+                                    ) => {
                                         self.inner.revocations.finish_pending(&attempt.key);
                                         *unsettled = None;
                                         return Ok(DrainOutcome::Settled);

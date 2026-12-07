@@ -40,7 +40,11 @@ pub(crate) enum ReplayPolicy {
     RollbackRun(AgentRunId),
     Schema(Vec<ReplayResource>),
     Memory(ResolvedMemoryTarget),
-    Chat(ChatThreadId, Vec<NoteRef>),
+    Chat(
+        ChatThreadId,
+        Vec<NoteRef>,
+        Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    ),
     Job(
         Option<JobId>,
         Vec<NoteId>,
@@ -162,7 +166,7 @@ impl UnboundCommand {
         thread: &ChatThreadId,
         reads: Vec<NoteRef>,
     ) -> CommandIdentitySpec {
-        self.with_policy(auth, ReplayPolicy::Chat(thread.clone(), reads))
+        self.with_policy(auth, ReplayPolicy::Chat(thread.clone(), reads, None))
     }
 
     pub(crate) fn for_link(
@@ -271,6 +275,7 @@ impl CommandIdentitySpec {
         &self,
         tx: &mut BackendConn<'_>,
         scope: &HistoryScope,
+        hash_matches: bool,
     ) -> Result<notarium_core::auth::PendingTaint, PortError> {
         self.authorize_confirmed_chat_step(tx, scope, false).await?;
         let Some(ReplayAuthority { auth, policy, .. }) = self.authority.as_deref() else {
@@ -294,21 +299,29 @@ impl CommandIdentitySpec {
                     return Err(DomainError::ResourceNotFound.into());
                 }
             }
-            ReplayPolicy::Chat(thread, reads) => {
-                taint.merge(
-                    crate::chats::authorize_chat_replay_tx(tx, &srec.space, auth, thread).await?,
-                );
+            ReplayPolicy::Chat(thread, reads, boundary_taint_bits) => {
+                let (thread_taint, shared_or_group) =
+                    crate::chats::authorize_chat_replay_tx(tx, &srec.space, auth, thread).await?;
+                taint.merge(thread_taint);
+                if !hash_matches {
+                    return Ok(taint);
+                }
                 for note in reads {
                     if note.space_id == srec.space.id {
-                        taint.merge(
-                            authorize_resource(
-                                tx,
-                                &srec,
-                                auth,
-                                &ReplayResource::Read(note.note_id.clone()),
-                            )
-                            .await?,
-                        );
+                        match authorize_resource(
+                            tx,
+                            &srec,
+                            auth,
+                            &ReplayResource::Read(note.note_id.clone()),
+                        )
+                        .await
+                        {
+                            Ok(read_taint) => taint.merge(read_taint),
+                            Err(err) => {
+                                taint.discard();
+                                return Err(err);
+                            }
+                        }
                     } else {
                         if auth
                             .spaces()
@@ -318,29 +331,57 @@ impl CommandIdentitySpec {
                             taint.discard();
                             return Err(DomainError::ResourceNotFound.into());
                         }
-                        let target_space = crate::runtime::load_space_record(tx, &note.space_id)
-                            .await
-                            .map_err(|err| match err {
-                                PortError::Domain(DomainError::ResourceNotFound) => err,
-                                other => other,
-                            })?;
+                        let target_space =
+                            match crate::runtime::load_space_record(tx, &note.space_id).await {
+                                Ok(space) => space,
+                                Err(err) => {
+                                    taint.discard();
+                                    return Err(err);
+                                }
+                            };
                         if target_space.space.lifecycle
                             != notarium_core::auth::SpaceLifecycle::Active
                         {
                             taint.discard();
                             return Err(DomainError::ResourceNotFound.into());
                         }
-                        taint.merge(
-                            authorize_resource(
-                                tx,
-                                &target_space,
-                                auth,
-                                &ReplayResource::Read(note.note_id.clone()),
-                            )
-                            .await?,
-                        );
+                        if shared_or_group
+                            && target_space.space.kind != notarium_core::auth::SpaceKind::Instance
+                        {
+                            taint.discard();
+                            return Err(DomainError::CrossSpaceTainted.into());
+                        }
+                        let mut ref_boundary = match auth.check_space_boundary(&target_space.space)
+                        {
+                            Ok(boundary) => boundary,
+                            Err(err) => {
+                                taint.discard();
+                                return Err(err.into());
+                            }
+                        };
                         if target_space.space.kind != notarium_core::auth::SpaceKind::Instance {
-                            taint.merge(notarium_core::auth::PendingTaint::external());
+                            ref_boundary.merge(notarium_core::auth::PendingTaint::external());
+                        }
+                        if let Some(bits) = boundary_taint_bits {
+                            bits.fetch_or(
+                                ref_boundary.bits(),
+                                std::sync::atomic::Ordering::Release,
+                            );
+                        }
+                        taint.merge(ref_boundary);
+                        match authorize_resource(
+                            tx,
+                            &target_space,
+                            auth,
+                            &ReplayResource::Read(note.note_id.clone()),
+                        )
+                        .await
+                        {
+                            Ok(read_taint) => taint.merge(read_taint),
+                            Err(err) => {
+                                taint.discard();
+                                return Err(err);
+                            }
                         }
                     }
                 }

@@ -577,7 +577,7 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
             digest,
             project: None,
             lifecycle: Lifecycle::Active,
-            tainted: false,
+            taint_mask: 0,
             group_author: None,
             egress_scope: Some(scope.clone()),
         };
@@ -1594,6 +1594,239 @@ async fn leases_run_preserves_unknown_commit_effect_on_revocation() {
         is_unknown_effect(&err),
         "post-submit revocation must report CommitEffect::Unknown, got {err:?}"
     );
+}
+
+async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
+    let server = HttpsFixture::start(|_| Reply::json(json!({})));
+    let mut setup = Setup::new(
+        pg,
+        "dispatch_oracle",
+        ProviderWireKind::OpenaiCompatible,
+        &server,
+    )
+    .await;
+
+    // 1. Unauthorized-Space oracle check: create a second Space with NO provider
+    //    attachment/consent for `setup`'s provider. Probing (a) nonexistent
+    //    (resource, model), (b) real (resource, model) with wrong `runtime_epochs`,
+    //    and (c) real (resource, model) with an invalid completion payload that would
+    //    fail `job.encode(&snapshot)` if evaluated before `validate_dispatch` MUST
+    //    all return uniform `Provider(Unavailable)`.
+    let owner = setup.ctx.auth().principal().clone();
+    let unconsented = setup
+        .provider
+        .control
+        .create_space(
+            setup.ctx.clone(),
+            AccountMutation {
+                identity: command(&owner, &owner, 90, setup.revision),
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xE0; 16]),
+                    kind: notarium_core::auth::SpaceKind::Shared,
+                    name: "Unconsented Oracle Space".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let refreshed_auth = setup
+        .provider
+        .control
+        .resolve(evidence(AuthEvidenceKind::Session, setup.session.expose()))
+        .await
+        .unwrap();
+    let unconsented_space = SpaceContext::new(
+        refreshed_auth.clone(),
+        unconsented.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let unconsented_catalog = setup
+        .fixture
+        .catalog
+        .space(budget(), unconsented.history.space_id.clone())
+        .await
+        .unwrap();
+    let mut verified = setup.egress.verified_spaces.lock().unwrap().clone();
+    verified.push(unconsented_catalog.space.clone());
+    *setup.egress.verified_spaces.lock().unwrap() = verified;
+
+    let missing_resource = ProviderResourceId::from_bytes([0xE1; 16]);
+    let missing_model = ModelProfileId::from_bytes([0xE2; 16]);
+    let make_embed = |tag: u8,
+                      resource: ProviderResourceId,
+                      model: ModelProfileId,
+                      runtime_epochs: Option<ProviderRuntimeEpochs>| {
+        let mut req = EmbeddingRequest::query(
+            CommandKey::from_bytes([tag; 16]),
+            model,
+            resource,
+            EmbeddingQueryInput {
+                text: "probe".into(),
+                tokens: 2,
+                classes: BTreeSet::from([DocClass::UserDoc]),
+                project_scope: None,
+                folder: None,
+            },
+        );
+        if let Some(epochs) = runtime_epochs {
+            req = req.with_runtime_epochs(epochs);
+        }
+        req
+    };
+
+    let err_missing = setup
+        .provider
+        .embed(
+            unconsented_space.clone(),
+            make_embed(0xD1, missing_resource.clone(), missing_model.clone(), None),
+        )
+        .await
+        .expect_err("nonexistent resource must fail Unavailable");
+    let err_wrong_epochs = setup
+        .provider
+        .embed(
+            unconsented_space.clone(),
+            make_embed(
+                0xD2,
+                setup.selection.provider.clone(),
+                ModelProfileId::from_bytes([4; 16]),
+                Some(ProviderRuntimeEpochs {
+                    resource: std::num::NonZeroU64::new(999).unwrap(),
+                    credential: None,
+                }),
+            ),
+        )
+        .await
+        .expect_err("unauthorized resource with wrong runtime_epochs must fail Unavailable");
+    // Model-spec-dependent failures inside `job.encode(&snapshot)` (wrong model kind
+    // or exceeding `model.max_output_tokens`) must NOT leak before `validate_dispatch`.
+    let mut wrong_kind_completion = setup.completion(0xD3);
+    wrong_kind_completion.selection.model = ModelProfileId::from_bytes([4; 16]);
+    let err_wrong_kind = complete(
+        &setup.provider,
+        unconsented_space.clone(),
+        wrong_kind_completion,
+    )
+    .await
+    .expect_err("unauthorized resource with wrong model kind must fail Unavailable");
+    let mut over_cap_completion = setup.completion(0xD5);
+    over_cap_completion.budget.max_output_tokens = 999;
+    let err_over_cap = complete(
+        &setup.provider,
+        unconsented_space.clone(),
+        over_cap_completion,
+    )
+    .await
+    .expect_err("unauthorized resource exceeding model max_output_tokens must fail Unavailable");
+    for (label, err) in [
+        ("missing", err_missing),
+        ("wrong_epochs", err_wrong_epochs),
+        ("wrong_kind", err_wrong_kind),
+        ("over_cap", err_over_cap),
+    ] {
+        assert!(
+            matches!(
+                err,
+                PortError::Domain(DomainError::Provider {
+                    error: ProviderErrorCode::Unavailable,
+                    ..
+                })
+            ),
+            "pg={pg}: unauthorized-Space {label} must uniformly return Provider(Unavailable), got {err:?}"
+        );
+    }
+
+    // 2. Scope/grant/project_root checks MUST run BEFORE `self.snapshot(...)`
+    //    (even when targeting a nonexistent `(resource, model)`):
+    //    (a) Stale auth whose Space membership was removed -> AccessDenied
+    let mut missing_res_req = setup.completion(0xD4);
+    missing_res_req.selection.provider = missing_resource.clone();
+    missing_res_req.selection.policy.provider = missing_resource.clone();
+    missing_res_req.selection.model = missing_model.clone();
+    missing_res_req.messages = vec![CompletionMessage {
+        role: CompletionRole::System,
+        instruction: Some(ProviderInstruction::from_orchestrator("probe".into()).unwrap()),
+        parts: vec![],
+        tool_calls: vec![],
+        result_for: None,
+    }];
+    let sql = if pg {
+        "DELETE FROM v1_control.space_members WHERE space_id NOT IN (SELECT personal_space_id FROM v1_control.users WHERE personal_space_id IS NOT NULL)"
+    } else {
+        "DELETE FROM space_members WHERE space_id NOT IN (SELECT personal_space_id FROM users WHERE personal_space_id IS NOT NULL)"
+    };
+    setup.fixture.observer.execute(sql).await;
+    let err_no_space = complete(
+        &setup.provider,
+        unconsented_space.clone(),
+        missing_res_req.clone(),
+    )
+    .await;
+    assert!(
+        matches!(
+            err_no_space,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "pg={pg}: stale SpaceContext after membership removal must fail AccessDenied before snapshot, got {err_no_space:?}"
+    );
+
+    //    (b) project.space_id != scope.space_id -> ScopeMismatch
+    let mut wrong_space_proj = missing_res_req.clone();
+    wrong_space_proj.selection.project = Some(FolderRef {
+        space_id: unconsented.history.space_id.clone(),
+        folder_id: FolderId::from_bytes([0xE3; 16]),
+    });
+    let err_scope_mismatch = complete(&setup.provider, setup.space.clone(), wrong_space_proj).await;
+    assert!(
+        matches!(
+            err_scope_mismatch,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::ScopeMismatch
+        ),
+        "pg={pg}: foreign project.space_id must fail ScopeMismatch before snapshot, got {err_scope_mismatch:?}"
+    );
+
+    //    (c) grant.project_root = Some(..) with request project = None -> ResourceNotFound
+    let mut pinned_spaces = refreshed_auth.spaces().clone();
+    pinned_spaces
+        .get_mut(&setup.space.scope().space_id)
+        .unwrap()
+        .project_root = Some(FolderId::from_bytes([0xE4; 16]));
+    let pinned_auth = refreshed_auth
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE4; 16]),
+            setup.space.scope().space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            pinned_spaces,
+        )
+        .unwrap();
+    let err_project_none = complete(
+        &setup.provider,
+        SpaceContext::new(pinned_auth, setup.space.scope().clone(), budget()).unwrap(),
+        missing_res_req,
+    )
+    .await;
+    assert!(
+        matches!(
+            err_project_none,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: project_root=Some with project=None must fail ResourceNotFound before snapshot, got {err_project_none:?}"
+    );
+
+    setup.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_provider_perform_closes_stale_auth_and_cross_tenant_oracles() {
+    perform_stale_auth_and_cross_tenant_oracle(false).await;
+}
+
+#[tokio::test]
+async fn postgres_provider_perform_closes_stale_auth_and_cross_tenant_oracles() {
+    perform_stale_auth_and_cross_tenant_oracle(true).await;
 }
 
 #[path = "admission_tests.rs"]

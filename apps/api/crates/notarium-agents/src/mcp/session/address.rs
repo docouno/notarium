@@ -280,12 +280,34 @@ pub(in super::super) async fn project_for_folder(
 ) -> Result<ProjectInfo, PortError> {
     let live_space = readable_space(call, &project.space_id).await?;
     let scope = call.space(live_space.history)?;
+    let foreign_in_app = matches!(
+        call.target,
+        super::super::EgressTarget::InAppProvider { .. }
+    ) && !scope.auth().is_instance_space(&scope.scope().space_id)
+        && scope
+            .auth()
+            .pinned_write_space()
+            .is_some_and(|pin| pin != &scope.scope().space_id);
+    if foreign_in_app {
+        admit_in_app_address(call, &scope, None).await?;
+    }
     admit_in_app_address(call, &scope, Some(project)).await?;
-    let item = call
+    let item = match call
         .registry
         .catalog
-        .project(scope, project.clone())
-        .await?;
+        .project(scope.clone(), project.clone())
+        .await
+    {
+        Ok(item) => item,
+        Err(err) => {
+            if foreign_in_app {
+                call.commit_external_read();
+                let _ = super::super::corpus::record_space_origin(call, &scope).await;
+                let _ = call.record_space_projects_witness(&scope.scope().space_id);
+            }
+            return Err(err);
+        }
+    };
     if item.folder != *project {
         return Err(invalid(ValidationReason::InvalidState));
     }

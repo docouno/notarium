@@ -130,13 +130,24 @@ async fn admit_proposal_targets(
     call: &ToolCallContext<'_>,
     planning: &ToolCallContext<'_>,
     args: &Value,
+    touched_foreign: &mut bool,
 ) -> Result<(), PortError> {
+    let is_foreign_space = |space_id: &SpaceId| {
+        !call.auth.is_instance_space(space_id)
+            && call
+                .auth
+                .pinned_write_space()
+                .is_some_and(|pin| pin != space_id)
+    };
     match call.tool {
         ToolName::EditNote | ToolName::DeleteNote | ToolName::MoveNote | ToolName::RenameNote => {
             let note_id = reference(args, "ref")?;
             let (scope, note) = corpus::locate_note_preflight(call, &note_id)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
+            if is_foreign_space(&scope.scope().space_id) {
+                *touched_foreign = true;
+            }
             corpus::admit_provider_note_read(call, &scope, &note)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
@@ -151,7 +162,12 @@ async fn admit_proposal_targets(
             note_tools::authorize_note_write(&owner_scope, &owner_note.facts)?;
             note_tools::preflight_proposal(call, planning, call.tool, args)
                 .await
-                .inspect_err(|_| call.commit_external_read())
+                .inspect_err(|_| {
+                    call.commit_staged_taint();
+                    if *touched_foreign {
+                        call.commit_external_read();
+                    }
+                })
         }
         ToolName::CreateNote | ToolName::CreateNotes => {
             note_tools::preflight_proposal(call, planning, call.tool, args).await?;
@@ -164,6 +180,9 @@ async fn admit_proposal_targets(
                 Some(notarium_core::classes::DocClass::UserDoc),
             )
             .await?;
+            if is_foreign {
+                *touched_foreign = true;
+            }
             let project = session::resolve_project(call, handle)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
@@ -216,6 +235,9 @@ async fn admit_proposal_targets(
             let (scope, note) = corpus::locate_note_preflight(call, &note_id)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
+            if is_foreign_space(&scope.scope().space_id) {
+                *touched_foreign = true;
+            }
             corpus::admit_provider_note_read(call, &scope, &note)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
@@ -232,6 +254,18 @@ async fn admit_proposal_targets(
         ToolName::LinkMany => organize::validate_link_proposal_input(call.tool, args),
         ToolName::RememberAboutUser => {
             let parsed = MemoryArgs::parse(args.clone())?;
+            let pin = call
+                .auth
+                .pinned_write_space()
+                .ok_or(DomainError::ResourceNotFound)?;
+            if call
+                .auth
+                .spaces()
+                .get(pin)
+                .is_none_or(|grant| grant.project_root.is_some())
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
             let target = parsed
                 .resolve_target(call, ToolName::RememberAboutUser)
                 .await?;
@@ -241,11 +275,14 @@ async fn admit_proposal_targets(
                 .inspect_memory_target(planning.account(), target, parsed.category().to_owned())
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
+            if is_foreign_space(&snapshot.scope.space_id) {
+                *touched_foreign = true;
+            }
             if call
                 .auth
                 .spaces()
                 .get(&snapshot.scope.space_id)
-                .is_some_and(|grant| grant.project_root.is_some())
+                .is_none_or(|grant| grant.project_root.is_some())
             {
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -285,6 +322,9 @@ async fn admit_proposal_targets(
                     .then_some(notarium_core::classes::DocClass::AgentMemory),
             )
             .await?;
+            if is_foreign {
+                *touched_foreign = true;
+            }
             let target = parsed
                 .resolve_target(call, ToolName::RememberAboutProject)
                 .await
@@ -342,33 +382,62 @@ pub(super) async fn prepare(
     // under detached human authority. If an existing consented foreign target
     // fails write admission (`SpaceReadOnly` / `AbilityWriteForbidden`), commit
     // external-read taint so existence/lock/role probes cannot stay untainted.
+    let mut touched_foreign = call.auth.taint().has_external_read();
     let checkpoint = call.egress_checkpoint();
-    if let Err(error) = Box::pin(admit_proposal_targets(call, &planning, &args)).await {
+    if let Err(error) = Box::pin(admit_proposal_targets(
+        call,
+        &planning,
+        &args,
+        &mut touched_foreign,
+    ))
+    .await
+    {
         if matches!(error, PortError::Domain(DomainError::ResourceNotFound))
             && !call.auth.taint().is_tainted()
         {
             call.rollback_egress(checkpoint);
         } else {
-            call.commit_external_read();
+            call.commit_staged_taint();
+            if touched_foreign || call.auth.taint().has_external_read() {
+                call.commit_external_read();
+            }
         }
         return Err(error);
     }
-    // Every post-admission proposal planner inspects foreign-Space canonical
-    // state under detached human authority (including link-free `create_note` /
-    // `create_notes`, which probe ID collisions and folder write locks). Commit
-    // external-read taint unconditionally before planning so failed probes
-    // cannot leak foreign corpus or lock state while leaving the caller untainted.
-    call.commit_external_read();
+    // Commit staged taint (and external-read taint only when a foreign Space was
+    // targeted/observed) before planning so failed probes under detached human
+    // authority cannot leak foreign corpus or lock state while leaving the caller
+    // untainted, without fabricating `TAINT_EXTERNAL_SPACE` on secret-only runs.
+    call.commit_staged_taint();
+    if touched_foreign || call.auth.taint().has_external_read() {
+        call.commit_external_read();
+    }
     let action = match call.tool {
-        ToolName::Link | ToolName::LinkMany => ProposedAction::Links(
-            Box::pin(organize::plan_links(&planning, call, call.tool, args)).await?,
-        ),
-        ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
-            ProposedAction::Memory(Box::pin(plan_memory(&planning, call, call.tool, args)).await?)
+        ToolName::Link | ToolName::LinkMany => {
+            match Box::pin(organize::plan_links(&planning, call, call.tool, args)).await {
+                Ok(links) => ProposedAction::Links(links),
+                Err(err) => {
+                    call.commit_staged_taint();
+                    return Err(err);
+                }
+            }
         }
-        _ => ProposedAction::Notes(
-            Box::pin(note_tools::plan_proposal(&planning, call, call.tool, args)).await?,
-        ),
+        ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
+            match Box::pin(plan_memory(&planning, call, call.tool, args)).await {
+                Ok(mem) => ProposedAction::Memory(mem),
+                Err(err) => {
+                    call.commit_staged_taint();
+                    return Err(err);
+                }
+            }
+        }
+        _ => match Box::pin(note_tools::plan_proposal(&planning, call, call.tool, args)).await {
+            Ok(notes) => ProposedAction::Notes(notes),
+            Err(err) => {
+                call.commit_staged_taint();
+                return Err(err);
+            }
+        },
     };
     let id = proposal_id(&binding.thread, call_id, &action)?;
     let preview = if let ProposedAction::Notes(notes) = &action {

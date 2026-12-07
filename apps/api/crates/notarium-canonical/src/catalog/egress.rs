@@ -585,6 +585,7 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 return Err(DomainError::ResourceNotFound.into());
             }
             let mut ability_space_ids = BTreeSet::new();
+            let mut optional_shadow_instance: Option<SpaceId> = None;
             if let Some(resolved) = resolved_abilities {
                 for approved in resolved.abilities {
                     match &approved.identity {
@@ -611,6 +612,10 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                     if let Some(inst) = resolved.auth.instance_space()
                         && resolved.auth.spaces().contains_key(inst)
                     {
+                        if !disclosure_space_ids.contains(inst) && !ability_space_ids.contains(inst)
+                        {
+                            optional_shadow_instance = Some(inst.clone());
+                        }
                         ability_space_ids.insert(inst.clone());
                     }
                 }
@@ -654,6 +659,7 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                         &request,
                         &disclosure_space_ids,
                         &ability_space_ids,
+                        optional_shadow_instance.as_ref(),
                     ) => rows,
                 }
             };
@@ -681,8 +687,10 @@ impl ProviderEgressCatalogPort for CanonicalStore {
 
 async fn load_egress_spaces_tx(
     tx: &mut BackendConn<'_>,
+    primary_space_id: &SpaceId,
     disclosure_space_ids: &BTreeSet<SpaceId>,
     ability_space_ids: &BTreeSet<SpaceId>,
+    optional_shadow_instance: Option<&SpaceId>,
 ) -> Result<(DisclosureSpaces, AbilitySpaces), PortError> {
     let mut disclosure = BTreeMap::new();
     let mut abilities = BTreeMap::new();
@@ -691,12 +699,31 @@ async fn load_egress_spaces_tx(
         .chain(ability_space_ids.iter())
         .collect();
     for id in all_ids {
-        let space = load_space_record(tx, id).await?;
+        let is_optional_shadow_inst = optional_shadow_instance == Some(id);
+        let space = match load_space_record(tx, id).await {
+            Ok(space) => space,
+            Err(PortError::Domain(DomainError::ResourceNotFound)) if is_optional_shadow_inst => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if space.space.lifecycle != SpaceLifecycle::Active {
+            if is_optional_shadow_inst {
+                continue;
+            }
             return Err(DomainError::ResourceNotFound.into());
         }
         let in_disclosure = disclosure_space_ids.contains(id);
         let in_abilities = ability_space_ids.contains(id);
+        if in_abilities
+            && id != primary_space_id
+            && space.space.kind != notarium_core::auth::SpaceKind::Instance
+        {
+            if is_optional_shadow_inst {
+                continue;
+            }
+            return Err(DomainError::ResourceNotFound.into());
+        }
         match (in_disclosure, in_abilities) {
             (true, true) => {
                 abilities.insert(id.clone(), space.clone());
@@ -889,6 +916,7 @@ async fn verify_approved_abilities_tx(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn snapshot(
     tx: &mut BackendConn<'_>,
     ctx: &AccountContext,
@@ -896,6 +924,7 @@ async fn snapshot(
     request: &ProviderEgressRequest,
     disclosure_space_ids: &BTreeSet<SpaceId>,
     ability_space_ids: &BTreeSet<SpaceId>,
+    optional_shadow_instance: Option<&SpaceId>,
 ) -> Result<
     (
         Vec<ProviderCurrentContent>,
@@ -904,8 +933,14 @@ async fn snapshot(
     ),
     PortError,
 > {
-    let (disclosure_spaces, ability_spaces) =
-        load_egress_spaces_tx(tx, disclosure_space_ids, ability_space_ids).await?;
+    let (disclosure_spaces, ability_spaces) = load_egress_spaces_tx(
+        tx,
+        &request.primary.space_id,
+        disclosure_space_ids,
+        ability_space_ids,
+        optional_shadow_instance,
+    )
+    .await?;
     disclosure_spaces
         .get(&request.primary.space_id)
         .ok_or(DomainError::ResourceNotFound)?
@@ -1226,6 +1261,8 @@ async fn verify_chat_branch_egress_scopes_tx(
             NoteEgressWitness,
         },
     };
+    const MAX_AGGREGATE_BRANCH_WITNESSES: usize =
+        notarium_core::ports::BranchEgressScope::MAX_WITNESSES * 2;
     let mismatch = || PortError::from(DomainError::validation(ValidationReason::SourceMismatch));
     let mut seen_ptrs = BTreeSet::<usize>::new();
     let mut notes = BTreeSet::<&NoteEgressWitness>::new();
@@ -1254,6 +1291,11 @@ async fn verify_chat_branch_egress_scopes_tx(
         note_buckets.extend(scope.note_buckets.iter());
         folders.extend(scope.folders.iter());
         folder_buckets.extend(scope.folder_buckets.iter());
+        if notes.len() + note_buckets.len() + folders.len() + folder_buckets.len()
+            > MAX_AGGREGATE_BRANCH_WITNESSES
+        {
+            return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+        }
         space_wide.extend(scope.space_metadata.iter());
         space_wide.extend(scope.space_projects.iter());
         skill_spaces.extend(scope.skill_spaces.iter());
@@ -1394,6 +1436,7 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
     chat_space_seq: SpaceSeq,
     notes: &[notarium_core::ports::NoteEgressWitness],
     folders: &[notarium_core::ports::FolderEgressWitness],
+    boundary_taint_bits: &std::sync::atomic::AtomicU32,
 ) -> Result<
     (
         BTreeMap<SpaceId, (notarium_core::ids::HistoryIncarnation, SpaceSeq)>,
@@ -1422,6 +1465,9 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
         if record.space.lifecycle != SpaceLifecycle::Active {
             return Err(DomainError::ResourceNotFound.into());
         }
+        let space_boundary = auth.check_space_boundary(&record.space)?;
+        boundary_taint_bits.fetch_or(space_boundary.bits(), std::sync::atomic::Ordering::Release);
+        space_boundary.discard();
         let seq = if &space_id == chat_space_id {
             chat_space_seq
         } else {
@@ -2202,12 +2248,16 @@ pub(super) async fn folder_disclosures(
                     spaces.insert(space_id.clone(), record);
                     folder_ids.sort();
                     folder_ids.dedup();
+                    // Preload full recursive ancestor chains BEFORE loading leaf rows
+                    // so `folder_content_with_row` never falls back to per-hop SQL queries.
+                    ancestry
+                        .preload_batch_tx(tx, &space_id, &folder_ids)
+                        .await?;
                     for chunk in folder_ids.chunks(200) {
                         let rows =
                             crate::domain::common::load_folder_heads_batch_tx(tx, &space_id, chunk)
                                 .await?;
                         for (fid, row) in rows {
-                            ancestry.insert_preloaded_row(space_id.clone(), row.clone());
                             preloaded.insert((space_id.clone(), fid), row);
                         }
                     }

@@ -919,7 +919,8 @@ async fn interrupted_tool_group(
                 }
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         FinishChatRunOutcome::Cleared
     );
     saved

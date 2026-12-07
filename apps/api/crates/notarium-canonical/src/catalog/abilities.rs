@@ -1106,12 +1106,14 @@ pub(super) async fn pin_schedule_checked(
                             }
                             Err(err) => return Err(err),
                         };
-                        if rec.space.lifecycle != SpaceLifecycle::Active {
+                        if rec.space.lifecycle != SpaceLifecycle::Active
+                            || (sid != &target_space && rec.space.kind != SpaceKind::Instance)
+                        {
                             if sid == &target_space {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
-                            // Keep the `FOR SHARE` lock on the inactive secondary
-                            // Space row, but omit it from active slug candidates.
+                            // Keep the `FOR SHARE` lock on the inactive/non-Instance
+                            // secondary Space row, but omit it from active slug candidates.
                             continue;
                         }
                         spaces.insert(sid.clone(), rec);

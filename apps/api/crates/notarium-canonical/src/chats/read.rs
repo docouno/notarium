@@ -909,7 +909,7 @@ async fn read_chat_pg_single_query(
                 })?,
                 1,
                 hdr.get::<Option<String>, usize>(25),
-                hdr.get::<Option<i32>, usize>(9).map(i64::from).unwrap_or(0),
+                hdr.get::<Option<i64>, usize>(9).unwrap_or(0),
                 None,
                 None,
             ),

@@ -340,6 +340,9 @@ enum LaunchOutcome {
     /// (its live `RunRevocationLease` and open `RunStream`) was transferred to
     /// the spawned `DrainOnly` worker.
     DrainingWithPredecessor(PortError),
+    /// The candidate's claim cleared `active_run_id` in storage and removed
+    /// the local run entry; callers holding the thread gate can settle now.
+    Cleared(PortError),
     /// A conflicting or already settled claim ends this automatic handoff.
     Settled(PortError),
 }
@@ -500,6 +503,7 @@ impl AgentRunSupervisor {
                 LaunchOutcome::Started(run) => Ok(run),
                 LaunchOutcome::Draining(error)
                 | LaunchOutcome::DrainingWithPredecessor(error)
+                | LaunchOutcome::Cleared(error)
                 | LaunchOutcome::Settled(error) => Err(error),
             }
         })
@@ -1389,10 +1393,13 @@ impl AgentRunSupervisor {
                     &refresh_budget(&admission, launch_deadline)?,
                 )
                 .await?;
-            refresh_account(&mut account, launch_deadline)?;
+            let recovery_account = AccountContext::new(
+                account.auth().clone(),
+                refresh_budget(&admission, launch_deadline)?,
+            );
             match self
                 .recover_active_claim(
-                    &account,
+                    &recovery_account,
                     &request.scope,
                     &request.thread,
                     &previous,
@@ -1738,7 +1745,7 @@ impl AgentRunSupervisor {
             ClaimSettlement::Cleared => {
                 candidate_guard.disarmed = true;
                 self.remove_run(&state);
-                Ok(LaunchOutcome::Settled(error))
+                Ok(LaunchOutcome::Cleared(error))
             }
             ClaimSettlement::Abandoned => {
                 candidate_guard.disarmed = true;
@@ -1828,6 +1835,23 @@ impl AgentRunSupervisor {
             }
             let result = match run.settlement_context_bounded(remaining) {
                 Ok(ctx) => engine.finish_run_if_queue_empty(ctx, request.clone()).await,
+                Err(error) => Err(error),
+            };
+            let result = match result {
+                Ok(reclaimed) => {
+                    if reclaimed.outcome == FinishChatRunOutcome::Cleared {
+                        for input in reclaimed.cancelled_inputs {
+                            self.inner
+                                .revocations
+                                .finish_pending(&PendingCredentialKey {
+                                    scope: run.scope.clone(),
+                                    thread: run.thread.clone(),
+                                    input,
+                                });
+                        }
+                    }
+                    Ok(reclaimed.outcome)
+                }
                 Err(error) => Err(error),
             };
             match result {
@@ -2075,7 +2099,10 @@ impl AgentRunSupervisor {
             }
             other => other,
         }?;
-        if reclaimed.outcome == FinishChatRunOutcome::Cleared {
+        if matches!(
+            reclaimed.outcome,
+            FinishChatRunOutcome::Cleared | FinishChatRunOutcome::Changed
+        ) {
             for input in reclaimed.cancelled_inputs {
                 self.inner
                     .revocations
@@ -2271,23 +2298,32 @@ async fn detached<T: Send + 'static>(
     receive.await.map_err(|_| owner_unavailable())?
 }
 
-pub(super) struct CancelBridge(tokio::task::JoinHandle<()>);
+pub(super) struct CancelBridge {
+    disarmed: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
 
 impl CancelBridge {
     pub(super) fn link(source: Cancellation, target: Cancellation) -> Self {
         if source.is_cancelled() {
             target.cancel();
         }
-        Self(tokio::spawn(async move {
+        let disarmed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&disarmed);
+        let handle = tokio::spawn(async move {
             source.cancelled().await;
-            target.cancel();
-        }))
+            if !flag.load(Ordering::Acquire) {
+                target.cancel();
+            }
+        });
+        Self { disarmed, handle }
     }
 }
 
 impl Drop for CancelBridge {
     fn drop(&mut self) {
-        self.0.abort();
+        self.disarmed.store(true, Ordering::Release);
+        self.handle.abort();
     }
 }
 

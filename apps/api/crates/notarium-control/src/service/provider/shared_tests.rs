@@ -228,7 +228,7 @@ async fn shared(pg: bool, wire: ProviderWireKind) {
             digest,
             project: None,
             lifecycle: Lifecycle::Active,
-            tainted: false,
+            taint_mask: 0,
             group_author: Some(peer.clone()),
             egress_scope: None,
         });

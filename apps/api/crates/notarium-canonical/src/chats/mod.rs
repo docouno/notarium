@@ -551,14 +551,14 @@ impl ChatPort for CanonicalStore {
         &self,
         ctx: SpaceContext,
         request: ChatRunRequest,
-    ) -> PortFuture<'_, FinishChatRunOutcome> {
-        Box::pin(async move {
-            Ok(
-                queue::finish(self, ctx, request, queue::FinishMode::ActiveOwner, None)
-                    .await?
-                    .outcome,
-            )
-        })
+    ) -> PortFuture<'_, notarium_core::ports::ReclaimChatRunOutcome> {
+        Box::pin(queue::finish(
+            self,
+            ctx,
+            request,
+            queue::FinishMode::ActiveOwner,
+            None,
+        ))
     }
 
     fn recover_active_run(
@@ -694,12 +694,14 @@ pub(crate) async fn authorize_chat_replay_tx(
     space: &Space,
     auth: &EngineAuthContext,
     thread: &ChatThreadId,
-) -> Result<notarium_core::auth::PendingTaint, PortError> {
+) -> Result<(notarium_core::auth::PendingTaint, bool), PortError> {
     authorize_chat_write_on_space(auth, space)?;
     let th = load_thread_head_opt_tx(tx, &space.id, thread)
         .await?
         .ok_or(DomainError::ResourceNotFound)?;
-    admit_thread(auth, space, &th, ThreadAccessMode::Mutate)
+    let taint = admit_thread(auth, space, &th, ThreadAccessMode::Mutate)?;
+    let shared_or_group = th.kind == ChatThreadKind::SpaceGroup || space.kind == SpaceKind::Shared;
+    Ok((taint, shared_or_group))
 }
 
 /// Single SSOT thread-level admission gate driven strictly by the monotonic
@@ -838,6 +840,16 @@ pub(super) struct ThreadHeadRow {
     active_run_epoch: Option<LeaseEpoch>,
     active_run_generation: Option<String>,
     tainted_mask: i64,
+}
+
+impl ThreadHeadRow {
+    pub(super) fn taint_mask(&self) -> u32 {
+        if self.tainted_mask != 0 {
+            u32::try_from(self.tainted_mask).unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
+        } else {
+            0
+        }
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -1545,8 +1557,7 @@ async fn create_chat_impl(
                 let (sec, nsec) = encode_timestamp_parts(now_ts);
                 let seq_i64 = seq.get() as i64;
                 let kind_str = chat_thread_kind_to_db(input.kind);
-                let taint_mask_i32: i32 = (auth.taint().bits() & (i32::MAX as u32)) as i32;
-                let taint_mask: i64 = i64::from(taint_mask_i32);
+                let taint_mask: i64 = i64::from(auth.taint().bits());
 
                 match tx {
                     BackendConn::Sqlite(conn) => {
@@ -1598,7 +1609,7 @@ async fn create_chat_impl(
                         .bind(input.project_folder.as_ref().map(FolderId::as_str))
                         .bind(&input.title)
                         .bind(rev_id.as_str())
-                        .bind(taint_mask_i32)
+                        .bind(taint_mask)
                         .bind(seq_i64)
                         .bind(sec)
                         .bind(nsec)
@@ -1786,8 +1797,7 @@ async fn fork_chat_impl(
                 let (sec, nsec) = encode_timestamp_parts(now_ts);
                 let seq_i64 = seq.get() as i64;
                 let leaf_i64 = input.parent.get() as i64;
-                let taint_mask_i32: i32 = i32::try_from(th.tainted_mask).unwrap_or(i32::MAX);
-                let taint_mask: i64 = i64::from(taint_mask_i32);
+                let taint_mask: i64 = i64::from(th.taint_mask());
                 let ever_tainted = taint_mask != 0;
 
                 match tx {
@@ -1821,7 +1831,7 @@ async fn fork_chat_impl(
                         )
                         .bind(leaf_i64)
                         .bind(new_rev.as_str())
-                        .bind(taint_mask_i32)
+                        .bind(taint_mask)
                         .bind(seq_i64)
                         .bind(sec)
                         .bind(nsec)
@@ -2015,6 +2025,7 @@ async fn append_chat_impl(
             fp.update(proposal.envelope.as_bytes());
         }
     }
+    let boundary_taint_bits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let idemp = derive_command_identity_spec(
         &ctx,
         &request.identity,
@@ -2028,10 +2039,11 @@ async fn append_chat_impl(
         crate::writer::replay::ReplayPolicy::Chat(
             request.input.thread.clone(),
             request.input.referenced_notes.clone(),
+            Some(std::sync::Arc::clone(&boundary_taint_bits)),
         ),
     );
 
-    let (space_rec, replayed) = deadline
+    let (space_rec, replayed) = match deadline
         .prepare_read(&ctx.budget, || {
             read_space_and_receipt_staged::<StoredCommittedChatEntryV1>(
                 store,
@@ -2040,7 +2052,19 @@ async fn append_chat_impl(
                 Some(&ctx.budget),
             )
         })
-        .await?;
+        .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            let bits = boundary_taint_bits.load(std::sync::atomic::Ordering::Acquire);
+            let pending = notarium_core::auth::PendingTaint::from_bits(bits);
+            if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
+                pending.discard();
+                return Err(deadline_err);
+            }
+            return pending.finish_boundary(ctx.auth(), Err(err));
+        }
+    };
     if let Some((mut replayed, replay_taint)) = replayed {
         // Older receipts can retain a compaction detail whose checkpoint was
         // already invalidated. Resolve its current visibility before returning it.
@@ -2107,7 +2131,6 @@ async fn append_chat_impl(
     let preconditions: Preconditions = request.preconditions;
     let input = request.input;
     let owner_store = store.clone();
-    let boundary_taint_bits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let observe_boundary_taint = std::sync::Arc::clone(&boundary_taint_bits);
 
     let intent = PreparedWriteIntent {
@@ -2421,6 +2444,7 @@ async fn compute_entry_egress_tx(
     entry_seq: ThreadEntrySeq,
     inherited_anchor: Option<ThreadEntrySeq>,
     delta: Option<&notarium_core::ports::BranchEgressScope>,
+    boundary_taint_bits: &std::sync::atomic::AtomicU32,
 ) -> Result<
     (
         Option<String>,
@@ -2477,6 +2501,7 @@ async fn compute_entry_egress_tx(
                 chat_space_seq,
                 &covered_notes,
                 &covered_folders,
+                boundary_taint_bits,
             )
             .await?;
             merged.check_bucket_incarnations(&watermarks)?;
@@ -2498,6 +2523,7 @@ async fn compute_entry_egress_tx(
             chat_space_seq,
             &collapse_notes,
             &collapse_folders,
+            boundary_taint_bits,
         )
         .await?;
         merged.collapse_oversized_buckets_with_watermarks_and_options(
@@ -2791,16 +2817,14 @@ async fn append_chat_tx(
         entry_seq,
         inherited_anchor,
         input.egress_delta.as_ref(),
+        &boundary_taint_bits,
     )
     .await?;
     let collapse_bits = collapse_taint.bits();
     boundary_taint_bits.fetch_or(collapse_bits, std::sync::atomic::Ordering::Release);
-    let mut new_taint_bits: u32 = u32::try_from(th.tainted_mask)
-        .unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
-        | auth.taint().bits()
-        | pending_ref_bits
-        | collapse_bits;
-    if input.tainted || skip.parent_tainted {
+    let mut new_taint_bits: u32 =
+        th.taint_mask() | auth.taint().bits() | pending_ref_bits | collapse_bits;
+    if (input.tainted || skip.parent_tainted) && new_taint_bits == 0 {
         new_taint_bits |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
     }
     let delivery_taint = notarium_core::auth::PendingTaint::from_bits(new_taint_bits);
@@ -2851,7 +2875,7 @@ async fn append_chat_tx(
     }
 
     let thread_tainted = new_taint_bits != 0;
-    let taint_mask: i64 = i64::from(new_taint_bits & (i32::MAX as u32));
+    let taint_mask: i64 = i64::from(new_taint_bits);
 
     update_thread_after_append_tx(
         tx,
@@ -3123,7 +3147,6 @@ async fn update_thread_after_append_tx(
             .map_err(|err| internal_not_committed("sqlite_upd_thread_append", err.to_string()))?;
         }
         BackendConn::Postgres(conn) => {
-            let taint_mask_i32 = i32::try_from(taint_mask).unwrap_or(i32::MAX);
             sqlx::query(
                 "UPDATE chat_threads
                  SET head_leaf_seq = $1, head_rev_id = $2, next_entry_seq = $3,
@@ -3133,7 +3156,7 @@ async fn update_thread_after_append_tx(
             .bind(head_leaf_seq.get() as i64)
             .bind(new_rev.as_str())
             .bind(next_entry_seq.get() as i64)
-            .bind(taint_mask_i32)
+            .bind(taint_mask)
             .bind(seq_i64)
             .bind(sec)
             .bind(nsec)
@@ -3297,14 +3320,14 @@ async fn enqueue_chat_tx(
             .execute(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("sqlite_ins_pending", err.to_string()))?;
-            let masked_bits = taint_bits & (i32::MAX as u32);
-            let new_mask = head.tainted_mask | i64::from(masked_bits);
+            let mask_i64 = i64::from(taint_bits);
+            let new_mask = head.tainted_mask | mask_i64;
             if new_mask != head.tainted_mask {
                 sqlx::query(
                     "UPDATE chat_threads SET ext_space_tainted_mask = ext_space_tainted_mask | ?
                      WHERE space_id = ? AND thread_id = ?",
                 )
-                .bind(i64::from(masked_bits))
+                .bind(mask_i64)
                 .bind(scope.space_id.as_str())
                 .bind(input.thread.as_str())
                 .execute(&mut **conn)
@@ -3336,14 +3359,14 @@ async fn enqueue_chat_tx(
             .execute(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("pg_ins_pending", err.to_string()))?;
-            let masked_bits = taint_bits & (i32::MAX as u32);
-            let new_mask = head.tainted_mask | i64::from(masked_bits);
+            let mask_i64 = i64::from(taint_bits);
+            let new_mask = head.tainted_mask | mask_i64;
             if new_mask != head.tainted_mask {
                 sqlx::query(
                     "UPDATE chat_threads SET ext_space_tainted_mask = ext_space_tainted_mask | $1
                      WHERE space_id = $2 AND thread_id = $3",
                 )
-                .bind(masked_bits as i32)
+                .bind(mask_i64)
                 .bind(scope.space_id.as_str())
                 .bind(input.thread.as_str())
                 .execute(&mut **conn)
@@ -3872,15 +3895,13 @@ async fn consume_chat_input_impl(
                     }
                 }
 
-                let mut new_taint_bits: u32 = u32::try_from(th.tainted_mask)
-                    .unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
-                    | auth.taint().bits()
-                    | consume_taint.bits();
-                if skip.parent_tainted {
+                let mut new_taint_bits: u32 =
+                    th.taint_mask() | auth.taint().bits() | consume_taint.bits();
+                if skip.parent_tainted && new_taint_bits == 0 {
                     new_taint_bits |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
                 }
                 let thread_tainted = new_taint_bits != 0;
-                let taint_mask = i64::from(new_taint_bits & (i32::MAX as u32));
+                let taint_mask = i64::from(new_taint_bits);
                 update_thread_after_append_tx(
                     tx,
                     &scope.space_id,

@@ -107,7 +107,8 @@ async fn original_human_classifier(store: &CanonicalStore) {
         store
             .finish_run_if_queue_empty(agent.clone(), run_request())
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         FinishChatRunOutcome::Pending,
     );
     assert_eq!(
@@ -275,7 +276,8 @@ async fn original_human_classifier(store: &CanonicalStore) {
         store
             .finish_run_if_queue_empty(agent, run_request())
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         FinishChatRunOutcome::Cleared,
     );
     let after = pending(&bob, 0xa5, other_human.seq);
@@ -524,6 +526,7 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
     assert_eq!(entry.run.as_ref(), Some(&successor));
 
     let abandoned = new_input(&bob, 0xa9, entry.seq);
+    let abandoned_id = abandoned.id.clone();
     assert!(matches!(
         store
             .submit_user_chat_input(owner_ctx(&scope, bob.clone()), abandoned)
@@ -547,18 +550,20 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
         )
         .await
         .unwrap();
-    assert_eq!(
-        store
-            .finish_run_if_queue_empty(
-                runner,
-                ChatRunRequest {
-                    thread: thread.clone(),
-                    expected_run: successor,
-                }
-            )
-            .await
-            .unwrap(),
-        FinishChatRunOutcome::Cleared
+    let closing_finish = store
+        .finish_run_if_queue_empty(
+            runner,
+            ChatRunRequest {
+                thread: thread.clone(),
+                expected_run: successor.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(closing_finish.outcome, FinishChatRunOutcome::Cleared);
+    assert!(
+        closing_finish.cancelled_inputs.contains(&abandoned_id),
+        "closing finish_run_if_queue_empty must report cancelled pending inputs for RevocationHub cleanup"
     );
     store
         .change_lifecycle(
@@ -569,6 +574,90 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
         )
         .await
         .unwrap();
+    // Simulate a `CommitEffect::Unknown` retry of `reclaim_local_abandoned_run`
+    // after `active_run_id` already cleared, AND again after a new run claimed the
+    // thread (`Changed`): both must return the previously cancelled `input_id`s.
+    let retry_cleared = store
+        .reclaim_local_abandoned_run(
+            notarium_core::ports::ServiceAuthority::admit(
+                notarium_core::ports::ServicePurpose::ChatRecovery,
+            ),
+            owner_ctx(&scope, alice.clone()),
+            ChatRunRequest {
+                thread: thread.clone(),
+                expected_run: successor.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_cleared.outcome, FinishChatRunOutcome::Cleared);
+    assert!(
+        retry_cleared.cancelled_inputs.contains(&abandoned_id),
+        "retry after Cleared must still return cancelled_inputs for expected_run"
+    );
+    let next_run = AgentRunId::from_bytes([0xde; 16]);
+    let alice_ctx = owner_ctx(&scope, alice.clone());
+    let next_runner = SpaceContext::new(
+        alice_ctx
+            .auth()
+            .for_agent_run(
+                next_run.clone(),
+                scope.space_id.clone(),
+                ChatAudience::Shared,
+                alice_ctx.auth().spaces().clone(),
+            )
+            .unwrap(),
+        scope.clone(),
+        make_budget(),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .claim_active_run(
+                next_runner.clone(),
+                ClaimChatRun {
+                    thread: thread.clone(),
+                    run: next_run.clone(),
+                    expected_leaf: entry.seq,
+                    previous_run: None,
+                },
+            )
+            .await
+            .unwrap(),
+        ClaimChatRunOutcome::Claimed
+    );
+    let retry_changed = store
+        .reclaim_local_abandoned_run(
+            notarium_core::ports::ServiceAuthority::admit(
+                notarium_core::ports::ServicePurpose::ChatRecovery,
+            ),
+            owner_ctx(&scope, alice.clone()),
+            ChatRunRequest {
+                thread: thread.clone(),
+                expected_run: successor,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_changed.outcome, FinishChatRunOutcome::Changed);
+    assert!(
+        retry_changed.cancelled_inputs.contains(&abandoned_id),
+        "retry after Changed must still return cancelled_inputs for expected_run"
+    );
+    assert_eq!(
+        store
+            .finish_run_if_queue_empty(
+                next_runner,
+                ChatRunRequest {
+                    thread: thread.clone(),
+                    expected_run: next_run,
+                },
+            )
+            .await
+            .unwrap()
+            .outcome,
+        FinishChatRunOutcome::Cleared
+    );
     let branch = store
         .read_chat(
             owner_ctx(&scope, alice),
@@ -803,7 +892,8 @@ async fn submitted_input_replays_across_route_changes(store: &CanonicalStore) {
                 }
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         FinishChatRunOutcome::Cleared
     );
     let current_cut = store.get_space(&scope.space_id).await.unwrap().last_seq;

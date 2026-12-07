@@ -2133,7 +2133,8 @@ async fn tainted_chat_below_limit(
                 },
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         notarium_core::ports::FinishChatRunOutcome::Cleared
     );
     assert!(lower.value.tainted);
@@ -3193,7 +3194,8 @@ async fn lexical_evidence_and_live_chat_pagination() {
                     },
                 )
                 .await
-                .unwrap(),
+                .unwrap()
+                .outcome,
             notarium_core::ports::FinishChatRunOutcome::Cleared
         );
         carriers.release_chat.notify_one();

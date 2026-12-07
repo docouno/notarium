@@ -740,6 +740,7 @@ impl ProviderEgressRequest {
                     || override_auth.grant() != caller.grant()
                     || override_auth.keeper_log() != caller.keeper_log()
                     || override_auth.pinned_write_space() != caller.pinned_write_space()
+                    || override_auth.instance_space() != caller.instance_space()
                 {
                     return Err(crate::DomainError::AccessDenied);
                 }

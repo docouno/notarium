@@ -939,3 +939,57 @@ async fn reconcile_committed_handles_lower_seq_own_step_redacted_tombstone_and_b
     assert_eq!(snap_c.incomplete_step, None);
     assert!(lock(&stream_c.state).entry_tainted);
 }
+
+#[test]
+fn step_subscription_preserves_secret_only_taint_without_fabricating_external_bit() {
+    let (redaction_tx, _rx) = watch::channel(ThreadRedactionState::default());
+    let redaction = Arc::new(redaction_tx);
+
+    // 1. Secret-only `BranchTaint` + committed `tainted: true` entry must keep
+    //    only `TAINT_SECRET_CONTENT` without fabricating `TAINT_EXTERNAL_SPACE`.
+    let secret_taint = BranchTaint::default();
+    secret_taint.mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
+    let secret_stream = RunStream::new(
+        AgentRunId::from_bytes([0x41; 16]),
+        thread(),
+        seq(1),
+        rev(1),
+        sseq(10),
+        secret_taint,
+        Arc::clone(&redaction),
+    );
+    let mut secret_entry = entry(&secret_stream, 1, 2, ChatEntryKind::Model);
+    secret_entry.tainted = true;
+    secret_stream.begin_step(0).unwrap();
+    secret_stream
+        .committed(&secret_entry, Some(0), Some(&rev(2)), sseq(11))
+        .unwrap();
+    let secret_sub = secret_stream.subscribe(None);
+    assert_eq!(
+        secret_sub.taint_bits(),
+        notarium_core::auth::TAINT_SECRET_CONTENT
+    );
+
+    // 2. Paired control: clean `BranchTaint` + committed `tainted: true` entry
+    //    must conservatively synthesize `TAINT_EXTERNAL_SPACE`.
+    let clean_stream = RunStream::new(
+        AgentRunId::from_bytes([0x42; 16]),
+        thread(),
+        seq(1),
+        rev(1),
+        sseq(10),
+        BranchTaint::default(),
+        redaction,
+    );
+    let mut ext_entry = entry(&clean_stream, 1, 2, ChatEntryKind::Model);
+    ext_entry.tainted = true;
+    clean_stream.begin_step(0).unwrap();
+    clean_stream
+        .committed(&ext_entry, Some(0), Some(&rev(2)), sseq(11))
+        .unwrap();
+    let ext_sub = clean_stream.subscribe(None);
+    assert_eq!(
+        ext_sub.taint_bits(),
+        notarium_core::auth::TAINT_EXTERNAL_SPACE
+    );
+}

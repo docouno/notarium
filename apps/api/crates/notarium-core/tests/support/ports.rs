@@ -138,7 +138,7 @@ impl ChatPort for RejectingPorts {
     fn list_pending_chat_inputs(&self, ctx: SpaceContext, thread: ChatThreadId) -> PortFuture<'_, Vec<QueuedChatInput>>;
     fn dismiss_chat_input(&self, ctx: SpaceContext, request: DismissPending) -> PortFuture<'_, bool>;
     fn claim_active_run(&self, ctx: SpaceContext, request: ClaimChatRun) -> PortFuture<'_, ClaimChatRunOutcome>;
-    fn finish_run_if_queue_empty(&self, ctx: SpaceContext, request: ChatRunRequest) -> PortFuture<'_, FinishChatRunOutcome>;
+    fn finish_run_if_queue_empty(&self, ctx: SpaceContext, request: ChatRunRequest) -> PortFuture<'_, ReclaimChatRunOutcome>;
     fn recover_active_run(&self, ctx: SpaceContext, request: ChatRunRequest) -> PortFuture<'_, ReclaimChatRunOutcome>;
     fn reclaim_local_abandoned_run(&self, authority: ServiceAuthority, ctx: SpaceContext, request: ChatRunRequest) -> PortFuture<'_, ReclaimChatRunOutcome>;
     fn create_chat(

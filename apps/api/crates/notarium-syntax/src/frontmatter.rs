@@ -1059,11 +1059,11 @@ mod root_writeability_tests {
 
     #[test]
     fn deeply_indented_yaml_edits_reject_before_amplifying_memory() {
-        // Valid 100 KiB single-line mapping with deep leading indentation.
-        // Inserting 20 keys would project >2 MiB (> MAX_YAML_BYTES = 1 MiB).
-        let indent = " ".repeat(100_000);
+        // Massive block-mapping amplification: 250 KiB leading indent x 4,000 keys
+        // projects ~1 GiB (> MAX_YAML_BYTES = 1 MiB) and must abort before allocation.
+        let indent = " ".repeat(250_000);
         let raw_yaml = format!("{indent}a: 1\n");
-        let edits: Vec<FieldEdit> = (0..20)
+        let edits: Vec<FieldEdit> = (0..4_000)
             .map(|i| FieldEdit::Set {
                 key: format!("k{i}"),
                 value: YamlValue::String("v".into()),
@@ -1077,6 +1077,52 @@ mod root_writeability_tests {
         assert_eq!(
             nested_err,
             DomainError::validation(ValidationReason::InvalidYaml)
+        );
+
+        // Flow-mapping insertion overflow just past MAX_YAML_BYTES (1 MiB) must also fail
+        // before joining insertions into an oversized string.
+        let big_val = "x".repeat(600_000);
+        let flow_edits = vec![
+            FieldEdit::Set {
+                key: "p1".into(),
+                value: YamlValue::String(big_val.clone()),
+            },
+            FieldEdit::Set {
+                key: "p2".into(),
+                value: YamlValue::String(big_val),
+            },
+        ];
+        let flow_err = edit_mapping("{a: 1}", &flow_edits, "\n").unwrap_err();
+        assert_eq!(
+            flow_err,
+            DomainError::validation(ValidationReason::InvalidYaml)
+        );
+
+        // Paired positive controls: block and flow edits staying strictly under MAX_YAML_BYTES succeed.
+        let small_edits = vec![FieldEdit::Set {
+            key: "k0".into(),
+            value: YamlValue::String("ok".into()),
+        }];
+        let block_ok = edit_mapping(&raw_yaml, &small_edits, "\n")
+            .expect("indented block edit under MAX_YAML_BYTES must succeed");
+        assert!(
+            block_ok
+                .iter()
+                .any(|(_, text)| text.contains("\"k0\": \"ok\"")),
+            "expected inserted key k0 in block edits"
+        );
+        assert!(
+            raw_yaml.len() + block_ok.iter().map(|(_, text)| text.len()).sum::<usize>()
+                <= yaml::MAX_YAML_BYTES
+        );
+
+        let flow_ok = edit_mapping("{a: 1}", &small_edits, "\n")
+            .expect("flow edit under MAX_YAML_BYTES must succeed");
+        assert!(
+            flow_ok
+                .iter()
+                .any(|(_, text)| text.contains("\"k0\": \"ok\"")),
+            "expected inserted key k0 in flow edits"
         );
     }
 }

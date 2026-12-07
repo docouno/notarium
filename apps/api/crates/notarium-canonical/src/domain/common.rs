@@ -2566,6 +2566,14 @@ impl FolderAncestryCache {
         Ok(())
     }
 
+    pub(crate) fn cached_row(
+        &self,
+        space_id: &SpaceId,
+        folder_id: &FolderId,
+    ) -> Option<&AncestryRow> {
+        self.rows.get(&(space_id.clone(), folder_id.clone()))
+    }
+
     pub(crate) fn cached_is_active_root_project(
         &self,
         space_id: &SpaceId,

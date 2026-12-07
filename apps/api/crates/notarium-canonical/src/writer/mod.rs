@@ -3559,13 +3559,14 @@ async fn lookup_active_command_receipt_tx(
     let Some((hash_bytes, status, resp_payload_id, sanitized_blob, _canonical_seq)) = raw else {
         return Ok(None);
     };
-    let mut pending_taint = idemp.authorize_replay(tx, scope).await?;
     let arr: [u8; 32] = hash_bytes
         .try_into()
         .map_err(|_| internal_not_committed("corrupt_receipt_hash", "command_hash != 32B"))?;
 
     let hash = ContentDigest::from_bytes(arr);
-    let require_detail = idemp.require_receipt_detail && idemp.command_hash == hash;
+    let hash_matches = idemp.command_hash == hash;
+    let mut pending_taint = idemp.authorize_replay(tx, scope, hash_matches).await?;
+    let require_detail = idemp.require_receipt_detail && hash_matches;
     let effective_blob = if let Some(pid) = resp_payload_id {
         let detail_opt: Option<(i32, Option<Vec<u8>>)> = match tx {
             BackendConn::Sqlite(conn) => {

@@ -5774,7 +5774,10 @@ async fn verify_observation_replay(
             let digest = store
                 .with_read_tx_budget(Some(&ctx.budget), |tx| {
                     Box::pin(async move {
-                        authority.authorize_replay(tx, &scope).await?.discard();
+                        authority
+                            .authorize_replay(tx, &scope, true)
+                            .await?
+                            .discard();
                         if is_note_purge_fenced_tx(tx, &scope.space_id, note.as_str()).await? {
                             return Err(DomainError::ResourceNotFound.into());
                         }

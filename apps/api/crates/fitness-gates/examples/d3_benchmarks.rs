@@ -1772,7 +1772,7 @@ async fn seed_chat_windows(
                 )
                 .await
                 .unwrap();
-            assert_eq!(finished, FinishChatRunOutcome::Cleared);
+            assert_eq!(finished.outcome, FinishChatRunOutcome::Cleared);
             appended
         };
         let paths = if turn < CHAT_WINDOW {

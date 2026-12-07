@@ -156,7 +156,8 @@ async fn append_as_run(
                 },
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         FinishChatRunOutcome::Cleared
     );
     (committed, agent)
@@ -795,7 +796,8 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                 },
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         FinishChatRunOutcome::Cleared
     );
 
@@ -1789,7 +1791,8 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                 },
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         FinishChatRunOutcome::Cleared,
     );
 
@@ -2357,7 +2360,8 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                 },
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         FinishChatRunOutcome::Cleared
     );
     assert!(
@@ -8280,7 +8284,8 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
                 },
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         FinishChatRunOutcome::Cleared
     );
     // Fork an off-branch sibling compaction directly off `root_msg` (outside `branch_start`'s subtree).

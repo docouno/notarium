@@ -5288,7 +5288,10 @@ async fn archived_space_finish_run_isolation(
         )
         .await
         .expect("active claim owner must still clear its own run while Space is archived");
-    assert!(matches!(owner_finish, FinishChatRunOutcome::Cleared));
+    assert!(matches!(
+        owner_finish.outcome,
+        FinishChatRunOutcome::Cleared
+    ));
     // Post-clear call (`active_run_id == None`) on an archived Space must also return ResourceNotFound.
     let post_clear = fixture
         .canonical
@@ -5320,7 +5323,10 @@ async fn archived_space_finish_run_isolation(
         .expect(
             "active SpaceGroup claim owner must still clear its own run while Space is archived",
         );
-    assert!(matches!(group_owner_finish, FinishChatRunOutcome::Cleared));
+    assert!(matches!(
+        group_owner_finish.outcome,
+        FinishChatRunOutcome::Cleared
+    ));
 }
 
 /// `remember_about_project` and `remember_about_user` proposal previews
@@ -6541,7 +6547,7 @@ async fn tainted_personal_chat_in_shared_space_releases_claim_cleanly(
         )
         .await
         .expect("tainted active claim owner must still release active_run_id");
-    assert!(matches!(cleared1, FinishChatRunOutcome::Cleared));
+    assert!(matches!(cleared1.outcome, FinishChatRunOutcome::Cleared));
 
     // Also verify `dismiss_chat_input` + `finish_run_if_queue_empty` with a
     // pending row queued against a tainted active run.
@@ -6666,7 +6672,8 @@ async fn tainted_personal_chat_in_shared_space_releases_claim_cleanly(
                 },
             )
             .await
-            .expect("tainted run2 must clear active_run_id after dismissing queue"),
+            .expect("tainted run2 must clear active_run_id after dismissing queue")
+            .outcome,
         FinishChatRunOutcome::Cleared
     ));
 
@@ -12903,7 +12910,8 @@ async fn authority_narrowing_chat_and_replay_seams(
                 ChatAudience::Personal,
                 owner.auth().spaces().clone(),
             )
-            .unwrap();
+            .unwrap()
+            .with_chat_episode(ep_personal.clone());
         let personal_run_acc = AccountContext::new(personal_run_auth.clone(), budget());
         assert!(matches!(
             fixture
@@ -17947,7 +17955,8 @@ async fn oracle_and_link_many_seams(
                 ChatAudience::Personal,
                 owner.auth().spaces().clone(),
             )
-            .unwrap();
+            .unwrap()
+            .with_chat_episode(foreign_ep.clone());
         let _ = local
             .registry
             .call_tool(
@@ -18631,7 +18640,8 @@ async fn foreign_oracle_and_management_seams(
             ChatAudience::Personal,
             owner.auth().spaces().clone(),
         )
-        .unwrap();
+        .unwrap()
+        .with_chat_episode(s2_hint_ep.clone());
     let acc_get_ab = AccountContext::new(auth_get_ab.clone(), budget());
     let _ = local
         .registry

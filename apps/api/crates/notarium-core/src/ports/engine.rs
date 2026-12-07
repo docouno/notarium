@@ -258,7 +258,7 @@ pub trait ChatPort: Send + Sync {
         &self,
         ctx: SpaceContext,
         request: ChatRunRequest,
-    ) -> PortFuture<'_, FinishChatRunOutcome>;
+    ) -> PortFuture<'_, ReclaimChatRunOutcome>;
     fn recover_active_run(
         &self,
         ctx: SpaceContext,

@@ -456,43 +456,34 @@ impl ProviderService {
         runtime
             .run(tx.rollback(), CommitEffect::NotCommitted)
             .await?;
-        let snapshot = runtime
-            .run(
-                self.snapshot(&runtime.budget, job.resource(), job.model()),
-                CommitEffect::NotCommitted,
-            )
-            .await?;
-        if let Request::Embedding(request) = &job.request
-            && let Some(expected) = request.runtime_epochs()
-            && runtime_epochs(&snapshot.resource, snapshot.credential.as_ref())? != expected
-        {
-            return Err(selection::unavailable());
-        }
-        let primary = if let Some(scope) = &job.scope {
-            let grant = auth
-                .spaces()
-                .get(&scope.space_id)
-                .ok_or(DomainError::AccessDenied)?;
-            if let Some(project) = job.project()
-                && grant
-                    .project_root
-                    .as_ref()
-                    .is_some_and(|root| root != &project.folder_id)
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let ctx = SpaceContext::new(auth.clone(), scope.clone(), runtime.context())?;
-            Some(
-                runtime
-                    .run(
-                        self.selection_catalog(&ctx, job.project()),
-                        CommitEffect::NotCommitted,
-                    )
-                    .await?,
-            )
-        } else {
-            None
-        };
+        let primary =
+            if let Some(scope) = &job.scope {
+                let grant = auth
+                    .spaces()
+                    .get(&scope.space_id)
+                    .ok_or(DomainError::AccessDenied)?;
+                if let Some(project) = job.project()
+                    && project.space_id != scope.space_id
+                {
+                    return Err(invalid(ValidationReason::ScopeMismatch));
+                }
+                if grant.project_root.as_ref().is_some_and(|root| {
+                    job.project().map(|project| &project.folder_id) != Some(root)
+                }) {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                let ctx = SpaceContext::new(auth.clone(), scope.clone(), runtime.context())?;
+                Some(
+                    runtime
+                        .run(
+                            self.selection_catalog(&ctx, job.project()),
+                            CommitEffect::NotCommitted,
+                        )
+                        .await?,
+                )
+            } else {
+                None
+            };
         let parts = job.parts();
         let (current, verified_spaces) = if primary.is_some() {
             if parts.len() > MAX_PROVIDER_ORIGINS {
@@ -536,6 +527,12 @@ impl ProviderService {
         } else {
             (Vec::new(), Vec::new())
         };
+        let snapshot = runtime
+            .run(
+                self.snapshot(&runtime.budget, job.resource(), job.model()),
+                CommitEffect::NotCommitted,
+            )
+            .await?;
         let authority = || DispatchAuthority {
             snapshot: &snapshot,
             ctx: &job.ctx,
@@ -552,18 +549,25 @@ impl ProviderService {
             keeper: keeper.as_ref(),
             allow_search_indexing,
         };
-        let body = job.encode(&snapshot)?;
         let mut tx = runtime
             .run(
                 self.control.store.write(runtime.budget.clone()),
                 CommitEffect::NotCommitted,
             )
             .await?;
-        runtime
+        let body = runtime
             .run(
                 async {
                     progress.leases.check()?;
                     let validated = self.validate_dispatch(tx.inner_mut(), authority()).await?;
+                    if let Request::Embedding(request) = &job.request
+                        && let Some(expected) = request.runtime_epochs()
+                        && runtime_epochs(&snapshot.resource, snapshot.credential.as_ref())?
+                            != expected
+                    {
+                        return Err(selection::unavailable());
+                    }
+                    let body = job.encode(&snapshot)?;
                     let row = ProviderCallLogRow {
                         call_id: progress.call.to_string(),
                         owner_id: snapshot.resource.owner_id.clone(),
@@ -608,7 +612,7 @@ impl ProviderService {
                         self.control.clock.now_ms()?,
                     )
                     .await?;
-                    Ok(())
+                    Ok(body)
                 },
                 CommitEffect::NotCommitted,
             )

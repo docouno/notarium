@@ -379,7 +379,7 @@ impl AgentRunSupervisor {
                             proposed_diff: None,
                             proposed_effect: None,
                             referenced_notes: vec![],
-                            tainted: run.auth.taint().is_tainted(),
+                            tainted: run.auth.taint().has_external_read(),
                         },
                     )
                     .await?;
@@ -437,7 +437,7 @@ impl AgentRunSupervisor {
                         proposed_diff: None,
                         proposed_effect: None,
                         referenced_notes: vec![],
-                        tainted: run.auth.taint().is_tainted(),
+                        tainted: run.auth.taint().has_external_read(),
                     },
                 )
                 .await?;
@@ -508,7 +508,7 @@ impl AgentRunSupervisor {
                             proposed_diff: envelope,
                             proposed_effect,
                             referenced_notes: vec![],
-                            tainted: run.auth.taint().is_tainted(),
+                            tainted: run.auth.taint().has_external_read(),
                         },
                     )
                     .await?;

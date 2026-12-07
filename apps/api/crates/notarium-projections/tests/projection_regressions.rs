@@ -4698,8 +4698,8 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
     );
 
     // 4b. Cross-Space `note_links` with MATCHING `(scope, note, direction)` but stale `cut`
-    //     must also fail `CursorStale` BEFORE `authorize_graph_entry` (zero taint),
-    //     even when targeting an ABSENT note (preventing existence oracles).
+    //     compares against live foreign-Space sequence state (`permit.head()` / erasure fence),
+    //     so it MUST fail `CursorStale` (not `ResourceNotFound`) AND commit cross-Space taint.
     let absent_note = NoteId::from_bytes(rand16());
     let (auth_nl_stale, ctx_b_nl_stale) = make_cross_agent();
     let stale_cut_cursor = notarium_projections::NoteLinkCursor {
@@ -4734,8 +4734,8 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
         nl_stale_err.err()
     );
     assert!(
-        !auth_nl_stale.taint().is_tainted(),
-        "note_links stale cut rejection must not taint BranchTaint"
+        auth_nl_stale.taint().is_tainted(),
+        "note_links stale cut rejection compares against live foreign-Space head and must taint BranchTaint"
     );
 
     // 4c. Cross-Space `chat_backlinks_page`: stale `after.generation` and wrong-incarnation
@@ -4826,6 +4826,109 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
         auth_cb_cut.taint().is_tainted(),
         "chat_backlinks_page target-Space InvalidCutoff must commit taint"
     );
+
+    // 4c2. Cross-Space `StructuralReadPort::hydrate` with a cut predating a hard-purge
+    //      erasure fence MUST fail `CursorStale` WITH cross-Space taint committed, and
+    //      `ReadRequest::Continue` with invalid `cursor.version` fails in Phase 0 (zero taint)
+    //      while post-boundary `CursorScopeMismatch` (wrong authority on a live cursor) taints.
+    {
+        let mut cursor_open_page = runtime
+            .engine()
+            .list_notes(
+                SpaceContext::new(make_cross_agent().0, scope_b.clone(), budget()).unwrap(),
+                ReadRequest::Open {
+                    query: NoteQuery {
+                        tag: None,
+                        folder: None,
+                        recursive: true,
+                        classes: DocClass::all(),
+                        lifecycle: LifecycleMask::Active,
+                        filter: empty_filter(),
+                        sort: SortSpec::default(),
+                        limit: PageLimit::new(1).unwrap(),
+                    },
+                    causal: CausalBasis::Await(AwaitWatermarks::default()),
+                },
+            )
+            .await
+            .unwrap();
+        let valid_cursor = cursor_open_page
+            .children
+            .next
+            .take()
+            .expect("Space B must contain >1 note so limit=1 emits a continuation cursor");
+        {
+            let mut bad_ver = valid_cursor.clone();
+            bad_ver.version = 2;
+            let (auth_ver, ctx_ver) = make_cross_agent();
+            let ver_err = runtime
+                .engine()
+                .list_notes(ctx_ver, ReadRequest::Continue { cursor: bad_ver })
+                .await;
+            assert!(
+                matches!(
+                    ver_err,
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == notarium_core::error::ValidationReason::CursorScopeMismatch
+                ),
+                "bad cursor.version must fail CursorScopeMismatch in Phase 0, got {:?}",
+                ver_err.err()
+            );
+            assert!(
+                !auth_ver.taint().is_tainted(),
+                "Phase-0 bad cursor.version must not taint"
+            );
+
+            // Different authority (different GrantId/AgentRunId) presenting the valid retained
+            // cursor observes retained-read existence and MUST commit cross-Space taint on
+            // CursorScopeMismatch.
+            let (diff_grant_auth, diff_ctx) = make_cross_agent();
+            let diff_err = runtime
+                .engine()
+                .list_notes(
+                    diff_ctx,
+                    ReadRequest::Continue {
+                        cursor: valid_cursor,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    diff_err,
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == notarium_core::error::ValidationReason::CursorScopeMismatch
+                ),
+                "mismatched authority on retained cursor must fail CursorScopeMismatch, got {:?}",
+                diff_err.err()
+            );
+            assert!(
+                diff_grant_auth.taint().is_tainted(),
+                "post-boundary CursorScopeMismatch on live foreign cursor must commit taint"
+            );
+        }
+
+        // Cross-Space `StructuralReadPort::hydrate` with a future projected_seq hits
+        // canonical fallback `InvalidCutoff` and MUST commit cross-Space taint.
+        let (auth_hyd, ctx_hyd) = make_cross_agent();
+        let future_cut = notarium_core::model::SnapshotCut {
+            scope: scope_b.clone(),
+            generation: gen1,
+            canonical_seq: SpaceSeq::MAX,
+            projected_seq: SpaceSeq::MAX,
+        };
+        let hyd_err = runtime
+            .engine()
+            .hydrate(ctx_hyd, future_cut, vec![absent_note.clone()])
+            .await;
+        assert!(
+            hyd_err.is_err(),
+            "hydrate with future cut must fail closed, got {hyd_err:?}"
+        );
+        assert!(
+            auth_hyd.taint().is_tainted(),
+            "cross-Space StructuralReadPort::hydrate failure after Space entry must commit taint"
+        );
+    }
 
     // 4d. Cross-Space `list_notes(Open)` and `query_view(Open)` check causal incarnation
     //     and pure filter syntax (`InvalidRange` / `UnsupportedQueryVersion`) BEFORE target

@@ -195,14 +195,14 @@ impl ProjectionEngine {
         let index = self.open_index_async(&cut).await?;
         let (head, authorized, lens, lens_tags_need_exact, lens_taint) = {
             let permit = cut.live.try_read()?;
-            if cut.cut.projected_seq < permit.required_erasure_seq() {
-                return Err(stale());
-            }
             if !boundary_staged {
                 super::read::can_view_space_entry(&permit, ctx, &cut.root_folder_id, true)?;
                 ctx.auth()
                     .check_space_boundary(permit.space())?
                     .commit(ctx.auth());
+            }
+            if cut.cut.projected_seq < permit.required_erasure_seq() {
+                return Err(stale());
             }
             can_view_graph_query(&permit, ctx, &cut.root_folder_id, &query.tier)?;
             // Stage cross-Space taint immediately once target visibility succeeds,
@@ -345,12 +345,13 @@ impl ProjectionEngine {
         after: Option<&NoteLinkCursor>,
         limit: PageLimit,
     ) -> Result<NoteLinkPage, PortError> {
-        self.preauthorize_projection_read(ctx, |permit| {
-            super::read::can_view_space_entry(permit, ctx, permit.root_folder_id(), true)
-        })
-        .await?;
-        // Validate cursor scope/target/direction BEFORE inspecting note visibility
-        // or staging graph-entry taint so mismatched cursors cannot probe notes or taint.
+        let pre_permit = self
+            .preauthorize_projection_read(ctx, |permit| {
+                super::read::can_view_space_entry(permit, ctx, permit.root_folder_id(), true)
+            })
+            .await?;
+        // Phase 0 (zero taint): validate pure caller-side cursor scope/target/direction
+        // before staging Space-boundary taint or comparing against live Space sequence state.
         if after.is_some_and(|cursor| {
             cursor.cut.scope != *ctx.scope()
                 || cursor.note != *note
@@ -358,13 +359,25 @@ impl ProjectionEngine {
         }) {
             return Err(stale());
         }
+        let mut boundary_staged = false;
+        if let Some(permit) = pre_permit {
+            ctx.auth()
+                .check_space_boundary(permit.space())?
+                .commit(ctx.auth());
+            boundary_staged = true;
+        }
         let cut = self.published_cut(ctx.scope())?;
         let index = self.open_index_async(&cut).await?;
-        // Authorize Space entry BEFORE looking up dense_id so cross-space
-        // probing triggers BranchTaint even when the note ID is absent, while
-        // still validating the cursor cut first so stale cursors never taint.
+        // Stage Space-boundary taint BEFORE comparing against live erasure/head cuts
+        // so stale-cut probes against foreign Spaces cannot act as zero-taint oracles.
         let (issued_cut, dense, recorded_visible) = {
             let permit = cut.live.try_read()?;
+            if !boundary_staged {
+                super::read::can_view_space_entry(&permit, ctx, &cut.root_folder_id, true)?;
+                ctx.auth()
+                    .check_space_boundary(permit.space())?
+                    .commit(ctx.auth());
+            }
             if cut.cut.projected_seq < permit.required_erasure_seq() {
                 return Err(stale());
             }

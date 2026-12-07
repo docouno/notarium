@@ -95,7 +95,7 @@ impl BacklinkOwner {
 }
 
 struct VerifiedBacklinks {
-    visible: Vec<(ProjectedChatRef, ChatBacklink, bool)>,
+    visible: Vec<(ProjectedChatRef, ChatBacklink, u32)>,
     permits: BTreeMap<SpaceId, BacklinkOwnerRead>,
 }
 
@@ -665,7 +665,7 @@ impl ProjectionEngine {
                                     title: head.title.clone(),
                                     entry: row.entry_seq,
                                 },
-                                head.thread.tainted,
+                                head.taint_mask,
                             ),
                         );
                     }
@@ -725,10 +725,10 @@ fn can_probe_foreign_backlink_space(
 }
 
 fn apply_delivered_taint(ctx: &SpaceContext, verified: &VerifiedBacklinks) {
-    for (row, _, tainted) in &verified.visible {
+    for (row, _, taint_mask) in &verified.visible {
         if let Some(source) = verified.permits.get(&row.thread_space_id) {
             ctx.auth()
-                .mark_chat_read_taint(source.permit.space(), *tainted);
+                .mark_chat_read_taint_mask(source.permit.space(), *taint_mask);
         }
     }
 }

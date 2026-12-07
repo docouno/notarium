@@ -201,7 +201,7 @@ async fn admit_user_boundary(
         .await
         .map_err(|err| call.collapse_hidden(err))?;
     if space.space.kind != notarium_core::auth::SpaceKind::Personal {
-        return Ok(());
+        return Err(DomainError::ResourceNotFound.into());
     }
     let scope = session::space(call, &pin).await?;
     corpus::admit_space_root_boundary(

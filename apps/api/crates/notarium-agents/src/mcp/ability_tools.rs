@@ -1211,7 +1211,7 @@ async fn list_with_project(
                         };
                         corpus::note_metadata(call, &scope, meta).await?;
                     } else if matches!(item.reference.identity, AbilityIdentity::System { .. })
-                        && !record_omitted_skill_metadata(call, &item).await?
+                        && !record_omitted_skill_metadata(call, &item, &mut space_cache).await?
                     {
                         return Ok(None);
                     }
@@ -1278,7 +1278,8 @@ async fn list_with_project(
                         };
                         corpus::note_metadata(call, &scope, meta).await?;
                     } else if matches!(winner.reference.identity, AbilityIdentity::System { .. }) {
-                        let _ = record_omitted_skill_metadata(call, &winner).await?;
+                        let _ =
+                            record_omitted_skill_metadata(call, &winner, &mut space_cache).await?;
                     }
                 }
             }
@@ -1519,7 +1520,8 @@ async fn resolve_ability(
 
     let wanted = normalize_ability_name(selector)?;
     let plan = build_ability_scan_plan(call, target_scope, false, false).await?;
-    let (candidates, project, _) = collect_candidates_in_scope(call, plan, false, false).await?;
+    let (candidates, project, mut space_cache) =
+        collect_candidates_in_scope(call, plan, false, false).await?;
     let matches: Vec<AbilitySummary> = candidates
         .into_iter()
         .filter(|item| {
@@ -1538,12 +1540,12 @@ async fn resolve_ability(
         .collect();
     let mut best = best_precedence_candidates(matches);
     if best.len() > 1 {
-        if call.is_in_app() {
-            for candidate in &best {
-                let _ = record_omitted_skill_metadata(call, candidate).await?;
-            }
-        }
+        let best_refs: Vec<&AbilitySummary> = best.iter().collect();
+        let witnessed = witness_ambiguous_abilities(call, &best_refs, &mut space_cache).await?;
         call.commit_staged_taint();
+        if !witnessed {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         return Err(invalid(ValidationReason::InvalidState));
     }
     let best = best.pop().ok_or(DomainError::ResourceNotFound)?;
@@ -1632,9 +1634,91 @@ async fn read_ability_body(
     }
 }
 
+async fn cached_space_ctx(
+    call: &ToolCallContext<'_>,
+    space_id: &SpaceId,
+    space_cache: &mut std::collections::HashMap<SpaceId, Option<SpaceContext>>,
+) -> Result<Option<SpaceContext>, PortError> {
+    if let Some(entry) = space_cache.get(space_id) {
+        return entry
+            .as_ref()
+            .map(|scope| call.refresh_space(scope))
+            .transpose();
+    }
+    let fetched = match session::space(call, space_id).await {
+        Ok(scope) => Some(scope),
+        Err(err) if corpus::hidden(&err) => None,
+        Err(err) => return Err(err),
+    };
+    space_cache.insert(space_id.clone(), fetched.clone());
+    fetched
+        .as_ref()
+        .map(|scope| call.refresh_space(scope))
+        .transpose()
+}
+
+async fn witness_ambiguous_abilities(
+    call: &ToolCallContext<'_>,
+    candidates: &[&AbilitySummary],
+    space_cache: &mut std::collections::HashMap<SpaceId, Option<SpaceContext>>,
+) -> Result<bool, PortError> {
+    if !call.is_in_app() {
+        return Ok(true);
+    }
+    const MAX_EXACT_AMBIGUITY_WITNESSES: usize = 64;
+    if candidates.len() > MAX_EXACT_AMBIGUITY_WITNESSES {
+        let mut distinct_spaces: BTreeSet<SpaceId> = BTreeSet::new();
+        let mut first_system: Option<&AbilitySummary> = None;
+        for candidate in candidates {
+            match &candidate.reference.identity {
+                AbilityIdentity::System { .. } => {
+                    if first_system.is_none() {
+                        first_system = Some(candidate);
+                    }
+                }
+                AbilityIdentity::Note { note } => {
+                    distinct_spaces.insert(note.space_id.clone());
+                }
+            }
+        }
+        if let Some(sys) = first_system
+            && !record_omitted_skill_metadata(call, sys, space_cache).await?
+        {
+            return Ok(false);
+        }
+        for space_id in distinct_spaces {
+            let Some(scope) = cached_space_ctx(call, &space_id, space_cache).await? else {
+                return Ok(false);
+            };
+            let selection = match call.provider_selection(&scope).await {
+                Ok(sel) => sel,
+                Err(err) if corpus::hidden(&err) => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            if let Some(sel) = selection
+                && !sel.policy.allowed_classes.contains(&DocClass::Skill)
+            {
+                return Ok(false);
+            }
+            if is_foreign_non_instance(call, &space_id) {
+                call.commit_external_read();
+            }
+            call.record_skill_space_witness(&space_id)?;
+        }
+        return Ok(true);
+    }
+    for candidate in candidates {
+        if !record_omitted_skill_metadata(call, candidate, space_cache).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 async fn record_omitted_skill_metadata(
     call: &ToolCallContext<'_>,
     skill: &AbilitySummary,
+    space_cache: &mut std::collections::HashMap<SpaceId, Option<SpaceContext>>,
 ) -> Result<bool, PortError> {
     match &skill.reference.identity {
         AbilityIdentity::System { name } => {
@@ -1646,7 +1730,11 @@ async fn record_omitted_skill_metadata(
                 let Some(iap) = call.auth.in_app_provider() else {
                     return Ok(false);
                 };
-                let primary_ctx = session::space(call, &iap.primary_space).await?;
+                let Some(primary_ctx) =
+                    cached_space_ctx(call, &iap.primary_space, space_cache).await?
+                else {
+                    return Ok(false);
+                };
                 let sel = match call.provider_selection(&primary_ctx).await {
                     Ok(Some(sel)) => sel,
                     Ok(None) => return Ok(false),
@@ -1666,10 +1754,8 @@ async fn record_omitted_skill_metadata(
             let Some(meta) = &skill.metadata else {
                 return Ok(false);
             };
-            let ctx = match session::space(call, &note.space_id).await {
-                Ok(ctx) => ctx,
-                Err(err) if corpus::hidden(&err) => return Ok(false),
-                Err(err) => return Err(err),
+            let Some(ctx) = cached_space_ctx(call, &note.space_id, space_cache).await? else {
+                return Ok(false);
             };
             match corpus::note_metadata(call, &ctx, meta).await {
                 Ok(()) => Ok(true),
@@ -1764,6 +1850,8 @@ where
         return Ok(Vec::new());
     }
     let mut slug_pool: Option<Vec<AbilitySummary>> = None;
+    let mut in_app_space_cache: std::collections::HashMap<SpaceId, Option<SpaceContext>> =
+        std::collections::HashMap::new();
     let mut out = Vec::with_capacity(role.skill_links.len());
     let mut seen = BTreeSet::new();
     for link in &role.skill_links {
@@ -1864,8 +1952,6 @@ where
                         if let Some(call) = in_app_call
                             && call.is_in_app()
                         {
-                            let mut space_cache: BTreeMap<SpaceId, Option<SpaceContext>> =
-                                BTreeMap::new();
                             let mut visible = Vec::with_capacity(items.len());
                             for item in items {
                                 let Some(meta) = &item.metadata else {
@@ -1873,21 +1959,12 @@ where
                                     continue;
                                 };
                                 let space_id = meta.reference().space_id.clone();
-                                let cached = if let Some(entry) = space_cache.get(&space_id) {
-                                    entry.clone()
-                                } else {
-                                    let fetched = match session::space(call, &space_id).await {
-                                        Ok(scope) => Some(scope),
-                                        Err(err) if corpus::hidden(&err) => None,
-                                        Err(err) => return Err(err),
-                                    };
-                                    space_cache.insert(space_id, fetched.clone());
-                                    fetched
-                                };
-                                let Some(scope) = cached else {
+                                let Some(refreshed) =
+                                    cached_space_ctx(call, &space_id, &mut in_app_space_cache)
+                                        .await?
+                                else {
                                     continue;
                                 };
-                                let refreshed = call.refresh_space(&scope)?;
                                 match corpus::note_metadata_visible_preflight(
                                     call, &refreshed, meta,
                                 )
@@ -1911,12 +1988,13 @@ where
                     notarium_core::ports::select_best_slug_matches(role, slug, &unmuted_refs);
                 if winners.len() > 1 {
                     if let Some(call) = in_app_call {
-                        if call.is_in_app() {
-                            for winner in &winners {
-                                let _ = record_omitted_skill_metadata(call, winner).await?;
-                            }
-                        }
+                        let witnessed =
+                            witness_ambiguous_abilities(call, &winners, &mut in_app_space_cache)
+                                .await?;
                         call.commit_staged_taint();
+                        if !witnessed {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
                     }
                     return Err(invalid(ValidationReason::InvalidState));
                 }
@@ -1972,6 +2050,8 @@ async fn pack_attached_skills(
 ) -> Result<(Vec<Value>, Vec<Value>), PortError> {
     let mut loaded_skills = Vec::new();
     let mut omitted_skills = Vec::new();
+    let mut space_cache: std::collections::HashMap<SpaceId, Option<SpaceContext>> =
+        std::collections::HashMap::new();
     for skill in attached {
         let name_tokens = estimate_conservative_tokens(&skill.name);
         let desc_tokens = skill
@@ -2020,7 +2100,7 @@ async fn pack_attached_skills(
         if let Some(skill_foreign) = should_omit {
             call.rollback_egress(checkpoint);
             let meta_checkpoint = call.egress_checkpoint();
-            if record_omitted_skill_metadata(call, &skill).await? {
+            if record_omitted_skill_metadata(call, &skill, &mut space_cache).await? {
                 if used_tokens.saturating_add(meta_tokens) <= budget_tokens {
                     *used_tokens = used_tokens.saturating_add(meta_tokens);
                     *foreign_observed |= skill_foreign;

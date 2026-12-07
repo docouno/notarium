@@ -271,7 +271,7 @@ async fn exercise_chat_monotonic_taint_and_archived_closing_release(pg: bool) {
         )
         .await
         .unwrap();
-    assert_eq!(cleared, FinishChatRunOutcome::Cleared);
+    assert_eq!(cleared.outcome, FinishChatRunOutcome::Cleared);
 
     fixture
         .canonical
@@ -513,7 +513,15 @@ async fn exercise_chat_monotonic_taint_and_archived_closing_release(pg: bool) {
         )
         .await
         .expect("pg/sqlite: active owner on archived Space must release claim cleanly");
-    assert_eq!(closing_ok, FinishChatRunOutcome::Cleared);
+    assert_eq!(closing_ok.outcome, FinishChatRunOutcome::Cleared);
+    assert!(
+        closing_ok
+            .cancelled_inputs
+            .contains(&PendingInputId::from_bytes([
+                0xA4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+            ])),
+        "pg={pg}: closing finish_run_if_queue_empty must report cancelled pending inputs"
+    );
 
     // 4. Bitmask monotonicity (`TAINT_SECRET_CONTENT` preserved without fabricating
     //    `TAINT_EXTERNAL_SPACE`, then monotonically ORed when `TAINT_EXTERNAL_SPACE` arrives).
@@ -801,6 +809,457 @@ async fn exercise_chat_monotonic_taint_and_archived_closing_release(pg: bool) {
             "pg={pg}: early SpaceGroup CrossSpaceTainted rejection must not probe foreign note rows"
         );
     }
+
+    // 6. Bit-31 (`1u32 << 31`) taint mask persistence in SQLite + Postgres BIGINT:
+    let bit31 = 1u32 << 31;
+    let bit31_thread = ChatThreadId::from_bytes([0xB1; 16]);
+    let bit31_auth = fresh_human(&fixture).await.auth().clone();
+    bit31_auth.taint().mark_bits(bit31);
+    let bit31_scope = SpaceContext::new(bit31_auth, personal.scope().clone(), budget()).unwrap();
+    fixture
+        .canonical
+        .create_chat(
+            bit31_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xB1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xB1; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: bit31_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "Bit31 Thread".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let bit31_entry = fixture
+        .canonical
+        .append_chat(
+            bit31_scope,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xB1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xB2; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: bit31_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("bit31 message".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let bit31_reader = fresh_human(&fixture).await.auth().clone();
+    fixture
+        .canonical
+        .read_chat(
+            SpaceContext::new(bit31_reader.clone(), personal.scope().clone(), budget()).unwrap(),
+            ChatRead {
+                thread: bit31_thread.clone(),
+                leaf: bit31_entry.seq,
+                before: None,
+                after: None,
+                max_entries: PageLimit::new(10).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bit31_reader.taint().bits(),
+        bit31,
+        "pg={pg}: bit-31 taint mask must round-trip without truncation"
+    );
+    let bit31_content_reader = fresh_human(&fixture).await.auth().clone();
+    let bit31_contents = fixture
+        .canonical
+        .read_chat_contents(
+            SpaceContext::new(
+                bit31_content_reader.clone(),
+                personal.scope().clone(),
+                budget(),
+            )
+            .unwrap(),
+            notarium_core::ports::ChatContentRead {
+                thread: bit31_thread,
+                leaf: bit31_entry.seq,
+                entries: vec![bit31_entry.seq],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(bit31_contents[0].content.taint_mask(), bit31);
+    assert_eq!(bit31_content_reader.taint().bits(), bit31);
+
+    // 7. `enqueue_chat_tx` taint is immediately visible in `read_projection_chat_heads`
+    //    even before any new thread revision is written (closing `chat_backlinks` zero-taint bypass).
+    let enq_thread = ChatThreadId::from_bytes([0xB3; 16]);
+    let enq_owner = fresh_human(&fixture).await;
+    let enq_scope =
+        SpaceContext::new(enq_owner.auth().clone(), personal.scope().clone(), budget()).unwrap();
+    fixture
+        .canonical
+        .create_chat(
+            enq_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xB3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xB3; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: enq_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "Enqueue Projection Taint".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let enq_run = AgentRunId::from_bytes([0xB3; 16]);
+    let enq_run_auth = enq_owner
+        .auth()
+        .for_agent_run(
+            enq_run.clone(),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            enq_owner.auth().spaces().clone(),
+        )
+        .unwrap();
+    let enq_run_ctx = SpaceContext::new(enq_run_auth, personal.scope().clone(), budget()).unwrap();
+    fixture
+        .canonical
+        .claim_active_run(
+            enq_run_ctx.clone(),
+            notarium_core::ports::ClaimChatRun {
+                thread: enq_thread.clone(),
+                run: enq_run.clone(),
+                expected_leaf: ThreadEntrySeq::ZERO,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    let enq_tainted_auth = fresh_human(&fixture).await.auth().clone();
+    enq_tainted_auth
+        .taint()
+        .mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
+    let queued_taint = fixture
+        .canonical
+        .submit_user_chat_input(
+            SpaceContext::new(enq_tainted_auth, personal.scope().clone(), budget()).unwrap(),
+            SubmitUserChatInput {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xB3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xB4; 32]),
+                },
+                id: PendingInputId::from_bytes([0xB3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                thread: enq_thread.clone(),
+                expected_leaf: ThreadEntrySeq::ZERO,
+                body: "queued under secret taint".into(),
+                mentions_agent: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(queued_taint, SubmitUserChatOutcome::Queued(_)));
+    let proj_heads = fixture
+        .canonical
+        .read_projection_chat_heads(
+            &notarium_core::ports::MaintenanceContext {
+                authority: notarium_core::ports::ServiceAuthority::admit(
+                    notarium_core::ports::ServicePurpose::Projection,
+                ),
+                budget: budget(),
+            },
+            personal.scope(),
+            None,
+            std::slice::from_ref(&enq_thread),
+        )
+        .await
+        .unwrap();
+    let proj_head = proj_heads
+        .get(&enq_thread)
+        .expect("projection head must exist");
+    assert_eq!(
+        proj_head.taint_mask,
+        notarium_core::auth::TAINT_SECRET_CONTENT,
+        "pg={pg}: read_projection_chat_heads must reflect live ext_space_tainted_mask updated by enqueue_chat_tx"
+    );
+    assert!(proj_head.thread.tainted);
+
+    // 8. `ReplayPolicy::Chat` mismatched-hash foreign `referenced_notes` must NOT probe
+    //    foreign notes (returns `IdempotencyKeyReused` with zero taint for both existing
+    //    and absent foreign notes), AND collapsing `egress_delta` on foreign Space must
+    //    commit cross-Space taint on witness failure.
+    let replay_thread = ChatThreadId::from_bytes([0xB5; 16]);
+    let replay_owner = fresh_human(&fixture).await;
+    let replay_scope = SpaceContext::new(
+        replay_owner.auth().clone(),
+        personal.scope().clone(),
+        budget(),
+    )
+    .unwrap();
+    fixture
+        .canonical
+        .create_chat(
+            replay_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xB5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xB5; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: replay_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "Replay & Collapse Taint".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let foreign_real_note = NoteId::from_bytes([0xB5, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+    fixture
+        .canonical
+        .create_note(
+            SpaceContext::new(
+                replay_owner.auth().clone(),
+                oracle_space.history.clone(),
+                budget(),
+            )
+            .unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: oracle_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xB5, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xB9; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: foreign_real_note.clone(),
+                    parent: None,
+                    slug: "foreign-replay-target".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Foreign Replay Target\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let replay_key = CommandKey::from_bytes([0xB5, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    let committed_first = fixture
+        .canonical
+        .append_chat(
+            replay_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: replay_key.clone(),
+                    hash: ContentDigest::from_bytes([0xB6; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: replay_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("original committed entry".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let foreign_absent_note =
+        NoteId::from_bytes([0xB5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8]);
+    for (label, target_note) in [
+        ("existing", foreign_real_note.clone()),
+        ("absent", foreign_absent_note.clone()),
+    ] {
+        let probe_auth = fresh_human(&fixture).await.auth().clone();
+        let probe_err = fixture
+            .canonical
+            .append_chat(
+                SpaceContext::new(probe_auth.clone(), personal.scope().clone(), budget()).unwrap(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: replay_key.clone(),
+                        hash: ContentDigest::from_bytes([0xB7; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: AppendChat {
+                        thread: replay_thread.clone(),
+                        parent: ThreadEntrySeq::ZERO,
+                        kind: ChatEntryKind::Human,
+                        body: ChatInputBody::Text("mismatched body probing foreign note".into()),
+                        tool_calls: Vec::new(),
+                        compacts_through: None,
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        referenced_notes: vec![NoteRef {
+                            space_id: oracle_space.history.space_id.clone(),
+                            note_id: target_note,
+                        }],
+                        tainted: false,
+                    },
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                probe_err,
+                Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+            ),
+            "pg={pg}: mismatched-hash chat replay ({label}) must fail IdempotencyKeyReused without probing foreign note, got {:?}",
+            probe_err.err()
+        );
+        assert!(
+            !probe_auth.taint().is_tainted(),
+            "pg={pg}: mismatched-hash chat replay ({label}) must not probe or taint"
+        );
+    }
+
+    // Collapsing `egress_delta` in `append_chat` with >64 foreign notes (including an absent
+    // note) must commit cross-Space taint via `verify_witnesses_for_collapse_tx`.
+    let collapse_run = AgentRunId::from_bytes([0xB8; 16]);
+    let collapse_auth = fresh_human(&fixture)
+        .await
+        .auth()
+        .for_agent_run(
+            collapse_run.clone(),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            fresh_human(&fixture).await.auth().spaces().clone(),
+        )
+        .unwrap();
+    let collapse_scope =
+        SpaceContext::new(collapse_auth.clone(), personal.scope().clone(), budget()).unwrap();
+    fixture
+        .canonical
+        .claim_active_run(
+            collapse_scope.clone(),
+            notarium_core::ports::ClaimChatRun {
+                thread: replay_thread.clone(),
+                run: collapse_run,
+                expected_leaf: committed_first.seq,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut collapsing_delta = BranchEgressScope::default();
+    for i in 0u8..70 {
+        collapsing_delta
+            .notes
+            .insert(notarium_core::ports::NoteEgressWitness {
+                reference: NoteRef {
+                    space_id: oracle_space.history.space_id.clone(),
+                    note_id: NoteId::from_bytes([
+                        0xB9, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                class: DocClass::UserDoc,
+                project: None,
+            });
+    }
+    let collapse_err = fixture
+        .canonical
+        .append_chat(
+            collapse_scope,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xB5, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xBA; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: replay_thread,
+                    parent: committed_first.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: CommandKey::from_bytes([0xB8; 16]),
+                    },
+                    body: ChatInputBody::Text("collapsing delta probe".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(collapsing_delta),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        collapse_err.is_err(),
+        "pg={pg}: collapsing egress_delta with absent foreign notes must fail closed"
+    );
+    assert!(
+        collapse_auth.taint().has_external_read(),
+        "pg={pg}: failing verify_witnesses_for_collapse_tx on foreign Space must commit external taint"
+    );
 
     fixture.close().await;
 }
@@ -1826,6 +2285,55 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
         shadowed_err.err()
     );
 
+    // 2c. Optional shadow-check-only Instance Space: a primary-Space-only Keeper
+    //     with `shadow_check_mutes: Some(...)` MUST still pass `acquire_egress` even
+    //     when the Instance Space is archived/inactive.
+    let primary_only_abilities: Vec<AbilityRef> = batch_abilities
+        .iter()
+        .filter(|item| match &item.identity {
+            AbilityIdentity::Note { note } => note.space_id == personal_scope.scope().space_id,
+            AbilityIdentity::System { .. } => false,
+        })
+        .cloned()
+        .collect();
+    fixture
+        .canonical
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE spaces SET lifecycle_state='archived' WHERE space_id='{}'",
+            inst_space_id.as_str()
+        ))
+        .await
+        .expect("archive instance space");
+    let mut optional_inst_lease = fixture
+        .canonical
+        .acquire_egress(
+            AccountContext::new(skill_stripped_keeper.clone(), budget()),
+            ProviderEgressRequest {
+                origins: vec![doc_snap.document.origin()],
+                primary: personal_scope.scope().clone(),
+                project: None,
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::new(),
+                approved_abilities: Some(ApprovedAbilitiesPin {
+                    abilities: primary_only_abilities,
+                    auth: Some(unnarrowed_keeper.clone()),
+                    shadow_check_mutes: Some(BTreeSet::new()),
+                }),
+            },
+            Cancellation::default(),
+        )
+        .await
+        .expect("pg/sqlite: primary-Space-only Keeper with shadow_check_mutes must succeed when Instance Space is archived");
+    optional_inst_lease.close().await.unwrap();
+    fixture
+        .canonical
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE spaces SET lifecycle_state='active' WHERE space_id='{}'",
+            inst_space_id.as_str()
+        ))
+        .await
+        .expect("restore instance space active");
+
     // 3. Non-Keeper principal passing `approved_abilities: Some(...)` must fail closed.
     let human_ab_err = fixture
         .canonical
@@ -2116,7 +2624,7 @@ async fn exercise_abandoned_claim_repeated_recovery(pg: bool) {
                 scope: personal.scope().clone(),
                 thread: thread.clone(),
                 expected_leaf: leaf,
-                options,
+                options: options.clone(),
             },
         )
         .await
@@ -2142,7 +2650,7 @@ async fn exercise_abandoned_claim_repeated_recovery(pg: bool) {
     let final_branch = fixture
         .canonical
         .read_chat(
-            personal,
+            personal.clone(),
             ChatRead {
                 thread,
                 leaf,
@@ -2161,6 +2669,138 @@ async fn exercise_abandoned_claim_repeated_recovery(pg: bool) {
         fixture.revocations.pending_credential_count(),
         0,
         "pg={pg}: reclaim_local_abandoned_run must retire all cancelled PendingCredentials from RevocationHub"
+    );
+
+    // Uncertain non-committed `claim_active_run` handoff (`DrainingWithPredecessor` ->
+    // `Changed` handback via `swap_active_run`): when predecessor drains a queued
+    // follow-up input, the candidate's `claim_active_run` returns `CommitEffect::Unknown`
+    // without committing and its first `finish_run_if_queue_empty` fails, forcing
+    // `LaunchOutcome::DrainingWithPredecessor`. The detached DrainOnly worker then
+    // observes `Changed` (predecessor still owns `active_run_id`), hands back via
+    // `swap_active_run`, and the predecessor drains cleanly to idle.
+    let hb_thread = ChatThreadId::from_bytes([0xD5; 16]);
+    fixture
+        .canonical
+        .create_chat(
+            SpaceContext::new(owner.auth().clone(), personal.scope().clone(), budget()).unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xD5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xD5; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: hb_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: actor.clone(),
+                    project_folder: None,
+                    title: "Uncertain Handback Thread".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let hb_first = supervisor
+        .enqueue_input(
+            owner.clone(),
+            SubmitUserChatInput {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xD5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xD6; 32]),
+                },
+                id: PendingInputId::from_bytes([0xD5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                thread: hb_thread.clone(),
+                expected_leaf: ThreadEntrySeq::ZERO,
+                body: "first turn for uncertain handback".into(),
+                mentions_agent: true,
+            },
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    let SubmitUserChatOutcome::Appended(hb_first_entry) = hb_first.outcome else {
+        panic!("expected initial entry appended");
+    };
+    assert!(hb_first.run.is_some());
+    let (mut hb_wire, _) = timeout(Duration::from_secs(10), read_request(&listener))
+        .await
+        .unwrap();
+    let hb_queued = supervisor
+        .enqueue_input(
+            owner.clone(),
+            SubmitUserChatInput {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xD5, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xD7; 32]),
+                },
+                id: PendingInputId::from_bytes([0xD5, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                thread: hb_thread.clone(),
+                expected_leaf: hb_first_entry.value.seq,
+                body: "queued follow-up triggering uncertain claim".into(),
+                mentions_agent: true,
+            },
+            options,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        hb_queued.outcome,
+        SubmitUserChatOutcome::Queued(_)
+    ));
+    *fixture
+        .projections
+        .fail_claim_unknown_without_commit_once
+        .lock()
+        .unwrap() = true;
+    *fixture.projections.fail_finish_once.lock().unwrap() = true;
+    send_ollama(
+        &mut hb_wire,
+        json!({"role":"assistant","content":"First turn complete."}),
+        "stop",
+    )
+    .await;
+    drop(hb_wire);
+    timeout(Duration::from_secs(15), async {
+        while supervisor.active_task_count() > 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let hb_final = fixture
+        .canonical
+        .read_chat(
+            SpaceContext::new(owner.auth().clone(), personal.scope().clone(), budget()).unwrap(),
+            ChatRead {
+                thread: hb_thread,
+                leaf: hb_first_entry.value.seq,
+                before: None,
+                after: None,
+                max_entries: PageLimit::new(50).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        hb_final.thread.active_run.is_none(),
+        "pg={pg}: DrainingWithPredecessor -> Changed handback must settle cleanly with active_run=None"
+    );
+    assert_eq!(
+        fixture.revocations.pending_credential_count(),
+        0,
+        "pg={pg}: uncertain handback must retire all PendingCredentials"
     );
 
     supervisor.shutdown();
@@ -2550,18 +3190,29 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
     assert_eq!(replayed.receipt, committed_future);
 
     // 3. Direct `InAppProvider` tools:
-    //    (a) under a consented primary provider (`local`), targeting a secondary
-    //        Space with NO provider attachment (so `narrow_auth_for_provider` passes
-    //        on `personal`, the tool runs, `provider_selection` on the secondary
-    //        Space returns `ProviderConsentRequired`/`Unavailable`/`None`, and ONLY
-    //        `ToolCallContext::collapse_hidden` collapses to `ResourceNotFound`),
-    //        `get_note`, `link`, `edit_note`, `move_note`, and `remember_about_project`
-    //        MUST all collapse to `ResourceNotFound`;
-    //    (b) under consented provider (`UserDoc` only), `get_note` + mutators on
-    //        unconsented `AgentMemory` note `hidden_id` collapse to `ResourceNotFound`;
-    //    (c) project-scoped `InAppProvider` calling `remember_about_user` MUST return
-    //        `ResourceNotFound` (not `SpaceReadOnly`);
-    //    (d) paired positive controls: `get_ability("system:research")` without `Skill`
+    //    (a) unconsented secondary Space (`narrow_auth_for_provider` strips the
+    //        unconsented Space, hiding every target across `get_note`, `link`,
+    //        `edit_note`, `move_note`, `remember_about_project` as `ResourceNotFound`);
+    //    (b) unconsented `AgentMemory` class (`narrow_auth_for_provider` strips
+    //        `AgentMemory`, hiding `hidden_id` across reads and mutators as `ResourceNotFound`);
+    //    (b2) real post-narrowing `ToolCallContext::collapse_hidden`: on a consented
+    //        secondary Space (`consented_shared`) with `UserDoc` disclosure, a paired
+    //        positive control `get_note` succeeds (proving `narrow_auth_for_provider`
+    //        kept the Space and `UserDoc`), then a second `get_note` pauses inside
+    //        `engine.get_note` AFTER narrowing while `UserDoc` disclosure is revoked
+    //        to `{Skill}` only, forcing `corpus::note_document` -> `ClassEgressFence`
+    //        -> `ClassEgressForbidden` -> `ToolCallContext::collapse_hidden` ->
+    //        `ResourceNotFound`;
+    //    (c) project-scoped `InAppProvider` AND Shared-Space-anchored `Personal`
+    //        `InAppProvider` calling `remember_about_user` MUST both return
+    //        `ResourceNotFound` (not `SpaceReadOnly`) with zero taint;
+    //    (d) `InAppProvider` `Personal` `AgentRun` bound to its own `chat_episode`
+    //        passing a foreign `session` (`EpisodeId`) with a foreign Space `project_hint`
+    //        MUST fail `ResourceNotFound` with zero taint;
+    //    (e) `InAppProvider` colliding abilities in a consented foreign Space MUST fail
+    //        `ValidationReason::InvalidState` with witnessed `egress.notes` and committed
+    //        foreign taint;
+    //    (f) paired positive controls: `get_ability("system:research")` without `Skill`
     //        consent and `ExternalMcp search(class=encrypted-note)` preserve
     //        `ClassEgressForbidden`.
     let unconsented_space = fixture
@@ -2738,6 +3389,368 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
         );
     }
 
+    // Shared-Space-anchored Personal `InAppProvider` calling `remember_about_user`
+    // must fail `ResourceNotFound` with zero taint BEFORE `inspect_memory_target`.
+    let consented_shared = fixture
+        .control
+        .create_space(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 0xEC).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xEC; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Consented Shared Target".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let human = fresh_human(&fixture).await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0xC1,
+        ProviderAttachmentTarget::Space(consented_shared.history.space_id.clone()),
+        BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0xC6,
+        ProviderAttachmentTarget::Personal {
+            owner: actor.clone(),
+            space: consented_shared.history.space_id.clone(),
+        },
+        BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    )
+    .await;
+    let shared_rec = fixture
+        .canonical
+        .read_space(&consented_shared.history.space_id)
+        .await
+        .unwrap();
+    let shared_user_note = NoteId::from_bytes([0xEC, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+    let shared_scope_ctx = SpaceContext::new(
+        human.auth().clone(),
+        consented_shared.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    fixture
+        .canonical
+        .create_note(
+            shared_scope_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: consented_shared.history.clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xEC, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xEB; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: shared_user_note.clone(),
+                    parent: None,
+                    slug: "post-narrowing-collapse-target".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Collapse Target\n\nLive body.\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    // Paired positive control: `InAppProvider` reads `shared_user_note` while `UserDoc`
+    // disclosure is active, proving `narrow_auth_for_provider` keeps `consented_shared` + `UserDoc`.
+    let post_narrow_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xEB; 16]),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let pos_res = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(post_narrow_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xEB, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "get_note",
+            json!({ "ref": shared_user_note }),
+        )
+        .await;
+    assert!(
+        pos_res.is_ok(),
+        "pg={pg}: paired positive control get_note on consented_shared must succeed before revocation, got {:?}",
+        pos_res.err()
+    );
+    let shared_anchor_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xEC; 16]),
+            consented_shared.history.space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let shared_user_mem_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(shared_anchor_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([0xEC; 16]),
+            },
+            "remember_about_user",
+            json!({ "observation": "shared-anchor user memory probe" }),
+        )
+        .await;
+    assert!(
+        matches!(
+            shared_user_mem_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: Shared-Space-anchored Personal InAppProvider remember_about_user must fail ResourceNotFound (not SpaceReadOnly), got {:?}",
+        shared_user_mem_err.err()
+    );
+    assert!(
+        !shared_anchor_auth.taint().is_tainted(),
+        "pg={pg}: Shared-Space-anchored remember_about_user rejection must leave zero taint"
+    );
+
+    // Foreign-session episode probe from `InAppProvider` `Personal` `AgentRun`:
+    // bind an episode to a project in `consented_shared` and a separate own `chat_episode`;
+    // calling `list_abilities` with the foreign `session` must fail `ResourceNotFound`
+    // with zero taint.
+    let shared_proj = FolderId::from_bytes([0xEC, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: consented_shared.history.clone(),
+            active_epoch: shared_rec.active_epoch,
+            folder_id: shared_proj.clone(),
+            parent: Some(shared_rec.root_folder_id.clone()),
+            slug: "shared-ep-proj".into(),
+            display_name: "Shared Episode Project".into(),
+            is_project: true,
+            project_slug: Some("shared-ep-proj".into()),
+            actor: actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let foreign_ep_id = EpisodeId::parse("ses_FrgnProbe001").unwrap();
+    let own_ep_id = EpisodeId::parse("ses_OwnChatEp001").unwrap();
+    fixture
+        .control
+        .start_or_resume_episode(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 0xED).await,
+                input: notarium_core::ports::StartEpisode {
+                    selector: notarium_core::ports::EpisodeSelector::New {
+                        requested: foreign_ep_id.clone(),
+                        name: Some("foreign-ep".into()),
+                    },
+                    project_hint: Some(notarium_core::model::FolderRef {
+                        space_id: consented_shared.history.space_id.clone(),
+                        folder_id: shared_proj,
+                    }),
+                    active_role: None,
+                    expected_project_hint: Default::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let bound_personal_run = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xED; 16]),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap()
+        .with_chat_episode(own_ep_id);
+    let foreign_ep_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(bound_personal_run.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([0xED; 16]),
+            },
+            "list_abilities",
+            json!({ "session": foreign_ep_id.to_string() }),
+        )
+        .await;
+    assert!(
+        matches!(
+            foreign_ep_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: InAppProvider Personal AgentRun passing foreign session must fail ResourceNotFound, got {:?}",
+        foreign_ep_err.err()
+    );
+    assert!(
+        !bound_personal_run.taint().is_tainted(),
+        "pg={pg}: rejected foreign session probe must leave zero taint"
+    );
+
+    // Colliding abilities in a consented foreign Space (`consented_shared`) under
+    // `InAppProvider`: `get_ability` MUST return `ValidationReason::InvalidState` with
+    // both colliding note witnesses recorded in `egress.notes` AND committed foreign taint.
+    let shared_ab_dir = FolderId::from_bytes([0xEC, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: consented_shared.history.clone(),
+            active_epoch: shared_rec.active_epoch,
+            folder_id: shared_ab_dir.clone(),
+            parent: Some(shared_rec.root_folder_id.clone()),
+            slug: ".abilities".into(),
+            display_name: ".abilities".into(),
+            is_project: false,
+            project_slug: None,
+            actor: actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    for (idx, slug) in ["dup-skill-a", "dup-skill-b"].into_iter().enumerate() {
+        fixture
+            .canonical
+            .create_note(
+                shared_scope_ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: consented_shared.history.clone(),
+                        actor: actor.clone(),
+                        key: CommandKey::from_bytes([
+                            0xEF,
+                            1 + idx as u8,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            1,
+                        ]),
+                        hash: ContentDigest::from_bytes([0xEF - idx as u8; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: NoteId::from_bytes([
+                            0xEF,
+                            1 + idx as u8,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            2,
+                        ]),
+                        parent: Some(shared_ab_dir.clone()),
+                        slug: slug.into(),
+                        class: DocClass::Skill,
+                        carrier: "---\nkind: skill\nname: colliding-skill\ndescription: Colliding foreign skill\n---\nBody.\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let collision_run_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xEF; 16]),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let (collision_err, collision_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(collision_run_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([0xEF; 16]),
+            },
+            "get_ability",
+            json!({
+                "ref": "colliding-skill",
+                "space": consented_shared.slug,
+            }),
+        )
+        .await
+        .err()
+        .expect("colliding abilities in consented foreign Space must fail closed");
+    assert!(
+        matches!(
+            collision_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "pg={pg}: colliding abilities must return InvalidState, got {collision_err:?}"
+    );
+    assert!(
+        collision_egress.notes.len() >= 2,
+        "pg={pg}: colliding abilities must witness every colliding skill in egress.notes, got {:?}",
+        collision_egress.notes
+    );
+    assert!(
+        collision_run_auth.taint().has_external_read(),
+        "pg={pg}: colliding abilities in foreign Space must commit external taint"
+    );
+
     let mut proj_scoped_spaces = human.auth().spaces().clone();
     proj_scoped_spaces
         .get_mut(&personal.scope().space_id)
@@ -2796,6 +3809,200 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
         ),
         "pg={pg}: paired control get_ability(system:research) without Skill consent must still fail ClassEgressForbidden, got {:?}",
         sys_err.err()
+    );
+
+    // Genuine post-narrowing `ToolCallContext::collapse_hidden`: pause inside
+    // `begin_agent_call` strictly AFTER `narrow_auth_for_provider` and BEFORE
+    // `get_note` populates `selection_cache`, revoke `consented_shared`'s
+    // attachment, verify raw `select_provider` returns `Provider(Unavailable)`,
+    // then release so `corpus::locate_note_preflight -> admit_provider_note_read`
+    // hits `ToolCallContext::collapse_hidden` and collapses it to `ResourceNotFound`.
+    struct PauseBeginTelemetry {
+        inner: Arc<dyn AgentTelemetryPort>,
+        entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+    impl AgentTelemetryPort for PauseBeginTelemetry {
+        fn telemetry_settings(
+            &self,
+            ctx: AccountContext,
+        ) -> PortFuture<'_, notarium_core::ports::TelemetrySettings> {
+            self.inner.telemetry_settings(ctx)
+        }
+        fn update_telemetry_settings(
+            &self,
+            ctx: AccountContext,
+            request: AccountMutation<notarium_core::ports::TelemetrySettings>,
+        ) -> PortFuture<
+            '_,
+            notarium_core::ports::ControlCommit<notarium_core::ports::TelemetrySettings>,
+        > {
+            self.inner.update_telemetry_settings(ctx, request)
+        }
+        fn begin_agent_call(
+            &self,
+            ctx: AccountContext,
+            request: notarium_core::ports::BeginAgentCall,
+        ) -> PortFuture<'_, ()> {
+            let inner = Arc::clone(&self.inner);
+            let entered = self.entered.lock().unwrap().take();
+            let release = self.release.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(tx) = entered {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release {
+                    let _ = rx.await;
+                }
+                inner.begin_agent_call(ctx, request).await
+            })
+        }
+        fn finish_agent_call(
+            &self,
+            ctx: MaintenanceContext,
+            request: notarium_core::ports::FinishAgentCall,
+        ) -> PortFuture<'_, ()> {
+            self.inner.finish_agent_call(ctx, request)
+        }
+        fn finish_external_agent_call(
+            &self,
+            account: AccountContext,
+            maintenance: MaintenanceContext,
+            request: notarium_core::ports::FinishExternalAgentCall,
+        ) -> PortFuture<'_, Result<(), PortError>> {
+            self.inner
+                .finish_external_agent_call(account, maintenance, request)
+        }
+        fn record_agent_retrieval(
+            &self,
+            ctx: AccountContext,
+            request: notarium_core::ports::AgentRetrieval,
+        ) -> PortFuture<'_, ()> {
+            self.inner.record_agent_retrieval(ctx, request)
+        }
+        fn get_agent_call(
+            &self,
+            ctx: AccountContext,
+            call: RequestId,
+        ) -> PortFuture<'_, notarium_core::ports::AgentCallInfo> {
+            self.inner.get_agent_call(ctx, call)
+        }
+        fn list_agent_calls(
+            &self,
+            ctx: AccountContext,
+            page: ControlPageRequest,
+        ) -> PortFuture<'_, notarium_core::ports::ControlPage<notarium_core::ports::AgentCallInfo>>
+        {
+            self.inner.list_agent_calls(ctx, page)
+        }
+        fn cleanup_telemetry(
+            &self,
+            ctx: MaintenanceContext,
+            limit: u16,
+        ) -> PortFuture<'_, notarium_core::ports::TelemetryCleanup> {
+            self.inner.cleanup_telemetry(ctx, limit)
+        }
+    }
+    let (begin_entered_tx, begin_entered_rx) = tokio::sync::oneshot::channel();
+    let (begin_release_tx, begin_release_rx) = tokio::sync::oneshot::channel();
+    let paused_registry = Arc::new(ToolRegistry::new(
+        Arc::new(ControlPlane::new(local.provider.clone())),
+        Arc::new(SystemAbilityCatalog::new(Arc::new(
+            fixture.canonical.clone(),
+        ))),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        Arc::new(PauseBeginTelemetry {
+            inner: fixture.control.clone(),
+            entered: std::sync::Mutex::new(Some(begin_entered_tx)),
+            release: std::sync::Mutex::new(Some(begin_release_rx)),
+        }),
+    ));
+    let collapse_task = tokio::spawn({
+        let registry = paused_registry;
+        let auth = post_narrow_auth.clone();
+        let resource = local.resource.id.clone();
+        let model = local.model.clone();
+        let target_note = shared_user_note.clone();
+        async move {
+            registry
+                .call_tool(
+                    McpInvocationContext {
+                        account: AccountContext::new(auth, budget()),
+                        target: EgressTarget::InAppProvider {
+                            provider: resource,
+                            model,
+                            primary_project: None,
+                        },
+                        request_key: CommandKey::from_bytes([
+                            0xEB, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                    },
+                    "get_note",
+                    json!({ "ref": target_note }),
+                )
+                .await
+        }
+    });
+    timeout(Duration::from_secs(10), begin_entered_rx)
+        .await
+        .expect("get_note must reach begin_agent_call strictly after narrow_auth_for_provider")
+        .unwrap();
+    let att_id = RequestId::from_bytes([0xC1; 16]);
+    let att_rev = local
+        .provider
+        .inspect_attachment(human.clone(), att_id.clone())
+        .await
+        .unwrap()
+        .attachment
+        .revision;
+    local
+        .provider
+        .revoke_attachment(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 0xDF).await,
+                input: notarium_core::ports::RevokeProviderAttachment {
+                    id: att_id,
+                    expected: att_rev,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let raw_select_err = local
+        .provider
+        .select_provider(
+            SpaceContext::new(post_narrow_auth, consented_shared.history.clone(), budget())
+                .unwrap(),
+            notarium_core::ports::SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: Some(local.resource.id.clone()),
+                model: Some(local.model.clone()),
+                project: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            raw_select_err,
+            Err(PortError::Domain(DomainError::Provider {
+                error: notarium_core::ports::ProviderErrorCode::Unavailable
+            }))
+        ),
+        "pg={pg}: raw select_provider after attachment revocation must return Provider(Unavailable), got {raw_select_err:?}"
+    );
+    begin_release_tx.send(()).unwrap();
+    let collapsed_after_narrowing = collapse_task.await.unwrap();
+    assert!(
+        matches!(
+            collapsed_after_narrowing,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: post-narrowing Provider(Unavailable) inside corpus::admit_provider_note_read must collapse via ToolCallContext::collapse_hidden to ResourceNotFound, got {:?}",
+        collapsed_after_narrowing.err()
     );
 
     let ext_enc_err = local

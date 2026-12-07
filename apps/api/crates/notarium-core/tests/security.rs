@@ -381,7 +381,7 @@ fn provider_wrappers_are_rechecked_against_current_class_lifecycle_and_provenanc
         entry,
         digest,
         lifecycle: Lifecycle::Active,
-        tainted: true,
+        taint_mask: TAINT_EXTERNAL_SPACE,
         project: None,
         egress_scope: None,
         group_author: None,

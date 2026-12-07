@@ -328,6 +328,8 @@ pub(super) async fn load_egress_scopes_for_rows_tx(
     load_egress_anchors_by_seq_tx(tx, space_id, thread_id, &distinct_anchors).await
 }
 
+const MAX_AGGREGATE_EGRESS_ANCHOR_BYTES: usize = 8 * 1024 * 1024;
+
 async fn load_egress_anchors_by_seq_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
@@ -337,15 +339,16 @@ async fn load_egress_anchors_by_seq_tx(
     if anchors.is_empty() {
         return Ok(HashMap::new());
     }
-    let raw_rows: Vec<(i64, Option<String>)> = match tx {
-        BackendConn::Sqlite(conn) => {
-            let mut acc = Vec::with_capacity(anchors.len());
-            let all: Vec<i64> = anchors.iter().copied().collect();
-            for chunk in all.chunks(200) {
+    let all: Vec<i64> = anchors.iter().copied().collect();
+    let mut decoded = HashMap::with_capacity(anchors.len());
+    let mut total_bytes = 0usize;
+    for chunk in all.chunks(32) {
+        let part: Vec<(i64, Option<String>)> = match tx {
+            BackendConn::Sqlite(conn) => {
                 let encoded = serde_json::to_string(chunk).map_err(|error| {
                     internal_not_committed("encode_egress_anchor_seqs", error.to_string())
                 })?;
-                let part: Vec<(i64, Option<String>)> = sqlx::query_as(
+                sqlx::query_as(
                     "SELECT entry_seq, branch_egress_json FROM chat_entries
                      WHERE space_id = ?1 AND thread_id = ?2
                        AND entry_seq IN (SELECT value FROM json_each(?3))",
@@ -357,29 +360,29 @@ async fn load_egress_anchors_by_seq_tx(
                 .await
                 .map_err(|error| {
                     internal_not_committed("sqlite_egress_anchors_batch", error.to_string())
-                })?;
-                acc.extend(part);
+                })?
             }
-            acc
-        }
-        BackendConn::Postgres(conn) => {
-            let all: Vec<i64> = anchors.iter().copied().collect();
-            sqlx::query_as(
+            BackendConn::Postgres(conn) => sqlx::query_as(
                 "SELECT entry_seq, branch_egress_json FROM chat_entries
                  WHERE space_id = $1 AND thread_id = $2
                    AND entry_seq = ANY($3::BIGINT[])",
             )
             .bind(space_id.as_str())
             .bind(thread_id.as_str())
-            .bind(&all)
+            .bind(chunk)
             .fetch_all(&mut **conn)
             .await
-            .map_err(|error| crate::runtime::pg_read_error("pg_egress_anchors_batch", error))?
+            .map_err(|error| crate::runtime::pg_read_error("pg_egress_anchors_batch", error))?,
+        };
+        for (seq, raw) in part {
+            if let Some(json) = raw.as_deref() {
+                total_bytes = total_bytes.saturating_add(json.len());
+                if total_bytes > MAX_AGGREGATE_EGRESS_ANCHOR_BYTES {
+                    return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+                }
+            }
+            decoded.insert(seq, Arc::new(decode_egress_scope(raw.as_deref())?));
         }
-    };
-    let mut decoded = HashMap::with_capacity(raw_rows.len());
-    for (seq, raw) in raw_rows {
-        decoded.insert(seq, Arc::new(decode_egress_scope(raw.as_deref())?));
     }
     Ok(decoded)
 }
@@ -393,11 +396,15 @@ fn transcript(
     anchors: &HashMap<i64, Arc<BranchEgressScope>>,
     empty_scope: &Arc<BranchEgressScope>,
 ) -> Result<CanonicalChatContent, PortError> {
-    let mut content = CanonicalChatContent::from_canonical(
+    let mut taint_mask = thread.taint_mask();
+    if taint_mask == 0 && row.ext_space_tainted != 0 {
+        taint_mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
+    }
+    let mut content = CanonicalChatContent::from_canonical_mask(
         space.clone(),
         thread.thread_id.clone(),
         row.seq()?,
-        thread.tainted_mask != 0 || row.ext_space_tainted != 0,
+        taint_mask,
         text,
         row.digest()?,
         thread.project_folder.clone(),
@@ -457,15 +464,10 @@ pub(crate) async fn load_current_chats_for_egress_batch_tx(
         if row.is_redacted() {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let mut entry_taint_mask = if thread.tainted_mask != 0 {
-            u32::try_from(thread.tainted_mask).unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
-        } else {
-            0
-        };
+        let mut entry_taint_mask = thread.taint_mask();
         if row.ext_space_tainted != 0 && entry_taint_mask == 0 {
             entry_taint_mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
         }
-        let entry_tainted = entry_taint_mask != 0;
         taint.stage(auth.check_chat_thread_read_mask(
             &space.space,
             thread_id,
@@ -490,7 +492,7 @@ pub(crate) async fn load_current_chats_for_egress_batch_tx(
             digest: row.digest()?,
             project: thread.project_folder.clone(),
             lifecycle: Lifecycle::Active,
-            tainted: entry_tainted,
+            taint_mask: entry_taint_mask,
             group_author: row.group_author(auth, &thread)?,
             egress_scope,
         };
@@ -619,12 +621,7 @@ pub(super) async fn read_chat_contents(
                     )?;
                     require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
                         .await?;
-                    let taint_mask = if thread.tainted_mask != 0 {
-                        u32::try_from(thread.tainted_mask)
-                            .unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
-                    } else {
-                        0
-                    };
+                    let taint_mask = thread.taint_mask();
                     boundary.merge(auth.check_chat_thread_read_mask(
                         &space.space,
                         &request.thread,
@@ -634,6 +631,16 @@ pub(super) async fn read_chat_contents(
                         taint_mask,
                     )?);
                     let payloads = load_branch_payloads(tx, &scope.space_id, &request).await?;
+                    if taint_mask == 0 && payloads.iter().any(|row| row.ext_space_tainted != 0) {
+                        boundary.merge(auth.check_chat_thread_read_mask(
+                            &space.space,
+                            &request.thread,
+                            thread.kind,
+                            &thread.owner,
+                            thread.project_folder.as_ref(),
+                            notarium_core::auth::TAINT_EXTERNAL_SPACE,
+                        )?);
+                    }
                     let egress_scopes = load_egress_scopes_for_rows_tx(
                         tx,
                         &scope.space_id,

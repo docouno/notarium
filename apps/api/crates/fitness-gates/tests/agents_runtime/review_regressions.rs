@@ -7306,10 +7306,16 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
         notarium_core::ports::EpisodeStartResult::New(ep) => ep,
         other => panic!("expected New episode, got {other:?}"),
     };
+    let boot_acc = AccountContext::new(
+        proj_confined_auth
+            .clone()
+            .with_chat_episode(ep_boot.id.clone()),
+        budget(),
+    );
     let boot = fixture
         .control
         .bootstrap_context(
-            proj_confined_acc.clone(),
+            boot_acc,
             ep_boot.id.clone(),
             None,
             ControlPageRequest::new(20, None).unwrap(),
@@ -21305,8 +21311,11 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .expect("ep_s1 id")
         .to_owned();
 
+    let ep_s1_parsed = EpisodeId::parse(&ep_s1_id).expect("parse ep_s1_id");
     // (a) Valid `space: s2` overrides cross-Space `session: ep_s1` across Page 1 -> Page 2!
-    let (_auth_override, acc_override) = make_in_app_run(1, human_with_s2.auth().spaces().clone());
+    let (auth_override, _) = make_in_app_run(1, human_with_s2.auth().spaces().clone());
+    let acc_override =
+        AccountContext::new(auth_override.with_chat_episode(ep_s1_parsed.clone()), budget());
     let s2_space_page1 = fixture
         .registry
         .call_tool(
@@ -21353,7 +21362,9 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     // (b) Stage 2 cross-Space target (omitting `space` and targeting `project: s1/main-proj`
     //     against an `s2` cursor) fails `ResourceNotFound` BEFORE same-Space `CursorScopeMismatch`,
     //     with ZERO taint!
-    let (auth_stage2, acc_stage2) = make_in_app_run(1, human_with_s2.auth().spaces().clone());
+    let (auth_stage2_base, _) = make_in_app_run(1, human_with_s2.auth().spaces().clone());
+    let auth_stage2 = auth_stage2_base.with_chat_episode(ep_s1_parsed);
+    let acc_stage2 = AccountContext::new(auth_stage2.clone(), budget());
     let stage2_cross_err = fixture
         .registry
         .call_tool(

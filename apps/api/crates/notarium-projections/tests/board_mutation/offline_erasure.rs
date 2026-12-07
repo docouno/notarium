@@ -413,7 +413,8 @@ async fn append(
                 },
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .outcome,
         FinishChatRunOutcome::Cleared
     );
     seq

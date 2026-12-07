@@ -656,8 +656,8 @@ impl StepSubscription {
 
     pub(crate) fn taint_bits(&self) -> u32 {
         let mut bits = self.taint.bits();
-        if lock(&self.state).entry_tainted {
-            bits |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
+        if bits == 0 && lock(&self.state).entry_tainted {
+            bits = notarium_core::auth::TAINT_EXTERNAL_SPACE;
         }
         bits
     }

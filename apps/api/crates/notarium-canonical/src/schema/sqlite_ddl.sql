@@ -573,7 +573,7 @@ CREATE TABLE IF NOT EXISTS chat_threads (
     head_rev_id TEXT NOT NULL,
     next_entry_seq INTEGER NOT NULL CHECK (next_entry_seq >= 1),
     active_run_id TEXT,
-    ext_space_tainted_mask INTEGER NOT NULL CHECK (ext_space_tainted_mask >= 0),
+    ext_space_tainted_mask INTEGER NOT NULL CHECK (ext_space_tainted_mask >= 0 AND ext_space_tainted_mask <= 4294967295),
     created_seq INTEGER NOT NULL CHECK (created_seq >= 1),
     updated_seq INTEGER NOT NULL CHECK (updated_seq >= 1),
     created_at_sec INTEGER NOT NULL,

@@ -102,6 +102,7 @@ pub struct ProjectionFixtures {
     before_chat_read: Mutex<Option<MutationPause>>,
     submit_unknown_then_not_committed: Mutex<u8>,
     lose_claim_acks: Mutex<usize>,
+    pub fail_claim_unknown_without_commit_once: Mutex<bool>,
     lose_finish_acks: Mutex<usize>,
     pub fail_finish_once: Mutex<bool>,
     pub list_pending_faults: Mutex<std::collections::VecDeque<Option<PortError>>>,
@@ -708,6 +709,9 @@ canonical_port!(ChatPort;
         Box::pin(async move {
             let cancellation = ctx.budget.cancellation.clone();
             MutationPause::enter(&self.1.before_chat_claim, cancellation.clone()).await;
+            if std::mem::take(&mut *self.1.fail_claim_unknown_without_commit_once.lock().unwrap()) {
+                return Err(lost_chat_ack());
+            }
             let claim = ChatPort::claim_active_run(&self.0, ctx, request).await?;
             if claim == ClaimChatRunOutcome::Claimed && lose_ack(&self.1.lose_claim_acks) {
                 MutationPause::enter(&self.1.after_chat_claim, cancellation).await;
@@ -716,7 +720,7 @@ canonical_port!(ChatPort;
             Ok(claim)
         })
     }
-    fn finish_run_if_queue_empty(&self, ctx: SpaceContext, request: ChatRunRequest) -> PortFuture<'_, FinishChatRunOutcome> {
+    fn finish_run_if_queue_empty(&self, ctx: SpaceContext, request: ChatRunRequest) -> PortFuture<'_, notarium_core::ports::ReclaimChatRunOutcome> {
         Box::pin(async move {
             if std::mem::take(&mut *self.1.fail_finish_once.lock().unwrap()) {
                 return Err(PortError::Internal(OperationalFailure::new(
@@ -724,7 +728,7 @@ canonical_port!(ChatPort;
                 ).unwrap()));
             }
             let finished = ChatPort::finish_run_if_queue_empty(&self.0, ctx, request).await?;
-            if finished == FinishChatRunOutcome::Cleared {
+            if finished.outcome == FinishChatRunOutcome::Cleared {
                 if let Some(pause) = self
                     .1
                     .arm_pause_chat_read_after_cleared

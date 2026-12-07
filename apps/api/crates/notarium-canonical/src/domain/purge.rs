@@ -2200,8 +2200,9 @@ async fn load_pending_purge_for_idempotency(
                 let Some((purge_id, hash_bytes, old_note_raw, ret_json, resp_msgpack, seq)) = raw else {
                     return Ok(None);
                 };
-                let pending_taint = idemp_cl.authorize_replay(tx, &scope_cl).await?;
-                if idemp_cl.command_hash.as_bytes() != hash_bytes.as_slice() {
+                let hash_matches = idemp_cl.command_hash.as_bytes() == hash_bytes.as_slice();
+                let pending_taint = idemp_cl.authorize_replay(tx, &scope_cl, hash_matches).await?;
+                if !hash_matches {
                     pending_taint.discard();
                     return Err(DomainError::IdempotencyKeyReused.into());
                 }

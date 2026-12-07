@@ -503,13 +503,13 @@ impl SearchEngine {
             ClassEgressFence::search_metadata(hit.card.document.provenance().clone(), ctx.auth())
                 .is_ok()
         });
-        let mut any_tainted = false;
+        let mut taint_mask = 0u32;
         chats.retain(|chat| {
-            if let Some(&tainted) = chat_admission
+            if let Some(&entry_mask) = chat_admission
                 .entries
                 .get(&(chat.thread.clone(), chat.entry))
             {
-                any_tainted |= tainted;
+                taint_mask |= entry_mask;
                 true
             } else {
                 false
@@ -517,7 +517,7 @@ impl SearchEngine {
         });
         if !chats.is_empty() {
             ctx.auth()
-                .mark_chat_read_taint(&chat_admission.space, any_tainted);
+                .mark_chat_read_taint_mask(&chat_admission.space, taint_mask);
         }
         Ok((visible, truncated))
     }

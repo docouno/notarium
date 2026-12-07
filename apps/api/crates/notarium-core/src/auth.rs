@@ -315,7 +315,6 @@ impl PendingTaint {
                 DomainError::ValidationFailed {
                     diagnostic: crate::error::Diagnostic {
                         reason: ValidationReason::HistoryIncarnationMismatch
-                            | ValidationReason::CursorScopeMismatch
                             | ValidationReason::NotReady
                             | ValidationReason::GenerationMismatch,
                         ..
@@ -2646,6 +2645,23 @@ impl EngineAuthContext {
             if tainted { TAINT_EXTERNAL_SPACE } else { 0 },
         )
     }
+    /// Pure chat provenance read check preserving the full monotonic taint
+    /// bitmask from `chat_threads.ext_space_tainted_mask`. Project-scoped grants
+    /// may read only chat transcripts explicitly pinned to their exact project.
+    pub fn check_chat_read_mask(
+        &self,
+        space: &Space,
+        project: Option<&FolderId>,
+        taint_mask: u32,
+    ) -> DomainResult<PendingTaint> {
+        self.can_view_chat(space, project, taint_mask != 0)?;
+        let mut bits = taint_mask;
+        if self.write_space.as_ref().is_some_and(|id| id != &space.id) {
+            bits |= TAINT_EXTERNAL_SPACE;
+        }
+        Ok(PendingTaint::from_bits(bits))
+    }
+
     /// Pure chat provenance read check. Project-scoped grants may read only chat
     /// transcripts explicitly pinned to their exact project.
     pub fn check_chat_read(
@@ -2654,9 +2670,11 @@ impl EngineAuthContext {
         project: Option<&FolderId>,
         tainted: bool,
     ) -> DomainResult<PendingTaint> {
-        self.can_view_chat(space, project, tainted)?;
-        let external = tainted || self.write_space.as_ref().is_some_and(|id| id != &space.id);
-        Ok(PendingTaint::from_external(external))
+        self.check_chat_read_mask(
+            space,
+            project,
+            if tainted { TAINT_EXTERNAL_SPACE } else { 0 },
+        )
     }
 
     /// Chat visibility check for candidate filtering without recording a read.

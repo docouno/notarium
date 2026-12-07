@@ -289,20 +289,42 @@ pub(super) async fn finish(
                         admit_thread(ctx.auth(), &space.space, &thread, ThreadAccessMode::Mutate)?
                     };
                     if thread.active_run_id.is_none() {
+                        let cancelled_inputs = if mode != FinishMode::ActiveOwner {
+                            cancelled_inputs_for_run(
+                                tx,
+                                &space.scope.space_id,
+                                &request.thread,
+                                &request.expected_run,
+                            )
+                            .await?
+                        } else {
+                            Vec::new()
+                        };
                         return Ok((
                             notarium_core::ports::ReclaimChatRunOutcome {
                                 outcome: FinishChatRunOutcome::Cleared,
-                                cancelled_inputs: Vec::new(),
+                                cancelled_inputs,
                             },
                             None,
                             pending_taint,
                         ));
                     }
                     if thread.active_run_id.as_ref() != Some(&request.expected_run) {
+                        let cancelled_inputs = if mode != FinishMode::ActiveOwner {
+                            cancelled_inputs_for_run(
+                                tx,
+                                &space.scope.space_id,
+                                &request.thread,
+                                &request.expected_run,
+                            )
+                            .await?
+                        } else {
+                            Vec::new()
+                        };
                         return Ok((
                             notarium_core::ports::ReclaimChatRunOutcome {
                                 outcome: FinishChatRunOutcome::Changed,
-                                cancelled_inputs: Vec::new(),
+                                cancelled_inputs,
                             },
                             None,
                             pending_taint,
@@ -604,6 +626,45 @@ async fn pending_rows(
         ));
     }
     Ok(rows)
+}
+
+async fn cancelled_inputs_for_run(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceId,
+    thread: &ChatThreadId,
+    run: &AgentRunId,
+) -> Result<Vec<PendingInputId>, PortError> {
+    const SELECT: &str = "SELECT input_id
+        FROM chat_pending_inputs
+        WHERE space_id = $1 AND thread_id = $2 AND in_flight_run_id = $3 AND status = 'cancelled'
+        ORDER BY ordinal LIMIT $4";
+    let bound = i32::from(PENDING_CHAT_QUEUE_LIMIT) + 1;
+    let rows: Vec<(String,)> = match tx {
+        BackendConn::Sqlite(conn) => {
+            sqlx::query_as(SELECT)
+                .bind(space.as_str())
+                .bind(thread.as_str())
+                .bind(run.as_str())
+                .bind(bound)
+                .fetch_all(&mut **conn)
+                .await
+        }
+        BackendConn::Postgres(conn) => {
+            sqlx::query_as(SELECT)
+                .bind(space.as_str())
+                .bind(thread.as_str())
+                .bind(run.as_str())
+                .bind(bound)
+                .fetch_all(&mut **conn)
+                .await
+        }
+    }
+    .map_err(|error| crate::runtime::pg_read_error("list_cancelled_chat_queue", error))?;
+    let mut ids = Vec::with_capacity(rows.len());
+    for (id,) in rows {
+        ids.push(PendingInputId::parse(&id)?);
+    }
+    Ok(ids)
 }
 
 async fn cancel_input(

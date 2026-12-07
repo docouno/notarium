@@ -44,7 +44,7 @@ pub struct HydratedChatHit {
 pub struct SearchDeliveryAdmission {
     pub space: Space,
     pub head: SpaceSeq,
-    pub entries: BTreeMap<(ChatThreadId, ThreadEntrySeq), bool>,
+    pub entries: BTreeMap<(ChatThreadId, ThreadEntrySeq), u32>,
 }
 
 pub struct SearchChatEntriesPage {
@@ -478,10 +478,11 @@ impl CanonicalStore {
             .rows
             .into_iter()
             .map(|(thread, entry)| {
-                Ok((
-                    (thread.thread_id, entry.seq()?),
-                    thread.tainted_mask != 0 || entry.tainted(),
-                ))
+                let mut mask = thread.taint_mask();
+                if mask == 0 && entry.tainted() {
+                    mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
+                }
+                Ok(((thread.thread_id, entry.seq()?), mask))
             })
             .collect::<Result<_, PortError>>()?;
         Ok(SearchDeliveryAdmission {
@@ -566,7 +567,7 @@ impl CanonicalStore {
                 hydrated.insert(key, text);
             }
         }
-        let (space, current, truncated) = self
+        let (_space, current, truncated) = self
             .recheck_hydrated_chat_hits(
                 ctx,
                 &deadline,
@@ -597,7 +598,6 @@ impl CanonicalStore {
             )?);
         }
         Ok(HydratedChatPage {
-            _space: space,
             hits,
             truncated,
             taint_mask,
@@ -829,7 +829,6 @@ impl CanonicalStore {
 }
 
 struct HydratedChatPage {
-    _space: Space,
     hits: Vec<HydratedChatHit>,
     truncated: bool,
     taint_mask: u32,

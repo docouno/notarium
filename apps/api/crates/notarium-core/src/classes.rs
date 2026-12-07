@@ -603,7 +603,7 @@ pub struct CanonicalChatContent {
     pub space: Space,
     pub thread: ChatThreadId,
     pub entry: ThreadEntrySeq,
-    tainted: bool,
+    taint_mask: u32,
     text: String,
     digest: ContentDigest,
     project: Option<crate::ids::FolderId>,
@@ -611,6 +611,27 @@ pub struct CanonicalChatContent {
     group_author: Option<PrincipalId>,
 }
 impl CanonicalChatContent {
+    pub fn from_canonical_mask(
+        space: Space,
+        thread: ChatThreadId,
+        entry: ThreadEntrySeq,
+        taint_mask: u32,
+        text: String,
+        digest: ContentDigest,
+        project: Option<crate::ids::FolderId>,
+    ) -> Self {
+        Self {
+            space,
+            thread,
+            entry,
+            taint_mask,
+            text,
+            digest,
+            project,
+            egress_scope: None,
+            group_author: None,
+        }
+    }
     pub fn from_canonical(
         space: Space,
         thread: ChatThreadId,
@@ -620,17 +641,25 @@ impl CanonicalChatContent {
         digest: ContentDigest,
         project: Option<crate::ids::FolderId>,
     ) -> Self {
-        Self {
+        Self::from_canonical_mask(
             space,
             thread,
             entry,
-            tainted,
+            if tainted {
+                crate::auth::TAINT_EXTERNAL_SPACE
+            } else {
+                0
+            },
             text,
             digest,
             project,
-            egress_scope: None,
-            group_author: None,
-        }
+        )
+    }
+    pub fn taint_mask(&self) -> u32 {
+        self.taint_mask
+    }
+    pub fn tainted(&self) -> bool {
+        self.taint_mask != 0
     }
     pub fn with_egress_scope(mut self, egress_scope: Option<Arc<BranchEgressScope>>) -> Self {
         self.egress_scope = egress_scope;
@@ -764,7 +793,7 @@ pub enum ProviderCurrentContent {
         digest: ContentDigest,
         project: Option<crate::ids::FolderId>,
         lifecycle: Lifecycle,
-        tainted: bool,
+        taint_mask: u32,
         egress_scope: Option<Arc<BranchEgressScope>>,
         group_author: Option<PrincipalId>,
     },
@@ -1173,7 +1202,8 @@ impl ClassEgressFence {
         entry: &'a CanonicalChatContent,
         auth: &EngineAuthContext,
     ) -> DomainResult<&'a str> {
-        let taint = auth.check_chat_read(&entry.space, entry.project.as_ref(), entry.tainted)?;
+        let taint =
+            auth.check_chat_read_mask(&entry.space, entry.project.as_ref(), entry.taint_mask)?;
         taint.commit(auth);
         Ok(&entry.text)
     }
@@ -1271,13 +1301,13 @@ impl ClassEgressFence {
                 space,
                 project,
                 lifecycle,
-                tainted,
+                taint_mask,
                 ..
             } => {
                 if *lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound);
                 }
-                Self::check_chat(space, project.as_ref(), *tainted, auth, policy)
+                Self::check_chat(space, project.as_ref(), *taint_mask, auth, policy)
             }
             ProviderCurrentContent::SystemAbility { ability, .. } => {
                 if !auth.can_view_system_ability(ability) {
@@ -1335,7 +1365,7 @@ impl ClassEgressFence {
                     space,
                     project,
                     lifecycle,
-                    tainted,
+                    taint_mask,
                     group_author,
                     egress_scope,
                     ..
@@ -1365,7 +1395,7 @@ impl ClassEgressFence {
                 Self::check_chat(
                     space,
                     project.as_ref(),
-                    value.entry.tainted || *tainted,
+                    value.entry.taint_mask | *taint_mask,
                     auth,
                     policy,
                 )
@@ -1441,7 +1471,7 @@ impl ClassEgressFence {
         Self::check_chat(
             &entry.space,
             entry.project.as_ref(),
-            entry.tainted,
+            entry.taint_mask,
             auth,
             policy,
         )?;
@@ -1459,10 +1489,11 @@ impl ClassEgressFence {
     fn check_chat(
         current: &Space,
         project: Option<&crate::ids::FolderId>,
-        tainted: bool,
+        taint_mask: u32,
         auth: &EngineAuthContext,
         policy: &ProviderPolicy,
     ) -> DomainResult<()> {
+        let tainted = taint_mask != 0;
         auth.can_view_chat(current, project, tainted)?;
         let permitted = match &policy.audience {
             ProviderAudience::Personal { consented } => {
@@ -1486,7 +1517,7 @@ impl ClassEgressFence {
                 ValidationReason::ProviderConsentRequired,
             ));
         }
-        auth.mark_chat_read_taint(current, tainted);
+        auth.mark_chat_read_taint_mask(current, taint_mask);
         Ok(())
     }
     fn check(document: &ClassifiedDocument, auth: &EngineAuthContext) -> DomainResult<()> {

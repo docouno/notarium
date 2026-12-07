@@ -64,6 +64,12 @@ pub(super) fn episode_project_admitted(
         return false;
     }
     if matches!(auth.kind(), PrincipalKind::AgentRun(_))
+        && auth.in_app_provider().is_some()
+        && !(shared_chat_episode.is_some() && auth.chat_episode() == shared_chat_episode)
+    {
+        return false;
+    }
+    if matches!(auth.kind(), PrincipalKind::AgentRun(_))
         && auth.chat_audience() == Some(ChatAudience::Shared)
     {
         return shared_chat_episode.is_some()
