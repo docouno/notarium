@@ -1053,7 +1053,7 @@ pub(crate) async fn resolve_folder_alias_impl(
     let auth = ctx.auth().clone();
     let scope = ctx.scope().clone();
 
-    let found = store
+    let (tx_result, mut boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space_rec = load_space_record(tx, &scope.space_id).await?;
@@ -1061,21 +1061,31 @@ pub(crate) async fn resolve_folder_alias_impl(
                 if space_rec.space.lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
+                let boundary = auth.check_space_boundary(&space_rec.space)?;
 
                 let parent_id = parent.unwrap_or_else(|| space_rec.root_folder_id.clone());
                 let mut cache = FolderAncestryCache::default();
 
-                resolve_folder_component_tx(
+                let inner = resolve_folder_component_tx(
                     tx, &space_rec, &auth, &parent_id, &slug_fold, true, &mut cache,
                 )
-                .await
+                .await;
+                Ok((inner, boundary))
             })
         })
         .await?;
-    Ok(found.map(|(folder, taint)| {
-        taint.commit(ctx.auth());
-        folder
-    }))
+    match tx_result {
+        Ok(Some((folder, item_taint))) => {
+            boundary.merge(item_taint);
+            boundary.commit(ctx.auth());
+            Ok(Some(folder))
+        }
+        Ok(None) => {
+            boundary.commit(ctx.auth());
+            Ok(None)
+        }
+        Err(err) => boundary.finish_boundary(ctx.auth(), Err(err)),
+    }
 }
 
 pub(super) async fn resolve_folder_component_tx(

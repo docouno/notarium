@@ -174,10 +174,7 @@ async fn admit_proposal_targets(
                 let folder = call
                     .registry
                     .catalog
-                    .folder(
-                        call.account().with_preflight_taint(),
-                        project.folder.clone(),
-                    )
+                    .folder(call.account(), project.folder.clone())
                     .await
                     .map_err(|err| call.collapse_hidden(err))?;
                 corpus::admit_folder_write(

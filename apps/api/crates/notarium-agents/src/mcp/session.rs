@@ -378,10 +378,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                         let existing = call
                             .registry
                             .catalog
-                            .existing_projects(
-                                call.account().with_preflight_taint(),
-                                vec![folder.clone()],
-                            )
+                            .existing_projects(call.account(), vec![folder.clone()])
                             .await?;
                         if existing.is_empty() {
                             continue;

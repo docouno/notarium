@@ -4,7 +4,7 @@ use notarium_core::{
     auth::{EngineAuthContext, ResourceFacts, Space},
     classes::DocClass,
     error::PortError,
-    ids::{AgentRunId, ChatThreadId, FolderId, JobId, NoteId, ThreadEntrySeq},
+    ids::{AgentRunId, ChatThreadId, FolderId, JobId, NoteId},
     model::{HistoryScope, NoteRef},
     ports::{AuthorityGuard, LinkTarget, ResolvedMemoryTarget},
 };
@@ -40,7 +40,7 @@ pub(crate) enum ReplayPolicy {
     RollbackRun(AgentRunId),
     Schema(Vec<ReplayResource>),
     Memory(ResolvedMemoryTarget),
-    Chat(ChatThreadId, Option<ThreadEntrySeq>, Vec<NoteRef>),
+    Chat(ChatThreadId, Vec<NoteRef>),
     Job(
         Option<JobId>,
         Vec<NoteId>,
@@ -162,19 +162,7 @@ impl UnboundCommand {
         thread: &ChatThreadId,
         reads: Vec<NoteRef>,
     ) -> CommandIdentitySpec {
-        self.with_policy(auth, ReplayPolicy::Chat(thread.clone(), None, reads))
-    }
-
-    pub(crate) fn for_chat_leaf(
-        self,
-        auth: &EngineAuthContext,
-        thread: &ChatThreadId,
-        leaf: ThreadEntrySeq,
-    ) -> CommandIdentitySpec {
-        self.with_policy(
-            auth,
-            ReplayPolicy::Chat(thread.clone(), Some(leaf), Vec::new()),
-        )
+        self.with_policy(auth, ReplayPolicy::Chat(thread.clone(), reads))
     }
 
     pub(crate) fn for_link(
@@ -306,10 +294,9 @@ impl CommandIdentitySpec {
                     return Err(DomainError::ResourceNotFound.into());
                 }
             }
-            ReplayPolicy::Chat(thread, leaf, reads) => {
+            ReplayPolicy::Chat(thread, reads) => {
                 taint.merge(
-                    crate::chats::authorize_chat_replay_tx(tx, &srec.space, auth, thread, *leaf)
-                        .await?,
+                    crate::chats::authorize_chat_replay_tx(tx, &srec.space, auth, thread).await?,
                 );
                 for note in reads {
                     if note.space_id == srec.space.id {

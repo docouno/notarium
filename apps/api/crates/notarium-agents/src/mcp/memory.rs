@@ -177,6 +177,42 @@ pub(super) async fn admit_project_boundary(
     Ok(scope)
 }
 
+async fn admit_user_boundary(
+    call: &ToolCallContext<'_>,
+    has_version_token: bool,
+) -> Result<(), PortError> {
+    let pin = call
+        .auth
+        .pinned_write_space()
+        .ok_or(DomainError::ResourceNotFound)?
+        .clone();
+    if call
+        .auth
+        .spaces()
+        .get(&pin)
+        .is_none_or(|grant| grant.project_root.is_some())
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let space = call
+        .registry
+        .catalog
+        .space(call.budget(), pin.clone())
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
+    if space.space.kind != notarium_core::auth::SpaceKind::Personal {
+        return Ok(());
+    }
+    let scope = session::space(call, &pin).await?;
+    corpus::admit_space_root_boundary(
+        call,
+        &scope,
+        has_version_token.then_some(DocClass::AgentMemory),
+    )
+    .await?;
+    Ok(())
+}
+
 pub(super) async fn handle(
     call: &mut ToolCallContext<'_>,
     name: ToolName,
@@ -189,24 +225,27 @@ pub(super) async fn handle(
     let (route, _replayed): (MemoryRoute, bool) = call
         .journal_plan("memory_route", || async {
             let target = args.resolve_target_for_direct_write(call, name).await?;
-            if matches!(call.target, EgressTarget::InAppProvider { .. })
-                && let MemoryTarget::Project { folder } = &target
-            {
-                admit_project_boundary(call, folder, has_version_token).await?;
+            if call.is_in_app() {
+                match &target {
+                    MemoryTarget::Project { folder } => {
+                        admit_project_boundary(call, folder, has_version_token).await?;
+                    }
+                    MemoryTarget::User { .. } => {
+                        admit_user_boundary(call, has_version_token).await?;
+                    }
+                }
             }
             let snapshot = call
                 .registry
                 .control
                 .inspect_memory_target(call.account(), target.clone(), args.category.clone())
                 .await?;
-            if matches!(call.target, EgressTarget::InAppProvider { .. })
-                && matches!(target, MemoryTarget::User { .. })
-            {
+            if call.is_in_app() && matches!(target, MemoryTarget::User { .. }) {
                 if call
                     .auth
                     .spaces()
                     .get(&snapshot.scope.space_id)
-                    .is_some_and(|grant| grant.project_root.is_some())
+                    .is_none_or(|grant| grant.project_root.is_some())
                 {
                     return Err(DomainError::ResourceNotFound.into());
                 }
@@ -230,10 +269,15 @@ pub(super) async fn handle(
             })
         })
         .await?;
-    if matches!(call.target, EgressTarget::InAppProvider { .. })
-        && let MemoryTarget::Project { folder } = &route.target
-    {
-        admit_project_boundary(call, folder, has_version_token).await?;
+    if call.is_in_app() {
+        match &route.target {
+            MemoryTarget::Project { folder } => {
+                admit_project_boundary(call, folder, has_version_token).await?;
+            }
+            MemoryTarget::User { .. } => {
+                admit_user_boundary(call, has_version_token).await?;
+            }
+        }
     }
     let input = args.into_input(route.target);
     let snapshot = input
@@ -244,14 +288,12 @@ pub(super) async fn handle(
     let target = snapshot.resolved.target.clone();
     let category = snapshot.resolved.category.clone();
     let note = snapshot.resolved.note.clone();
-    if matches!(call.target, EgressTarget::InAppProvider { .. })
-        && matches!(target, MemoryTarget::User { .. })
-    {
+    if call.is_in_app() && matches!(target, MemoryTarget::User { .. }) {
         if call
             .auth
             .spaces()
             .get(&snapshot.scope.space_id)
-            .is_some_and(|grant| grant.project_root.is_some())
+            .is_none_or(|grant| grant.project_root.is_some())
         {
             return Err(DomainError::ResourceNotFound.into());
         }

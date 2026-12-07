@@ -118,10 +118,12 @@ impl ProjectionEngine {
                 }
             }
         }
+        let mut boundary_staged = false;
         if let Some(permit) = pre_permit {
             ctx.auth()
                 .check_space_boundary(permit.space())?
                 .commit(ctx.auth());
+            boundary_staged = true;
         }
         let cut = if let Some(causal) = &query.causal {
             let grace = (ctx.budget.remaining / 2).min(Duration::from_millis(50));
@@ -195,6 +197,12 @@ impl ProjectionEngine {
             let permit = cut.live.try_read()?;
             if cut.cut.projected_seq < permit.required_erasure_seq() {
                 return Err(stale());
+            }
+            if !boundary_staged {
+                super::read::can_view_space_entry(&permit, ctx, &cut.root_folder_id, true)?;
+                ctx.auth()
+                    .check_space_boundary(permit.space())?
+                    .commit(ctx.auth());
             }
             can_view_graph_query(&permit, ctx, &cut.root_folder_id, &query.tier)?;
             // Stage cross-Space taint immediately once target visibility succeeds,

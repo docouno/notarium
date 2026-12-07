@@ -249,6 +249,7 @@ impl PrecheckedKeeper {
             Some(notarium_core::ports::ApprovedAbilitiesPin {
                 abilities,
                 auth: Some(self.probe_auth.clone()),
+                shadow_check_mutes: self.mutes.clone(),
             })
         }
     }

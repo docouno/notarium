@@ -147,6 +147,7 @@ impl SearchEngine {
         let res = self
             .query_at_cut_staged(
                 staged.clone(),
+                &ctx,
                 request,
                 delivery,
                 clock,
@@ -165,6 +166,7 @@ impl SearchEngine {
     async fn query_at_cut_staged(
         &self,
         mut ctx: SpaceContext,
+        live_ctx: &SpaceContext,
         request: SearchQuery,
         delivery: QueryDelivery<'_>,
         clock: &Clock,
@@ -309,6 +311,7 @@ impl SearchEngine {
         );
         let vectors = self.vector_candidates(VectorRequest {
             ctx: &ctx,
+            live_ctx,
             query: &request,
             clock,
             filter: filter.clone(),
@@ -624,6 +627,7 @@ impl SearchEngine {
     ) -> Result<VectorCandidates, PortError> {
         let VectorRequest {
             ctx,
+            live_ctx,
             query,
             clock,
             filter,
@@ -744,6 +748,11 @@ impl SearchEngine {
             };
             if let EmbeddingBackendTarget::Remote { project, .. } = &target.backend
                 && (ctx.auth().taint().is_tainted()
+                    || live_ctx.auth().taint().is_tainted()
+                    || live_ctx
+                        .auth()
+                        .authorize_remote_embedding_query(&live_ctx.scope().space_id)
+                        .is_err()
                     || project.as_ref().is_some_and(|expected| {
                         query_project.as_ref() != Some(expected)
                             || source_project
@@ -757,7 +766,10 @@ impl SearchEngine {
                 handle.wake.notify_one();
                 return Err(EmbeddingError::ModelUnavailable);
             };
-            let mut context = ctx.clone();
+            // Pass the caller's live `SpaceContext` (sharing the live `BranchTaint`)
+            // so `ProviderService::dispatch` observes concurrent branch taint updates
+            // in real time across queue wait, disclosure, and outbound HTTP dispatch.
+            let mut context = live_ctx.clone();
             context.budget = clock
                 .remaining()
                 .map_err(|_| EmbeddingError::BudgetExceeded)?;
@@ -971,6 +983,7 @@ pub(super) async fn retry_snapshot<T>(
 
 struct VectorRequest<'a> {
     ctx: &'a SpaceContext,
+    live_ctx: &'a SpaceContext,
     query: &'a SearchQuery,
     clock: &'a Clock,
     filter: Arc<Eligible>,

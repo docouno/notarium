@@ -457,14 +457,22 @@ pub(crate) async fn load_current_chats_for_egress_batch_tx(
         if row.is_redacted() {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let entry_tainted = thread.tainted_mask != 0 || row.ext_space_tainted != 0;
-        taint.stage(auth.check_chat_thread_read(
+        let mut entry_taint_mask = if thread.tainted_mask != 0 {
+            u32::try_from(thread.tainted_mask).unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
+        } else {
+            0
+        };
+        if row.ext_space_tainted != 0 && entry_taint_mask == 0 {
+            entry_taint_mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
+        }
+        let entry_tainted = entry_taint_mask != 0;
+        taint.stage(auth.check_chat_thread_read_mask(
             &space.space,
             thread_id,
             thread.kind,
             &thread.owner,
             thread.project_folder.as_ref(),
-            entry_tainted,
+            entry_taint_mask,
         )?);
         let seq = row.seq()?;
         let egress_scope = row.resolve_egress_scope(&anchors, &empty_scope)?;
@@ -611,14 +619,19 @@ pub(super) async fn read_chat_contents(
                     )?;
                     require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
                         .await?;
-                    let tainted = thread.tainted_mask != 0;
-                    boundary.merge(auth.check_chat_thread_read(
+                    let taint_mask = if thread.tainted_mask != 0 {
+                        u32::try_from(thread.tainted_mask)
+                            .unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
+                    } else {
+                        0
+                    };
+                    boundary.merge(auth.check_chat_thread_read_mask(
                         &space.space,
                         &request.thread,
                         thread.kind,
                         &thread.owner,
                         thread.project_folder.as_ref(),
-                        tainted,
+                        taint_mask,
                     )?);
                     let payloads = load_branch_payloads(tx, &scope.space_id, &request).await?;
                     let egress_scopes = load_egress_scopes_for_rows_tx(
@@ -666,9 +679,20 @@ pub(super) async fn read_chat_contents(
         started,
         deadline,
     )
-    .await?;
-    read_taint.commit(ctx.auth());
-    Ok(hydrated)
+    .await;
+    match hydrated {
+        Ok(entries) => {
+            read_taint.commit(ctx.auth());
+            Ok(entries)
+        }
+        Err(err) => {
+            if let Err(deadline_err) = deadline.remaining(&budget) {
+                read_taint.discard();
+                return Err(deadline_err);
+            }
+            read_taint.finish_boundary(ctx.auth(), Err(err))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1284,13 +1308,19 @@ pub(super) async fn read_chat_proposal(
                     if thread.kind != ChatThreadKind::Personal {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    boundary.merge(writer_auth.check_chat_thread_read(
+                    let taint_mask = if thread.tainted_mask != 0 {
+                        u32::try_from(thread.tainted_mask)
+                            .unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
+                    } else {
+                        notarium_core::auth::TAINT_EXTERNAL_SPACE
+                    };
+                    boundary.merge(writer_auth.check_chat_thread_read_mask(
                         &space.space,
                         &request.thread,
                         thread.kind,
                         &thread.owner,
                         thread.project_folder.as_ref(),
-                        true,
+                        taint_mask,
                     )?);
                     let proposal =
                         load_proposal_row_tx(tx, &scope.space_id, &request.thread, request.entry)
@@ -1340,71 +1370,73 @@ pub(super) async fn read_chat_proposal(
         Err(err) => return boundary.finish_boundary(ctx.auth(), Err(err)),
     };
     let proposal_taint = boundary;
+    let post_res: Result<CanonicalChatProposal, PortError> = async {
+        let computed_digest =
+            ContentDigest::from_bytes(*blake3::hash(proposal.envelope_json.as_bytes()).as_bytes());
+        if computed_digest != proposal.meta.envelope_digest {
+            return Err(internal_not_committed(
+                "corrupt_proposal_digest",
+                "proposal envelope digest mismatch",
+            ));
+        }
 
-    let computed_digest =
-        ContentDigest::from_bytes(*blake3::hash(proposal.envelope_json.as_bytes()).as_bytes());
-    if computed_digest != proposal.meta.envelope_digest {
-        return Err(internal_not_committed(
-            "corrupt_proposal_digest",
-            "proposal envelope digest mismatch",
-        ));
+        let raw_model = hydrate_body(
+            store,
+            &space.scope,
+            model.inline_text.clone(),
+            model.payload_blake3.clone(),
+            &budget,
+            started,
+            MAX_TURN_BYTES as u64,
+        )
+        .await?;
+        let call_id = proposal.meta.call_id;
+        let turn = decode_model(&raw_model)?;
+        let tool_name = turn
+            .tool_calls
+            .into_iter()
+            .find(|call| call.id.as_str() == call_id.as_str())
+            .ok_or(DomainError::ResourceNotFound)?
+            .name;
+        let text = hydrate_body(
+            store,
+            &space.scope,
+            tool.inline_text.clone(),
+            tool.payload_blake3.clone(),
+            &budget,
+            started,
+            MAX_TURN_BYTES as u64,
+        )
+        .await?;
+        let empty_scope = Arc::new(BranchEgressScope::default());
+        let content = transcript(
+            ctx.auth(),
+            &space.space,
+            &thread,
+            &tool,
+            text,
+            &anchors,
+            &empty_scope,
+        )?;
+        let witness = ChatProposalWitness::attest_canonical(
+            space.scope.clone(),
+            ctx.auth(),
+            thread.thread_id,
+            call_id,
+            tool_name,
+            proposal.meta.effect_kind,
+            proposal.meta.envelope_digest,
+            proposal_entry(&model)?,
+            proposal_entry(&tool)?,
+        )?;
+        Ok(CanonicalChatProposal::from_canonical(
+            content,
+            proposal.envelope_json,
+            witness,
+        ))
     }
-
-    let raw_model = hydrate_body(
-        store,
-        &space.scope,
-        model.inline_text.clone(),
-        model.payload_blake3.clone(),
-        &budget,
-        started,
-        MAX_TURN_BYTES as u64,
-    )
-    .await?;
-    let call_id = proposal.meta.call_id;
-    let turn = decode_model(&raw_model)?;
-    let tool_name = turn
-        .tool_calls
-        .into_iter()
-        .find(|call| call.id.as_str() == call_id.as_str())
-        .ok_or(DomainError::ResourceNotFound)?
-        .name;
-    let text = hydrate_body(
-        store,
-        &space.scope,
-        tool.inline_text.clone(),
-        tool.payload_blake3.clone(),
-        &budget,
-        started,
-        MAX_TURN_BYTES as u64,
-    )
-    .await?;
-    let empty_scope = Arc::new(BranchEgressScope::default());
-    let content = transcript(
-        ctx.auth(),
-        &space.space,
-        &thread,
-        &tool,
-        text,
-        &anchors,
-        &empty_scope,
-    )?;
-    let witness = ChatProposalWitness::attest_canonical(
-        space.scope.clone(),
-        ctx.auth(),
-        thread.thread_id,
-        call_id,
-        tool_name,
-        proposal.meta.effect_kind,
-        proposal.meta.envelope_digest,
-        proposal_entry(&model)?,
-        proposal_entry(&tool)?,
-    )?;
-    proposal_taint.commit(ctx.auth());
-    Ok(CanonicalChatProposal::from_canonical(
-        content,
-        proposal.envelope_json,
-        witness,
-    ))
+    .await;
+    proposal_taint.finish_boundary(ctx.auth(), post_res)
 }
 
 fn proposal_entry(row: &PayloadRow) -> Result<ChatProposalEntryWitness, PortError> {

@@ -680,8 +680,21 @@ pub struct ApprovedAbilitiesPin {
     /// to authorize `abilities` when the caller's execution context was narrowed
     /// for query or provider disclosure (for example, project-restricted
     /// search/recall or `DocClass::Skill`-stripped consent). Must match the
-    /// caller's principal, kind, credential, grant, and keeper log.
+    /// caller's principal, kind, credential, grant, keeper log, and pinned write
+    /// space.
     pub auth: Option<crate::auth::EngineAuthContext>,
+    /// When `Some(mutes)`, `acquire_egress` also pins `Instance` space (when
+    /// present on the Keeper context) and atomically re-verifies slug-link
+    /// shadowing, equal-precedence slug ambiguity, and unqualified note-ID
+    /// shadowing under the held egress snapshot.
+    pub shadow_check_mutes: Option<BTreeSet<super::AbilityIdentity>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ResolvedApprovedAbilities<'a> {
+    pub auth: &'a crate::auth::EngineAuthContext,
+    pub abilities: &'a [super::AbilityRef],
+    pub shadow_check_mutes: Option<&'a BTreeSet<super::AbilityIdentity>>,
 }
 
 #[derive(Clone, Debug)]
@@ -701,8 +714,7 @@ impl ProviderEgressRequest {
     pub fn resolve_approved_abilities<'a>(
         &'a self,
         caller: &'a crate::auth::EngineAuthContext,
-    ) -> crate::DomainResult<Option<(&'a crate::auth::EngineAuthContext, &'a [super::AbilityRef])>>
-    {
+    ) -> crate::DomainResult<Option<ResolvedApprovedAbilities<'a>>> {
         let Some(pin) = &self.approved_abilities else {
             return Ok(None);
         };
@@ -716,6 +728,7 @@ impl ProviderEgressRequest {
                 caller.credential(),
                 Some(crate::auth::AuthenticatedCredential::ScheduledRun { .. })
             )
+            || caller.pinned_write_space() != Some(&self.primary.space_id)
         {
             return Err(crate::DomainError::AccessDenied);
         }
@@ -726,6 +739,7 @@ impl ProviderEgressRequest {
                     || override_auth.credential() != caller.credential()
                     || override_auth.grant() != caller.grant()
                     || override_auth.keeper_log() != caller.keeper_log()
+                    || override_auth.pinned_write_space() != caller.pinned_write_space()
                 {
                     return Err(crate::DomainError::AccessDenied);
                 }
@@ -736,7 +750,8 @@ impl ProviderEgressRequest {
         for ability in &pin.abilities {
             if let super::AbilityIdentity::Note { note } = &ability.identity
                 && note.space_id != self.primary.space_id
-                && !auth.is_instance_space(&note.space_id)
+                && !(caller.is_instance_space(&note.space_id)
+                    && auth.is_instance_space(&note.space_id))
             {
                 return Err(crate::DomainError::ResourceNotFound);
             }
@@ -744,7 +759,11 @@ impl ProviderEgressRequest {
         if pin.abilities.is_empty() {
             return Ok(None);
         }
-        Ok(Some((auth, &pin.abilities)))
+        Ok(Some(ResolvedApprovedAbilities {
+            auth,
+            abilities: &pin.abilities,
+            shadow_check_mutes: pin.shadow_check_mutes.as_ref(),
+        }))
     }
 }
 pub const MAX_PROVIDER_ORIGINS: usize = 4096;

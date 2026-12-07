@@ -654,8 +654,12 @@ impl StepSubscription {
         self.on_contended_state_lock = Some(tx);
     }
 
-    pub(crate) fn is_tainted(&self) -> bool {
-        self.taint.is_tainted() || lock(&self.state).entry_tainted
+    pub(crate) fn taint_bits(&self) -> u32 {
+        let mut bits = self.taint.bits();
+        if lock(&self.state).entry_tainted {
+            bits |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
+        }
+        bits
     }
 
     pub async fn next(&mut self) -> StreamRead {

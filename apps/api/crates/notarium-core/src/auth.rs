@@ -316,7 +316,6 @@ impl PendingTaint {
                     diagnostic: crate::error::Diagnostic {
                         reason: ValidationReason::HistoryIncarnationMismatch
                             | ValidationReason::CursorScopeMismatch
-                            | ValidationReason::CursorStale
                             | ValidationReason::NotReady
                             | ValidationReason::GenerationMismatch,
                         ..
@@ -1452,9 +1451,7 @@ impl EngineAuthContext {
     /// on the live `EngineAuthContext` for every item actually admitted into a response.
     pub fn with_preflight_taint(&self) -> Self {
         let taint = BranchTaint::default();
-        if self.taint.is_tainted() {
-            taint.mark_external_read();
-        }
+        taint.merge(&self.taint);
         let mut spaces = self.spaces.clone();
         for grant in spaces.values_mut() {
             grant.role = SpaceRole::Viewer;
@@ -1479,9 +1476,7 @@ impl EngineAuthContext {
     /// irreversible probing boundary.
     pub fn with_staged_taint(&self) -> Self {
         let taint = BranchTaint::default();
-        if self.taint.is_tainted() {
-            taint.mark_external_read();
-        }
+        taint.merge(&self.taint);
         Self {
             taint,
             ..self.clone()
@@ -1867,9 +1862,10 @@ impl EngineAuthContext {
             merged_spaces.insert(space_id.clone(), (old.0.max(fresh.0), old.1.max(fresh.1)));
         }
         result.observed_versions.spaces = merged_spaces;
-        if current.taint.is_tainted() && !result.taint.is_tainted() {
+        if (current.taint.bits() & !result.taint.bits()) != 0 {
             let taint = BranchTaint::default();
-            taint.mark_external_read();
+            taint.merge(&result.taint);
+            taint.merge(&current.taint);
             result.taint = taint;
         }
         result.normalize(false);
@@ -2259,7 +2255,7 @@ impl EngineAuthContext {
                 }
             }
         }
-        if !self.taint.is_tainted() && fresh.taint.is_tainted() {
+        if (fresh.taint.bits() & !self.taint.bits()) != 0 {
             return Err(DomainError::CrossSpaceTainted);
         }
         Ok(())
@@ -2596,11 +2592,38 @@ impl EngineAuthContext {
         self.can_view_chat(space, project, tainted)
     }
     /// Marks branch taint after a chat thread has passed visibility checks and is
+    /// actually delivered to the caller, preserving all persisted taint bits.
+    pub fn mark_chat_read_taint_mask(&self, space: &Space, taint_mask: u32) {
+        let mut bits = taint_mask;
+        if self.write_space.as_ref().is_some_and(|id| id != &space.id) {
+            bits |= TAINT_EXTERNAL_SPACE;
+        }
+        if bits != 0 {
+            self.taint.mark_bits(bits);
+        }
+    }
+    /// Marks branch taint after a chat thread has passed visibility checks and is
     /// actually delivered to the caller.
     pub fn mark_chat_read_taint(&self, space: &Space, tainted: bool) {
-        if tainted || self.write_space.as_ref().is_some_and(|id| id != &space.id) {
-            self.taint.mark_external_read();
+        self.mark_chat_read_taint_mask(space, if tainted { TAINT_EXTERNAL_SPACE } else { 0 });
+    }
+    /// Pure chat thread read authorization preserving the full monotonic taint
+    /// bitmask from `chat_threads.ext_space_tainted_mask`.
+    pub fn check_chat_thread_read_mask(
+        &self,
+        space: &Space,
+        thread: &ChatThreadId,
+        kind: crate::ports::ChatThreadKind,
+        owner: &PrincipalId,
+        project: Option<&FolderId>,
+        taint_mask: u32,
+    ) -> DomainResult<PendingTaint> {
+        self.can_view_chat_thread(space, thread, kind, owner, project, taint_mask != 0)?;
+        let mut bits = taint_mask;
+        if self.write_space.as_ref().is_some_and(|id| id != &space.id) {
+            bits |= TAINT_EXTERNAL_SPACE;
         }
+        Ok(PendingTaint::from_bits(bits))
     }
     /// Pure chat thread read authorization, enforcing Space membership, Personal
     /// thread ownership, ChatAudience::Shared isolation, project pin and taint,
@@ -2614,9 +2637,14 @@ impl EngineAuthContext {
         project: Option<&FolderId>,
         tainted: bool,
     ) -> DomainResult<PendingTaint> {
-        self.can_view_chat_thread(space, thread, kind, owner, project, tainted)?;
-        let external = tainted || self.write_space.as_ref().is_some_and(|id| id != &space.id);
-        Ok(PendingTaint::from_external(external))
+        self.check_chat_thread_read_mask(
+            space,
+            thread,
+            kind,
+            owner,
+            project,
+            if tainted { TAINT_EXTERNAL_SPACE } else { 0 },
+        )
     }
     /// Pure chat provenance read check. Project-scoped grants may read only chat
     /// transcripts explicitly pinned to their exact project.

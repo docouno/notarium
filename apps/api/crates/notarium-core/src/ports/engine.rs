@@ -263,7 +263,7 @@ pub trait ChatPort: Send + Sync {
         &self,
         ctx: SpaceContext,
         request: ChatRunRequest,
-    ) -> PortFuture<'_, FinishChatRunOutcome>;
+    ) -> PortFuture<'_, ReclaimChatRunOutcome>;
     /// Reclaim a same-generation claim abandoned by the local supervisor after
     /// verifying no live run owns `request.expected_run` in this process.
     fn reclaim_local_abandoned_run(
@@ -271,7 +271,7 @@ pub trait ChatPort: Send + Sync {
         authority: ServiceAuthority,
         ctx: SpaceContext,
         request: ChatRunRequest,
-    ) -> PortFuture<'_, FinishChatRunOutcome>;
+    ) -> PortFuture<'_, ReclaimChatRunOutcome>;
     fn redact_chat_entry(
         &self,
         ctx: SpaceContext,

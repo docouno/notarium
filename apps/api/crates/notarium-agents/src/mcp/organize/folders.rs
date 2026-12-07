@@ -680,7 +680,7 @@ async fn admit_trashed_replay_folder(
     let live = call
         .registry
         .catalog
-        .trashed_folder_ancestry(call.account().with_preflight_taint(), reference.clone())
+        .trashed_folder_ancestry(call.account(), reference.clone())
         .await?;
     if live.reference != reference {
         return Err(DomainError::ResourceNotFound.into());
@@ -698,10 +698,8 @@ async fn authorize_settled_unchanged_replay(
     folder: &FolderRef,
 ) -> Result<(), PortError> {
     let class = fenced.auth().folder_mutation_class(&scope.space_id)?;
-    let lookup_account = notarium_core::ports::AccountContext::new(
-        fenced.auth().with_preflight_taint(),
-        call.budget(),
-    );
+    let lookup_account =
+        notarium_core::ports::AccountContext::new(fenced.auth().clone(), call.budget());
     match call
         .registry
         .catalog

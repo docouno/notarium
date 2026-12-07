@@ -597,34 +597,62 @@ pub(crate) fn edit_mapping(
             }
         }
         if !insertions.is_empty() {
+            let sep = if remaining.is_empty() {
+                ""
+            } else if removed.is_empty()
+                && concrete.commas.last().is_some_and(|c| {
+                    c.start() >= remaining.last().unwrap().values.last().unwrap().end()
+                })
+            {
+                " "
+            } else {
+                ", "
+            };
+            let removed_bytes: usize = result.iter().map(|(s, _)| s.len()).sum();
+            let added_bytes: usize = result.iter().map(|(_, t)| t.len()).sum();
+            let inserted_bytes: usize = sep
+                .len()
+                .saturating_add(insertions.iter().map(String::len).sum::<usize>())
+                .saturating_add(insertions.len().saturating_sub(1).saturating_mul(2));
+            let projected = source
+                .len()
+                .saturating_sub(removed_bytes)
+                .saturating_add(added_bytes)
+                .saturating_add(inserted_bytes);
+            if projected > yaml::MAX_YAML_BYTES {
+                return Err(DomainError::validation(ValidationReason::InvalidYaml));
+            }
             result.push((
                 span(close, close)?,
-                format!(
-                    "{}{}",
-                    if remaining.is_empty() {
-                        ""
-                    } else if removed.is_empty()
-                        && concrete
-                            .commas
-                            .last()
-                            .is_some_and(|c| c.start()
-                                >= remaining.last().unwrap().values.last().unwrap().end())
-                    {
-                        " "
-                    } else {
-                        ", "
-                    },
-                    insertions.join(", ")
-                ),
+                format!("{sep}{}", insertions.join(", ")),
             ));
         }
     } else if !insertions.is_empty() {
-        let mut text = String::new();
-        if !source.is_empty() && !source.ends_with(['\r', '\n']) {
+        let needs_leading_eol = !source.is_empty() && !source.ends_with(['\r', '\n']);
+        let removed_bytes: usize = result.iter().map(|(s, _)| s.len()).sum();
+        let added_bytes: usize = result.iter().map(|(_, t)| t.len()).sum();
+        let mut insert_bytes = if needs_leading_eol { eol.len() } else { 0 };
+        for insertion in &insertions {
+            insert_bytes = insert_bytes
+                .saturating_add(concrete.indent)
+                .saturating_add(insertion.len())
+                .saturating_add(eol.len());
+            let projected = source
+                .len()
+                .saturating_sub(removed_bytes)
+                .saturating_add(added_bytes)
+                .saturating_add(insert_bytes);
+            if projected > yaml::MAX_YAML_BYTES {
+                return Err(DomainError::validation(ValidationReason::InvalidYaml));
+            }
+        }
+        let indent = " ".repeat(concrete.indent);
+        let mut text = String::with_capacity(insert_bytes);
+        if needs_leading_eol {
             text.push_str(eol);
         }
         for insertion in insertions {
-            text.push_str(&" ".repeat(concrete.indent));
+            text.push_str(&indent);
             text.push_str(&insertion);
             text.push_str(eol);
         }
@@ -790,17 +818,35 @@ pub(crate) fn edit_nested_mapping(
         // When inserting a brand-new non-empty sub-mapping into a block-style root,
         // emit readable block YAML instead of inline JSON.
         if !had_parent && concrete.flow_close.is_none() && !child_desired.is_empty() {
-            let child_indent = " ".repeat(concrete.indent + 2);
-            let mut block = format!(
-                "{}:",
-                yaml::encode(&YamlValue::String((*parent_key).to_owned()), None, false)?
-            );
+            let child_indent_len = concrete.indent.saturating_add(2);
+            let encoded_parent =
+                yaml::encode(&YamlValue::String((*parent_key).to_owned()), None, false)?;
+            let mut encoded_children = Vec::with_capacity(child_desired.len());
+            let mut block_bytes = encoded_parent.len().saturating_add(1);
             for (k, v) in &child_desired {
+                let ek = yaml::encode(&YamlValue::String(k.clone()), None, false)?;
+                let ev = yaml::encode(v, None, false)?;
+                block_bytes = block_bytes
+                    .saturating_add(eol.len())
+                    .saturating_add(child_indent_len)
+                    .saturating_add(ek.len())
+                    .saturating_add(2)
+                    .saturating_add(ev.len());
+                if concrete.indent.saturating_add(block_bytes) > yaml::MAX_YAML_BYTES {
+                    return Err(DomainError::validation(ValidationReason::InvalidYaml));
+                }
+                encoded_children.push((ek, ev));
+            }
+            let child_indent = " ".repeat(child_indent_len);
+            let mut block = String::with_capacity(block_bytes);
+            block.push_str(&encoded_parent);
+            block.push(':');
+            for (ek, ev) in encoded_children {
                 block.push_str(eol);
                 block.push_str(&child_indent);
-                block.push_str(&yaml::encode(&YamlValue::String(k.clone()), None, false)?);
+                block.push_str(&ek);
                 block.push_str(": ");
-                block.push_str(&yaml::encode(v, None, false)?);
+                block.push_str(&ev);
             }
             block_insertions.push(block);
             desired.insert((*parent_key).to_owned(), YamlValue::Mapping(child_desired));
@@ -837,12 +883,31 @@ pub(crate) fn edit_nested_mapping(
     let mut combined = nested_splices;
     combined.extend(top_splices);
     if !block_insertions.is_empty() {
-        let mut text = String::new();
-        if !source.is_empty() && !source.ends_with(['\r', '\n']) {
+        let needs_leading_eol = !source.is_empty() && !source.ends_with(['\r', '\n']);
+        let removed_bytes: usize = combined.iter().map(|(s, _)| s.len()).sum();
+        let added_bytes: usize = combined.iter().map(|(_, t)| t.len()).sum();
+        let mut insert_bytes = if needs_leading_eol { eol.len() } else { 0 };
+        for block in &block_insertions {
+            insert_bytes = insert_bytes
+                .saturating_add(concrete.indent)
+                .saturating_add(block.len())
+                .saturating_add(eol.len());
+            let projected = source
+                .len()
+                .saturating_sub(removed_bytes)
+                .saturating_add(added_bytes)
+                .saturating_add(insert_bytes);
+            if projected > yaml::MAX_YAML_BYTES {
+                return Err(DomainError::validation(ValidationReason::InvalidYaml));
+            }
+        }
+        let indent = " ".repeat(concrete.indent);
+        let mut text = String::with_capacity(insert_bytes);
+        if needs_leading_eol {
             text.push_str(eol);
         }
         for block in block_insertions {
-            text.push_str(&" ".repeat(concrete.indent));
+            text.push_str(&indent);
             text.push_str(&block);
             text.push_str(eol);
         }
@@ -990,5 +1055,28 @@ mod root_writeability_tests {
                 "expected writable header for {writable:?}"
             );
         }
+    }
+
+    #[test]
+    fn deeply_indented_yaml_edits_reject_before_amplifying_memory() {
+        // Valid 100 KiB single-line mapping with deep leading indentation.
+        // Inserting 20 keys would project >2 MiB (> MAX_YAML_BYTES = 1 MiB).
+        let indent = " ".repeat(100_000);
+        let raw_yaml = format!("{indent}a: 1\n");
+        let edits: Vec<FieldEdit> = (0..20)
+            .map(|i| FieldEdit::Set {
+                key: format!("k{i}"),
+                value: YamlValue::String("v".into()),
+            })
+            .collect();
+        let err = edit_mapping(&raw_yaml, &edits, "\n").unwrap_err();
+        assert_eq!(err, DomainError::validation(ValidationReason::InvalidYaml));
+
+        let nested_err =
+            edit_nested_mapping(&raw_yaml, &[], &[("options", &edits)], "\n").unwrap_err();
+        assert_eq!(
+            nested_err,
+            DomainError::validation(ValidationReason::InvalidYaml)
+        );
     }
 }

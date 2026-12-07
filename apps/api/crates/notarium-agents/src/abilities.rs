@@ -483,14 +483,12 @@ impl<C: ProviderEgressCatalogPort + ?Sized> ProviderEgressCatalogPort for System
                 return Err(invalid(ValidationReason::InvalidLimit));
             }
             let requested = std::mem::take(&mut request.origins);
-            if let Some((abilities_auth, abilities)) =
-                request.resolve_approved_abilities(ctx.auth())?
-            {
-                let mut note_approved = Vec::with_capacity(abilities.len());
-                for approved in abilities {
+            if let Some(resolved) = request.resolve_approved_abilities(ctx.auth())? {
+                let mut note_approved = Vec::with_capacity(resolved.abilities.len());
+                for approved in resolved.abilities {
                     match &approved.identity {
                         AbilityIdentity::System { name } => {
-                            let builtin = get_builtin_for_auth(abilities_auth, name)?;
+                            let builtin = get_builtin_for_auth(resolved.auth, name)?;
                             if builtin.reference() != *approved {
                                 return Err(DomainError::ResourceNotFound.into());
                             }

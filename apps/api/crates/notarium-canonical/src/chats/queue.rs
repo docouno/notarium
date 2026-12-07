@@ -218,7 +218,7 @@ pub(super) async fn finish(
     request: ChatRunRequest,
     mode: FinishMode,
     authority: Option<notarium_core::ports::ServiceAuthority>,
-) -> Result<FinishChatRunOutcome, PortError> {
+) -> Result<notarium_core::ports::ReclaimChatRunOutcome, PortError> {
     if mode == FinishMode::ReclaimLocalAbandoned {
         let authz =
             authority.ok_or_else(|| DomainError::validation(ValidationReason::InvalidAuthority))?;
@@ -289,10 +289,24 @@ pub(super) async fn finish(
                         admit_thread(ctx.auth(), &space.space, &thread, ThreadAccessMode::Mutate)?
                     };
                     if thread.active_run_id.is_none() {
-                        return Ok((FinishChatRunOutcome::Cleared, None, pending_taint));
+                        return Ok((
+                            notarium_core::ports::ReclaimChatRunOutcome {
+                                outcome: FinishChatRunOutcome::Cleared,
+                                cancelled_inputs: Vec::new(),
+                            },
+                            None,
+                            pending_taint,
+                        ));
                     }
                     if thread.active_run_id.as_ref() != Some(&request.expected_run) {
-                        return Ok((FinishChatRunOutcome::Changed, None, pending_taint));
+                        return Ok((
+                            notarium_core::ports::ReclaimChatRunOutcome {
+                                outcome: FinishChatRunOutcome::Changed,
+                                cancelled_inputs: Vec::new(),
+                            },
+                            None,
+                            pending_taint,
+                        ));
                     }
                     let expect_current_owner = matches!(
                         mode,
@@ -319,13 +333,22 @@ pub(super) async fn finish(
                     }
                     let rows = pending_rows(tx, &space.scope.space_id, &request.thread).await?;
                     if mode == FinishMode::ActiveOwner && !closing && !rows.is_empty() {
-                        return Ok((FinishChatRunOutcome::Pending, None, pending_taint));
+                        return Ok((
+                            notarium_core::ports::ReclaimChatRunOutcome {
+                                outcome: FinishChatRunOutcome::Pending,
+                                cancelled_inputs: Vec::new(),
+                            },
+                            None,
+                            pending_taint,
+                        ));
                     }
                     let mut zero_refs = Vec::new();
+                    let mut cancelled_inputs = Vec::with_capacity(rows.len());
                     for (id, _, _, _, _) in rows {
                         zero_refs.extend(
                             cancel_input(tx, &space.scope.space_id, &request.thread, &id).await?,
                         );
+                        cancelled_inputs.push(PendingInputId::parse(&id)?);
                     }
                     set_active(
                         tx,
@@ -336,7 +359,14 @@ pub(super) async fn finish(
                     )
                     .await?;
                     let cleanup = cleanup_refs(&owned, tx, &space, zero_refs).await?;
-                    Ok((FinishChatRunOutcome::Cleared, cleanup, pending_taint))
+                    Ok((
+                        notarium_core::ports::ReclaimChatRunOutcome {
+                            outcome: FinishChatRunOutcome::Cleared,
+                            cancelled_inputs,
+                        },
+                        cleanup,
+                        pending_taint,
+                    ))
                 })
             },
         )

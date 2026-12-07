@@ -176,6 +176,29 @@ pub(super) async fn admit_folder_boundary(
     Ok(())
 }
 
+/// Admit live provider consent on a Space root (never inside any `project_only`
+/// folder) before probing Personal-Space user memory targets.
+pub(super) async fn admit_space_root_boundary(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    required_class: Option<DocClass>,
+) -> Result<(), PortError> {
+    if !call.is_in_app() {
+        return Ok(());
+    }
+    let admitted = source_policy(call, scope, |_| false)
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
+    if let Some(class) = required_class
+        && admitted
+            .as_ref()
+            .is_some_and(|rule| !rule.policy.allowed_classes.contains(&class))
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    Ok(())
+}
+
 pub(super) fn strip_folder_prefix(path: &str, prefix: &str) -> Option<String> {
     let path = path.trim_matches('/');
     let prefix = prefix.trim_matches('/');

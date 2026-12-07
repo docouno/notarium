@@ -799,7 +799,6 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     let page = match folder_page(
         call,
         &scope,
-        &scope,
         allow_user_doc,
         &folder,
         &folder_info,
@@ -905,7 +904,6 @@ async fn directory(
 async fn folder_page(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,
-    preflight_scope: &SpaceContext,
     allow_user_doc: bool,
     folder: &FolderSnapshot,
     folder_info: &Value,
@@ -926,7 +924,7 @@ async fn folder_page(
             .registry
             .engine
             .get_note_metadata(
-                call.refresh_space(preflight_scope)?,
+                call.refresh_space(scope)?,
                 GetNote {
                     note: id.clone(),
                     revision: None,
@@ -967,10 +965,7 @@ async fn folder_page(
         let facts = match call
             .registry
             .catalog
-            .folder(
-                call.account().with_preflight_taint(),
-                folder.reference.clone(),
-            )
+            .folder(call.account(), folder.reference.clone())
             .await
         {
             Ok(facts)

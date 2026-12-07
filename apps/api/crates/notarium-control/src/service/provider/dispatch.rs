@@ -469,7 +469,19 @@ impl ProviderService {
             return Err(selection::unavailable());
         }
         let primary = if let Some(scope) = &job.scope {
-            let ctx = SpaceContext::new(job.ctx.auth().clone(), scope.clone(), runtime.context())?;
+            let grant = auth
+                .spaces()
+                .get(&scope.space_id)
+                .ok_or(DomainError::AccessDenied)?;
+            if let Some(project) = job.project()
+                && grant
+                    .project_root
+                    .as_ref()
+                    .is_some_and(|root| root != &project.folder_id)
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let ctx = SpaceContext::new(auth.clone(), scope.clone(), runtime.context())?;
             Some(
                 runtime
                     .run(
@@ -495,7 +507,7 @@ impl ProviderService {
             let lease = runtime
                 .run(
                     self.egress.acquire_egress(
-                        AccountContext::new(job.ctx.auth().clone(), runtime.context()),
+                        AccountContext::new(auth.clone(), runtime.context()),
                         egress,
                         runtime.cancelled.clone(),
                     ),

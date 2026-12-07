@@ -565,7 +565,7 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
             }
             let resolved_abilities = request.resolve_approved_abilities(ctx.auth())?;
-            let abilities_auth = resolved_abilities.map(|(auth, _)| auth.clone());
+            let abilities_auth = resolved_abilities.map(|resolved| resolved.auth.clone());
             let mut disclosure_space_ids = request
                 .origins
                 .iter()
@@ -585,11 +585,11 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 return Err(DomainError::ResourceNotFound.into());
             }
             let mut ability_space_ids = BTreeSet::new();
-            if let Some((auth, approved_list)) = resolved_abilities {
-                for approved in approved_list {
+            if let Some(resolved) = resolved_abilities {
+                for approved in resolved.abilities {
                     match &approved.identity {
                         notarium_core::ports::AbilityIdentity::Note { note } => {
-                            if !auth.spaces().contains_key(&note.space_id) {
+                            if !resolved.auth.spaces().contains_key(&note.space_id) {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
                             ability_space_ids.insert(note.space_id.clone());
@@ -597,6 +597,21 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                         notarium_core::ports::AbilityIdentity::System { .. } => {
                             return Err(DomainError::ResourceNotFound.into());
                         }
+                    }
+                }
+                if resolved.shadow_check_mutes.is_some() {
+                    if !resolved
+                        .auth
+                        .spaces()
+                        .contains_key(&request.primary.space_id)
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    ability_space_ids.insert(request.primary.space_id.clone());
+                    if let Some(inst) = resolved.auth.instance_space()
+                        && resolved.auth.spaces().contains_key(inst)
+                    {
+                        ability_space_ids.insert(inst.clone());
                     }
                 }
             }
@@ -699,11 +714,14 @@ async fn load_egress_spaces_tx(
     Ok((DisclosureSpaces(disclosure), AbilitySpaces(abilities)))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn verify_approved_abilities_tx(
     tx: &mut BackendConn<'_>,
     abilities_auth: &EngineAuthContext,
+    primary_space_id: &SpaceId,
     ability_spaces: &AbilitySpaces,
     approved: &[notarium_core::ports::AbilityRef],
+    shadow_check_mutes: Option<&BTreeSet<notarium_core::ports::AbilityIdentity>>,
     live_ancestry: &mut FolderAncestryCache,
 ) -> Result<(), PortError> {
     if approved.is_empty() {
@@ -719,35 +737,58 @@ async fn verify_approved_abilities_tx(
             .or_default()
             .push(note.note_id.clone());
     }
+    let mut preloaded_batches: BTreeMap<SpaceId, super::abilities::PreloadedAbilityNotes> =
+        BTreeMap::new();
     let mut preloaded_heads: BTreeMap<
         SpaceId,
         BTreeMap<NoteId, crate::domain::common::NoteHeadRow>,
     > = BTreeMap::new();
     for (space_id, mut note_ids) in notes_by_space {
-        if ability_spaces.get(&space_id).is_none()
-            || !abilities_auth.spaces().contains_key(&space_id)
-        {
+        let Some(record) = ability_spaces.get(&space_id) else {
+            return Err(DomainError::ResourceNotFound.into());
+        };
+        if !abilities_auth.spaces().contains_key(&space_id) {
             return Err(DomainError::ResourceNotFound.into());
         }
         note_ids.sort();
         note_ids.dedup();
-        let fenced =
-            crate::domain::common::load_purge_fenced_notes_batch_tx(tx, &space_id, &note_ids)
-                .await?;
-        if !fenced.is_empty() {
-            return Err(DomainError::ResourceNotFound.into());
+        if shadow_check_mutes.is_some() {
+            let batch = super::abilities::preload_ability_notes_batch_tx(
+                tx,
+                record,
+                &note_ids,
+                live_ancestry,
+            )
+            .await?;
+            if !batch.fenced.is_empty() {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            preloaded_batches.insert(space_id, batch);
+        } else {
+            let fenced =
+                crate::domain::common::load_purge_fenced_notes_batch_tx(tx, &space_id, &note_ids)
+                    .await?;
+            if !fenced.is_empty() {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let heads =
+                crate::domain::common::load_note_heads_batch_tx(tx, &space_id, &note_ids).await?;
+            let parents: Vec<FolderId> =
+                heads.values().map(|h| h.parent_folder_id.clone()).collect();
+            if !parents.is_empty() {
+                live_ancestry
+                    .preload_batch_tx(tx, &space_id, &parents)
+                    .await?;
+            }
+            preloaded_heads.insert(space_id, heads);
         }
-        let heads =
-            crate::domain::common::load_note_heads_batch_tx(tx, &space_id, &note_ids).await?;
-        let parents: Vec<FolderId> = heads.values().map(|h| h.parent_folder_id.clone()).collect();
-        if !parents.is_empty() {
-            live_ancestry
-                .preload_batch_tx(tx, &space_id, &parents)
-                .await?;
-        }
-        preloaded_heads.insert(space_id, heads);
     }
 
+    let mut summaries = Vec::with_capacity(if shadow_check_mutes.is_some() {
+        approved.len()
+    } else {
+        0
+    });
     for item in approved {
         let notarium_core::ports::AbilityIdentity::Note { note } = &item.identity else {
             return Err(DomainError::ResourceNotFound.into());
@@ -755,10 +796,25 @@ async fn verify_approved_abilities_tx(
         let record = ability_spaces
             .get(&note.space_id)
             .ok_or(DomainError::ResourceNotFound)?;
-        let live_row = preloaded_heads
-            .get(&note.space_id)
-            .and_then(|map| map.get(&note.note_id))
-            .ok_or(DomainError::ResourceNotFound)?;
+        let (live_row, preloaded_meta) = if let Some(batch) = preloaded_batches.get(&note.space_id)
+        {
+            let head = batch
+                .heads
+                .get(&note.note_id)
+                .ok_or(DomainError::ResourceNotFound)?;
+            let meta = batch
+                .revs
+                .get(&head.head_rev_id)
+                .filter(|rev| rev.entity_key == note.note_id.as_str())
+                .map(|rev| Some(rev.raw_metadata.clone()));
+            (head, meta)
+        } else {
+            let head = preloaded_heads
+                .get(&note.space_id)
+                .and_then(|map| map.get(&note.note_id))
+                .ok_or(DomainError::ResourceNotFound)?;
+            (head, None)
+        };
         if live_row.lifecycle != Lifecycle::Active
             || live_row.doc_class != DocClass::Skill
             || live_row.head_rev_id != item.revision
@@ -786,6 +842,49 @@ async fn verify_approved_abilities_tx(
             )
             .await?;
         abilities_auth.can_view_resource(&live_facts)?;
+        if shadow_check_mutes.is_some() {
+            let summary = super::abilities::summary_from_note_tx(
+                tx,
+                abilities_auth,
+                record,
+                &note.note_id,
+                &live_row.parent_folder_id,
+                &live_row.slug,
+                &live_row.head_rev_id,
+                live_row.doc_class,
+                live_row.lifecycle,
+                live_row.content_digest,
+                live_row.updated_seq,
+                classified,
+                preloaded_meta,
+                live_ancestry,
+                false,
+            )
+            .await?
+            .ok_or(DomainError::ResourceNotFound)?;
+            summaries.push(summary);
+        }
+    }
+    if let Some(mutes) = shadow_check_mutes {
+        let project_root = abilities_auth
+            .spaces()
+            .get(primary_space_id)
+            .and_then(|grant| grant.project_root.as_ref());
+        if super::abilities::verify_schedule_shadowing_tx(
+            tx,
+            abilities_auth,
+            primary_space_id,
+            project_root,
+            &ability_spaces.0,
+            &summaries,
+            approved,
+            mutes,
+            live_ancestry,
+        )
+        .await?
+        {
+            return Err(DomainError::AccessDenied.into());
+        }
     }
     Ok(())
 }
@@ -818,8 +917,10 @@ async fn snapshot(
         verify_approved_abilities_tx(
             tx,
             auth,
+            &request.primary.space_id,
             &ability_spaces,
             &pin.abilities,
+            pin.shadow_check_mutes.as_ref(),
             &mut live_ancestry,
         )
         .await?;
@@ -2000,15 +2101,23 @@ pub(super) async fn metadata(
 ) -> Result<CanonicalMetadataContent, PortError> {
     let budget = ctx.budget.clone();
     let auth = ctx.auth().clone();
-    let (content, pending_taint) = store
+    let (tx_result, mut boundary) = store
         .with_read_tx_budget(Some(&budget), move |tx| {
             Box::pin(async move {
-                let mut taint = notarium_core::auth::TaintScope::new(&auth);
-                let (content, item_taint) = match source {
+                match source {
                     CatalogDisclosure::Folder(reference) => {
+                        if !auth.spaces().contains_key(&reference.space_id) {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
                         let space = load_space_record(tx, &reference.space_id).await?;
+                        if space.space.lifecycle != SpaceLifecycle::Active {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        let boundary = auth.check_space_boundary(&space.space)?;
                         let mut ancestry = FolderAncestryCache::default();
-                        folder_content(tx, &auth, &space, reference, &mut ancestry).await?
+                        let inner =
+                            folder_content(tx, &auth, &space, reference, &mut ancestry).await;
+                        Ok((inner, boundary))
                     }
                     CatalogDisclosure::Space(scope) => {
                         if !auth.spaces().contains_key(&scope.space_id) {
@@ -2016,7 +2125,12 @@ pub(super) async fn metadata(
                         }
                         let space = load_space_record(tx, &scope.space_id).await?;
                         space.scope.check(&scope)?;
-                        space_content(&auth, &space)?
+                        if space.space.lifecycle != SpaceLifecycle::Active {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        let boundary = auth.check_space_boundary(&space.space)?;
+                        let inner = space_content(&auth, &space);
+                        Ok((inner, boundary))
                     }
                     CatalogDisclosure::SpaceProjects(scope) => {
                         if !auth.spaces().contains_key(&scope.space_id) {
@@ -2024,16 +2138,25 @@ pub(super) async fn metadata(
                         }
                         let space = load_space_record(tx, &scope.space_id).await?;
                         space.scope.check(&scope)?;
-                        space_projects_content(tx, &auth, &space).await?
+                        if space.space.lifecycle != SpaceLifecycle::Active {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        let boundary = auth.check_space_boundary(&space.space)?;
+                        let inner = space_projects_content(tx, &auth, &space).await;
+                        Ok((inner, boundary))
                     }
-                };
-                taint.stage(item_taint);
-                Ok((content, taint.into_pending()))
+                }
             })
         })
         .await?;
-    pending_taint.commit(ctx.auth());
-    Ok(content)
+    match tx_result {
+        Ok((content, item_taint)) => {
+            boundary.merge(item_taint);
+            boundary.commit(ctx.auth());
+            Ok(content)
+        }
+        Err(err) => boundary.finish_boundary(ctx.auth(), Err(err)),
+    }
 }
 
 pub(super) async fn folder_disclosures(
@@ -2046,7 +2169,7 @@ pub(super) async fn folder_disclosures(
     }
     let budget = ctx.budget.clone();
     let auth = ctx.auth().clone();
-    let (out, pending_taint) = store
+    let (tx_result, mut boundary) = store
         .with_read_tx_budget(Some(&budget), move |tx| {
             Box::pin(async move {
                 let mut spaces = std::collections::BTreeMap::<SpaceId, SpaceRecord>::new();
@@ -2062,14 +2185,21 @@ pub(super) async fn folder_disclosures(
                 let mut ancestry = FolderAncestryCache::default();
                 let mut preloaded =
                     BTreeMap::<(SpaceId, FolderId), crate::runtime::FolderHeadRow>::new();
+                let mut boundary = notarium_core::auth::PendingTaint::CLEAN;
                 for (space_id, mut folder_ids) in by_space {
-                    match load_space_record(tx, &space_id).await {
-                        Ok(record) => {
-                            spaces.insert(space_id.clone(), record);
-                        }
+                    let record = match load_space_record(tx, &space_id).await {
+                        Ok(record) => record,
                         Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
                         Err(error) => return Err(error),
+                    };
+                    if record.space.lifecycle != SpaceLifecycle::Active {
+                        continue;
                     }
+                    let Ok(space_boundary) = auth.check_space_boundary(&record.space) else {
+                        continue;
+                    };
+                    boundary.merge(space_boundary);
+                    spaces.insert(space_id.clone(), record);
                     folder_ids.sort();
                     folder_ids.dedup();
                     for chunk in folder_ids.chunks(200) {
@@ -2082,36 +2212,59 @@ pub(super) async fn folder_disclosures(
                         }
                     }
                 }
-                let mut taint = notarium_core::auth::TaintScope::new(&auth);
-                let mut out = Vec::with_capacity(folders.len());
-                for reference in folders {
-                    let Some(space) = spaces.get(&reference.space_id) else {
-                        continue;
-                    };
-                    let Some(row) =
-                        preloaded.get(&(reference.space_id.clone(), reference.folder_id.clone()))
-                    else {
-                        continue;
-                    };
-                    match folder_content_with_row(tx, &auth, space, reference, row, &mut ancestry)
+                let inner: Result<
+                    (
+                        Vec<CanonicalMetadataContent>,
+                        notarium_core::auth::PendingTaint,
+                    ),
+                    PortError,
+                > = async {
+                    let mut taint = notarium_core::auth::TaintScope::new(&auth);
+                    let mut out = Vec::with_capacity(folders.len());
+                    for reference in folders {
+                        let Some(space) = spaces.get(&reference.space_id) else {
+                            continue;
+                        };
+                        let Some(row) = preloaded
+                            .get(&(reference.space_id.clone(), reference.folder_id.clone()))
+                        else {
+                            continue;
+                        };
+                        match folder_content_with_row(
+                            tx,
+                            &auth,
+                            space,
+                            reference,
+                            row,
+                            &mut ancestry,
+                        )
                         .await
-                    {
-                        Ok((proof, item_taint)) => {
-                            taint.stage(item_taint);
-                            out.push(proof);
+                        {
+                            Ok((proof, item_taint)) => {
+                                taint.stage(item_taint);
+                                out.push(proof);
+                            }
+                            Err(PortError::Domain(
+                                DomainError::ResourceNotFound | DomainError::AccessDenied,
+                            )) => {}
+                            Err(error) => return Err(error),
                         }
-                        Err(PortError::Domain(
-                            DomainError::ResourceNotFound | DomainError::AccessDenied,
-                        )) => {}
-                        Err(error) => return Err(error),
                     }
+                    Ok((out, taint.into_pending()))
                 }
-                Ok((out, taint.into_pending()))
+                .await;
+                Ok((inner, boundary))
             })
         })
         .await?;
-    pending_taint.commit(ctx.auth());
-    Ok(out)
+    match tx_result {
+        Ok((out, item_taint)) => {
+            boundary.merge(item_taint);
+            boundary.commit(ctx.auth());
+            Ok(out)
+        }
+        Err(err) => boundary.finish_boundary(ctx.auth(), Err(err)),
+    }
 }
 
 async fn folder_content(

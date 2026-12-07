@@ -448,7 +448,7 @@ async fn authorize_trashed_replay_source(
         .registry
         .engine
         .get_note_metadata(
-            scope.with_preflight_taint(),
+            scope.clone(),
             GetNote {
                 note: note.clone(),
                 revision: None,

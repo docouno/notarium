@@ -801,10 +801,8 @@ pub(super) async fn admit_destination_anchor_for_replay(
                 space_id: scope.scope().space_id.clone(),
                 folder_id: base_id.clone(),
             };
-            let trashed_account = notarium_core::ports::AccountContext::new(
-                scope.auth().with_preflight_taint(),
-                call.budget(),
-            );
+            let trashed_account =
+                notarium_core::ports::AccountContext::new(scope.auth().clone(), call.budget());
             let trashed = call
                 .registry
                 .catalog

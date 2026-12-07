@@ -397,6 +397,11 @@ impl RevocationHub {
             })
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn pending_credential_count(&self) -> usize {
+        self.inner.lock().pending.len()
+    }
+
     pub(crate) fn register_pending(
         &self,
         ctx: MaintenanceContext,
@@ -928,6 +933,13 @@ impl Drop for RunRevocationLease {
 }
 
 pub struct ViewerRevocationLease(Box<dyn RevocationLease>);
+
+#[cfg(test)]
+impl ViewerRevocationLease {
+    pub(crate) fn from_lease(lease: Box<dyn RevocationLease>) -> Self {
+        Self(lease)
+    }
+}
 
 impl RevocationLease for ViewerRevocationLease {
     fn check(&self) -> Result<(), PortError> {

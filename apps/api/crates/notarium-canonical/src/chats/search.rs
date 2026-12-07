@@ -1,8 +1,7 @@
 //! Search admission for active chat entries and bounded historical seed pages.
 
 use super::{
-    ThreadHeadRow, jump_to_ancestor_at_depth_tx, load_entry_depth_and_taint_tx,
-    load_thread_heads_batch_tx,
+    ThreadHeadRow, jump_to_ancestor_at_depth_tx, load_entry_depth_tx, load_thread_heads_batch_tx,
 };
 use crate::{
     CanonicalStore,
@@ -17,7 +16,7 @@ use crate::{
 };
 use notarium_core::{
     DomainError,
-    auth::{Space, SpaceLifecycle},
+    auth::{Space, SpaceKind, SpaceLifecycle},
     error::{PortError, ValidationReason},
     ids::{ChatThreadId, ContentDigest, FolderId, PrincipalId, SpaceId, SpaceSeq, ThreadEntrySeq},
     model::HistoryScope,
@@ -498,11 +497,32 @@ impl CanonicalStore {
         candidates: &[(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
     ) -> Result<(Vec<HydratedChatHit>, bool), PortError> {
-        let page = self.hydrate_chat_candidates(ctx, candidates, limit).await?;
-        if !page.hits.is_empty() {
-            ctx.auth().mark_chat_read_taint(&page.space, page.tainted);
+        if candidates.len() > 201 {
+            return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
         }
-        Ok((page.hits, page.truncated))
+        let record = self
+            .read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
+            .await?;
+        ctx.check_current(&record.scope)?;
+        if record.space.lifecycle != SpaceLifecycle::Active
+            || ctx.auth().is_search_indexing()
+            || record.space.kind == SpaceKind::Instance
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let mut boundary = ctx.auth().check_space_boundary(&record.space)?;
+        match self.hydrate_chat_candidates(ctx, candidates, limit).await {
+            Ok(page) => {
+                if !page.hits.is_empty() && page.taint_mask != 0 {
+                    boundary.merge(notarium_core::auth::PendingTaint::from_bits(
+                        page.taint_mask,
+                    ));
+                }
+                boundary.commit(ctx.auth());
+                Ok((page.hits, page.truncated))
+            }
+            Err(err) => boundary.finish_boundary(ctx.auth(), Err(err)),
+        }
     }
 
     /// Prepare authorized snippets for the search service. Disclosure and its
@@ -556,12 +576,17 @@ impl CanonicalStore {
             )
             .await?;
         let mut hits = Vec::with_capacity(current.len());
-        let mut any_tainted = false;
+        let mut taint_mask = 0u32;
         for (thread, row) in current {
             let Some(text) = hydrated.remove(&(thread.thread_id.clone(), row.seq()?)) else {
                 continue;
             };
-            any_tainted |= thread.tainted_mask != 0 || row.tainted();
+            if thread.tainted_mask != 0 {
+                taint_mask |= u32::try_from(thread.tainted_mask)
+                    .unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE);
+            } else if row.tainted() {
+                taint_mask |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
+            }
             hits.push(make_hit(
                 &thread.thread_id,
                 thread.kind,
@@ -572,10 +597,10 @@ impl CanonicalStore {
             )?);
         }
         Ok(HydratedChatPage {
-            space,
+            _space: space,
             hits,
             truncated,
-            tainted: any_tainted,
+            taint_mask,
         })
     }
 
@@ -804,10 +829,10 @@ impl CanonicalStore {
 }
 
 struct HydratedChatPage {
-    space: Space,
+    _space: Space,
     hits: Vec<HydratedChatHit>,
     truncated: bool,
-    tainted: bool,
+    taint_mask: u32,
 }
 
 struct PlannedChatHits {
@@ -1226,9 +1251,7 @@ async fn reachable(
     let tip_depth = if entry.seq()? == tip || entry.seq()? > tip {
         None
     } else {
-        load_entry_depth_and_taint_tx(tx, space, thread, tip)
-            .await?
-            .map(|(depth, _)| depth)
+        load_entry_depth_tx(tx, space, thread, tip).await?
     };
     reachable_with_tip_depth(tx, space, thread, tip, tip_depth, entry).await
 }

@@ -98,13 +98,13 @@ async fn find_active_abilities_folder_tx(
         .transpose()
 }
 
-struct PreloadedAbilityNotes {
-    fenced: std::collections::HashSet<NoteId>,
-    heads: BTreeMap<NoteId, NoteHeadRow>,
-    revs: BTreeMap<RevisionId, NoteRevisionMetaRow>,
+pub(super) struct PreloadedAbilityNotes {
+    pub(super) fenced: std::collections::HashSet<NoteId>,
+    pub(super) heads: BTreeMap<NoteId, NoteHeadRow>,
+    pub(super) revs: BTreeMap<RevisionId, NoteRevisionMetaRow>,
 }
 
-async fn preload_ability_notes_batch_tx(
+pub(super) async fn preload_ability_notes_batch_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     note_ids: &[NoteId],
@@ -240,7 +240,7 @@ async fn classify_ability_scope_uncached_tx(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn summary_from_note_tx(
+pub(super) async fn summary_from_note_tx(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
     space: &SpaceRecord,
@@ -1254,181 +1254,21 @@ pub(super) async fn pin_schedule_checked(
                                 true,
                             )
                         } else {
-                            if needs_slug_check {
-                                let mut live_catalog = Vec::new();
-                                for space_rec in spaces.values() {
-                                    if let Some(root_ab) = find_active_abilities_folder_tx(
-                                        &mut tx,
-                                        &space_rec.scope.space_id,
-                                        &space_rec.root_folder_id,
-                                    )
-                                    .await?
-                                    {
-                                        let ab_scope = if space_rec.space.kind
-                                            == SpaceKind::Instance
-                                        {
-                                            AbilityScope::Instance
-                                        } else {
-                                            AbilityScope::Space(space_rec.scope.space_id.clone())
-                                        };
-                                        scan_abilities_folder_tx(
-                                            &mut tx,
-                                            ctx.auth(),
-                                            space_rec,
-                                            &root_ab,
-                                            ab_scope,
-                                            &mut live_ancestry,
-                                            &mut live_catalog,
-                                            true,
-                                        )
-                                        .await?;
-                                    }
-                                    if space_rec.scope.space_id == target_space
-                                        && let Some(project_id) = &grant.project_root
-                                        && let Some(proj_ab) = find_active_abilities_folder_tx(
-                                            &mut tx,
-                                            &space_rec.scope.space_id,
-                                            project_id,
-                                        )
-                                        .await?
-                                    {
-                                        let ab_scope = AbilityScope::Project(FolderRef {
-                                            space_id: target_space.clone(),
-                                            folder_id: project_id.clone(),
-                                        });
-                                        scan_abilities_folder_tx(
-                                            &mut tx,
-                                            ctx.auth(),
-                                            space_rec,
-                                            &proj_ab,
-                                            ab_scope,
-                                            &mut live_ancestry,
-                                            &mut live_catalog,
-                                            true,
-                                        )
-                                        .await?;
-                                    }
-                                }
-                                let unmuted_live: Vec<&AbilitySummary> = live_catalog
-                                    .iter()
-                                    .filter(|cand| !muted.contains(&cand.reference.identity))
-                                    .collect();
-                                'slug_shadow: for role in
-                                    abilities.iter().filter(|a| a.kind == AbilityKind::Role)
-                                {
-                                    for link in &role.skill_links {
-                                        if let AbilitySkillLink::Slug(slug) = link {
-                                            let winners =
-                                                notarium_core::ports::select_best_slug_matches(
-                                                    role,
-                                                    slug,
-                                                    &unmuted_live,
-                                                );
-                                            if !winners.is_empty()
-                                                && (winners.len() != 1
-                                                    || !refs.contains(&winners[0].reference))
-                                            {
-                                                mismatched = true;
-                                                break 'slug_shadow;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if !mismatched {
-                                // Unqualified note-ID links prefer a skill in the role's own Space
-                                // over an Instance-Space fallback with the same `NoteId`.
-                                let mut shadow_by_space: BTreeMap<SpaceId, Vec<NoteId>> =
-                                    BTreeMap::new();
-                                'collect_shadow: for role in
-                                    abilities.iter().filter(|a| a.kind == AbilityKind::Role)
-                                {
-                                    let Some(role_note) = role.reference.note_ref() else {
-                                        continue;
-                                    };
-                                    if role.reference.scope == AbilityScope::Instance {
-                                        continue;
-                                    }
-                                    if !spaces.contains_key(&role_note.space_id) {
-                                        continue;
-                                    }
-                                    for link in &role.skill_links {
-                                        let AbilitySkillLink::Note {
-                                            space_id: None,
-                                            note_id,
-                                        } = link
-                                        else {
-                                            continue;
-                                        };
-                                        let preferred_id = AbilityIdentity::Note {
-                                            note: NoteRef {
-                                                space_id: role_note.space_id.clone(),
-                                                note_id: note_id.clone(),
-                                            },
-                                        };
-                                        if refs.iter().any(|r| r.identity == preferred_id) {
-                                            continue;
-                                        }
-                                        if muted.contains(&preferred_id) {
-                                            mismatched = true;
-                                            break 'collect_shadow;
-                                        }
-                                        shadow_by_space
-                                            .entry(role_note.space_id.clone())
-                                            .or_default()
-                                            .push(note_id.clone());
-                                    }
-                                }
-                                if !mismatched {
-                                    'note_shadow: for (space_id, note_ids) in shadow_by_space {
-                                        let Some(role_space_rec) = spaces.get(&space_id) else {
-                                            continue;
-                                        };
-                                        let batch = preload_ability_notes_batch_tx(
-                                            &mut tx,
-                                            role_space_rec,
-                                            &note_ids,
-                                            &mut live_ancestry,
-                                        )
-                                        .await?;
-                                        for note_id in &note_ids {
-                                            if batch.fenced.contains(note_id) {
-                                                continue;
-                                            }
-                                            let Some(head) = batch.heads.get(note_id) else {
-                                                continue;
-                                            };
-                                            let preloaded_meta = batch
-                                                .revs
-                                                .get(&head.head_rev_id)
-                                                .filter(|rev| rev.entity_key == note_id.as_str())
-                                                .map(|rev| Some(rev.raw_metadata.clone()));
-                                            if summary_from_note_tx(
-                                                &mut tx,
-                                                ctx.auth(),
-                                                role_space_rec,
-                                                note_id,
-                                                &head.parent_folder_id,
-                                                &head.slug,
-                                                &head.head_rev_id,
-                                                head.doc_class,
-                                                head.lifecycle,
-                                                head.content_digest,
-                                                head.updated_seq,
-                                                None,
-                                                preloaded_meta,
-                                                &mut live_ancestry,
-                                                true,
-                                            )
-                                            .await?
-                                            .is_some()
-                                            {
-                                                mismatched = true;
-                                                break 'note_shadow;
-                                            }
-                                        }
-                                    }
-                                }
+                            if !mismatched
+                                && verify_schedule_shadowing_tx(
+                                    &mut tx,
+                                    ctx.auth(),
+                                    &target_space,
+                                    grant.project_root.as_ref(),
+                                    &spaces,
+                                    &abilities,
+                                    &refs,
+                                    &muted,
+                                    &mut live_ancestry,
+                                )
+                                .await?
+                            {
+                                mismatched = true;
                             }
                             if mismatched
                                 && inst_space.as_ref().is_some_and(|inst| {
@@ -1590,4 +1430,181 @@ pub(super) async fn pin_ability_revision(
         history,
         abilities: vec![summary],
     }))
+}
+
+/// Shared SSOT verifier for slug-link shadowing, equal-precedence slug
+/// ambiguity, and unqualified note-ID shadowing across both schedule pinning
+/// (`pin_schedule_abilities_checked`) and atomic egress pinning
+/// (`verify_approved_abilities_tx`). Returns `Ok(true)` if any approved Role's
+/// shadowable skill links are shadowed or ambiguous under the live snapshot.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn verify_schedule_shadowing_tx(
+    tx: &mut BackendConn<'_>,
+    auth: &EngineAuthContext,
+    target_space: &SpaceId,
+    project_root: Option<&FolderId>,
+    spaces: &BTreeMap<SpaceId, SpaceRecord>,
+    abilities: &[AbilitySummary],
+    refs: &[AbilityRef],
+    muted: &BTreeSet<AbilityIdentity>,
+    live_ancestry: &mut FolderAncestryCache,
+) -> Result<bool, PortError> {
+    let needs_slug_check = abilities.iter().any(|item| {
+        item.kind == AbilityKind::Role
+            && item
+                .skill_links
+                .iter()
+                .any(|link| matches!(link, AbilitySkillLink::Slug(_)))
+    });
+    if needs_slug_check {
+        let mut live_catalog = Vec::new();
+        for space_rec in spaces.values() {
+            if let Some(root_ab) = find_active_abilities_folder_tx(
+                tx,
+                &space_rec.scope.space_id,
+                &space_rec.root_folder_id,
+            )
+            .await?
+            {
+                let ab_scope = if space_rec.space.kind == SpaceKind::Instance {
+                    AbilityScope::Instance
+                } else {
+                    AbilityScope::Space(space_rec.scope.space_id.clone())
+                };
+                scan_abilities_folder_tx(
+                    tx,
+                    auth,
+                    space_rec,
+                    &root_ab,
+                    ab_scope,
+                    live_ancestry,
+                    &mut live_catalog,
+                    true,
+                )
+                .await?;
+            }
+            if &space_rec.scope.space_id == target_space
+                && let Some(project_id) = project_root
+                && let Some(proj_ab) =
+                    find_active_abilities_folder_tx(tx, &space_rec.scope.space_id, project_id)
+                        .await?
+            {
+                let ab_scope = AbilityScope::Project(FolderRef {
+                    space_id: target_space.clone(),
+                    folder_id: project_id.clone(),
+                });
+                scan_abilities_folder_tx(
+                    tx,
+                    auth,
+                    space_rec,
+                    &proj_ab,
+                    ab_scope,
+                    live_ancestry,
+                    &mut live_catalog,
+                    true,
+                )
+                .await?;
+            }
+        }
+        let unmuted_live: Vec<&AbilitySummary> = live_catalog
+            .iter()
+            .filter(|cand| !muted.contains(&cand.reference.identity))
+            .collect();
+        for role in abilities.iter().filter(|a| a.kind == AbilityKind::Role) {
+            for link in &role.skill_links {
+                if let AbilitySkillLink::Slug(slug) = link {
+                    let winners =
+                        notarium_core::ports::select_best_slug_matches(role, slug, &unmuted_live);
+                    if !winners.is_empty()
+                        && (winners.len() != 1 || !refs.contains(&winners[0].reference))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+
+    // Unqualified note-ID links prefer a skill in the role's own Space over an
+    // Instance-Space fallback with the same `NoteId`.
+    let mut shadow_by_space: BTreeMap<SpaceId, Vec<NoteId>> = BTreeMap::new();
+    for role in abilities.iter().filter(|a| a.kind == AbilityKind::Role) {
+        let Some(role_note) = role.reference.note_ref() else {
+            continue;
+        };
+        if role.reference.scope == AbilityScope::Instance {
+            continue;
+        }
+        if !spaces.contains_key(&role_note.space_id) {
+            continue;
+        }
+        for link in &role.skill_links {
+            let AbilitySkillLink::Note {
+                space_id: None,
+                note_id,
+            } = link
+            else {
+                continue;
+            };
+            let preferred_id = AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: role_note.space_id.clone(),
+                    note_id: note_id.clone(),
+                },
+            };
+            if refs.iter().any(|r| r.identity == preferred_id) {
+                continue;
+            }
+            if muted.contains(&preferred_id) {
+                return Ok(true);
+            }
+            shadow_by_space
+                .entry(role_note.space_id.clone())
+                .or_default()
+                .push(note_id.clone());
+        }
+    }
+    for (space_id, note_ids) in shadow_by_space {
+        let Some(role_space_rec) = spaces.get(&space_id) else {
+            continue;
+        };
+        let batch =
+            preload_ability_notes_batch_tx(tx, role_space_rec, &note_ids, live_ancestry).await?;
+        for note_id in &note_ids {
+            if batch.fenced.contains(note_id) {
+                continue;
+            }
+            let Some(head) = batch.heads.get(note_id) else {
+                continue;
+            };
+            let preloaded_meta = batch
+                .revs
+                .get(&head.head_rev_id)
+                .filter(|rev| rev.entity_key == note_id.as_str())
+                .map(|rev| Some(rev.raw_metadata.clone()));
+            if summary_from_note_tx(
+                tx,
+                auth,
+                role_space_rec,
+                note_id,
+                &head.parent_folder_id,
+                &head.slug,
+                &head.head_rev_id,
+                head.doc_class,
+                head.lifecycle,
+                head.content_digest,
+                head.updated_seq,
+                None,
+                preloaded_meta,
+                live_ancestry,
+                true,
+            )
+            .await?
+            .is_some()
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }

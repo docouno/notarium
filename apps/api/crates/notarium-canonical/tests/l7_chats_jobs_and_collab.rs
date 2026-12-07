@@ -4688,7 +4688,8 @@ async fn exercise_interrupted_queue_upload(
                     }
                 )
                 .await
-                .unwrap(),
+                .unwrap()
+                .outcome,
             FinishChatRunOutcome::Cleared,
         );
         claim_run(
@@ -8678,7 +8679,7 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
     )
     .await;
     // Submit while a run is active -> `Queued` must taint a genuinely clean caller's
-    // BranchTaint AND persist `ext_space_tainted = 1` on `chat_pending_inputs`.
+    // BranchTaint while keeping monotonic `chat_threads.ext_space_tainted_mask` set.
     let queued_ctx = owner_ctx(&scope, owner.clone());
     assert!(
         !queued_ctx.auth().taint().is_tainted(),

@@ -732,84 +732,85 @@ pub(crate) async fn get_note_sqlite_local_fast(
         }
     };
 
-    let raw_bytes = match (eager_raw_bytes, deferred_plan) {
-        (Some((pub_id, outcome)), _) => {
-            ctx.budget.remaining =
-                caller_deadline.saturating_duration_since(tokio::time::Instant::now());
-            store
-                .resolve_local_read_outcome(
-                    &ctx.scope().space_id,
-                    &pub_id,
-                    outcome,
-                    Some(&ctx.budget),
-                )
-                .await?
-        }
-        (None, Some(plan)) => {
-            let pub_id = plan.publication_id().to_owned();
-            let outcome = tokio::select! {
-                biased;
-                _ = ctx.budget.cancellation.cancelled() => return Err(native_read_cancelled()),
-                _ = tokio::time::sleep_until(caller_deadline) => return Err(native_caller_deadline()),
-                res = plan.read_verified_or_not_found_async() => res?,
-            };
-            ctx.budget.remaining =
-                caller_deadline.saturating_duration_since(tokio::time::Instant::now());
-            store
-                .resolve_local_read_outcome(
-                    &ctx.scope().space_id,
-                    &pub_id,
-                    outcome,
-                    Some(&ctx.budget),
-                )
-                .await?
-        }
-        (None, None) => unreachable!("local fast path always builds FastLocalBlobReadPlan"),
-    };
-    let content = String::from_utf8(raw_bytes)
-        .map_err(|_| internal_not_committed("get_note_utf8", "note carrier is not valid UTF-8"))?;
-
-    ctx.budget.remaining = caller_deadline.saturating_duration_since(tokio::time::Instant::now());
-    let (live_facts, live_lifecycle, recheck_taint) =
-        match crate::domain::notes::recheck_note_read(store, &ctx, &request.note, false).await {
-            Ok(found) => found,
-            Err(err) => {
-                if ctx.budget.cancellation.is_cancelled() {
-                    boundary.discard();
-                    return Err(native_read_cancelled());
-                }
-                if tokio::time::Instant::now() >= caller_deadline {
-                    boundary.discard();
-                    return Err(native_caller_deadline());
-                }
-                return boundary.finish_boundary(ctx.auth(), Err(err));
+    let post_res: Result<(ClassifiedDocument, notarium_core::auth::PendingTaint), PortError> = async {
+        let raw_bytes = match (eager_raw_bytes, deferred_plan) {
+            (Some((pub_id, outcome)), _) => {
+                ctx.budget.remaining =
+                    caller_deadline.saturating_duration_since(tokio::time::Instant::now());
+                store
+                    .resolve_local_read_outcome(
+                        &ctx.scope().space_id,
+                        &pub_id,
+                        outcome,
+                        Some(&ctx.budget),
+                    )
+                    .await?
             }
+            (None, Some(plan)) => {
+                let pub_id = plan.publication_id().to_owned();
+                let outcome = tokio::select! {
+                    biased;
+                    _ = ctx.budget.cancellation.cancelled() => return Err(native_read_cancelled()),
+                    _ = tokio::time::sleep_until(caller_deadline) => return Err(native_caller_deadline()),
+                    res = plan.read_verified_or_not_found_async() => res?,
+                };
+                ctx.budget.remaining =
+                    caller_deadline.saturating_duration_since(tokio::time::Instant::now());
+                store
+                    .resolve_local_read_outcome(
+                        &ctx.scope().space_id,
+                        &pub_id,
+                        outcome,
+                        Some(&ctx.budget),
+                    )
+                    .await?
+            }
+            (None, None) => unreachable!("local fast path always builds FastLocalBlobReadPlan"),
         };
-    boundary.merge(recheck_taint);
-    if live_facts.class != initial_facts.class || live_facts.project != initial_facts.project {
-        if ctx.budget.cancellation.is_cancelled() {
-            boundary.discard();
-            return Err(native_read_cancelled());
-        }
-        if tokio::time::Instant::now() >= caller_deadline {
-            boundary.discard();
-            return Err(native_caller_deadline());
-        }
-        return boundary.finish_boundary(ctx.auth(), Err(DomainError::ResourceNotFound.into()));
-    }
+        let content = String::from_utf8(raw_bytes).map_err(|_| {
+            internal_not_committed("get_note_utf8", "note carrier is not valid UTF-8")
+        })?;
 
-    let mut document = ClassifiedDocument::from_canonical(
-        NoteRef {
-            space_id: ctx.scope().space_id.clone(),
-            note_id: request.note,
-        },
-        rev_id,
-        initial_facts,
-        lifecycle,
-        content,
-        digest,
-    )?;
-    document.bind_current(live_facts, live_lifecycle)?;
+        ctx.budget.remaining =
+            caller_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (live_facts, live_lifecycle, recheck_taint) =
+            crate::domain::notes::recheck_note_read(store, &ctx, &request.note, false).await?;
+        if live_facts.class != initial_facts.class || live_facts.project != initial_facts.project {
+            recheck_taint.discard();
+            return Err(DomainError::ResourceNotFound.into());
+        }
+
+        let mut document = ClassifiedDocument::from_canonical(
+            NoteRef {
+                space_id: ctx.scope().space_id.clone(),
+                note_id: request.note,
+            },
+            rev_id,
+            initial_facts,
+            lifecycle,
+            content,
+            digest,
+        )?;
+        document.bind_current(live_facts, live_lifecycle)?;
+        Ok((document, recheck_taint))
+    }
+    .await;
+    let (document, recheck_taint) = match post_res {
+        Ok(found) => found,
+        Err(err) => {
+            drop(_active_read_permit);
+            if ctx.budget.cancellation.is_cancelled() {
+                boundary.discard();
+                return Err(native_read_cancelled());
+            }
+            if tokio::time::Instant::now() >= caller_deadline {
+                boundary.discard();
+                return Err(native_caller_deadline());
+            }
+            return boundary.finish_boundary(ctx.auth(), Err(err));
+        }
+    };
+    boundary.merge(recheck_taint);
 
     if writer_active {
         for _ in 0..4 {

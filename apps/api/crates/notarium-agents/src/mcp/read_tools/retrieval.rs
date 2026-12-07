@@ -245,13 +245,6 @@ pub(super) async fn retrieve(
                 }
             }
             if run_query {
-                if foreign_space {
-                    if targeted_project {
-                        call.auth.taint().mark_external_read();
-                    }
-                    observed_foreign = true;
-                    observed_foreign_scope.get_or_insert_with(|| raw_scope.clone());
-                }
                 let query = SearchQuery {
                     text: args.query.clone(),
                     filter: unrestricted(),

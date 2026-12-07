@@ -10,13 +10,14 @@ impl AgentRunSupervisor {
     pub(super) fn run_task<'a>(
         &'a self,
         tracked_run: &'a mut Arc<ActiveRun>,
+        fallback_predecessor: &'a mut Option<(Arc<ActiveRun>, Option<PortError>)>,
         start: RunTaskStart,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             let mut run = Arc::clone(tracked_run);
-            let (mut result, mut fallback_predecessor) = match start {
-                RunTaskStart::Admitted(leaf) => (self.run_turn(&run, leaf).await, None),
-                RunTaskStart::DrainOnly { error, predecessor } => (Err(error), predecessor),
+            let mut result = match start {
+                RunTaskStart::Admitted(leaf) => self.run_turn(&run, leaf).await,
+                RunTaskStart::DrainOnly { error, .. } => Err(error),
             };
             if result.is_err() && !self.inner.shutdown.is_cancelled() {
                 let _ = self.refresh_head(&run, None, true).await;
@@ -30,7 +31,9 @@ impl AgentRunSupervisor {
             let gate = self.thread_gate(&run.scope, &run.thread);
             loop {
                 let admission = gate.lock().await;
-                let drained = self.drain_locked(&run, &mut unsettled).await;
+                let drained = self
+                    .drain_locked(&run, result.as_ref().err(), &mut unsettled)
+                    .await;
                 let advised = drained
                     .as_ref()
                     .err()
@@ -104,28 +107,28 @@ impl AgentRunSupervisor {
                                     matches!(settlement, ClaimSettlement::Changed)
                                         || prev.owner.check().is_ok()
                                 };
-                                if let Some(prev) = fallback_predecessor
-                                    .take()
-                                    .filter(|prev| restore_if_live(prev))
-                                {
-                                    self.finish_and_remove_run(
-                                        &run,
-                                        result.as_ref().err().cloned().or(Some(error)),
-                                    );
-                                    self.restore_predecessor(
-                                        (prev.scope.space_id.clone(), prev.thread.clone()),
-                                        Some(Arc::clone(&prev)),
-                                    );
-                                    *tracked_run = Arc::clone(&prev);
-                                    run = prev;
-                                    result = Ok(());
-                                    unsettled = None;
-                                    pending_stalls = 0;
-                                    internal_retries = 0;
-                                    ran_shutdown_dismiss = false;
-                                    delay = Duration::from_millis(25);
-                                    drop(admission);
-                                    continue;
+                                if let Some((prev, prev_err)) = fallback_predecessor.take() {
+                                    if restore_if_live(&prev) {
+                                        self.swap_active_run(&run, Arc::clone(&prev));
+                                        self.finish_stream_and_release_run(
+                                            &run,
+                                            result.as_ref().err().cloned().or(Some(error)),
+                                        );
+                                        *tracked_run = Arc::clone(&prev);
+                                        run = prev;
+                                        result = match prev_err {
+                                            Some(err) => Err(err),
+                                            None => Ok(()),
+                                        };
+                                        unsettled = None;
+                                        pending_stalls = 0;
+                                        internal_retries = 0;
+                                        ran_shutdown_dismiss = false;
+                                        delay = Duration::from_millis(25);
+                                        drop(admission);
+                                        continue;
+                                    }
+                                    self.finish_and_remove_run(&prev, prev_err);
                                 }
                                 if !self.inner.shutdown.is_cancelled() {
                                     let _ = self.refresh_head(&run, None, true).await;
@@ -135,6 +138,9 @@ impl AgentRunSupervisor {
                                 return;
                             }
                             ClaimSettlement::Cleared => {
+                                if let Some((prev, prev_err)) = fallback_predecessor.take() {
+                                    self.finish_and_remove_run(&prev, prev_err);
+                                }
                                 if !self.inner.shutdown.is_cancelled() {
                                     let _ = self.refresh_head(&run, None, true).await;
                                 }
@@ -145,18 +151,22 @@ impl AgentRunSupervisor {
                         }
                     }
                     Ok(DrainOutcome::Changed) => {
-                        if let Some(prev) = fallback_predecessor.take() {
+                        if let Some((prev, prev_err)) = fallback_predecessor.take() {
                             // Storage confirmed `run` does not hold `active_run_id`,
                             // so an uncertain handoff may have left `prev` active in
-                            // storage. Restore `prev` and drain it under the gate.
-                            self.finish_and_remove_run(&run, result.as_ref().err().cloned());
-                            self.restore_predecessor(
-                                (prev.scope.space_id.clone(), prev.thread.clone()),
-                                Some(Arc::clone(&prev)),
+                            // storage. Atomically swap `prev` back and drain it under
+                            // the gate with its live lease and open stream intact.
+                            self.swap_active_run(&run, Arc::clone(&prev));
+                            self.finish_stream_and_release_run(
+                                &run,
+                                result.as_ref().err().cloned(),
                             );
                             *tracked_run = Arc::clone(&prev);
                             run = prev;
-                            result = Ok(());
+                            result = match prev_err {
+                                Some(err) => Err(err),
+                                None => Ok(()),
+                            };
                             unsettled = None;
                             pending_stalls = 0;
                             internal_retries = 0;
@@ -172,7 +182,17 @@ impl AgentRunSupervisor {
                         drop(admission);
                         return;
                     }
+                    Ok(DrainOutcome::HandedOffUncertain) => {
+                        if let Some((prev, prev_err)) = fallback_predecessor.take() {
+                            self.finish_and_remove_run(&prev, prev_err);
+                        }
+                        drop(admission);
+                        return;
+                    }
                     Ok(DrainOutcome::Settled) => {
+                        if let Some((prev, prev_err)) = fallback_predecessor.take() {
+                            self.finish_and_remove_run(&prev, prev_err);
+                        }
                         if !self.inner.shutdown.is_cancelled() {
                             let _ = self.refresh_head(&run, None, true).await;
                         }
@@ -194,6 +214,15 @@ impl AgentRunSupervisor {
                 delay = (delay * 2).min(Duration::from_secs(2));
             }
         })
+    }
+
+    pub(super) fn finish_stream_and_release_run(&self, run: &ActiveRun, error: Option<PortError>) {
+        if let Some(error) = error {
+            let _ = run.stream.fail(stream_failure(&error));
+        } else {
+            let _ = run.stream.finish();
+        }
+        run.lease.release();
     }
 
     pub(super) fn finish_and_remove_run(&self, run: &ActiveRun, error: Option<PortError>) {

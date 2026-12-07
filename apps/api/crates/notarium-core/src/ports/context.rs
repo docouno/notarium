@@ -356,9 +356,7 @@ impl SpaceContext {
         }
     }
     pub fn commit_staged_taint(&self, staged: &Self) {
-        if staged.auth.taint().is_tainted() {
-            self.auth.taint().mark_external_read();
-        }
+        self.auth.taint().merge(staged.auth.taint());
     }
     pub fn check_current(&self, current: &HistoryScope) -> DomainResult<()> {
         current.check(&self.scope)

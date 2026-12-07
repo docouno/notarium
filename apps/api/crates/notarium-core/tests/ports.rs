@@ -1653,3 +1653,507 @@ fn canonical_seams_enforce_command_ranges_chat_staging_and_nanosecond_timestamps
     assert_eq!(ts, roundtrip);
     assert!(Timestamp::from_unix_parts(ts.unix_seconds(), 1_000_000_000).is_err());
 }
+
+#[test]
+fn resolve_approved_abilities_enforces_all_fail_closed_guards() {
+    use notarium_core::{
+        auth::{
+            AuthenticatedCredential, ChatAudience, EngineAuthContext, SpaceGrant, SpaceRole,
+            VerifiedHuman,
+        },
+        classes::DocClass,
+        error::ValidationReason,
+        ids::{
+            AgentRunId, ChatThreadId, GrantId, LeaseEpoch, NoteId, PrincipalId, RevisionId,
+            ScheduleId, SpaceId,
+        },
+        model::NoteRef,
+        ports::{
+            AbilityIdentity, AbilityRef, AbilityScope, ApprovedAbilitiesPin,
+            MAX_APPROVED_EGRESS_ABILITIES, ProviderEgressRequest,
+        },
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let primary = scope(1);
+    let inst_id = SpaceId::from_bytes([9; 16]);
+    let foreign_id = SpaceId::from_bytes([8; 16]);
+    let owner = PrincipalId::from_bytes([0x01; 16]);
+    let other_owner = PrincipalId::from_bytes([0x02; 16]);
+    let run = AgentRunId::from_bytes([0x11; 16]);
+    let other_run = AgentRunId::from_bytes([0x12; 16]);
+    let schedule = ScheduleId::from_bytes([0x21; 16]);
+    let grant = GrantId::from_bytes([0x31; 16]);
+    let other_grant = GrantId::from_bytes([0x32; 16]);
+    let log_a = ChatThreadId::from_bytes([0x41; 16]);
+    let log_b = ChatThreadId::from_bytes([0x42; 16]);
+    let sched_cred = AuthenticatedCredential::ScheduledRun {
+        schedule: schedule.clone(),
+        run: run.clone(),
+        lease: LeaseEpoch::new(1).unwrap(),
+    };
+
+    let mut full_spaces = BTreeMap::new();
+    full_spaces.insert(
+        primary.space_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+            write_classes: BTreeSet::from([DocClass::UserDoc]),
+            project_root: None,
+        },
+    );
+    full_spaces.insert(
+        inst_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Viewer,
+            read_classes: BTreeSet::from([DocClass::Skill]),
+            write_classes: BTreeSet::new(),
+            project_root: None,
+        },
+    );
+    full_spaces.insert(
+        foreign_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Viewer,
+            read_classes: BTreeSet::from([DocClass::Skill]),
+            write_classes: BTreeSet::new(),
+            project_root: None,
+        },
+    );
+    let make_keeper = |principal: PrincipalId,
+                       grant_id: GrantId,
+                       cred: AuthenticatedCredential,
+                       run_id: AgentRunId,
+                       write_space: SpaceId,
+                       inst: Option<SpaceId>,
+                       keeper_log: Option<ChatThreadId>| {
+        let base = EngineAuthContext::for_human(
+            VerifiedHuman::attest(principal, grant_id, full_spaces.clone(), false)
+                .with_credential(cred)
+                .with_instance_space(inst),
+        )
+        .for_keeper(run_id, write_space, None, BTreeSet::new())
+        .unwrap();
+        if let Some(log) = keeper_log {
+            base.with_verified_keeper_log(log).unwrap()
+        } else {
+            base
+        }
+    };
+
+    let keeper = make_keeper(
+        owner.clone(),
+        grant.clone(),
+        sched_cred.clone(),
+        run.clone(),
+        primary.space_id.clone(),
+        Some(inst_id.clone()),
+        Some(log_a.clone()),
+    );
+    let inst_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: inst_id.clone(),
+                note_id: NoteId::from_bytes([0xA1; 16]),
+            },
+        },
+        scope: AbilityScope::Instance,
+        revision: RevisionId::from_bytes([0xB1; 16]),
+    };
+    let foreign_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: foreign_id.clone(),
+                note_id: NoteId::from_bytes([0xA2; 16]),
+            },
+        },
+        scope: AbilityScope::Space(foreign_id.clone()),
+        revision: RevisionId::from_bytes([0xB2; 16]),
+    };
+    let make_req = |pin: ApprovedAbilitiesPin| ProviderEgressRequest {
+        origins: Vec::new(),
+        primary: primary.clone(),
+        project: None,
+        extra_spaces: BTreeSet::new(),
+        project_folders: BTreeSet::new(),
+        approved_abilities: Some(pin),
+    };
+
+    // 1. Positive control: valid ScheduledRun Keeper + Instance ability note succeeds.
+    let ok_req = make_req(ApprovedAbilitiesPin {
+        abilities: vec![inst_ref.clone()],
+        auth: Some(keeper.clone()),
+        shadow_check_mutes: None,
+    });
+    let ok = ok_req
+        .resolve_approved_abilities(&keeper)
+        .expect("valid ScheduledRun Keeper must resolve approved abilities")
+        .expect("non-empty abilities must return Some");
+    assert_eq!(ok.abilities.len(), 1);
+
+    // 2. Limit overflow (> MAX_APPROVED_EGRESS_ABILITIES) -> InvalidLimit.
+    let overflow: Vec<AbilityRef> = (0..=MAX_APPROVED_EGRESS_ABILITIES)
+        .map(|i| AbilityRef {
+            identity: AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: primary.space_id.clone(),
+                    note_id: NoteId::from_bytes([i as u8; 16]),
+                },
+            },
+            scope: AbilityScope::Space(primary.space_id.clone()),
+            revision: RevisionId::from_bytes([i as u8; 16]),
+        })
+        .collect();
+    assert!(matches!(
+        make_req(ApprovedAbilitiesPin {
+            abilities: overflow,
+            auth: None,
+            shadow_check_mutes: None,
+        })
+        .resolve_approved_abilities(&keeper),
+        Err(DomainError::ValidationFailed { ref diagnostic })
+            if diagnostic.reason == ValidationReason::InvalidLimit
+    ));
+
+    // 3. Non-Keeper (DirectHuman / AgentRun) and non-ScheduledRun Keeper -> AccessDenied.
+    let human_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.clone(),
+        grant.clone(),
+        full_spaces.clone(),
+        false,
+    ));
+    let agent_auth = human_auth
+        .for_agent_run(
+            run.clone(),
+            primary.space_id.clone(),
+            ChatAudience::Personal,
+            full_spaces.clone(),
+        )
+        .unwrap();
+    let non_sched_keeper = make_keeper(
+        owner.clone(),
+        grant.clone(),
+        AuthenticatedCredential::TrustedNone,
+        run.clone(),
+        primary.space_id.clone(),
+        Some(inst_id.clone()),
+        None,
+    );
+    let wrong_primary_keeper = make_keeper(
+        owner.clone(),
+        grant.clone(),
+        sched_cred.clone(),
+        run.clone(),
+        foreign_id.clone(),
+        Some(inst_id.clone()),
+        Some(log_a.clone()),
+    );
+    for bad_caller in [
+        human_auth,
+        agent_auth,
+        non_sched_keeper,
+        wrong_primary_keeper,
+    ] {
+        assert!(matches!(
+            make_req(ApprovedAbilitiesPin {
+                abilities: vec![inst_ref.clone()],
+                auth: None,
+                shadow_check_mutes: None,
+            })
+            .resolve_approved_abilities(&bad_caller),
+            Err(DomainError::AccessDenied)
+        ));
+    }
+
+    // 4. Mismatched `pin.auth` on EVERY identity field fails closed EVEN WHEN `abilities` is empty!
+    let other_run_cred = AuthenticatedCredential::ScheduledRun {
+        schedule: schedule.clone(),
+        run: other_run.clone(),
+        lease: LeaseEpoch::new(1).unwrap(),
+    };
+    let other_lease_cred = AuthenticatedCredential::ScheduledRun {
+        schedule,
+        run: run.clone(),
+        lease: LeaseEpoch::new(2).unwrap(),
+    };
+    let mismatched_overrides = [
+        make_keeper(
+            other_owner,
+            grant.clone(),
+            sched_cred.clone(),
+            run.clone(),
+            primary.space_id.clone(),
+            Some(inst_id.clone()),
+            Some(log_a.clone()),
+        ),
+        make_keeper(
+            owner.clone(),
+            other_grant,
+            sched_cred.clone(),
+            run.clone(),
+            primary.space_id.clone(),
+            Some(inst_id.clone()),
+            Some(log_a.clone()),
+        ),
+        make_keeper(
+            owner.clone(),
+            grant.clone(),
+            AuthenticatedCredential::TrustedNone,
+            run.clone(),
+            primary.space_id.clone(),
+            Some(inst_id.clone()),
+            None,
+        ),
+        make_keeper(
+            owner.clone(),
+            grant.clone(),
+            other_lease_cred,
+            run.clone(),
+            primary.space_id.clone(),
+            Some(inst_id.clone()),
+            Some(log_a.clone()),
+        ),
+        make_keeper(
+            owner.clone(),
+            grant.clone(),
+            other_run_cred,
+            other_run,
+            primary.space_id.clone(),
+            Some(inst_id.clone()),
+            Some(log_a.clone()),
+        ),
+        make_keeper(
+            owner.clone(),
+            grant.clone(),
+            sched_cred.clone(),
+            run.clone(),
+            primary.space_id.clone(),
+            Some(inst_id.clone()),
+            Some(log_b),
+        ),
+        make_keeper(
+            owner.clone(),
+            grant.clone(),
+            sched_cred.clone(),
+            run.clone(),
+            foreign_id.clone(),
+            Some(inst_id.clone()),
+            Some(log_a.clone()),
+        ),
+    ];
+    for bad_override in mismatched_overrides {
+        assert!(matches!(
+            make_req(ApprovedAbilitiesPin {
+                abilities: Vec::new(),
+                auth: Some(bad_override),
+                shadow_check_mutes: None,
+            })
+            .resolve_approved_abilities(&keeper),
+            Err(DomainError::AccessDenied)
+        ));
+    }
+
+    // 5. Foreign ability note AND caller/override `instance_space` spoofing -> ResourceNotFound.
+    assert!(matches!(
+        make_req(ApprovedAbilitiesPin {
+            abilities: vec![foreign_ref.clone()],
+            auth: None,
+            shadow_check_mutes: None,
+        })
+        .resolve_approved_abilities(&keeper),
+        Err(DomainError::ResourceNotFound)
+    ));
+    let spoofed_inst_override = make_keeper(
+        owner,
+        grant,
+        sched_cred,
+        run,
+        primary.space_id.clone(),
+        Some(foreign_id),
+        Some(log_a),
+    );
+    assert!(matches!(
+        make_req(ApprovedAbilitiesPin {
+            abilities: vec![foreign_ref],
+            auth: Some(spoofed_inst_override),
+            shadow_check_mutes: None,
+        })
+        .resolve_approved_abilities(&keeper),
+        Err(DomainError::ResourceNotFound)
+    ));
+}
+
+#[test]
+fn branch_egress_scope_preserves_exact_skills_for_keepers() {
+    use notarium_core::{
+        classes::DocClass,
+        ids::{FolderId, HistoryIncarnation, NoteId, SpaceId, SpaceSeq},
+        model::NoteRef,
+        ports::{BranchEgressScope, NoteEgressWitness},
+    };
+    use std::collections::BTreeMap;
+
+    let space_id = SpaceId::from_bytes([0x51; 16]);
+    let mut scope = BranchEgressScope::default();
+    // 33 approved Skill notes in one bucket (densest bucket!) + 270 UserDoc notes
+    // across 9 projects (30 each).
+    for i in 0..33u8 {
+        scope.notes.insert(NoteEgressWitness {
+            reference: NoteRef {
+                space_id: space_id.clone(),
+                note_id: NoteId::from_bytes([0x10, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            },
+            class: DocClass::Skill,
+            project: None,
+        });
+    }
+    for proj in 0..9u8 {
+        let project = FolderId::from_bytes([0x20, proj, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        for i in 0..30u8 {
+            scope.notes.insert(NoteEgressWitness {
+                reference: NoteRef {
+                    space_id: space_id.clone(),
+                    note_id: NoteId::from_bytes([
+                        0x30, proj, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                class: DocClass::UserDoc,
+                project: Some(project.clone()),
+            });
+        }
+    }
+    let (plan_notes, _) = scope.plan_bucket_collapse_with_options(true);
+    assert!(
+        !plan_notes.iter().any(|n| n.class == DocClass::Skill),
+        "Keeper bucket collapse must never plan collapsing DocClass::Skill witnesses"
+    );
+    let watermarks = BTreeMap::from([(
+        space_id,
+        (
+            HistoryIncarnation::from_bytes([0x52; 16]),
+            SpaceSeq::new(10).unwrap(),
+        ),
+    )]);
+    scope
+        .collapse_oversized_buckets_with_watermarks_and_options(&watermarks, true)
+        .unwrap();
+    assert!(
+        !scope
+            .note_buckets
+            .iter()
+            .any(|b| b.class == DocClass::Skill),
+        "Keeper collapse must never create a DocClass::Skill bucket witness"
+    );
+    assert_eq!(
+        scope
+            .notes
+            .iter()
+            .filter(|n| n.class == DocClass::Skill)
+            .count(),
+        33,
+        "all 33 exact Skill note witnesses must be preserved"
+    );
+    assert!(
+        scope.notes.len() <= BranchEgressScope::MAX_EXACT_NOTES,
+        "non-Skill buckets must still collapse to respect MAX_EXACT_NOTES"
+    );
+}
+
+#[test]
+fn branch_taint_bitmask_preserves_secret_bits_and_finish_boundary_commits_cursor_stale() {
+    use notarium_core::{
+        auth::{
+            EngineAuthContext, PendingTaint, Space, SpaceGrant, SpaceKind, SpaceLifecycle,
+            SpaceRole, TAINT_EXTERNAL_SPACE, TAINT_SECRET_CONTENT, VerifiedHuman,
+        },
+        classes::DocClass,
+        error::{PortError, ValidationReason},
+        ids::{ChatThreadId, GrantId, PrincipalId},
+        ports::{ChatThreadKind, SpaceContext},
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let space_id = scope(1).space_id;
+    let owner = PrincipalId::from_bytes([0x01; 16]);
+    let grant = GrantId::from_bytes([0x61; 16]);
+    let spaces = BTreeMap::from([(
+        space_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: BTreeSet::from([DocClass::UserDoc]),
+            write_classes: BTreeSet::from([DocClass::UserDoc]),
+            project_root: None,
+        },
+    )]);
+    let auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(owner.clone(), grant.clone(), spaces.clone(), false)
+            .with_credential(AuthenticatedCredential::TrustedNone),
+    );
+    auth.taint().mark_bits(TAINT_SECRET_CONTENT);
+    assert_eq!(auth.taint().bits(), TAINT_SECRET_CONTENT);
+
+    // Staged & preflight clones must preserve TAINT_SECRET_CONTENT without fabricating bit 0.
+    let staged = auth.with_staged_taint();
+    assert_eq!(staged.taint().bits(), TAINT_SECRET_CONTENT);
+    assert!(!staged.taint().has_external_read());
+    let preflight = auth.with_preflight_taint();
+    assert_eq!(preflight.taint().bits(), TAINT_SECRET_CONTENT);
+    assert!(!preflight.taint().has_external_read());
+
+    // SpaceContext::commit_staged_taint must merge exact bits without fabricating bit 0.
+    let fresh_auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(owner.clone(), grant.clone(), spaces.clone(), false)
+            .with_credential(AuthenticatedCredential::TrustedNone),
+    );
+    let base_ctx = SpaceContext::new(fresh_auth.clone(), scope(1), budget()).unwrap();
+    let staged_ctx = base_ctx.with_staged_taint();
+    staged_ctx.auth().taint().mark_bits(TAINT_SECRET_CONTENT);
+    base_ctx.commit_staged_taint(&staged_ctx);
+    assert_eq!(fresh_auth.taint().bits(), TAINT_SECRET_CONTENT);
+
+    // intersect_current and check_external_not_narrowed must detect distinct bits.
+    let ext_only = EngineAuthContext::for_human(
+        VerifiedHuman::attest(owner.clone(), grant.clone(), spaces.clone(), false)
+            .with_credential(AuthenticatedCredential::TrustedNone),
+    );
+    ext_only.taint().mark_external_read();
+    let intersected = ext_only.intersect_current(&auth).unwrap();
+    assert_eq!(
+        intersected.taint().bits(),
+        TAINT_EXTERNAL_SPACE | TAINT_SECRET_CONTENT
+    );
+    assert!(matches!(
+        ext_only.check_external_not_narrowed(&intersected, false, false),
+        Err(DomainError::CrossSpaceTainted)
+    ));
+
+    // check_chat_thread_read_mask must preserve TAINT_SECRET_CONTENT without fabricating bit 0.
+    let space_obj = Space {
+        id: space_id,
+        lifecycle: SpaceLifecycle::Active,
+        kind: SpaceKind::Personal,
+    };
+    let pending = fresh_auth
+        .check_chat_thread_read_mask(
+            &space_obj,
+            &ChatThreadId::from_bytes([0x62; 16]),
+            ChatThreadKind::Personal,
+            &owner,
+            None,
+            TAINT_SECRET_CONTENT,
+        )
+        .unwrap();
+    assert_eq!(pending.bits(), TAINT_SECRET_CONTENT);
+    pending.discard();
+
+    // PendingTaint::finish_boundary MUST commit on post-boundary CursorStale (fail-closed).
+    let clean = EngineAuthContext::for_human(VerifiedHuman::attest(owner, grant, spaces, false));
+    let stale_err: Result<(), PortError> =
+        Err(DomainError::validation(ValidationReason::CursorStale).into());
+    let _ = PendingTaint::external().finish_boundary(&clean, stale_err);
+    assert!(
+        clean.taint().has_external_read(),
+        "post-boundary CursorStale must commit boundary taint"
+    );
+}

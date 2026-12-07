@@ -15,8 +15,7 @@ use sqlx::Row;
 
 use super::{
     ThreadHeadRow, build_ancestors_vec, entry_kind_from_db, jump_to_ancestor_at_depth_tx,
-    load_entry_depth_and_taint_tx, load_thread_head_tx, parse_thread_head_row, queue,
-    require_leaf_exists_tx,
+    load_entry_depth_tx, load_thread_head_tx, parse_thread_head_row, queue, require_leaf_exists_tx,
 };
 use crate::{
     codec::internal_not_committed,
@@ -89,15 +88,19 @@ fn authorize_chat_thread_header(
     auth: &EngineAuthContext,
     space: &Space,
     thread: ThreadHeadRow,
-    leaf_tainted: bool,
 ) -> Result<(ChatThread, notarium_core::auth::PendingTaint), PortError> {
-    let taint = auth.check_chat_thread_read(
+    let taint_mask = if thread.tainted_mask != 0 {
+        u32::try_from(thread.tainted_mask).unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
+    } else {
+        0
+    };
+    let taint = auth.check_chat_thread_read_mask(
         space,
         &thread.thread_id,
         thread.kind,
         &thread.owner,
         thread.project_folder.as_ref(),
-        leaf_tainted,
+        taint_mask,
     )?;
     Ok((
         ChatThread {
@@ -109,7 +112,7 @@ fn authorize_chat_thread_header(
             head: thread.head_leaf_seq,
             revision: thread.head_rev_id,
             updated_seq: thread.updated_seq,
-            tainted: leaf_tainted,
+            tainted: taint_mask != 0,
             title: thread.title,
             active_run: thread.active_run_id,
         },
@@ -219,7 +222,7 @@ fn decode_and_authorize_branch_entries(
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         let entry = decode_chat_entry(&thread.id, row)?;
-        if entry.tainted {
+        if entry.tainted && !thread.tainted {
             taint.stage(auth.check_chat_thread_read(
                 space,
                 &thread.id,
@@ -612,9 +615,8 @@ pub(super) async fn read_chat_impl(
                         )?;
                         require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
                             .await?;
-                        let thread_tainted = th.tainted_mask != 0;
                         let (thread_out, header_taint) =
-                            authorize_chat_thread_header(&auth, &srec.space, th, thread_tainted)?;
+                            authorize_chat_thread_header(&auth, &srec.space, th)?;
                         taint.stage(header_taint);
 
                         if let Some(empty) = handle_zero_leaf(&request, thread_out.clone())? {
@@ -627,7 +629,7 @@ pub(super) async fn read_chat_impl(
                     let window_tip = match request.before {
                         None => request.leaf,
                         Some(anc_seq) => {
-                            let Some((leaf_depth, _)) = load_entry_depth_and_taint_tx(
+                            let Some(leaf_depth) = load_entry_depth_tx(
                                 tx,
                                 &scope.space_id,
                                 &request.thread,
@@ -642,7 +644,7 @@ pub(super) async fn read_chat_impl(
                                     DomainError::validation(ValidationReason::InvalidRange).into(),
                                 );
                             }
-                            let Some((anc_depth, _)) = load_entry_depth_and_taint_tx(
+                            let Some(anc_depth) = load_entry_depth_tx(
                                 tx,
                                 &scope.space_id,
                                 &request.thread,
@@ -924,9 +926,7 @@ async fn read_chat_pg_single_query(
         if hdr.get::<Option<i64>, usize>(10) != Some(tip_i64) {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let thread_tainted = th.tainted_mask != 0;
-        let (thread_out, header_taint) =
-            authorize_chat_thread_header(auth, &space, th, thread_tainted)?;
+        let (thread_out, header_taint) = authorize_chat_thread_header(auth, &space, th)?;
         taint.stage(header_taint);
         if request.after == Some(request.leaf) {
             return Ok(finalize_branch(thread_out, Vec::new(), request.after));
@@ -1086,9 +1086,7 @@ fn read_chat_rusqlite(
             })?
             .ok_or(DomainError::ResourceNotFound)?;
         }
-        let thread_tainted = th.tainted_mask != 0;
-        let (thread_out, header_taint) =
-            authorize_chat_thread_header(auth, &srec.space, th, thread_tainted)?;
+        let (thread_out, header_taint) = authorize_chat_thread_header(auth, &srec.space, th)?;
         taint.stage(header_taint);
 
         if let Some(empty) = handle_zero_leaf(request, thread_out.clone())? {

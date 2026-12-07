@@ -433,10 +433,12 @@ impl ProjectionEngine {
         }
         // Phase 1 (boundary taint): stage foreign-Space taint onto the caller's
         // staged context once Phase 0 checks pass.
+        let mut boundary_staged = false;
         if let Some(permit) = pre_permit {
             ctx.auth()
                 .check_space_boundary(permit.space())?
                 .commit(ctx.auth());
+            boundary_staged = true;
         }
         let mut apply_overlay = query.is_some();
         loop {
@@ -535,6 +537,18 @@ impl ProjectionEngine {
             } else {
                 (Vec::new(), BTreeMap::new())
             };
+            if !boundary_staged {
+                let permit = cut.live.try_read()?;
+                can_view_space_entry(
+                    &permit,
+                    ctx,
+                    &cut.root_folder_id,
+                    matches!(query, Some(RetainedQuery::View(_))),
+                )?;
+                ctx.auth()
+                    .check_space_boundary(permit.space())?
+                    .commit(ctx.auth());
+            }
             return Ok(ChosenRead {
                 cut,
                 incomplete,
@@ -2077,25 +2091,46 @@ impl ViewGraphPort for ProjectionEngine {
                         Err(stale())
                     }
                     ReadRequest::Continue { cursor } => {
-                        self.preauthorize_projection_read(&ctx, |permit| {
-                            can_view_space_entry(permit, &ctx, permit.root_folder_id(), true)
-                        })
-                        .await?;
-                        let staged = ctx.with_staged_taint();
-                        let state = self.reads.get(&cursor, &staged)?;
-                        let RetainedQuery::View(query) = &state.query else {
-                            return Err(stale());
-                        };
-                        let result = self
-                            .view_page(&staged, &state, query, Some(&cursor))
+                        let pre_permit = self
+                            .preauthorize_projection_read(&ctx, |permit| {
+                                can_view_space_entry(permit, &ctx, permit.root_folder_id(), true)
+                            })
                             .await?;
-                        if self.admissions_permanently_closed() {
-                            return Err(DomainError::validation(ValidationReason::NotReady).into());
+                        let staged = ctx.with_staged_taint();
+                        let res: Result<ViewResult, PortError> = async {
+                            let mut boundary_staged = false;
+                            if let Some(permit) = pre_permit {
+                                staged
+                                    .auth()
+                                    .check_space_boundary(permit.space())?
+                                    .commit(staged.auth());
+                                boundary_staged = true;
+                            }
+                            let state = self.reads.get(&cursor, &staged)?;
+                            let RetainedQuery::View(query) = &state.query else {
+                                return Err(stale());
+                            };
+                            if !boundary_staged {
+                                let live = state.cut.live.try_read()?;
+                                staged
+                                    .auth()
+                                    .check_space_boundary(live.space())?
+                                    .commit(staged.auth());
+                            }
+                            let result = self
+                                .view_page(&staged, &state, query, Some(&cursor))
+                                .await?;
+                            if self.admissions_permanently_closed() {
+                                return Err(
+                                    DomainError::validation(ValidationReason::NotReady).into()
+                                );
+                            }
+                            let _live = state.cut.live.try_read()?;
+                            ensure_active_head(&_live, result.rows.canonical_seq)?;
+                            Ok(result)
                         }
-                        let _live = state.cut.live.try_read()?;
-                        ensure_active_head(&_live, result.rows.canonical_seq)?;
-                        ctx.commit_staged_taint(&staged);
-                        Ok(result)
+                        .await;
+                        finish_staged_boundary(&ctx, &staged, res)
                     }
                 }
             })
@@ -2156,25 +2191,46 @@ impl ProjectionEngine {
                         Err(stale())
                     }
                     ReadRequest::Continue { cursor } => {
-                        self.preauthorize_projection_read(&ctx, |permit| {
-                            can_view_space_entry(permit, &ctx, permit.root_folder_id(), false)
-                        })
-                        .await?;
-                        let staged = ctx.with_staged_taint();
-                        let state = self.reads.get(&cursor, &staged)?;
-                        let RetainedQuery::Notes(query) = &state.query else {
-                            return Err(stale());
-                        };
-                        let result = self
-                            .notes_page(&staged, &state, query, Some(&cursor))
+                        let pre_permit = self
+                            .preauthorize_projection_read(&ctx, |permit| {
+                                can_view_space_entry(permit, &ctx, permit.root_folder_id(), false)
+                            })
                             .await?;
-                        if self.admissions_permanently_closed() {
-                            return Err(DomainError::validation(ValidationReason::NotReady).into());
+                        let staged = ctx.with_staged_taint();
+                        let res: Result<FolderPage, PortError> = async {
+                            let mut boundary_staged = false;
+                            if let Some(permit) = pre_permit {
+                                staged
+                                    .auth()
+                                    .check_space_boundary(permit.space())?
+                                    .commit(staged.auth());
+                                boundary_staged = true;
+                            }
+                            let state = self.reads.get(&cursor, &staged)?;
+                            let RetainedQuery::Notes(query) = &state.query else {
+                                return Err(stale());
+                            };
+                            if !boundary_staged {
+                                let live = state.cut.live.try_read()?;
+                                staged
+                                    .auth()
+                                    .check_space_boundary(live.space())?
+                                    .commit(staged.auth());
+                            }
+                            let result = self
+                                .notes_page(&staged, &state, query, Some(&cursor))
+                                .await?;
+                            if self.admissions_permanently_closed() {
+                                return Err(
+                                    DomainError::validation(ValidationReason::NotReady).into()
+                                );
+                            }
+                            let _live = state.cut.live.try_read()?;
+                            ensure_active_head(&_live, result.children.canonical_seq)?;
+                            Ok(result)
                         }
-                        let _live = state.cut.live.try_read()?;
-                        ensure_active_head(&_live, result.children.canonical_seq)?;
-                        ctx.commit_staged_taint(&staged);
-                        Ok(result)
+                        .await;
+                        finish_staged_boundary(&ctx, &staged, res)
                     }
                 }
             })

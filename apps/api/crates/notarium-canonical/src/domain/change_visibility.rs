@@ -430,7 +430,7 @@ impl<'a> ChangeVisibility<'a> {
                     Ok(self.auth.check_folder_read(space, folder, &old.ancestors)?)
                 }
                 EntityId::Thread(id) => {
-                    let tainted =
+                    let mut mask =
                         crate::chats::can_view_live_thread_tx(tx, space, self.auth, id).await?;
                     let old = read_immutable_revision_tx(
                         tx,
@@ -444,13 +444,16 @@ impl<'a> ChangeVisibility<'a> {
                     let RevisionMetadataPayload::Thread(meta) = old.metadata.payload else {
                         return Err(DomainError::validation(ValidationReason::InvalidState).into());
                     };
-                    Ok(self.auth.check_chat_thread_read(
+                    if meta.tainted && mask == 0 {
+                        mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
+                    }
+                    Ok(self.auth.check_chat_thread_read_mask(
                         space,
                         id,
                         meta.kind,
                         &meta.owner_id,
                         meta.project_folder_id.as_ref(),
-                        tainted || meta.tainted,
+                        mask,
                     )?)
                 }
                 EntityId::Job(id) => self.authorize_job(tx, id).await,

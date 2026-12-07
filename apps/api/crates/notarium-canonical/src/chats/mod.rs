@@ -552,20 +552,20 @@ impl ChatPort for CanonicalStore {
         ctx: SpaceContext,
         request: ChatRunRequest,
     ) -> PortFuture<'_, FinishChatRunOutcome> {
-        Box::pin(queue::finish(
-            self,
-            ctx,
-            request,
-            queue::FinishMode::ActiveOwner,
-            None,
-        ))
+        Box::pin(async move {
+            Ok(
+                queue::finish(self, ctx, request, queue::FinishMode::ActiveOwner, None)
+                    .await?
+                    .outcome,
+            )
+        })
     }
 
     fn recover_active_run(
         &self,
         ctx: SpaceContext,
         request: ChatRunRequest,
-    ) -> PortFuture<'_, FinishChatRunOutcome> {
+    ) -> PortFuture<'_, notarium_core::ports::ReclaimChatRunOutcome> {
         Box::pin(queue::finish(
             self,
             ctx,
@@ -580,7 +580,7 @@ impl ChatPort for CanonicalStore {
         authority: notarium_core::ports::ServiceAuthority,
         ctx: SpaceContext,
         request: ChatRunRequest,
-    ) -> PortFuture<'_, FinishChatRunOutcome> {
+    ) -> PortFuture<'_, notarium_core::ports::ReclaimChatRunOutcome> {
         Box::pin(queue::finish(
             self,
             ctx,
@@ -661,17 +661,22 @@ pub(crate) async fn can_view_live_thread_tx(
     space: &Space,
     auth: &EngineAuthContext,
     thread: &ChatThreadId,
-) -> Result<bool, PortError> {
+) -> Result<u32, PortError> {
     let head = load_thread_head_tx(tx, &space.id, thread).await?;
+    let mask = if head.tainted_mask != 0 {
+        u32::try_from(head.tainted_mask).unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
+    } else {
+        0
+    };
     auth.can_view_chat_thread(
         space,
         thread,
         head.kind,
         &head.owner,
         head.project_folder.as_ref(),
-        head.tainted_mask != 0,
+        mask != 0,
     )?;
-    Ok(head.tainted_mask != 0)
+    Ok(mask)
 }
 
 #[derive(Clone, Copy)]
@@ -689,7 +694,6 @@ pub(crate) async fn authorize_chat_replay_tx(
     space: &Space,
     auth: &EngineAuthContext,
     thread: &ChatThreadId,
-    _leaf: Option<ThreadEntrySeq>,
 ) -> Result<notarium_core::auth::PendingTaint, PortError> {
     authorize_chat_write_on_space(auth, space)?;
     let th = load_thread_head_opt_tx(tx, &space.id, thread)
@@ -783,17 +787,14 @@ pub(super) fn admit_thread(
     {
         return Err(DomainError::SpaceReadOnly.into());
     }
-    let mut pending_taint = auth.check_chat_thread_read(
+    let pending_taint = auth.check_chat_thread_read_mask(
         space,
         &th.thread_id,
         th.kind,
         &th.owner,
         th.project_folder.as_ref(),
-        tainted,
+        tainted_bits,
     )?;
-    if tainted_bits != 0 {
-        pending_taint.merge(notarium_core::auth::PendingTaint::from_bits(tainted_bits));
-    }
     let enforce_caller_taint = matches!(mode, ThreadAccessMode::Mutate);
     if ((enforce_caller_taint && auth.taint().is_tainted()) || tainted)
         && (th.kind == ChatThreadKind::SpaceGroup || space.kind == SpaceKind::Shared)
@@ -813,7 +814,7 @@ async fn require_leaf_exists_tx(
     if leaf == ThreadEntrySeq::ZERO {
         return Ok(());
     }
-    if load_entry_depth_and_taint_tx(tx, space, thread, leaf)
+    if load_entry_depth_tx(tx, space, thread, leaf)
         .await?
         .is_none()
     {
@@ -1273,49 +1274,43 @@ pub(crate) async fn jump_to_ancestor_at_depth_tx(
     }
 }
 
-async fn load_entry_depth_and_taint_tx(
+async fn load_entry_depth_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     thread_id: &ChatThreadId,
     entry_seq: ThreadEntrySeq,
-) -> Result<Option<(u32, bool)>, PortError> {
+) -> Result<Option<u32>, PortError> {
     let seq_i64 = entry_seq.get() as i64;
-    let raw: Option<(i64, i64)> = match tx {
-        BackendConn::Sqlite(conn) => {
-            let r = sqlx::query(
-                "SELECT branch_depth, ext_space_tainted FROM chat_entries
-                 WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
-            )
-            .bind(space_id.as_str())
-            .bind(thread_id.as_str())
-            .bind(seq_i64)
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_entry_depth", err.to_string()))?;
-            r.map(|row| (row.get("branch_depth"), row.get("ext_space_tainted")))
-        }
-        BackendConn::Postgres(conn) => {
-            let r = sqlx::query(
-                "SELECT branch_depth::BIGINT AS d, ext_space_tainted::BIGINT AS t
-                 FROM chat_entries
-                 WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
-            )
-            .bind(space_id.as_str())
-            .bind(thread_id.as_str())
-            .bind(seq_i64)
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| crate::runtime::pg_read_error("pg_entry_depth", err))?;
-            r.map(|row| (row.get("d"), row.get("t")))
-        }
+    let raw: Option<i64> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(
+            "SELECT branch_depth FROM chat_entries
+             WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(seq_i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_entry_depth", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_scalar(
+            "SELECT branch_depth::BIGINT
+             FROM chat_entries
+             WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(seq_i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("pg_entry_depth", err))?,
     };
 
     match raw {
-        Some((d, t)) => {
+        Some(d) => {
             let depth = u32::try_from(d).map_err(|_| {
                 internal_not_committed("corrupt_branch_depth", "invalid branch_depth")
             })?;
-            Ok(Some((depth, t != 0)))
+            Ok(Some(depth))
         }
         None => Ok(None),
     }
@@ -1550,7 +1545,8 @@ async fn create_chat_impl(
                 let (sec, nsec) = encode_timestamp_parts(now_ts);
                 let seq_i64 = seq.get() as i64;
                 let kind_str = chat_thread_kind_to_db(input.kind);
-                let taint_mask: i64 = i64::from(u8::from(tainted));
+                let taint_mask_i32: i32 = (auth.taint().bits() & (i32::MAX as u32)) as i32;
+                let taint_mask: i64 = i64::from(taint_mask_i32);
 
                 match tx {
                     BackendConn::Sqlite(conn) => {
@@ -1602,7 +1598,7 @@ async fn create_chat_impl(
                         .bind(input.project_folder.as_ref().map(FolderId::as_str))
                         .bind(&input.title)
                         .bind(rev_id.as_str())
-                        .bind(taint_mask)
+                        .bind(taint_mask_i32)
                         .bind(seq_i64)
                         .bind(sec)
                         .bind(nsec)
@@ -1700,7 +1696,7 @@ async fn create_chat_impl(
     };
 
     let stored: StoredCommittedChatThreadV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    if stored.value.tainted {
+    if stored.value.tainted && !ctx.auth().taint().is_tainted() {
         ctx.auth().taint().mark_external_read();
     }
     Ok(stored.into_committed())
@@ -1731,7 +1727,7 @@ async fn fork_chat_impl(
     );
     let idemp = derive_command_identity_spec(&ctx, &request.identity, "fork_chat", fp.as_bytes())
         .with_preconditions(&request.preconditions)
-        .for_chat_leaf(ctx.auth(), &request.input.thread, request.input.parent);
+        .for_chat(ctx.auth(), &request.input.thread, Vec::new());
 
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
@@ -1773,15 +1769,6 @@ async fn fork_chat_impl(
                     return Err(err);
                 }
 
-                let ever_tainted = th.tainted_mask != 0;
-                if ever_tainted
-                    && (th.kind == ChatThreadKind::SpaceGroup
-                        || live_space.space.kind == SpaceKind::Shared)
-                {
-                    fork_taint.discard();
-                    return Err(DomainError::CrossSpaceTainted.into());
-                }
-
                 if let Some(expected_rev) = &preconditions.revision
                     && *expected_rev != th.head_rev_id
                 {
@@ -1799,7 +1786,9 @@ async fn fork_chat_impl(
                 let (sec, nsec) = encode_timestamp_parts(now_ts);
                 let seq_i64 = seq.get() as i64;
                 let leaf_i64 = input.parent.get() as i64;
-                let taint_mask: i64 = th.tainted_mask;
+                let taint_mask_i32: i32 = i32::try_from(th.tainted_mask).unwrap_or(i32::MAX);
+                let taint_mask: i64 = i64::from(taint_mask_i32);
+                let ever_tainted = taint_mask != 0;
 
                 match tx {
                     BackendConn::Sqlite(conn) => {
@@ -1832,7 +1821,7 @@ async fn fork_chat_impl(
                         )
                         .bind(leaf_i64)
                         .bind(new_rev.as_str())
-                        .bind(taint_mask)
+                        .bind(taint_mask_i32)
                         .bind(seq_i64)
                         .bind(sec)
                         .bind(nsec)
@@ -1933,7 +1922,7 @@ async fn fork_chat_impl(
     };
 
     let stored: StoredCommittedChatThreadV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    if stored.value.tainted {
+    if stored.value.tainted && !ctx.auth().taint().is_tainted() {
         ctx.auth().taint().mark_external_read();
     }
     Ok(stored.into_committed())
@@ -2038,7 +2027,6 @@ async fn append_chat_impl(
         ctx.auth(),
         crate::writer::replay::ReplayPolicy::Chat(
             request.input.thread.clone(),
-            Some(request.input.parent),
             request.input.referenced_notes.clone(),
         ),
     );
@@ -2081,7 +2069,7 @@ async fn append_chat_impl(
             }
         }
         replay_taint.commit(ctx.auth());
-        if replayed.value.tainted {
+        if replayed.value.tainted && !ctx.auth().taint().is_tainted() {
             ctx.auth().taint().mark_external_read();
         }
         return Ok(replayed.into_committed_with_replay(true));
@@ -2119,6 +2107,8 @@ async fn append_chat_impl(
     let preconditions: Preconditions = request.preconditions;
     let input = request.input;
     let owner_store = store.clone();
+    let boundary_taint_bits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let observe_boundary_taint = std::sync::Arc::clone(&boundary_taint_bits);
 
     let intent = PreparedWriteIntent {
         scope: scope.clone(),
@@ -2143,6 +2133,7 @@ async fn append_chat_impl(
                         proposal,
                         staged: large_text,
                         receipt_kind: UserInputReceipt::Standalone,
+                        boundary_taint_bits: observe_boundary_taint,
                     },
                 )
                 .await
@@ -2154,8 +2145,19 @@ async fn append_chat_impl(
         .submit_with_replay(store, &ctx.budget, intent)
         .await;
     settle_queue_upload(deadline, &ctx.budget, discard, &result).await?;
-    let (stored, replayed) = result?;
-    if stored.value.tainted {
+    let (stored, replayed) = match result {
+        Ok(ok) => ok,
+        Err(err) => {
+            let bits = boundary_taint_bits.load(std::sync::atomic::Ordering::Acquire);
+            let pending = notarium_core::auth::PendingTaint::from_bits(bits);
+            if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
+                pending.discard();
+                return Err(deadline_err);
+            }
+            return pending.finish_boundary(ctx.auth(), Err(err));
+        }
+    };
+    if stored.value.tainted && !ctx.auth().taint().is_tainted() {
         ctx.auth().taint().mark_external_read();
     }
     Ok(stored.into_committed_with_replay(replayed))
@@ -2169,6 +2171,7 @@ struct AppendChatWrite {
     proposal: Option<content::PreparedProposal>,
     staged: Option<StagedBlobTicket>,
     receipt_kind: UserInputReceipt,
+    boundary_taint_bits: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2483,7 +2486,9 @@ async fn compute_entry_egress_tx(
     }
 
     merged.merge_from(delta);
-    let (collapse_notes, collapse_folders) = merged.plan_bucket_collapse();
+    let preserve_exact_skills = matches!(auth.kind(), PrincipalKind::Keeper(_));
+    let (collapse_notes, collapse_folders) =
+        merged.plan_bucket_collapse_with_options(preserve_exact_skills);
     let mut collapse_taint = notarium_core::auth::PendingTaint::CLEAN;
     if !collapse_notes.is_empty() || !collapse_folders.is_empty() {
         let (watermarks, taint) = crate::catalog::egress::verify_witnesses_for_collapse_tx(
@@ -2495,7 +2500,10 @@ async fn compute_entry_egress_tx(
             &collapse_folders,
         )
         .await?;
-        merged.collapse_oversized_buckets_with_watermarks(&watermarks)?;
+        merged.collapse_oversized_buckets_with_watermarks_and_options(
+            &watermarks,
+            preserve_exact_skills,
+        )?;
         collapse_taint.merge(taint);
     }
     let encoded = content::encode_egress_scope(&merged)?;
@@ -2516,6 +2524,7 @@ async fn append_chat_tx(
         proposal,
         staged,
         receipt_kind,
+        boundary_taint_bits,
     } = write;
     let scope = item_ctx.scope.clone();
     let active_epoch = item_ctx.active_epoch;
@@ -2579,6 +2588,55 @@ async fn append_chat_tx(
             }
         };
 
+    // Validate local thread compaction and proposal ancestry BEFORE touching
+    // any foreign Space's `referenced_notes` or egress collapse so local
+    // rejections cannot act as zero-taint foreign-note existence oracles.
+    let run_opt = extract_agent_run_from_auth(&auth);
+    if let Some(through) = input.compacts_through {
+        if input.parent == ThreadEntrySeq::ZERO {
+            thread_taint.discard();
+            return Err(DomainError::validation(ValidationReason::SourceMismatch).into());
+        }
+        if let Err(err) = validate_compaction_cut_tx(
+            tx,
+            &scope.space_id,
+            &input.thread,
+            &th,
+            &preconditions,
+            input.parent,
+            skip.depth.saturating_sub(1),
+            through,
+            run_opt.as_ref(),
+        )
+        .await
+        {
+            thread_taint.discard();
+            return Err(err);
+        }
+    }
+    let proposal_model_seq = if proposal.is_some() {
+        match content::find_proposal_model_entry_tx(
+            tx,
+            &scope.space_id,
+            &input.thread,
+            skip.parent_opt,
+            auth.principal(),
+            run_opt.as_ref(),
+        )
+        .await
+        {
+            Ok(seq) => Some(seq),
+            Err(err) => {
+                thread_taint.discard();
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    let shared_or_group =
+        th.kind == ChatThreadKind::SpaceGroup || live_space.space.kind == SpaceKind::Shared;
     let mut ref_taint = notarium_core::auth::TaintScope::new(&auth);
     ref_taint.stage(thread_taint);
     let mut effective_tainted =
@@ -2590,16 +2648,22 @@ async fn append_chat_tx(
         }
         ref_taint.stage(delta_taint);
     }
+    if effective_tainted && shared_or_group {
+        ref_taint.into_pending().discard();
+        return Err(DomainError::CrossSpaceTainted.into());
+    }
     let mut folder_cache = FolderAncestryCache::default();
     let mut owner_notes = Vec::new();
 
     for nref in &input.referenced_notes {
         if nref.space_id == scope.space_id {
             if is_note_purge_fenced_tx(tx, &scope.space_id, nref.note_id.as_str()).await? {
+                ref_taint.into_pending().discard();
                 return Err(DomainError::ResourceNotFound.into());
             }
             let nhead = load_note_head_row_tx(tx, &scope.space_id, &nref.note_id).await?;
             if nhead.lifecycle == Lifecycle::Purged {
+                ref_taint.into_pending().discard();
                 return Err(DomainError::ResourceNotFound.into());
             }
             let (facts, _) = folder_cache
@@ -2620,17 +2684,34 @@ async fn append_chat_tx(
                 .get(&nref.space_id)
                 .is_none_or(|g| g.read_classes.is_empty())
             {
+                ref_taint.into_pending().discard();
                 return Err(DomainError::ResourceNotFound.into());
             }
             let target_space = crate::runtime::load_space_record(tx, &nref.space_id).await?;
             if target_space.space.lifecycle != SpaceLifecycle::Active {
+                ref_taint.into_pending().discard();
                 return Err(DomainError::ResourceNotFound.into());
             }
+            if shared_or_group && target_space.space.kind != SpaceKind::Instance {
+                // Reject non-Instance foreign references on Shared/SpaceGroup
+                // threads before probing foreign note rows.
+                ref_taint.into_pending().discard();
+                return Err(DomainError::CrossSpaceTainted.into());
+            }
+            let mut ref_boundary = auth.check_space_boundary(&target_space.space)?;
+            if target_space.space.kind != SpaceKind::Instance {
+                ref_boundary.merge(notarium_core::auth::PendingTaint::external());
+                effective_tainted = true;
+            }
+            boundary_taint_bits.fetch_or(ref_boundary.bits(), std::sync::atomic::Ordering::Release);
+            ref_taint.stage(ref_boundary);
             if is_note_purge_fenced_tx(tx, &nref.space_id, nref.note_id.as_str()).await? {
+                ref_taint.into_pending().discard();
                 return Err(DomainError::ResourceNotFound.into());
             }
             let nhead = load_note_head_row_tx(tx, &nref.space_id, &nref.note_id).await?;
             if nhead.lifecycle == Lifecycle::Purged {
+                ref_taint.into_pending().discard();
                 return Err(DomainError::ResourceNotFound.into());
             }
             let (facts, _) = folder_cache
@@ -2644,43 +2725,17 @@ async fn append_chat_tx(
                 )
                 .await?;
             ref_taint.stage(auth.check_read(&facts)?);
-            if target_space.space.kind != SpaceKind::Instance {
-                ref_taint.stage(notarium_core::auth::PendingTaint::external());
-                effective_tainted = true;
-            }
         }
     }
     let pending_ref_taint = ref_taint.into_pending();
-    if pending_ref_taint.will_taint() || auth.taint().is_tainted() {
+    let pending_ref_bits = pending_ref_taint.bits();
+    if pending_ref_bits != 0 || auth.taint().is_tainted() {
         effective_tainted = true;
     }
-    // Taint is applied strictly post-commit in `append_chat_impl` / `submit_user_input`,
-    // never inside the fallible writer transaction closure prior to preconditions/commit.
-    pending_ref_taint.discard();
 
-    if effective_tainted
-        && (th.kind == ChatThreadKind::SpaceGroup || live_space.space.kind == SpaceKind::Shared)
-    {
+    if effective_tainted && shared_or_group {
+        pending_ref_taint.discard();
         return Err(DomainError::CrossSpaceTainted.into());
-    }
-
-    let run_opt = extract_agent_run_from_auth(&auth);
-    if let Some(through) = input.compacts_through {
-        if input.parent == ThreadEntrySeq::ZERO {
-            return Err(DomainError::validation(ValidationReason::SourceMismatch).into());
-        }
-        validate_compaction_cut_tx(
-            tx,
-            &scope.space_id,
-            &input.thread,
-            &th,
-            &preconditions,
-            input.parent,
-            skip.depth.saturating_sub(1),
-            through,
-            run_opt.as_ref(),
-        )
-        .await?;
     }
 
     let entry_seq = th.next_entry_seq;
@@ -2738,23 +2793,20 @@ async fn append_chat_tx(
         input.egress_delta.as_ref(),
     )
     .await?;
-    item_ctx.record_delivery_taint(auth.clone(), collapse_taint);
-
-    let proposal_model_seq = if proposal.is_some() {
-        Some(
-            content::find_proposal_model_entry_tx(
-                tx,
-                &scope.space_id,
-                &input.thread,
-                skip.parent_opt,
-                auth.principal(),
-                run_opt.as_ref(),
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
+    let collapse_bits = collapse_taint.bits();
+    boundary_taint_bits.fetch_or(collapse_bits, std::sync::atomic::Ordering::Release);
+    let mut new_taint_bits: u32 = u32::try_from(th.tainted_mask)
+        .unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
+        | auth.taint().bits()
+        | pending_ref_bits
+        | collapse_bits;
+    if input.tainted || skip.parent_tainted {
+        new_taint_bits |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
+    }
+    let delivery_taint = notarium_core::auth::PendingTaint::from_bits(new_taint_bits);
+    pending_ref_taint.discard();
+    collapse_taint.discard();
+    item_ctx.record_delivery_taint(auth.clone(), delivery_taint);
 
     insert_chat_entry_row_tx(
         tx,
@@ -2774,7 +2826,7 @@ async fn append_chat_tx(
         input.compacts_through,
         branch_egress_json.as_deref(),
         egress_anchor_seq,
-        effective_tainted,
+        new_taint_bits != 0,
         skip.depth,
         skip.anc_16,
         skip.anc_256,
@@ -2798,8 +2850,8 @@ async fn append_chat_tx(
         .await?;
     }
 
-    let thread_tainted = th.tainted_mask != 0 || effective_tainted;
-    let taint_mask: i64 = i64::from(u8::from(thread_tainted));
+    let thread_tainted = new_taint_bits != 0;
+    let taint_mask: i64 = i64::from(new_taint_bits & (i32::MAX as u32));
 
     update_thread_after_append_tx(
         tx,
@@ -3054,7 +3106,7 @@ async fn update_thread_after_append_tx(
             sqlx::query(
                 "UPDATE chat_threads
                  SET head_leaf_seq = ?, head_rev_id = ?, next_entry_seq = ?,
-                     ext_space_tainted_mask = ?, updated_seq = ?, updated_at_sec = ?, updated_at_nsec = ?
+                     ext_space_tainted_mask = ext_space_tainted_mask | ?, updated_seq = ?, updated_at_sec = ?, updated_at_nsec = ?
                  WHERE space_id = ? AND thread_id = ?",
             )
             .bind(head_leaf_seq.get() as i64)
@@ -3071,16 +3123,17 @@ async fn update_thread_after_append_tx(
             .map_err(|err| internal_not_committed("sqlite_upd_thread_append", err.to_string()))?;
         }
         BackendConn::Postgres(conn) => {
+            let taint_mask_i32 = i32::try_from(taint_mask).unwrap_or(i32::MAX);
             sqlx::query(
                 "UPDATE chat_threads
                  SET head_leaf_seq = $1, head_rev_id = $2, next_entry_seq = $3,
-                     ext_space_tainted_mask = $4, updated_seq = $5, updated_at_sec = $6, updated_at_nsec = $7
+                     ext_space_tainted_mask = ext_space_tainted_mask | $4, updated_seq = $5, updated_at_sec = $6, updated_at_nsec = $7
                  WHERE space_id = $8 AND thread_id = $9",
             )
             .bind(head_leaf_seq.get() as i64)
             .bind(new_rev.as_str())
             .bind(next_entry_seq.get() as i64)
-            .bind(taint_mask)
+            .bind(taint_mask_i32)
             .bind(seq_i64)
             .bind(sec)
             .bind(nsec)
@@ -3244,13 +3297,14 @@ async fn enqueue_chat_tx(
             .execute(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("sqlite_ins_pending", err.to_string()))?;
-            let new_mask = head.tainted_mask | i64::from(taint_bits);
+            let masked_bits = taint_bits & (i32::MAX as u32);
+            let new_mask = head.tainted_mask | i64::from(masked_bits);
             if new_mask != head.tainted_mask {
                 sqlx::query(
-                    "UPDATE chat_threads SET ext_space_tainted_mask = ?
+                    "UPDATE chat_threads SET ext_space_tainted_mask = ext_space_tainted_mask | ?
                      WHERE space_id = ? AND thread_id = ?",
                 )
-                .bind(new_mask)
+                .bind(i64::from(masked_bits))
                 .bind(scope.space_id.as_str())
                 .bind(input.thread.as_str())
                 .execute(&mut **conn)
@@ -3282,13 +3336,14 @@ async fn enqueue_chat_tx(
             .execute(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("pg_ins_pending", err.to_string()))?;
-            let new_mask = head.tainted_mask | i64::from(taint_bits);
+            let masked_bits = taint_bits & (i32::MAX as u32);
+            let new_mask = head.tainted_mask | i64::from(masked_bits);
             if new_mask != head.tainted_mask {
                 sqlx::query(
-                    "UPDATE chat_threads SET ext_space_tainted_mask = $1
+                    "UPDATE chat_threads SET ext_space_tainted_mask = ext_space_tainted_mask | $1
                      WHERE space_id = $2 AND thread_id = $3",
                 )
-                .bind(new_mask)
+                .bind(masked_bits as i32)
                 .bind(scope.space_id.as_str())
                 .bind(input.thread.as_str())
                 .execute(&mut **conn)
@@ -3376,11 +3431,7 @@ async fn consume_chat_input_impl(
     let idemp =
         derive_command_identity_spec(&ctx, &request.identity, "consume_chat_input", fp.as_bytes())
             .with_preconditions(&request.preconditions)
-            .for_chat_leaf(
-                ctx.auth(),
-                &request.input.thread,
-                request.input.current_leaf,
-            );
+            .for_chat(ctx.auth(), &request.input.thread, Vec::new());
 
     if let Some((replayed, replay_taint)) = deadline
         .prepare(&ctx.budget, || {
@@ -3599,36 +3650,23 @@ async fn consume_chat_input_impl(
                     if input.current_leaf == ThreadEntrySeq::ZERO {
                         true
                     } else {
-                        load_entry_depth_and_taint_tx(
-                            tx,
-                            &scope.space_id,
-                            &input.thread,
-                            input.current_leaf,
-                        )
-                        .await?
-                        .is_some()
+                        load_entry_depth_tx(tx, &scope.space_id, &input.thread, input.current_leaf)
+                            .await?
+                            .is_some()
                     }
                 } else if input.current_leaf == ThreadEntrySeq::ZERO {
                     false
                 } else {
-                    let Some((cur_depth, _)) = load_entry_depth_and_taint_tx(
-                        tx,
-                        &scope.space_id,
-                        &input.thread,
-                        input.current_leaf,
-                    )
-                    .await?
+                    let Some(cur_depth) =
+                        load_entry_depth_tx(tx, &scope.space_id, &input.thread, input.current_leaf)
+                            .await?
                     else {
                         consume_taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
                     };
-                    let Some((queued_depth, _)) = load_entry_depth_and_taint_tx(
-                        tx,
-                        &scope.space_id,
-                        &input.thread,
-                        queued_leaf,
-                    )
-                    .await?
+                    let Some(queued_depth) =
+                        load_entry_depth_tx(tx, &scope.space_id, &input.thread, queued_leaf)
+                            .await?
                     else {
                         consume_taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
@@ -3834,8 +3872,15 @@ async fn consume_chat_input_impl(
                     }
                 }
 
-                let thread_tainted = th.tainted_mask != 0 || effective_tainted;
-                let taint_mask = i64::from(u8::from(thread_tainted));
+                let mut new_taint_bits: u32 = u32::try_from(th.tainted_mask)
+                    .unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
+                    | auth.taint().bits()
+                    | consume_taint.bits();
+                if skip.parent_tainted {
+                    new_taint_bits |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
+                }
+                let thread_tainted = new_taint_bits != 0;
+                let taint_mask = i64::from(new_taint_bits & (i32::MAX as u32));
                 update_thread_after_append_tx(
                     tx,
                     &scope.space_id,

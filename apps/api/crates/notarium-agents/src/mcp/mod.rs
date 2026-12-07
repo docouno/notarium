@@ -876,9 +876,7 @@ impl ToolRegistry {
                 // The tool already completed its read before retrieval logging
                 // failed: preserve staged cross-Space taint and keep `call.egress`
                 // intact for the returned `ToolCallFailure`.
-                if call.auth.taint().is_tainted() {
-                    caller_taint.mark_external_read();
-                }
+                caller_taint.merge(call.auth.taint());
                 result = Err(error);
             }
 
@@ -915,9 +913,7 @@ impl ToolRegistry {
             }
         }
         if result.is_ok() {
-            if call.auth.taint().is_tainted() {
-                caller_taint.mark_external_read();
-            }
+            caller_taint.merge(call.auth.taint());
             let _ = call.take_egress();
         }
         result.map_err(|error| {
@@ -1185,6 +1181,13 @@ impl<'a> ToolCallContext<'a> {
     pub(super) fn commit_external_read(&self) {
         self.auth.taint().mark_external_read();
         self.caller_taint.mark_external_read();
+    }
+
+    /// Merge staged tool taint bits into the caller's live `BranchTaint` before
+    /// returning an informative domain error (such as ambiguity) after observing
+    /// candidate metadata.
+    pub(super) fn commit_staged_taint(&self) {
+        self.caller_taint.merge(self.auth.taint());
     }
 
     fn detached_human(&self, auth: EngineAuthContext) -> ToolCallContext<'a> {

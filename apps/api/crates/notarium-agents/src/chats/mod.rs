@@ -69,12 +69,20 @@ pub struct ChatSubscription {
     cancellation: Cancellation,
     expires_at: Option<Instant>,
     viewer_taint: BranchTaint,
-    _revocation: ViewerRevocationLease,
+    revocation: ViewerRevocationLease,
     _redaction_keepalive: Arc<tokio::sync::watch::Sender<ThreadRedactionState>>,
 }
 
 impl ChatSubscription {
     pub async fn next(&mut self) -> StreamRead {
+        if self.cancellation.is_cancelled()
+            || self.revocation.check().is_err()
+            || self
+                .expires_at
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return StreamRead::Closed;
+        }
         let next = tokio::select! {
             biased;
             () = self.cancellation.cancelled() => return StreamRead::Closed,
@@ -87,14 +95,18 @@ impl ChatSubscription {
             next = self.stream.next() => next,
         };
         if self.cancellation.is_cancelled()
+            || self.revocation.check().is_err()
             || self
                 .expires_at
                 .is_some_and(|deadline| Instant::now() >= deadline)
         {
             StreamRead::Closed
         } else {
-            if !matches!(next, StreamRead::Closed) && self.stream.is_tainted() {
-                self.viewer_taint.mark_external_read();
+            if !matches!(next, StreamRead::Closed) {
+                let bits = self.stream.taint_bits();
+                if bits != 0 {
+                    self.viewer_taint.mark_bits(bits);
+                }
             }
             next
         }
@@ -324,6 +336,10 @@ pub(super) enum SettlementMode {
 enum LaunchOutcome {
     Started(AgentRunId),
     Draining(PortError),
+    /// Uncertain handoff where ownership of finalizing the predecessor run
+    /// (its live `RunRevocationLease` and open `RunStream`) was transferred to
+    /// the spawned `DrainOnly` worker.
+    DrainingWithPredecessor(PortError),
     /// A conflicting or already settled claim ends this automatic handoff.
     Settled(PortError),
 }
@@ -347,6 +363,9 @@ pub(super) enum OrphanRecovery {
 
 pub(super) enum DrainOutcome {
     Settled,
+    /// Ownership of finalizing the current run (lease + stream) was transferred
+    /// to an uncertain successor `DrainOnly` worker.
+    HandedOffUncertain,
     Changed,
 }
 
@@ -354,7 +373,7 @@ enum RunTaskStart {
     Admitted(ThreadEntrySeq),
     DrainOnly {
         error: PortError,
-        predecessor: Option<Arc<ActiveRun>>,
+        predecessor: Option<(Arc<ActiveRun>, Option<PortError>)>,
     },
 }
 
@@ -473,12 +492,15 @@ impl AgentRunSupervisor {
                     branch.thread,
                     None,
                     None,
+                    None,
                     deadline,
                 )
                 .await?
             {
                 LaunchOutcome::Started(run) => Ok(run),
-                LaunchOutcome::Draining(error) | LaunchOutcome::Settled(error) => Err(error),
+                LaunchOutcome::Draining(error)
+                | LaunchOutcome::DrainingWithPredecessor(error)
+                | LaunchOutcome::Settled(error) => Err(error),
             }
         })
         .await
@@ -549,7 +571,7 @@ impl AgentRunSupervisor {
                 cancellation,
                 expires_at: expires_at.map(Instant::from_std),
                 viewer_taint,
-                _revocation: revocation,
+                revocation,
                 _redaction_keepalive: run.stream.redaction_keepalive(),
             }))
         } else {
@@ -1234,12 +1256,14 @@ impl AgentRunSupervisor {
             .cloned()
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn launch(
         &self,
         mut account: AccountContext,
         request: StartChatRun,
         mut thread: ChatThread,
         predecessor: Option<&ActiveRun>,
+        predecessor_error: Option<PortError>,
         sender: Option<(&PendingCredentialKey, &PendingCredential)>,
         deadline: Instant,
     ) -> Result<LaunchOutcome, PortError> {
@@ -1373,7 +1397,11 @@ impl AgentRunSupervisor {
                     &request.thread,
                     &previous,
                     OrphanRecovery::LocalAbandoned,
+                    &cancellation,
                     || {
+                        if self.inner.shutdown.is_cancelled() {
+                            return Err(owner_unavailable());
+                        }
                         if let Some(route_lease) = route.as_mut() {
                             route_lease.check()?;
                         }
@@ -1394,6 +1422,9 @@ impl AgentRunSupervisor {
                     // The claim belongs to a prior writer generation/epoch; keep
                     // `thread.active_run` so `register_owner` transitions via `Recover`.
                     prior_owner_candidate = Some(previous);
+                }
+                Err(_) if self.inner.shutdown.is_cancelled() => {
+                    return Ok(LaunchOutcome::Settled(owner_unavailable()));
                 }
                 Err(error) => return Err(error),
             }
@@ -1467,7 +1498,11 @@ impl AgentRunSupervisor {
                         &request.thread,
                         previous,
                         OrphanRecovery::LocalAbandoned,
+                        &cancellation,
                         || {
+                            if self.inner.shutdown.is_cancelled() {
+                                return Err(owner_unavailable());
+                            }
                             owner.check()?;
                             lease.check()
                         },
@@ -1482,6 +1517,9 @@ impl AgentRunSupervisor {
                         if diagnostic.reason == ValidationReason::InvalidAuthority =>
                     {
                         needs_prior_owner = true;
+                    }
+                    Err(_) if self.inner.shutdown.is_cancelled() => {
+                        return Ok(LaunchOutcome::Settled(owner_unavailable()));
                     }
                     Err(error) => return Err(error),
                 }
@@ -1498,7 +1536,11 @@ impl AgentRunSupervisor {
                         &request.thread,
                         previous,
                         OrphanRecovery::PriorOwner,
+                        &cancellation,
                         || {
+                            if self.inner.shutdown.is_cancelled() {
+                                return Err(owner_unavailable());
+                            }
                             owner.check()?;
                             lease.check()
                         },
@@ -1666,10 +1708,15 @@ impl AgentRunSupervisor {
                 candidate_guard.disarmed = true;
                 // Storage has not confirmed whether `state.id` replaced
                 // `predecessor` or `predecessor` still owns `active_run_id`.
-                // Hand `predecessor` to the background drain worker so if
-                // `state.id` observes `Changed`, `predecessor` is drained and
-                // cleared rather than permanently stranding `active_run_id`.
-                let predecessor = candidate_guard.previous.take();
+                // Transfer ownership of finalizing `predecessor` (keeping its
+                // live `RunRevocationLease` and open `RunStream` intact) to the
+                // background drain worker so if `state.id` observes `Changed`,
+                // `predecessor` resumes draining with full revocation tracking.
+                let predecessor = candidate_guard
+                    .previous
+                    .take()
+                    .map(|prev| (prev, predecessor_error));
+                let has_predecessor = predecessor.is_some();
                 self.spawn_run(
                     state,
                     RunTaskStart::DrainOnly {
@@ -1677,7 +1724,11 @@ impl AgentRunSupervisor {
                         predecessor,
                     },
                 );
-                Ok(LaunchOutcome::Draining(error))
+                if has_predecessor {
+                    Ok(LaunchOutcome::DrainingWithPredecessor(error))
+                } else {
+                    Ok(LaunchOutcome::Draining(error))
+                }
             }
             ClaimSettlement::Changed => {
                 candidate_guard.disarmed = true;
@@ -1944,6 +1995,7 @@ impl AgentRunSupervisor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn recover_active_claim(
         &self,
         account: &AccountContext,
@@ -1951,12 +2003,33 @@ impl AgentRunSupervisor {
         thread: &ChatThreadId,
         previous: &AgentRunId,
         mode: OrphanRecovery,
+        supervisor_cancel: &Cancellation,
         mut check_live: impl FnMut() -> Result<(), PortError>,
     ) -> Result<FinishChatRunOutcome, PortError> {
         let op_deadline = deadline_from(account.budget.remaining);
+        if self.inner.shutdown.is_cancelled() {
+            return Err(owner_unavailable());
+        }
         check_live()?;
         let engine = self.inner.registry.engine();
-        let mut bounded_account = account.clone();
+        // Reuse `supervisor_cancel` directly so synchronous `shutdown()` /
+        // cluster-owner cancellation cancels in-flight SQL immediately without
+        // waiting on an async bridge task, while also bridging caller and
+        // supervisor shutdown cancellations into it.
+        let _bridge_caller = CancelBridge::link(
+            account.budget.cancellation.clone(),
+            supervisor_cancel.clone(),
+        );
+        let _bridge_shutdown =
+            CancelBridge::link(self.inner.shutdown.clone(), supervisor_cancel.clone());
+        let mut bounded_account = AccountContext::new(
+            account.auth().clone(),
+            bounded(
+                &account.budget,
+                account.budget.remaining,
+                supervisor_cancel.clone(),
+            ),
+        );
         refresh_account(&mut bounded_account, op_deadline)?;
         let mut human = self.detached_input_writer(&bounded_account, scope).await?;
         check_live()?;
@@ -1980,9 +2053,12 @@ impl AgentRunSupervisor {
         };
         human.budget = refresh_budget(&human.budget, op_deadline)?;
         let first = dispatch(human.clone(), recovery.clone()).await;
-        match first {
+        let reclaimed = match first {
             Err(error) if queue::unknown_commit(&error) => {
-                let retry: Result<FinishChatRunOutcome, PortError> = async {
+                let retry: Result<notarium_core::ports::ReclaimChatRunOutcome, PortError> = async {
+                    if self.inner.shutdown.is_cancelled() {
+                        return Err(owner_unavailable());
+                    }
                     check_live()?;
                     if let Some(effect) = human.canonical_effect() {
                         effect.check()?;
@@ -1998,13 +2074,26 @@ impl AgentRunSupervisor {
                 }
             }
             other => other,
+        }?;
+        if reclaimed.outcome == FinishChatRunOutcome::Cleared {
+            for input in reclaimed.cancelled_inputs {
+                self.inner
+                    .revocations
+                    .finish_pending(&PendingCredentialKey {
+                        scope: scope.clone(),
+                        thread: thread.clone(),
+                        input,
+                    });
+            }
         }
+        Ok(reclaimed.outcome)
     }
 
     fn spawn_run(&self, run: Arc<ActiveRun>, start: RunTaskStart) {
         struct RunTaskGuard {
             worker: AgentRunSupervisor,
             run: Arc<ActiveRun>,
+            fallback_predecessor: Option<(Arc<ActiveRun>, Option<PortError>)>,
             completed: bool,
         }
         impl Drop for RunTaskGuard {
@@ -2013,6 +2102,13 @@ impl AgentRunSupervisor {
                     self.run.cancellation.cancel();
                     self.worker
                         .finish_and_remove_run(&self.run, Some(owner_unavailable()));
+                    if let Some((prev, prev_err)) = self.fallback_predecessor.take() {
+                        prev.cancellation.cancel();
+                        self.worker.finish_and_remove_run(
+                            &prev,
+                            prev_err.or_else(|| Some(owner_unavailable())),
+                        );
+                    }
                 }
                 #[cfg(feature = "test-support")]
                 self.worker
@@ -2027,14 +2123,28 @@ impl AgentRunSupervisor {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let worker = self.clone();
         // Construct guard BEFORE spawning so dropping the unpolled task on
-        // runtime shutdown still releases `active_tasks` and removes `run`.
+        // runtime shutdown still releases `active_tasks` and removes `run` and
+        // any transferred `fallback_predecessor`.
+        let (start, fallback_predecessor) = match start {
+            RunTaskStart::Admitted(leaf) => (RunTaskStart::Admitted(leaf), None),
+            RunTaskStart::DrainOnly { error, predecessor } => (
+                RunTaskStart::DrainOnly {
+                    error,
+                    predecessor: None,
+                },
+                predecessor,
+            ),
+        };
         let mut guard = RunTaskGuard {
             worker: worker.clone(),
             run,
+            fallback_predecessor,
             completed: false,
         };
         tokio::spawn(async move {
-            worker.run_task(&mut guard.run, start).await;
+            worker
+                .run_task(&mut guard.run, &mut guard.fallback_predecessor, start)
+                .await;
             guard.completed = true;
             drop(guard);
         });
@@ -2053,6 +2163,28 @@ impl AgentRunSupervisor {
             threads.active.insert(key, predecessor);
         } else {
             threads.active.remove(&key);
+        }
+    }
+
+    /// Atomically replace `current` with `replacement` in `threads.active` under
+    /// a single lock acquisition so concurrent `subscribe()`/`stop()` callers
+    /// never observe a transient empty active slot during handback.
+    fn swap_active_run(&self, current: &ActiveRun, replacement: Arc<ActiveRun>) {
+        let key = (current.scope.space_id.clone(), current.thread.clone());
+        let mut threads = self
+            .inner
+            .threads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.inner.shutdown.is_cancelled() {
+            replacement.cancellation.cancel();
+        }
+        if threads
+            .active
+            .get(&key)
+            .is_none_or(|active| active.id == current.id)
+        {
+            threads.active.insert(key, replacement);
         }
     }
 
@@ -2458,5 +2590,74 @@ mod gate_tests {
             "remaining budget must subtract mutex wait time: {:?}",
             wait_budget.remaining
         );
+    }
+
+    #[tokio::test]
+    async fn chat_subscription_checks_revocation_lease_and_preserves_taint_bits() {
+        use notarium_core::auth::TAINT_SECRET_CONTENT;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleLease(Arc<AtomicBool>);
+        impl RevocationLease for ToggleLease {
+            fn check(&self) -> Result<(), PortError> {
+                if self.0.load(Ordering::Acquire) {
+                    Err(DomainError::AuthenticationFailed.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let run_taint = BranchTaint::default();
+        run_taint.mark_bits(TAINT_SECRET_CONTENT);
+        let (redaction_tx, _redaction_rx) =
+            tokio::sync::watch::channel(ThreadRedactionState::default());
+        let redaction_tx = Arc::new(redaction_tx);
+        let run_id = AgentRunId::from_bytes([0x51; 16]);
+        let thread_id = ChatThreadId::from_bytes([0x53; 16]);
+        let rev = RevisionId::from_bytes([0x52; 16]);
+        let stream = RunStream::new(
+            run_id,
+            thread_id,
+            ThreadEntrySeq::ZERO,
+            rev,
+            SpaceSeq::ZERO,
+            run_taint,
+            redaction_tx.clone(),
+        );
+
+        // 1. Revoked lease fails closed immediately even when `cancellation` is NOT cancelled
+        //    and the underlying stream has a ready snapshot frame.
+        let revoked_flag = Arc::new(AtomicBool::new(true));
+        let mut revoked_sub = ChatSubscription {
+            stream: stream.subscribe(None),
+            cancellation: Cancellation::default(),
+            expires_at: None,
+            viewer_taint: BranchTaint::default(),
+            revocation: ViewerRevocationLease::from_lease(Box::new(ToggleLease(revoked_flag))),
+            _redaction_keepalive: redaction_tx.clone(),
+        };
+        assert!(matches!(revoked_sub.next().await, StreamRead::Closed));
+        assert_eq!(revoked_sub.viewer_taint.bits(), 0);
+
+        // 2. Active lease delivers the frame and propagates exact `TAINT_SECRET_CONTENT` bits
+        //    without fabricating `TAINT_EXTERNAL_SPACE`.
+        let active_flag = Arc::new(AtomicBool::new(false));
+        let mut active_sub = ChatSubscription {
+            stream: stream.subscribe(None),
+            cancellation: Cancellation::default(),
+            expires_at: None,
+            viewer_taint: BranchTaint::default(),
+            revocation: ViewerRevocationLease::from_lease(Box::new(ToggleLease(
+                active_flag.clone(),
+            ))),
+            _redaction_keepalive: redaction_tx,
+        };
+        assert!(!matches!(active_sub.next().await, StreamRead::Closed));
+        assert_eq!(active_sub.viewer_taint.bits(), TAINT_SECRET_CONTENT);
+
+        // 3. Tripping the lease afterwards closes subsequent reads immediately.
+        active_flag.store(true, Ordering::Release);
+        assert!(matches!(active_sub.next().await, StreamRead::Closed));
     }
 }

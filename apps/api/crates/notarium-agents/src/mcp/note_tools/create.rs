@@ -217,10 +217,8 @@ async fn project_placement(
             is_trashed_replay,
         )
     } else {
-        let trashed_account = notarium_core::ports::AccountContext::new(
-            read_scope.auth().with_preflight_taint(),
-            call.budget(),
-        );
+        let trashed_account =
+            notarium_core::ports::AccountContext::new(read_scope.auth().clone(), call.budget());
         let trashed = call
             .registry
             .catalog

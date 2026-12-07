@@ -573,7 +573,7 @@ canonical_port!(ChatPort;
     read_chat_proposal(ChatProposalRead) -> CanonicalChatProposal,
     create_chat(Mutation<CreateChat>) -> Committed<ChatThread>,
     fork_chat(Mutation<ForkChat>) -> Committed<ChatThread>,
-    recover_active_run(ChatRunRequest) -> FinishChatRunOutcome;
+    recover_active_run(ChatRunRequest) -> notarium_core::ports::ReclaimChatRunOutcome;
     fn list_pending_chat_inputs(
         &self,
         ctx: SpaceContext,
@@ -748,7 +748,7 @@ canonical_port!(ChatPort;
             Ok(finished)
         })
     }
-    fn reclaim_local_abandoned_run(&self, authority: ServiceAuthority, ctx: SpaceContext, request: ChatRunRequest) -> PortFuture<'_, FinishChatRunOutcome> {
+    fn reclaim_local_abandoned_run(&self, authority: ServiceAuthority, ctx: SpaceContext, request: ChatRunRequest) -> PortFuture<'_, notarium_core::ports::ReclaimChatRunOutcome> {
         Box::pin(async move {
             ChatPort::reclaim_local_abandoned_run(&self.0, authority, ctx, request).await
         })

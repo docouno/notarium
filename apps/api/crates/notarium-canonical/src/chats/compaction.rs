@@ -486,14 +486,20 @@ async fn oldest_prefix(
                         )?;
                         require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
                             .await?;
-                        let thread_tainted = th.tainted_mask != 0;
-                        taint.stage(auth.check_chat_thread_read(
+                        let thread_taint_mask = if th.tainted_mask != 0 {
+                            u32::try_from(th.tainted_mask)
+                                .unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
+                        } else {
+                            0
+                        };
+                        let thread_tainted = thread_taint_mask != 0;
+                        taint.stage(auth.check_chat_thread_read_mask(
                             &space.space,
                             &request.thread,
                             th.kind,
                             &th.owner,
                             th.project_folder.as_ref(),
-                            thread_tainted,
+                            thread_taint_mask,
                         )?);
 
                         deadline.remaining(&budget)?;
@@ -770,7 +776,7 @@ async fn oldest_prefix(
                             }
                         };
 
-                        if any_tainted {
+                        if any_tainted && thread_taint_mask == 0 {
                             taint.stage(auth.check_chat_thread_read(
                                 &space.space,
                                 &request.thread,
@@ -903,7 +909,8 @@ pub(super) async fn hydrated_prefix(
         crate::domain::common::CommandDeadline::start(&ctx.budget, "hydrate_prompt_prefix");
     let started = tokio::time::Instant::now();
     let mut window = oldest_prefix(store, ctx.clone(), request).await?;
-    let (contents, truncated_len) = content::hydrate_payloads_bounded(
+    let pending_taint = window.pending_taint;
+    let hydrated = content::hydrate_payloads_bounded(
         store,
         ctx.auth(),
         &window.space,
@@ -916,12 +923,22 @@ pub(super) async fn hydrated_prefix(
         deadline,
         Some(COMPACTION_HYDRATION_BYTE_LIMIT),
     )
-    .await?;
+    .await;
+    let (contents, truncated_len) = match hydrated {
+        Ok(ok) => ok,
+        Err(err) => {
+            if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
+                pending_taint.discard();
+                return Err(deadline_err);
+            }
+            return pending_taint.finish_boundary(ctx.auth(), Err(err));
+        }
+    };
     if let Some(kept_len) = truncated_len {
         window.branch.entries.truncate(kept_len);
         window.has_tail = true;
     }
-    window.pending_taint.commit(ctx.auth());
+    pending_taint.commit(ctx.auth());
     Ok(notarium_core::ports::ChatCompactionPrefix {
         branch: window.branch,
         contents,

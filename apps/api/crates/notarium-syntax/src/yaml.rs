@@ -7,21 +7,30 @@ use saphyr::{Scalar, ScalarStyle, Yaml, YamlLoader};
 use saphyr_parser::{Event, Parser, Span, SpannedEventReceiver};
 use std::collections::BTreeMap;
 
-const MAX_YAML_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_YAML_BYTES: usize = 1024 * 1024;
 const MAX_YAML_DEPTH: usize = 64;
 
 struct Receiver<'a> {
     loader: YamlLoader<'a, Yaml<'a>>,
     anchors: bool,
+    documents: usize,
+    multi_doc: bool,
     depth: usize,
     too_deep: bool,
 }
 impl<'a> SpannedEventReceiver<'a> for Receiver<'a> {
     fn on_event(&mut self, event: Event<'a>, span: Span) {
-        if self.too_deep {
+        if self.too_deep || self.multi_doc {
             return;
         }
         match &event {
+            Event::DocumentStart(_) => {
+                self.documents += 1;
+                if self.documents > 1 {
+                    self.multi_doc = true;
+                    return;
+                }
+            }
             Event::MappingStart(..) | Event::SequenceStart(..) => self.depth += 1,
             Event::MappingEnd | Event::SequenceEnd => self.depth = self.depth.saturating_sub(1),
             _ => {}
@@ -32,13 +41,24 @@ impl<'a> SpannedEventReceiver<'a> for Receiver<'a> {
             self.too_deep = true;
             return;
         }
-        self.anchors |= match &event {
+        let saw_anchor = match &event {
             Event::Alias(_) => true,
             Event::Scalar(_, _, id, _)
             | Event::SequenceStart(id, _)
             | Event::MappingStart(id, _) => *id != 0,
             _ => false,
         };
+        if saw_anchor && !self.anchors {
+            self.anchors = true;
+            // Drop any partially built document / anchor_map immediately so
+            // nested anchored collections cannot amplify memory while draining
+            // remaining syntax/depth checks.
+            self.loader = YamlLoader::default();
+            return;
+        }
+        if self.anchors {
+            return;
+        }
         self.loader.on_event(event, span);
     }
 }
@@ -49,6 +69,8 @@ pub fn parse(source: &str) -> DomainResult<YamlValue> {
     let mut receiver = Receiver {
         loader: YamlLoader::default(),
         anchors: false,
+        documents: 0,
+        multi_doc: false,
         depth: 0,
         too_deep: false,
     };
@@ -58,11 +80,11 @@ pub fn parse(source: &str) -> DomainResult<YamlValue> {
     while let Some(item) = parser.next_event() {
         let (event, span) = item.map_err(|_| invalid())?;
         receiver.on_event(event, span);
-        if receiver.too_deep {
+        if receiver.too_deep || receiver.multi_doc {
             return Err(invalid());
         }
     }
-    if receiver.too_deep {
+    if receiver.too_deep || receiver.multi_doc {
         return Err(invalid());
     }
     if receiver.anchors {
@@ -94,6 +116,7 @@ pub(crate) fn class_declaration(source: &str) -> DomainResult<Option<YamlValue>>
     #[derive(Default)]
     struct ClassReceiver {
         depth: usize,
+        documents: usize,
         root_mapping: bool,
         key: Option<String>,
         value: Option<YamlValue>,
@@ -103,6 +126,12 @@ pub(crate) fn class_declaration(source: &str) -> DomainResult<Option<YamlValue>>
     impl ClassReceiver {
         fn on_event(&mut self, event: Event<'_>) {
             match event {
+                Event::DocumentStart(_) => {
+                    self.documents += 1;
+                    if self.documents > 1 {
+                        self.ambiguous = true;
+                    }
+                }
                 Event::MappingStart(..) | Event::SequenceStart(..) => {
                     if self.depth == 0 {
                         self.ambiguous |=
@@ -123,6 +152,9 @@ pub(crate) fn class_declaration(source: &str) -> DomainResult<Option<YamlValue>>
                     }
                 }
                 Event::MappingEnd | Event::SequenceEnd => self.depth = self.depth.saturating_sub(1),
+                Event::Scalar(..) | Event::Alias(_) if self.depth == 0 => {
+                    self.ambiguous = true;
+                }
                 Event::Scalar(text, style, anchor, tag) if self.depth == 1 => {
                     let scalar = Scalar::parse_from_cow_and_metadata(text, style, tag.as_ref())
                         .and_then(|s| scalar_value(&s).ok());
@@ -180,6 +212,7 @@ pub(crate) fn recover_top_level_string(source: &str, target_key: &str) -> Option
     }
     let mut parser = Parser::new_from_str(source);
     let mut depth: usize = 0;
+    let mut documents: usize = 0;
     let mut root_mapping = false;
     let mut expect_value = false;
     let mut current_key_is_target = false;
@@ -191,7 +224,13 @@ pub(crate) fn recover_top_level_string(source: &str, target_key: &str) -> Option
             break;
         };
         match event {
-            Event::StreamStart | Event::DocumentStart(_) | Event::Nothing => {}
+            Event::StreamStart | Event::Nothing => {}
+            Event::DocumentStart(_) => {
+                documents += 1;
+                if documents > 1 {
+                    break;
+                }
+            }
             Event::DocumentEnd | Event::StreamEnd => break,
             Event::MappingStart(..) | Event::SequenceStart(..) => {
                 if depth == 0 {
@@ -219,6 +258,9 @@ pub(crate) fn recover_top_level_string(source: &str, target_key: &str) -> Option
                     return None;
                 }
                 if depth == 1 {
+                    if !expect_value && (text == "<<" || tag.is_some()) {
+                        return None;
+                    }
                     let scalar = Scalar::parse_from_cow_and_metadata(text, style, tag.as_ref())
                         .and_then(|s| scalar_value(&s).ok());
                     if expect_value {
@@ -346,4 +388,63 @@ pub fn encode(value: &YamlValue, original: Option<&str>, flow: bool) -> DomainRe
         }
     }
     serde_json::to_string(&json(value)).map_err(|_| invalid())
+}
+
+#[cfg(test)]
+mod parser_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn nested_anchored_sequences_fail_fast_without_loader_amplification() {
+        // 60 nested anchored sequences wrapping 20,000 items stays well below
+        // MAX_YAML_BYTES (1 MiB) and MAX_YAML_DEPTH (64), yet would amplify
+        // into hundreds of MB if `YamlLoader::anchor_map` kept cloning nodes.
+        let mut yaml = String::from("a: ");
+        for i in 1..=60 {
+            yaml.push_str(&format!("&a{i} ["));
+        }
+        for i in 0..20_000 {
+            if i > 0 {
+                yaml.push(',');
+            }
+            yaml.push('x');
+        }
+        for _ in 1..=60 {
+            yaml.push(']');
+        }
+        assert!(yaml.len() < MAX_YAML_BYTES);
+        assert_eq!(
+            parse(&yaml).unwrap_err(),
+            DomainError::validation(ValidationReason::FmNotWritable)
+        );
+    }
+
+    #[test]
+    fn multidoc_streams_and_cross_doc_aliases_and_merge_tags_fail_closed() {
+        let cross_doc_alias = "&a \"foo\"\n... # doc 1 end\ntitle: *a\n";
+        assert_eq!(
+            parse(cross_doc_alias).unwrap_err(),
+            DomainError::validation(ValidationReason::InvalidYaml)
+        );
+        assert_eq!(
+            class_declaration(cross_doc_alias).unwrap_err(),
+            DomainError::validation(ValidationReason::AmbiguousClass)
+        );
+
+        let two_docs = "\"first doc\"\n... # doc 1 end\ntitle: second\n";
+        assert_eq!(
+            parse(two_docs).unwrap_err(),
+            DomainError::validation(ValidationReason::InvalidYaml)
+        );
+        assert_eq!(
+            class_declaration(two_docs).unwrap_err(),
+            DomainError::validation(ValidationReason::AmbiguousClass)
+        );
+
+        let tagged_merge = "!!merge <<: *base\nid: 0123456789ab\n";
+        assert_eq!(recover_top_level_string(tagged_merge, "id"), None);
+
+        let second_doc_id = "title: first\n---\nid: 0123456789ab\n";
+        assert_eq!(recover_top_level_string(second_doc_id, "id"), None);
+    }
 }

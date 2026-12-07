@@ -2404,7 +2404,8 @@ async fn sqlite_claim_settlement_uncertain_retries_and_shutdown_dismisses_all_pe
         SubmitUserChatOutcome::Queued(_)
     ));
     // Force a second abandoned claim, shut down `supervisor_d`, then verify a
-    // restarted supervisor cleanly recovers via `RunOwnershipTransition::Recover`
+    // restarted supervisor sharing the same store cleanly clears the claim via
+    // `reclaim_local_abandoned_run` and registers via `RunOwnershipTransition::Vacant`
     // without needing any in-memory abandoned sidecar or shutdown drain.
     {
         let mut faults = fixture.projections.list_pending_faults.lock().unwrap();
@@ -2490,6 +2491,11 @@ async fn sqlite_claim_settlement_uncertain_retries_and_shutdown_dismisses_all_pe
             .active_run
             .is_none(),
         "restarted clustered supervisor must clear active_run_id after recovering abandoned run"
+    );
+    assert_eq!(
+        *cluster_auth_after.transitions.lock().unwrap(),
+        vec![RunOwnershipTransition::Vacant],
+        "same-store local abandoned reclaim must clear the claim before cluster registration (Vacant)"
     );
 
     fixture.close().await;

@@ -515,6 +515,293 @@ async fn exercise_chat_monotonic_taint_and_archived_closing_release(pg: bool) {
         .expect("pg/sqlite: active owner on archived Space must release claim cleanly");
     assert_eq!(closing_ok, FinishChatRunOutcome::Cleared);
 
+    // 4. Bitmask monotonicity (`TAINT_SECRET_CONTENT` preserved without fabricating
+    //    `TAINT_EXTERNAL_SPACE`, then monotonically ORed when `TAINT_EXTERNAL_SPACE` arrives).
+    let secret_thread = ChatThreadId::from_bytes([0xA7; 16]);
+    let secret_auth = fresh_human(&fixture).await.auth().clone();
+    secret_auth
+        .taint()
+        .mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
+    let secret_scope = SpaceContext::new(secret_auth, personal.scope().clone(), budget()).unwrap();
+    fixture
+        .canonical
+        .create_chat(
+            secret_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xA7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA7; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: secret_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "Secret Mask Thread".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let secret_entry = fixture
+        .canonical
+        .append_chat(
+            secret_scope,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xA7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA8; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: secret_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("secret bitmask append".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let reader_secret = fresh_human(&fixture).await.auth().clone();
+    fixture
+        .canonical
+        .read_chat(
+            SpaceContext::new(reader_secret.clone(), personal.scope().clone(), budget()).unwrap(),
+            ChatRead {
+                thread: secret_thread.clone(),
+                leaf: secret_entry.seq,
+                before: None,
+                after: None,
+                max_entries: PageLimit::new(10).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reader_secret.taint().bits(),
+        notarium_core::auth::TAINT_SECRET_CONTENT,
+        "pg={pg}: secret-only thread must preserve TAINT_SECRET_CONTENT without fabricating TAINT_EXTERNAL_SPACE"
+    );
+    let ext_append_auth = fresh_human(&fixture).await.auth().clone();
+    ext_append_auth.taint().mark_external_read();
+    let ext_entry = fixture
+        .canonical
+        .append_chat(
+            SpaceContext::new(ext_append_auth, personal.scope().clone(), budget()).unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xA7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA9; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: secret_thread.clone(),
+                    parent: secret_entry.seq,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("monotonic external append".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: true,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let reader_both = fresh_human(&fixture).await.auth().clone();
+    fixture
+        .canonical
+        .read_chat(
+            SpaceContext::new(reader_both.clone(), personal.scope().clone(), budget()).unwrap(),
+            ChatRead {
+                thread: secret_thread,
+                leaf: ext_entry.seq,
+                before: None,
+                after: None,
+                max_entries: PageLimit::new(10).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reader_both.taint().bits(),
+        notarium_core::auth::TAINT_EXTERNAL_SPACE | notarium_core::auth::TAINT_SECRET_CONTENT,
+        "pg={pg}: monotonic bitwise-OR must preserve both TAINT_SECRET_CONTENT and TAINT_EXTERNAL_SPACE"
+    );
+
+    // 5. SpaceGroup / Shared thread `append_chat` with foreign non-Instance `referenced_notes`
+    //    must reject with `CrossSpaceTainted` BEFORE probing note existence (both existing and
+    //    absent foreign notes return identical `CrossSpaceTainted`).
+    let fresh_owner = fresh_human(&fixture).await;
+    let oracle_space = fixture
+        .control
+        .create_space(
+            fresh_owner.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &fresh_owner, 0xAD).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xAD; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Active Shared Oracle Check".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let foreign_note = NoteId::from_bytes([0xAC; 16]);
+    fixture
+        .canonical
+        .create_note(
+            SpaceContext::new(
+                fresh_human(&fixture).await.auth().clone(),
+                personal.scope().clone(),
+                budget(),
+            )
+            .unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xAC; 16]),
+                    hash: ContentDigest::from_bytes([0xAC; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: foreign_note.clone(),
+                    parent: None,
+                    slug: "foreign-oracle-note".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Foreign Note\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let group_thread = ChatThreadId::from_bytes([0xAA; 16]);
+    fixture
+        .canonical
+        .create_chat(
+            SpaceContext::new(
+                fresh_human(&fixture).await.auth().clone(),
+                oracle_space.history.clone(),
+                budget(),
+            )
+            .unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: oracle_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xAA, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xAA; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: group_thread.clone(),
+                    kind: ChatThreadKind::SpaceGroup,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "Group No Oracle".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let absent_foreign_note = NoteId::from_bytes([0xAB; 16]);
+    for (idx, probe_note) in [foreign_note, absent_foreign_note].into_iter().enumerate() {
+        let probe_auth = fresh_human(&fixture).await.auth().clone();
+        let err = fixture
+            .canonical
+            .append_chat(
+                SpaceContext::new(probe_auth.clone(), oracle_space.history.clone(), budget())
+                    .unwrap(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: oracle_space.history.clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            0xAA,
+                            2 + idx as u8,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            1,
+                        ]),
+                        hash: ContentDigest::from_bytes([0xAB + idx as u8; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: AppendChat {
+                        thread: group_thread.clone(),
+                        parent: ThreadEntrySeq::ZERO,
+                        kind: ChatEntryKind::Human,
+                        body: ChatInputBody::Text("probe foreign ref".into()),
+                        tool_calls: Vec::new(),
+                        compacts_through: None,
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        referenced_notes: vec![NoteRef {
+                            space_id: personal.scope().space_id.clone(),
+                            note_id: probe_note,
+                        }],
+                        tainted: false,
+                    },
+                },
+            )
+            .await;
+        assert!(
+            matches!(err, Err(PortError::Domain(DomainError::CrossSpaceTainted))),
+            "pg={pg}: SpaceGroup foreign ref probe #{idx} must reject CrossSpaceTainted before probing note existence, got {:?}",
+            err.err()
+        );
+        assert!(
+            !probe_auth.taint().is_tainted(),
+            "pg={pg}: early SpaceGroup CrossSpaceTainted rejection must not probe foreign note rows"
+        );
+    }
+
     fixture.close().await;
 }
 
@@ -635,22 +922,32 @@ async fn exercise_two_phase_space_boundary_reads(pg: bool) {
     let sub_inc_auth = make_run(2);
     let sub_inc_err = event_bus
         .subscribe(
-            SpaceContext::new(sub_inc_auth.clone(), bad_scope, budget()).unwrap(),
+            SpaceContext::new(sub_inc_auth.clone(), bad_scope.clone(), budget()).unwrap(),
             ChangeCursor {
-                scope: foreign.history.clone(),
+                scope: bad_scope,
                 after: SpaceSeq::ZERO,
             },
         )
         .await;
-    assert!(sub_inc_err.is_err());
+    assert!(
+        matches!(
+            sub_inc_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+        ),
+        "pg={pg}: subscribe Phase-0 incarnation mismatch must return HistoryIncarnationMismatch, got {:?}",
+        sub_inc_err.err()
+    );
     assert!(
         !sub_inc_auth.taint().is_tainted(),
         "pg={pg}: subscribe Phase-0 incarnation mismatch must not taint"
     );
 
     // Phase 1 post-boundary: missing note, InvalidCutoff on read_changes & subscribe,
-    // missing job, empty list_jobs, and zero-hit search MUST all commit BranchTaint
-    // on foreign Space; paired primary-Space controls MUST stay untainted.
+    // post-boundary CursorStale on list_child_folders, resolve_folder_alias miss,
+    // hydrate_live_visible_chat_hits miss, and zero-hit search MUST all commit BranchTaint
+    // on foreign Space (while get_job/list_jobs reject in Phase 0 for pinned AgentRun);
+    // paired primary-Space controls MUST stay untainted.
     let missing_note = NoteId::from_bytes([0xB4; 16]);
     for (label, is_foreign, scope) in [
         ("primary", false, personal.scope().clone()),
@@ -825,6 +1122,69 @@ async fn exercise_two_phase_space_boundary_reads(pg: bool) {
             auth_children.taint().is_tainted(),
             is_foreign,
             "pg={pg}: {label} list_child_folders empty taint mismatch"
+        );
+
+        let auth_children_stale = make_run(if is_foreign { 31 } else { 41 });
+        let stale_children = fixture
+            .canonical
+            .list_child_folders(
+                SpaceContext::new(auth_children_stale.clone(), scope.clone(), budget()).unwrap(),
+                None,
+                None,
+                Some(SpaceSeq::new(999_999).unwrap()),
+                PageLimit::new(10).unwrap(),
+            )
+            .await;
+        assert!(
+            matches!(
+                stale_children,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::CursorStale
+            ),
+            "pg={pg}: {label} future at_seq must return CursorStale, got {:?}",
+            stale_children.err()
+        );
+        assert_eq!(
+            auth_children_stale.taint().is_tainted(),
+            is_foreign,
+            "pg={pg}: {label} post-boundary CursorStale on list_child_folders taint mismatch"
+        );
+
+        let auth_alias = make_run(if is_foreign { 32 } else { 42 });
+        let alias_miss = fixture
+            .canonical
+            .resolve_folder_alias(
+                SpaceContext::new(auth_alias.clone(), scope.clone(), budget()).unwrap(),
+                None,
+                "no-such-folder-alias",
+            )
+            .await
+            .unwrap();
+        assert!(alias_miss.is_none());
+        assert_eq!(
+            auth_alias.taint().is_tainted(),
+            is_foreign,
+            "pg={pg}: {label} resolve_folder_alias miss taint mismatch"
+        );
+
+        let auth_chat_hits = make_run(if is_foreign { 33 } else { 43 });
+        let (chat_hits, chat_trunc) = fixture
+            .canonical
+            .hydrate_live_visible_chat_hits(
+                &SpaceContext::new(auth_chat_hits.clone(), scope.clone(), budget()).unwrap(),
+                &[(
+                    ChatThreadId::from_bytes([0xB9; 16]),
+                    ThreadEntrySeq::new(1).unwrap(),
+                )],
+                PageLimit::new(5).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(chat_hits.is_empty() && !chat_trunc);
+        assert_eq!(
+            auth_chat_hits.taint().is_tainted(),
+            is_foreign,
+            "pg={pg}: {label} hydrate_live_visible_chat_hits empty taint mismatch"
         );
 
         let auth_search = make_run(if is_foreign { 16 } else { 26 });
@@ -1151,22 +1511,51 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
                 approved_abilities: Some(ApprovedAbilitiesPin {
                     abilities: batch_abilities.clone(),
                     auth: Some(unnarrowed_keeper.clone()),
+                    shadow_check_mutes: None,
                 }),
             },
             Cancellation::default(),
         )
         .await
         .expect("pg/sqlite: Instance + 20 Space approved_abilities must pass acquire_egress under Skill-stripped Keeper");
+    assert!(
+        ok_lease
+            .verified_spaces()
+            .iter()
+            .any(|s| s.id == personal_scope.scope().space_id),
+        "pg={pg}: verified_spaces must include primary personal Space"
+    );
+    assert!(
+        !ok_lease
+            .verified_spaces()
+            .iter()
+            .any(|s| s.id == inst_space_id),
+        "pg={pg}: verified_spaces must strictly exclude ability-only Instance Space"
+    );
     ok_lease.close().await.unwrap();
 
-    // 2. Isolation proof: a chat entry whose `BranchEgressScope` claims the
-    //    Instance Space MUST fail closed under `skill_stripped_keeper` even when
-    //    `approved_abilities` loads the Instance Space into `AbilitySpaces`!
+    // 2. Non-vacuous `DisclosureSpaces` vs `AbilitySpaces` isolation proof:
+    //    Bind a `KeeperLog` thread on a Keeper that DOES hold `Viewer(Skill)` on
+    //    `inst_space_id`. With `extra_spaces: {inst_space_id}` (positive control),
+    //    `acquire_egress` MUST succeed; with `extra_spaces: empty` and
+    //    `approved_abilities: [inst_ref]` (loading `inst_space_id` into `AbilitySpaces`
+    //    only), `verify_chat_branch_egress_scopes_tx` MUST fail specifically with
+    //    `ValidationReason::SourceMismatch`.
     let iso_thread = ChatThreadId::from_bytes([0xC7; 16]);
+    let keeper_with_log = unnarrowed_keeper
+        .clone()
+        .with_verified_keeper_log(iso_thread.clone())
+        .unwrap();
+    let keeper_log_ctx = SpaceContext::new(
+        keeper_with_log.clone(),
+        personal_scope.scope().clone(),
+        budget(),
+    )
+    .unwrap();
     fixture
         .canonical
         .create_chat(
-            personal_scope.clone(),
+            keeper_log_ctx.clone(),
             Mutation {
                 identity: CommandIdentity {
                     scope: personal_scope.scope().clone(),
@@ -1179,46 +1568,21 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
                 preconditions: Preconditions::default(),
                 input: CreateChat {
                     thread: iso_thread.clone(),
-                    kind: ChatThreadKind::Personal,
+                    kind: ChatThreadKind::KeeperLog,
                     owner: owner_id.clone(),
                     project_folder: None,
-                    title: "Isolation Chat".into(),
+                    title: "Isolation Keeper Log".into(),
                 },
             },
         )
         .await
         .unwrap();
-    let chat_run = AgentRunId::from_bytes([0xC8; 16]);
-    let chat_run_auth = human
-        .auth()
-        .for_agent_run(
-            chat_run.clone(),
-            personal_scope.scope().space_id.clone(),
-            ChatAudience::Personal,
-            human.auth().spaces().clone(),
-        )
-        .unwrap();
-    let chat_run_ctx =
-        SpaceContext::new(chat_run_auth, personal_scope.scope().clone(), budget()).unwrap();
-    fixture
-        .canonical
-        .claim_active_run(
-            chat_run_ctx.clone(),
-            notarium_core::ports::ClaimChatRun {
-                thread: iso_thread.clone(),
-                run: chat_run,
-                expected_leaf: ThreadEntrySeq::ZERO,
-                previous_run: None,
-            },
-        )
-        .await
-        .unwrap();
     let mut scope_with_inst = BranchEgressScope::default();
-    scope_with_inst.space_metadata.insert(inst_space_id);
+    scope_with_inst.space_metadata.insert(inst_space_id.clone());
     let chat_entry = fixture
         .canonical
         .append_chat(
-            chat_run_ctx,
+            keeper_log_ctx.clone(),
             Mutation {
                 identity: CommandIdentity {
                     scope: personal_scope.scope().clone(),
@@ -1233,7 +1597,7 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
                     thread: iso_thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Model,
-                    body: ChatInputBody::Text("chat touching instance".into()),
+                    body: ChatInputBody::Text("keeper log touching instance".into()),
                     tool_calls: Vec::new(),
                     compacts_through: None,
                     egress_delta: Some(scope_with_inst),
@@ -1251,7 +1615,7 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
     let chat_origin = fixture
         .canonical
         .read_chat_contents(
-            personal_scope.clone(),
+            keeper_log_ctx,
             notarium_core::ports::ChatContentRead {
                 thread: iso_thread,
                 leaf: chat_entry.seq,
@@ -1262,10 +1626,31 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
         .unwrap()[0]
         .content
         .origin();
+    let mut positive_lease = fixture
+        .canonical
+        .acquire_egress(
+            AccountContext::new(keeper_with_log.clone(), budget()),
+            ProviderEgressRequest {
+                origins: vec![chat_origin.clone()],
+                primary: personal_scope.scope().clone(),
+                project: None,
+                extra_spaces: BTreeSet::from([inst_space_id.clone()]),
+                project_folders: BTreeSet::new(),
+                approved_abilities: Some(ApprovedAbilitiesPin {
+                    abilities: vec![inst_ref.clone()],
+                    auth: None,
+                    shadow_check_mutes: None,
+                }),
+            },
+            Cancellation::default(),
+        )
+        .await
+        .expect("pg/sqlite: paired positive control with extra_spaces={inst} must succeed");
+    positive_lease.close().await.unwrap();
     let overlap_err = fixture
         .canonical
         .acquire_egress(
-            AccountContext::new(skill_stripped_keeper.clone(), budget()),
+            AccountContext::new(keeper_with_log, budget()),
             ProviderEgressRequest {
                 origins: vec![chat_origin],
                 primary: personal_scope.scope().clone(),
@@ -1274,7 +1659,8 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
                 project_folders: BTreeSet::new(),
                 approved_abilities: Some(ApprovedAbilitiesPin {
                     abilities: vec![inst_ref.clone()],
-                    auth: Some(unnarrowed_keeper.clone()),
+                    auth: None,
+                    shadow_check_mutes: None,
                 }),
             },
             Cancellation::default(),
@@ -1283,14 +1669,161 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
     assert!(
         matches!(
             overlap_err,
-            Err(PortError::Domain(
-                DomainError::ResourceNotFound
-                    | DomainError::AccessDenied
-                    | DomainError::ValidationFailed { .. }
-            ))
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::SourceMismatch
         ),
-        "pg={pg}: AbilitySpaces must never satisfy DisclosureSpaces for chat BranchEgressScope, got {:?}",
+        "pg={pg}: AbilitySpaces must never satisfy DisclosureSpaces for chat BranchEgressScope (expected SourceMismatch), got {:?}",
         overlap_err.err()
+    );
+
+    // 2b. Atomic schedule-shadowing check inside `acquire_egress` (`shadow_check_mutes: Some`):
+    //     a Space Role slug-linking `[[inst-keeper-skill]]` passes when unshadowed and fails
+    //     closed with `AccessDenied` once a shadowing Space skill `inst-keeper-skill` is created.
+    let role_note = NoteId::from_bytes([0xC2, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+    let role_created = fixture
+        .canonical
+        .create_note(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xC2, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xCA; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: role_note.clone(),
+                    parent: Some(personal_ab_dir.clone()),
+                    slug: "shadow-check-role".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: role\nname: shadow-check-role\ndescription: Role with slug link\nskills:\n  - inst-keeper-skill\n---\nRole body.\n"
+                        .into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let role_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: personal_scope.scope().space_id.clone(),
+                note_id: role_note.clone(),
+            },
+        },
+        revision: role_created.revision,
+        scope: AbilityScope::Space(personal_scope.scope().space_id.clone()),
+    };
+    let shadow_keeper = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner_id.clone(),
+            GrantId::from_bytes([0xCB; 16]),
+            unnarrowed_keeper.spaces().clone(),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::ScheduledRun {
+            schedule: ScheduleId::from_bytes([0xCC; 16]),
+            run: AgentRunId::from_bytes([0xCD; 16]),
+            lease: LeaseEpoch::new(1).unwrap(),
+        })
+        .with_instance_space(Some(inst_space_id.clone())),
+    )
+    .for_keeper(
+        AgentRunId::from_bytes([0xCD; 16]),
+        personal_scope.scope().space_id.clone(),
+        None,
+        BTreeSet::from([
+            NoteRef {
+                space_id: personal_scope.scope().space_id.clone(),
+                note_id: role_note,
+            },
+            NoteRef {
+                space_id: inst_space_id.clone(),
+                note_id: inst_skill_note,
+            },
+        ]),
+    )
+    .unwrap();
+    let mut unshadowed_lease = fixture
+        .canonical
+        .acquire_egress(
+            AccountContext::new(shadow_keeper.clone(), budget()),
+            ProviderEgressRequest {
+                origins: vec![doc_snap.document.origin()],
+                primary: personal_scope.scope().clone(),
+                project: None,
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::new(),
+                approved_abilities: Some(ApprovedAbilitiesPin {
+                    abilities: vec![role_ref.clone(), inst_ref.clone()],
+                    auth: None,
+                    shadow_check_mutes: Some(BTreeSet::new()),
+                }),
+            },
+            Cancellation::default(),
+        )
+        .await
+        .expect("pg/sqlite: unshadowed role+instance skill must pass atomic shadow check");
+    unshadowed_lease.close().await.unwrap();
+    // Create a higher-precedence Space skill shadowing `inst-keeper-skill`.
+    let shadow_note = NoteId::from_bytes([0xC2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10]);
+    fixture
+        .canonical
+        .create_note(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xC2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xCE; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: shadow_note,
+                    parent: Some(personal_ab_dir.clone()),
+                    slug: "inst-keeper-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: skill\nname: inst-keeper-skill\ndescription: Shadowing Space skill\n---\nShadowed.\n"
+                        .into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let shadowed_err = fixture
+        .canonical
+        .acquire_egress(
+            AccountContext::new(shadow_keeper, budget()),
+            ProviderEgressRequest {
+                origins: vec![doc_snap.document.origin()],
+                primary: personal_scope.scope().clone(),
+                project: None,
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::new(),
+                approved_abilities: Some(ApprovedAbilitiesPin {
+                    abilities: vec![role_ref, inst_ref.clone()],
+                    auth: None,
+                    shadow_check_mutes: Some(BTreeSet::new()),
+                }),
+            },
+            Cancellation::default(),
+        )
+        .await;
+    assert!(
+        matches!(
+            shadowed_err,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "pg={pg}: higher-precedence shadowing Space skill must fail closed in acquire_egress, got {:?}",
+        shadowed_err.err()
     );
 
     // 3. Non-Keeper principal passing `approved_abilities: Some(...)` must fail closed.
@@ -1307,6 +1840,7 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
                 approved_abilities: Some(ApprovedAbilitiesPin {
                     abilities: vec![inst_ref],
                     auth: None,
+                    shadow_check_mutes: None,
                 }),
             },
             Cancellation::default(),
@@ -1357,6 +1891,7 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
                 approved_abilities: Some(ApprovedAbilitiesPin {
                     abilities: batch_abilities,
                     auth: Some(unnarrowed_keeper),
+                    shadow_check_mutes: None,
                 }),
             },
             Cancellation::default(),
@@ -1377,7 +1912,17 @@ async fn exercise_egress_approved_abilities_isolation_and_batch_queries(pg: bool
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_abandoned_claim_repeated_recovery() {
     let _guard = support::AUTH_TEST_LOCK.lock().await;
-    let fixture = RuntimeFixture::open_named(false, "abandoned_repeat_v3").await;
+    Box::pin(exercise_abandoned_claim_repeated_recovery(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_abandoned_claim_repeated_recovery() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(exercise_abandoned_claim_repeated_recovery(true)).await;
+}
+
+async fn exercise_abandoned_claim_repeated_recovery(pg: bool) {
+    let fixture = RuntimeFixture::open_named(pg, "abandoned_repeat").await;
     let owner = fresh_human(&fixture).await;
     let actor = owner.auth().principal().clone();
     let personal = fixture.personal_scope().await;
@@ -1610,7 +2155,12 @@ async fn sqlite_abandoned_claim_repeated_recovery() {
         .unwrap();
     assert!(
         final_branch.thread.active_run.is_none(),
-        "final clean run must clear active_run_id after 6 consecutive abandoned recoveries"
+        "pg={pg}: final clean run must clear active_run_id after 6 consecutive abandoned recoveries"
+    );
+    assert_eq!(
+        fixture.revocations.pending_credential_count(),
+        0,
+        "pg={pg}: reclaim_local_abandoned_run must retire all cancelled PendingCredentials from RevocationHub"
     );
 
     supervisor.shutdown();
@@ -1765,7 +2315,7 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                 preconditions: Preconditions::default(),
                 input: CreateNote {
                     note: hidden_id.clone(),
-                    parent: Some(proj_id),
+                    parent: Some(proj_id.clone()),
                     slug: "hidden-secret-target".into(),
                     class: DocClass::AgentMemory,
                     carrier: "# Hidden Secret Target\n\nSecret memory.\n".into(),
@@ -1822,14 +2372,15 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
         "pg={pg}: authored toTitle must never record another note in egress witnesses"
     );
 
-    // 2. All 5 self-claim forms on `src_id` MUST fail `InvalidQuery` via both MCP
-    //    and direct atomic canonical `link` / `link_many`.
+    // 2. All 6 self-claim forms on `src_id` (including `note_aliases.old_title_norm`)
+    //    MUST fail `InvalidQuery` via both MCP and direct atomic canonical `link` / `link_many`.
     for (idx, self_name) in [
         "renamed-source-leaf",
         "Renamed Source Title",
         "my-fm-self-slug",
         "FM Self Alias",
         "source-leaf",
+        "Initial Source Title",
     ]
     .into_iter()
     .enumerate()
@@ -1979,7 +2530,7 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
             Mutation {
                 identity: CommandIdentity {
                     scope: personal.scope().clone(),
-                    actor,
+                    actor: actor.clone(),
                     key: replay_key,
                     hash: replay_hash,
                 },
@@ -1998,11 +2549,156 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
         );
     assert_eq!(replayed.receipt, committed_future);
 
-    // 3. Direct `InAppProvider` tools targeting unconsented `AgentMemory` note `hidden_id`
-    //    MUST collapse to `ResourceNotFound` (never `ClassEgressForbidden`), while
-    //    `get_ability("system:research")` without `Skill` consent STILL returns
-    //    `ClassEgressForbidden` (paired positive control!).
+    // 3. Direct `InAppProvider` tools:
+    //    (a) under a consented primary provider (`local`), targeting a secondary
+    //        Space with NO provider attachment (so `narrow_auth_for_provider` passes
+    //        on `personal`, the tool runs, `provider_selection` on the secondary
+    //        Space returns `ProviderConsentRequired`/`Unavailable`/`None`, and ONLY
+    //        `ToolCallContext::collapse_hidden` collapses to `ResourceNotFound`),
+    //        `get_note`, `link`, `edit_note`, `move_note`, and `remember_about_project`
+    //        MUST all collapse to `ResourceNotFound`;
+    //    (b) under consented provider (`UserDoc` only), `get_note` + mutators on
+    //        unconsented `AgentMemory` note `hidden_id` collapse to `ResourceNotFound`;
+    //    (c) project-scoped `InAppProvider` calling `remember_about_user` MUST return
+    //        `ResourceNotFound` (not `SpaceReadOnly`);
+    //    (d) paired positive controls: `get_ability("system:research")` without `Skill`
+    //        consent and `ExternalMcp search(class=encrypted-note)` preserve
+    //        `ClassEgressForbidden`.
+    let unconsented_space = fixture
+        .control
+        .create_space(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 0xE9).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xE9; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Unconsented Secondary".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let human = fresh_human(&fixture).await;
+    let unconsented_rec = fixture
+        .canonical
+        .read_space(&unconsented_space.history.space_id)
+        .await
+        .unwrap();
+    let unconsented_proj =
+        FolderId::from_bytes([0xE9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: unconsented_space.history.clone(),
+            active_epoch: unconsented_rec.active_epoch,
+            folder_id: unconsented_proj.clone(),
+            parent: Some(unconsented_rec.root_folder_id.clone()),
+            slug: "hidden-proj".into(),
+            display_name: "Hidden Project".into(),
+            is_project: true,
+            project_slug: Some("hidden-proj".into()),
+            actor: actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let unconsented_note = NoteId::from_bytes([0xE9, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    let unconsented_scope = SpaceContext::new(
+        human.auth().clone(),
+        unconsented_space.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    fixture
+        .canonical
+        .create_note(
+            unconsented_scope,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: unconsented_space.history.clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE9, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE9; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: unconsented_note.clone(),
+                    parent: Some(unconsented_proj),
+                    slug: "unconsented-note".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Unconsented Note\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let unconsented_proj_handle = format!("{}/hidden-proj", unconsented_space.slug);
+    let multi_space_run_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE9; 16]),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let unconsented_ctx = |tag: u8| McpInvocationContext {
+        account: AccountContext::new(multi_space_run_auth.clone(), budget()),
+        target: EgressTarget::InAppProvider {
+            provider: local.resource.id.clone(),
+            model: local.model.clone(),
+            primary_project: None,
+        },
+        request_key: CommandKey::from_bytes([0xE9, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+    };
     for (idx, (tool, args)) in [
+        ("get_note", json!({ "ref": unconsented_note })),
+        (
+            "link",
+            json!({ "from": unconsented_note, "relation": "references", "toTitle": "Other" }),
+        ),
+        (
+            "link",
+            json!({ "from": src_id, "relation": "references", "to": unconsented_note }),
+        ),
+        (
+            "edit_note",
+            json!({ "ref": unconsented_note, "operation": "replace", "content": "# Y\n" }),
+        ),
+        (
+            "move_note",
+            json!({ "ref": unconsented_note, "toFolder": "hidden-proj" }),
+        ),
+        (
+            "remember_about_project",
+            json!({
+                "project": unconsented_proj_handle,
+                "observation": "unconsented obs",
+                "versionToken": RevisionId::from_bytes([0xED; 16]),
+            }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let err = local
+            .registry
+            .call_tool(unconsented_ctx(1 + idx as u8), tool, args)
+            .await;
+        assert!(
+            matches!(err, Err(PortError::Domain(DomainError::ResourceNotFound))),
+            "pg={pg}: unconsented secondary-space InAppProvider {tool} must collapse via ToolCallContext::collapse_hidden to ResourceNotFound, got {:?}",
+            err.err()
+        );
+    }
+
+    for (idx, (tool, args)) in [
+        ("get_note", json!({ "ref": hidden_id })),
         (
             "link",
             json!({ "from": hidden_id, "relation": "references", "toTitle": "Other" }),
@@ -2041,6 +2737,48 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
             err.err()
         );
     }
+
+    let mut proj_scoped_spaces = human.auth().spaces().clone();
+    proj_scoped_spaces
+        .get_mut(&personal.scope().space_id)
+        .unwrap()
+        .project_root = Some(proj_id.clone());
+    let proj_run_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xEA; 16]),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            proj_scoped_spaces,
+        )
+        .unwrap();
+    let user_mem_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(proj_run_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: Some(notarium_core::model::FolderRef {
+                        space_id: personal.scope().space_id.clone(),
+                        folder_id: proj_id,
+                    }),
+                },
+                request_key: CommandKey::from_bytes([0xEA; 16]),
+            },
+            "remember_about_user",
+            json!({ "observation": "project-confined user memory probe" }),
+        )
+        .await;
+    assert!(
+        matches!(
+            user_mem_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: project-scoped InAppProvider remember_about_user must collapse to ResourceNotFound (not SpaceReadOnly), got {:?}",
+        user_mem_err.err()
+    );
 
     let sys_err = local
         .registry

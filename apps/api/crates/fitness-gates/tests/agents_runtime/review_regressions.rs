@@ -22114,6 +22114,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                     notarium_core::ports::ApprovedAbilitiesPin {
                         abilities: approved,
                         auth,
+                        shadow_check_mutes: None,
                     },
                 ),
             }

@@ -435,15 +435,13 @@ fn is_editable(call: &ToolCallContext<'_>, summary: &AbilitySummary) -> bool {
     editable
 }
 
-pub(super) fn unique_best_precedence(
-    matches: Vec<AbilitySummary>,
-) -> Result<Option<AbilitySummary>, PortError> {
+pub(super) fn best_precedence_candidates(matches: Vec<AbilitySummary>) -> Vec<AbilitySummary> {
     let Some(best_prec) = matches
         .iter()
         .map(|item| item.reference.scope.precedence())
         .min()
     else {
-        return Ok(None);
+        return Vec::new();
     };
     let mut best = Vec::new();
     let mut seen_ids = BTreeSet::new();
@@ -454,6 +452,13 @@ pub(super) fn unique_best_precedence(
             best.push(item);
         }
     }
+    best
+}
+
+pub(super) fn unique_best_precedence(
+    matches: Vec<AbilitySummary>,
+) -> Result<Option<AbilitySummary>, PortError> {
+    let best = best_precedence_candidates(matches);
     if best.len() > 1 {
         return Err(invalid(ValidationReason::InvalidState));
     }
@@ -747,7 +752,7 @@ async fn collect_candidates_in_scope(
         match call
             .registry
             .catalog
-            .list_space_abilities(call.refresh_space(&ctx)?.with_preflight_taint(), None)
+            .list_space_abilities(call.refresh_space(&ctx)?, None)
             .await
         {
             Ok(items) => {
@@ -770,10 +775,7 @@ async fn collect_candidates_in_scope(
         match call
             .registry
             .catalog
-            .list_space_abilities(
-                call.refresh_space(&ctx)?.with_preflight_taint(),
-                proj_folder.clone(),
-            )
+            .list_space_abilities(call.refresh_space(&ctx)?, proj_folder.clone())
             .await
         {
             Ok(items) => {
@@ -796,7 +798,7 @@ async fn collect_candidates_in_scope(
                     .registry
                     .catalog
                     .projects(
-                        call.refresh_space(&ctx)?.with_preflight_taint(),
+                        call.refresh_space(&ctx)?,
                         ControlPageRequest::new(128, cursor.clone())?,
                     )
                     .await
@@ -817,10 +819,7 @@ async fn collect_candidates_in_scope(
                     match call
                         .registry
                         .catalog
-                        .list_project_abilities(
-                            call.refresh_space(&ctx)?.with_preflight_taint(),
-                            batch_projects,
-                        )
+                        .list_project_abilities(call.refresh_space(&ctx)?, batch_projects)
                         .await
                     {
                         Ok(items) => {
@@ -867,7 +866,7 @@ async fn collect_candidates_in_scope(
             let Some(scope) = cached else {
                 continue;
             };
-            let refreshed = call.refresh_space(&scope)?.with_preflight_taint();
+            let refreshed = call.refresh_space(&scope)?;
             match corpus::note_metadata_visible_preflight(call, &refreshed, meta).await {
                 Ok(()) => admitted.push(item),
                 Err(err) if corpus::hidden(&err) => {}
@@ -1341,7 +1340,7 @@ async fn parse_explicit_identity_scoped(
                 .registry
                 .catalog
                 .note(
-                    call.account().with_preflight_taint(),
+                    call.account(),
                     NoteRef {
                         space_id: space_id.clone(),
                         note_id: note_id.clone(),
@@ -1365,7 +1364,7 @@ async fn parse_explicit_identity_scoped(
                     .registry
                     .catalog
                     .note(
-                        call.account().with_preflight_taint(),
+                        call.account(),
                         NoteRef {
                             space_id: instance_space.clone(),
                             note_id,
@@ -1537,7 +1536,17 @@ async fn resolve_ability(
                     })
         })
         .collect();
-    let best = unique_best_precedence(matches)?.ok_or(DomainError::ResourceNotFound)?;
+    let mut best = best_precedence_candidates(matches);
+    if best.len() > 1 {
+        if call.is_in_app() {
+            for candidate in &best {
+                let _ = record_omitted_skill_metadata(call, candidate).await?;
+            }
+        }
+        call.commit_staged_taint();
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let best = best.pop().ok_or(DomainError::ResourceNotFound)?;
     let muted = mutes.contains(&best.reference.identity);
     Ok(ResolvedAbility {
         summary: best,
@@ -1713,9 +1722,38 @@ pub(super) async fn resolve_attached_skills_with<A, F, Fut>(
     account: A,
     instance_space: Option<&SpaceId>,
     allow_system: bool,
+    space_ctx: F,
+    role: &AbilitySummary,
+    mutes: &BTreeSet<AbilityIdentity>,
+) -> Result<Vec<AbilitySummary>, PortError>
+where
+    A: Fn() -> AccountContext,
+    F: FnMut(&SpaceId) -> Fut,
+    Fut: std::future::Future<Output = Result<SpaceContext, PortError>>,
+{
+    resolve_attached_skills_inner(
+        catalog,
+        account,
+        instance_space,
+        allow_system,
+        space_ctx,
+        role,
+        mutes,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_attached_skills_inner<A, F, Fut>(
+    catalog: &dyn notarium_core::ports::ControlCatalogPort,
+    account: A,
+    instance_space: Option<&SpaceId>,
+    allow_system: bool,
     mut space_ctx: F,
     role: &AbilitySummary,
     mutes: &BTreeSet<AbilityIdentity>,
+    in_app_call: Option<&ToolCallContext<'_>>,
 ) -> Result<Vec<AbilitySummary>, PortError>
 where
     A: Fn() -> AccountContext,
@@ -1823,6 +1861,45 @@ where
                                 Err(err) => return Err(err),
                             }
                         }
+                        if let Some(call) = in_app_call
+                            && call.is_in_app()
+                        {
+                            let mut space_cache: BTreeMap<SpaceId, Option<SpaceContext>> =
+                                BTreeMap::new();
+                            let mut visible = Vec::with_capacity(items.len());
+                            for item in items {
+                                let Some(meta) = &item.metadata else {
+                                    visible.push(item);
+                                    continue;
+                                };
+                                let space_id = meta.reference().space_id.clone();
+                                let cached = if let Some(entry) = space_cache.get(&space_id) {
+                                    entry.clone()
+                                } else {
+                                    let fetched = match session::space(call, &space_id).await {
+                                        Ok(scope) => Some(scope),
+                                        Err(err) if corpus::hidden(&err) => None,
+                                        Err(err) => return Err(err),
+                                    };
+                                    space_cache.insert(space_id, fetched.clone());
+                                    fetched
+                                };
+                                let Some(scope) = cached else {
+                                    continue;
+                                };
+                                let refreshed = call.refresh_space(&scope)?;
+                                match corpus::note_metadata_visible_preflight(
+                                    call, &refreshed, meta,
+                                )
+                                .await
+                                {
+                                    Ok(()) => visible.push(item),
+                                    Err(err) if corpus::hidden(&err) => {}
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                            items = visible;
+                        }
                         slug_pool.insert(items)
                     }
                 };
@@ -1833,6 +1910,14 @@ where
                 let winners =
                     notarium_core::ports::select_best_slug_matches(role, slug, &unmuted_refs);
                 if winners.len() > 1 {
+                    if let Some(call) = in_app_call {
+                        if call.is_in_app() {
+                            for winner in &winners {
+                                let _ = record_omitted_skill_metadata(call, winner).await?;
+                            }
+                        }
+                        call.commit_staged_taint();
+                    }
                     return Err(invalid(ValidationReason::InvalidState));
                 }
                 winners.into_iter().next().cloned()
@@ -1862,21 +1947,18 @@ async fn resolve_attached_skills(
     role: &AbilitySummary,
     mutes: &BTreeSet<AbilityIdentity>,
 ) -> Result<Vec<AbilitySummary>, PortError> {
-    resolve_attached_skills_with(
+    resolve_attached_skills_inner(
         call.registry.catalog.as_ref(),
         || call.account(),
         call.auth.instance_space(),
         in_app_allows_system_abilities(call),
         |space_id| {
             let space_id = space_id.clone();
-            async move {
-                Ok(session::space(call, &space_id)
-                    .await?
-                    .with_preflight_taint())
-            }
+            async move { session::space(call, &space_id).await }
         },
         role,
         mutes,
+        Some(call),
     )
     .await
 }
@@ -2833,7 +2915,7 @@ pub async fn bind_chat_role(
             .map(|p| p.folder_id.clone());
         match registry
             .catalog
-            .list_space_abilities(primary.with_preflight_taint(), proj_folder)
+            .list_space_abilities(primary.clone(), proj_folder)
             .await
         {
             Ok(items) => candidates.extend(items),

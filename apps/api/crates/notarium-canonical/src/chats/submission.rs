@@ -33,7 +33,7 @@ impl StoredUserChatSubmissionV1 {
     ) -> SubmitUserChatOutcome {
         match self {
             Self::Appended(entry) => {
-                if entry.value.tainted {
+                if entry.value.tainted && !auth.taint().is_tainted() {
                     auth.taint().mark_external_read();
                 }
                 SubmitUserChatOutcome::Appended(entry.into_committed_with_replay(replayed))
@@ -77,7 +77,7 @@ pub(super) fn identity(
         COMMAND,
         fingerprint.finalize().as_bytes(),
     )
-    .for_chat_leaf(ctx.auth(), &request.thread, request.expected_leaf))
+    .for_chat(ctx.auth(), &request.thread, Vec::new()))
 }
 
 pub(super) async fn lookup(
@@ -218,8 +218,8 @@ pub(super) async fn submit(
     let discard = staged.as_ref().and_then(StagedBlobTicket::discard);
     let owned = store.clone();
     let auth = ctx.auth().clone();
-    let conflict_tainted = Arc::new(AtomicBool::new(false));
-    let observe_conflict_taint = Arc::clone(&conflict_tainted);
+    let conflict_taint_bits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let observe_conflict_taint = Arc::clone(&conflict_taint_bits);
     let intent = PreparedWriteIntent {
         scope: space.scope,
         active_epoch: space.active_epoch,
@@ -249,17 +249,15 @@ pub(super) async fn submit(
     match result {
         Ok((stored, replayed)) => Ok(stored.into_outcome_with_replay(ctx.auth(), replayed)),
         Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {
-            if conflict_tainted.load(Ordering::Acquire) {
-                ctx.auth().taint().mark_external_read();
-            }
+            let bits = conflict_taint_bits.load(Ordering::Acquire);
+            ctx.auth().taint().mark_bits(bits);
             Ok(SubmitUserChatOutcome::Changed)
         }
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::InvalidLimit =>
         {
-            if conflict_tainted.load(Ordering::Acquire) {
-                ctx.auth().taint().mark_external_read();
-            }
+            let bits = conflict_taint_bits.load(Ordering::Acquire);
+            ctx.auth().taint().mark_bits(bits);
             Ok(SubmitUserChatOutcome::Full {
                 limit: PENDING_CHAT_QUEUE_LIMIT,
             })
@@ -297,7 +295,7 @@ async fn submit_tx(
     auth: EngineAuthContext,
     request: SubmitUserChatInput,
     staged: Option<StagedBlobTicket>,
-    conflict_tainted: Arc<AtomicBool>,
+    conflict_taint_bits: Arc<std::sync::atomic::AtomicU32>,
 ) -> Result<ItemCommitArtifacts, PortError> {
     let scope = &item_ctx.scope;
     let space = load_space_record(tx, &scope.space_id).await?;
@@ -309,26 +307,20 @@ async fn submit_tx(
         lineage: None,
     };
     if head.head_leaf_seq != request.expected_leaf {
-        if leaf_taint.will_taint() {
-            conflict_tainted.store(true, Ordering::Release);
-        }
+        conflict_taint_bits.fetch_or(leaf_taint.bits(), Ordering::Release);
         leaf_taint.discard();
         return Err(changed().into());
     }
     if let Some(run) = &head.active_run_id {
         if queue::authorize_run_claim(store, &space, &head, run).is_err() {
-            if leaf_taint.will_taint() {
-                conflict_tainted.store(true, Ordering::Release);
-            }
+            conflict_taint_bits.fetch_or(leaf_taint.bits(), Ordering::Release);
             leaf_taint.discard();
             return Err(changed().into());
         }
         let count =
             queue_admission_count_tx(tx, &scope.space_id, &request.thread, &request.id).await?;
         if count >= i64::from(PENDING_CHAT_QUEUE_LIMIT) {
-            if leaf_taint.will_taint() {
-                conflict_tainted.store(true, Ordering::Release);
-            }
+            conflict_taint_bits.fetch_or(leaf_taint.bits(), Ordering::Release);
             leaf_taint.discard();
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
         }
@@ -378,6 +370,7 @@ async fn submit_tx(
             proposal: None,
             staged,
             receipt_kind: UserInputReceipt::Submission,
+            boundary_taint_bits: conflict_taint_bits,
         },
     )
     .await

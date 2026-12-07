@@ -505,13 +505,7 @@ impl<'a> Reader<'a> {
         {
             return Err(DomainError::AccessDenied.into());
         }
-        if omit_hidden {
-            let _ = ClassEgressFence::provider(
-                snapshot.document.clone(),
-                &source.auth().with_preflight_taint(),
-                &selection.policy,
-            )?;
-        }
+        let _ = omit_hidden;
         let admitted =
             ClassEgressFence::provider(snapshot.document, source.auth(), &selection.policy)?;
         if let Some(key) = pending_key {

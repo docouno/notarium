@@ -834,6 +834,7 @@ impl BranchEgressScope {
         threshold: usize,
         max_exact: usize,
         key_fn: impl Fn(&T) -> K,
+        exempt_fn: impl Fn(&K) -> bool,
     ) -> BTreeSet<K>
     where
         K: Ord + Clone,
@@ -843,7 +844,9 @@ impl BranchEgressScope {
         let mut remaining_exact = 0usize;
         for item in items {
             let k = key_fn(item);
-            if existing_keys.contains(&k) {
+            if exempt_fn(&k) {
+                remaining_exact += 1;
+            } else if existing_keys.contains(&k) {
                 to_collapse.insert(k);
             } else {
                 *counts.entry(k).or_default() += 1;
@@ -865,7 +868,10 @@ impl BranchEgressScope {
         to_collapse
     }
 
-    fn collapse_bucket_keys(&self) -> (BTreeSet<NoteBucketKey>, BTreeSet<FolderBucketKey>) {
+    fn collapse_bucket_keys(
+        &self,
+        preserve_exact_skills: bool,
+    ) -> (BTreeSet<NoteBucketKey>, BTreeSet<FolderBucketKey>) {
         let existing_note_keys: BTreeSet<NoteBucketKey> = self
             .note_buckets
             .iter()
@@ -877,6 +883,7 @@ impl BranchEgressScope {
             Self::BUCKET_COLLAPSE_THRESHOLD,
             Self::MAX_EXACT_NOTES,
             NoteEgressWitness::bucket_key,
+            |key| preserve_exact_skills && key.class == DocClass::Skill,
         );
         let existing_folder_keys: BTreeSet<FolderBucketKey> = self
             .folder_buckets
@@ -889,6 +896,7 @@ impl BranchEgressScope {
             Self::BUCKET_COLLAPSE_THRESHOLD,
             Self::MAX_EXACT_FOLDERS,
             FolderEgressWitness::bucket_key,
+            |_| false,
         );
         (note_keys, folder_keys)
     }
@@ -896,7 +904,18 @@ impl BranchEgressScope {
     /// Return exact witnesses in `self` that will be absorbed into existing
     /// buckets or collapsed into newly oversized buckets.
     pub fn plan_bucket_collapse(&self) -> (Vec<NoteEgressWitness>, Vec<FolderEgressWitness>) {
-        let (note_keys, folder_keys) = self.collapse_bucket_keys();
+        self.plan_bucket_collapse_with_options(false)
+    }
+
+    /// Return exact witnesses in `self` that will be absorbed into existing
+    /// buckets or collapsed into newly oversized buckets. When
+    /// `preserve_exact_skills` is true (Keeper runs), `DocClass::Skill` note
+    /// witnesses are kept exact so Keepers never fail bucket-level class checks.
+    pub fn plan_bucket_collapse_with_options(
+        &self,
+        preserve_exact_skills: bool,
+    ) -> (Vec<NoteEgressWitness>, Vec<FolderEgressWitness>) {
+        let (note_keys, folder_keys) = self.collapse_bucket_keys(preserve_exact_skills);
         let notes = self
             .notes
             .iter()
@@ -978,8 +997,16 @@ impl BranchEgressScope {
         &mut self,
         watermarks: &BTreeMap<SpaceId, (HistoryIncarnation, SpaceSeq)>,
     ) -> DomainResult<()> {
+        self.collapse_oversized_buckets_with_watermarks_and_options(watermarks, false)
+    }
+
+    pub fn collapse_oversized_buckets_with_watermarks_and_options(
+        &mut self,
+        watermarks: &BTreeMap<SpaceId, (HistoryIncarnation, SpaceSeq)>,
+        preserve_exact_skills: bool,
+    ) -> DomainResult<()> {
         self.check_bucket_incarnations(watermarks)?;
-        let (note_keys, folder_keys) = self.collapse_bucket_keys();
+        let (note_keys, folder_keys) = self.collapse_bucket_keys(preserve_exact_skills);
         for key in &note_keys {
             let (incarnation, seq) = watermarks
                 .get(&key.space_id)
@@ -1216,6 +1243,11 @@ pub enum FinishChatRunOutcome {
     Cleared,
     Pending,
     Changed,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReclaimChatRunOutcome {
+    pub outcome: FinishChatRunOutcome,
+    pub cancelled_inputs: Vec<PendingInputId>,
 }
 #[derive(Clone, Debug)]
 pub struct ChatProposalRead {

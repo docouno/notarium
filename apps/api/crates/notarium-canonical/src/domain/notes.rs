@@ -12,7 +12,7 @@ use notarium_core::{
         BodyIdentity, ContentDigest, HeaderIdentity, LeaseEpoch, LineageEpoch, NoteId, RevisionId,
         SpaceId, SpaceSeq,
     },
-    model::{FolderRef, Lifecycle, NoteRef, PathTarget, SnapshotCut},
+    model::{Lifecycle, NoteRef, PathTarget, SnapshotCut},
     patch::{CarrierEditOrigin, CarrierPatchPlan, HeaderMutation},
     ports::{
         AcceptBatch, BatchItem, BatchResult, Committed, CreateNote, CreateNoteAt,
@@ -7605,96 +7605,97 @@ pub(super) async fn get_note_impl(
                 .map_err(|err| record_failure("revision_and_authorization", err));
         }
     };
-    let initial_taint = boundary;
-
-    ctx.budget.remaining = deadline
-        .remaining(&ctx.budget)
+    let mut pending_taint = boundary;
+    let post_res: Result<(NoteSnapshot, notarium_core::auth::PendingTaint), PortError> = async {
+        ctx.budget.remaining = deadline
+            .remaining(&ctx.budget)
+            .map_err(|err| record_failure("blob", err))?;
+        let raw_bytes = match fast_local_read {
+            Some(plan) => {
+                let pub_id = plan.publication_id().to_owned();
+                let outcome = deadline
+                    .prepare(&ctx.budget, || plan.read_verified_or_not_found_async())
+                    .await;
+                match outcome {
+                    Ok(out) => {
+                        ctx.budget.remaining = deadline
+                            .remaining(&ctx.budget)
+                            .map_err(|err| record_failure("blob", err))?;
+                        store
+                            .resolve_local_read_outcome(
+                                &ctx.scope().space_id,
+                                &pub_id,
+                                out,
+                                Some(&ctx.budget),
+                            )
+                            .await
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            None => {
+                store
+                    .read_verified_blob_with_budget(ctx.scope(), digest, Some(&ctx.budget))
+                    .await
+            }
+        }
         .map_err(|err| record_failure("blob", err))?;
-    let raw_bytes = match fast_local_read {
-        Some(plan) => {
-            let pub_id = plan.publication_id().to_owned();
-            let outcome = deadline
-                .prepare(&ctx.budget, || plan.read_verified_or_not_found_async())
-                .await;
-            match outcome {
-                Ok(out) => {
-                    ctx.budget.remaining = deadline
-                        .remaining(&ctx.budget)
-                        .map_err(|err| record_failure("blob", err))?;
-                    store
-                        .resolve_local_read_outcome(
-                            &ctx.scope().space_id,
-                            &pub_id,
-                            out,
-                            Some(&ctx.budget),
-                        )
-                        .await
-                }
-                Err(err) => Err(err),
-            }
-        }
-        None => {
-            store
-                .read_verified_blob_with_budget(ctx.scope(), digest, Some(&ctx.budget))
+        let content = String::from_utf8(raw_bytes).map_err(|_| {
+            internal_not_committed("get_note_utf8", "note carrier is not valid UTF-8")
+        })?;
+
+        ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
+        let (current, live_lifecycle, recheck_taint) =
+            recheck_note_read(store, &ctx, &request.note, false)
                 .await
+                .map_err(|err| record_failure("current_authorization", err))?;
+        if request.revision.is_none()
+            && (current.class != live_facts.class || current.project != live_facts.project)
+        {
+            recheck_taint.discard();
+            return Err(DomainError::ResourceNotFound.into());
         }
-    }
-    .map_err(|err| record_failure("blob", err))?;
-    let content = String::from_utf8(raw_bytes)
-        .map_err(|_| internal_not_committed("get_note_utf8", "note carrier is not valid UTF-8"))?;
 
-    ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-    let (current, live_lifecycle, recheck_taint) =
-        match recheck_note_read(store, &ctx, &request.note, false).await {
-            Ok(found) => found,
-            Err(err) => {
-                if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
-                    initial_taint.discard();
-                    return Err(record_failure("current_authorization", deadline_err));
-                }
-                return initial_taint
-                    .finish_boundary(ctx.auth(), Err(err))
-                    .map_err(|err| record_failure("current_authorization", err));
+        let mut document = ClassifiedDocument::from_canonical(
+            NoteRef {
+                space_id: ctx.scope().space_id.clone(),
+                note_id: request.note,
+            },
+            rev_id,
+            live_facts,
+            lifecycle,
+            content,
+            digest,
+        )?;
+        document.bind_current(current, live_lifecycle)?;
+
+        deadline.remaining(&ctx.budget)?;
+        Ok((
+            NoteSnapshot {
+                document,
+                parent: parent_opt,
+                byte_size,
+                fields,
+                diagnostics,
+                provenance: Some(provenance),
+            },
+            recheck_taint,
+        ))
+    }
+    .await;
+    match post_res {
+        Ok((snapshot, recheck_taint)) => {
+            pending_taint.merge(recheck_taint);
+            Ok((snapshot, pending_taint))
+        }
+        Err(err) => {
+            if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
+                pending_taint.discard();
+                return Err(deadline_err);
             }
-        };
-    let mut pending_taint = initial_taint;
-    pending_taint.merge(recheck_taint);
-    if request.revision.is_none()
-        && (current.class != live_facts.class || current.project != live_facts.project)
-    {
-        if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
-            pending_taint.discard();
-            return Err(deadline_err);
+            pending_taint.finish_boundary(ctx.auth(), Err(err))
         }
-        return pending_taint
-            .finish_boundary(ctx.auth(), Err(DomainError::ResourceNotFound.into()));
     }
-
-    let mut document = ClassifiedDocument::from_canonical(
-        NoteRef {
-            space_id: ctx.scope().space_id.clone(),
-            note_id: request.note,
-        },
-        rev_id,
-        live_facts,
-        lifecycle,
-        content,
-        digest,
-    )?;
-    document.bind_current(current, live_lifecycle)?;
-
-    deadline.remaining(&ctx.budget)?;
-    Ok((
-        NoteSnapshot {
-            document,
-            parent: parent_opt,
-            byte_size,
-            fields,
-            diagnostics,
-            provenance: Some(provenance),
-        },
-        pending_taint,
-    ))
 }
 
 pub(super) async fn get_note_metadata_impl(
@@ -8830,106 +8831,124 @@ pub(crate) async fn hydrate_cards_impl(
         }
     }))
     .buffered(HYDRATE_CARD_BLOB_CONCURRENCY);
-    while let Some(item) = fetched.next().await {
-        loaded_slots.push(item?);
-    }
-
-    // Batch post-blob live authorization recheck in one read transaction.
-    let loaded_ids: Vec<NoteId> = loaded_slots
-        .iter()
-        .filter_map(|slot| slot.as_ref().map(|(nid, _, _)| nid.clone()))
-        .collect();
-    let live_recheck: BTreeMap<NoteId, (notarium_core::auth::ResourceFacts, Lifecycle)> =
-        if loaded_ids.is_empty() {
-            BTreeMap::new()
-        } else {
-            ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-            let scope = ctx.scope().clone();
-            let auth = ctx.auth().clone();
-            store
-                .with_read_tx_budget(Some(&ctx.budget), |tx| {
-                    Box::pin(async move {
-                        let space = load_space_record(tx, &scope.space_id).await?;
-                        space.scope.check(&scope)?;
-                        if space.space.lifecycle != SpaceLifecycle::Active {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        let fenced = super::common::load_purge_fenced_notes_batch_tx(
-                            tx,
-                            &scope.space_id,
-                            &loaded_ids,
-                        )
-                        .await?;
-                        let unfenced: Vec<NoteId> = loaded_ids
-                            .into_iter()
-                            .filter(|nid| !fenced.contains(nid))
-                            .collect();
-                        let heads =
-                            super::common::load_note_heads_batch_tx(tx, &scope.space_id, &unfenced)
-                                .await?;
-                        let mut cache = FolderAncestryCache::default();
-                        let mut ok_map = BTreeMap::new();
-                        for (nid, head) in heads {
-                            if head.lifecycle != Lifecycle::Active {
-                                continue;
-                            }
-                            let (facts, _) = match cache
-                                .build_resource_facts_tx(
-                                    tx,
-                                    &space.space,
-                                    &head.parent_folder_id,
-                                    head.doc_class,
-                                    Some(head.note_id.clone()),
-                                    true,
-                                )
-                                .await
-                            {
-                                Ok(found) => found,
-                                Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
-                                Err(err) => return Err(err),
-                            };
-                            if auth.can_view_resource(&facts).is_ok() {
-                                ok_map.insert(nid, (facts, head.lifecycle));
-                            }
-                        }
-                        Ok(ok_map)
-                    })
-                })
-                .await?
-        };
-
     let mut pending_taint = boundary;
-    let mut hydrated = Vec::with_capacity(loaded_slots.len());
-    for slot in loaded_slots {
-        let Some((nid, mut plan, preview)) = slot else {
-            hydrated.push(None);
-            continue;
-        };
-        let Some((live, lifecycle)) = live_recheck.get(&nid).cloned() else {
-            hydrated.push(None);
-            continue;
-        };
-        plan.metadata.bind_current(live, lifecycle)?;
-        let Ok((document, item_taint)) =
-            ClassEgressFence::search_metadata_staged(plan.metadata, ctx.auth())
-        else {
-            hydrated.push(None);
-            continue;
-        };
-        pending_taint.merge(item_taint);
-        hydrated.push(Some(NoteCard {
-            document,
-            title: plan.title,
-            path: plan.path,
-            preview,
-        }));
-    }
+    let post_res: Result<(Vec<Option<NoteCard>>, notarium_core::auth::PendingTaint), PortError> =
+        async {
+            while let Some(item) = fetched.next().await {
+                loaded_slots.push(item?);
+            }
 
-    let _ = FolderRef {
-        space_id: ctx.scope().space_id.clone(),
-        folder_id: notarium_core::ids::FolderId::from_bytes([0u8; 16]),
-    };
-    Ok((hydrated, pending_taint))
+            // Batch post-blob live authorization recheck in one read transaction.
+            let loaded_ids: Vec<NoteId> = loaded_slots
+                .iter()
+                .filter_map(|slot| slot.as_ref().map(|(nid, _, _)| nid.clone()))
+                .collect();
+            let live_recheck: BTreeMap<NoteId, (notarium_core::auth::ResourceFacts, Lifecycle)> =
+                if loaded_ids.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
+                    let scope = ctx.scope().clone();
+                    let auth = ctx.auth().clone();
+                    store
+                        .with_read_tx_budget(Some(&ctx.budget), |tx| {
+                            Box::pin(async move {
+                                let space = load_space_record(tx, &scope.space_id).await?;
+                                space.scope.check(&scope)?;
+                                if space.space.lifecycle != SpaceLifecycle::Active {
+                                    return Err(DomainError::ResourceNotFound.into());
+                                }
+                                let fenced = super::common::load_purge_fenced_notes_batch_tx(
+                                    tx,
+                                    &scope.space_id,
+                                    &loaded_ids,
+                                )
+                                .await?;
+                                let unfenced: Vec<NoteId> = loaded_ids
+                                    .into_iter()
+                                    .filter(|nid| !fenced.contains(nid))
+                                    .collect();
+                                let heads = super::common::load_note_heads_batch_tx(
+                                    tx,
+                                    &scope.space_id,
+                                    &unfenced,
+                                )
+                                .await?;
+                                let mut cache = FolderAncestryCache::default();
+                                let mut ok_map = BTreeMap::new();
+                                for (nid, head) in heads {
+                                    if head.lifecycle != Lifecycle::Active {
+                                        continue;
+                                    }
+                                    let (facts, _) = match cache
+                                        .build_resource_facts_tx(
+                                            tx,
+                                            &space.space,
+                                            &head.parent_folder_id,
+                                            head.doc_class,
+                                            Some(head.note_id.clone()),
+                                            true,
+                                        )
+                                        .await
+                                    {
+                                        Ok(found) => found,
+                                        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                                            continue;
+                                        }
+                                        Err(err) => return Err(err),
+                                    };
+                                    if auth.can_view_resource(&facts).is_ok() {
+                                        ok_map.insert(nid, (facts, head.lifecycle));
+                                    }
+                                }
+                                Ok(ok_map)
+                            })
+                        })
+                        .await?
+                };
+
+            let mut item_taints = notarium_core::auth::PendingTaint::CLEAN;
+            let mut hydrated = Vec::with_capacity(loaded_slots.len());
+            for slot in loaded_slots {
+                let Some((nid, mut plan, preview)) = slot else {
+                    hydrated.push(None);
+                    continue;
+                };
+                let Some((live, lifecycle)) = live_recheck.get(&nid).cloned() else {
+                    hydrated.push(None);
+                    continue;
+                };
+                plan.metadata.bind_current(live, lifecycle)?;
+                let Ok((document, item_taint)) =
+                    ClassEgressFence::search_metadata_staged(plan.metadata, ctx.auth())
+                else {
+                    hydrated.push(None);
+                    continue;
+                };
+                item_taints.merge(item_taint);
+                hydrated.push(Some(NoteCard {
+                    document,
+                    title: plan.title,
+                    path: plan.path,
+                    preview,
+                }));
+            }
+            Ok((hydrated, item_taints))
+        }
+        .await;
+    match post_res {
+        Ok((hydrated, item_taints)) => {
+            pending_taint.merge(item_taints);
+            Ok((hydrated, pending_taint))
+        }
+        Err(err) => {
+            if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
+                pending_taint.discard();
+                return Err(deadline_err);
+            }
+            pending_taint.finish_boundary(ctx.auth(), Err(err))
+        }
+    }
 }
 
 struct SearchMetadataPlan {

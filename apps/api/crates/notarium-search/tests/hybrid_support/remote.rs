@@ -1703,6 +1703,7 @@ impl SearchModelResolverPort for Resolver {
 struct SlowProvider {
     calls: AtomicUsize,
     cancelled: Notify,
+    observed_taint: std::sync::Mutex<Option<notarium_core::auth::BranchTaint>>,
 }
 
 impl EmbeddingProviderPort for SlowProvider {
@@ -1727,6 +1728,7 @@ impl EmbeddingProviderPort for SlowProvider {
                 matches!(&request.inputs[..], [EmbeddingInput::Query(input)] if input.classes == BTreeSet::from([DocClass::UserDoc]))
             );
             assert!(ctx.budget.remaining <= Duration::from_millis(150));
+            *self.observed_taint.lock().unwrap() = Some(ctx.auth().taint().clone());
             self.calls.fetch_add(1, Ordering::SeqCst);
             ctx.budget.cancellation.cancelled().await;
             self.cancelled.notify_one();
@@ -1883,6 +1885,16 @@ pub async fn lexical_fallback(store: Arc<CanonicalStore>, root: DataRoot) {
         .await
         .unwrap();
     ctx.auth().taint().mark_external_read();
+    assert!(
+        provider
+            .observed_taint
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("slow provider must have observed caller taint")
+            .is_tainted(),
+        "remote embedding query must share live caller BranchTaint rather than a detached staged clone"
+    );
     let hits = engine.search(ctx, query("evidencekeyword")).await.unwrap();
     assert_eq!(hits.hits.len(), 1);
     assert_eq!(hits.hits[0].card.title, "Local result");

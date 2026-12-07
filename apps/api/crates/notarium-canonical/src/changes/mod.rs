@@ -1937,50 +1937,55 @@ impl CanonicalStore {
             }
         };
 
-        // Hydrate verified CAS carriers outside the SQL read transaction!
-        let mut hydrated_notes = Vec::with_capacity(note_items.len());
-        for pending in note_items {
+        let post_auth = space_auth.clone();
+        let post_res: Result<(ChangeSeed, notarium_core::auth::PendingTaint), PortError> = async {
+            // Hydrate verified CAS carriers outside the SQL read transaction!
+            let mut hydrated_notes = Vec::with_capacity(note_items.len());
+            for pending in note_items {
+                budget.remaining = deadline.remaining(&budget)?;
+                let raw_bytes = match store_cl
+                    .read_verified_blob_with_budget(
+                        &pinned_cutoff.scope,
+                        pending.digest,
+                        Some(&budget),
+                    )
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                        return Err(DomainError::validation(ValidationReason::CursorStale).into());
+                    }
+                    Err(other) => return Err(other),
+                };
+                let carrier = String::from_utf8(raw_bytes).map_err(|_| {
+                    internal_not_committed("corrupt_utf8_note_blob", "note CAS blob is not UTF-8")
+                })?;
+
+                let doc = ClassifiedDocument::from_canonical(
+                    NoteRef {
+                        space_id: pinned_cutoff.scope.space_id.clone(),
+                        note_id: pending.note_id,
+                    },
+                    pending.revision_id,
+                    pending.facts,
+                    pending.recorded_lifecycle,
+                    carrier,
+                    pending.digest,
+                )?;
+
+                hydrated_notes.push(NoteSnapshot {
+                    document: doc,
+                    parent: pending.parent,
+                    byte_size: pending.meta.byte_size,
+                    fields: pending.meta.evaluated_fields,
+                    diagnostics: pending.meta.diagnostics,
+                    provenance: Some(pending.provenance),
+                });
+            }
+
+            let cutoff = pinned_cutoff.clone();
             budget.remaining = deadline.remaining(&budget)?;
-            let raw_bytes = match store_cl
-                .read_verified_blob_with_budget(&pinned_cutoff.scope, pending.digest, Some(&budget))
-                .await
-            {
-                Ok(b) => b,
-                Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                    return Err(DomainError::validation(ValidationReason::CursorStale).into());
-                }
-                Err(other) => return Err(other),
-            };
-            let carrier = String::from_utf8(raw_bytes).map_err(|_| {
-                internal_not_committed("corrupt_utf8_note_blob", "note CAS blob is not UTF-8")
-            })?;
-
-            let doc = ClassifiedDocument::from_canonical(
-                NoteRef {
-                    space_id: pinned_cutoff.scope.space_id.clone(),
-                    note_id: pending.note_id,
-                },
-                pending.revision_id,
-                pending.facts,
-                pending.recorded_lifecycle,
-                carrier,
-                pending.digest,
-            )?;
-
-            hydrated_notes.push(NoteSnapshot {
-                document: doc,
-                parent: pending.parent,
-                byte_size: pending.meta.byte_size,
-                fields: pending.meta.evaluated_fields,
-                diagnostics: pending.meta.diagnostics,
-                provenance: Some(pending.provenance),
-            });
-        }
-
-        let cutoff = pinned_cutoff.clone();
-        budget.remaining = deadline.remaining(&budget)?;
-        let (seed, seed_taint) = self
-            .with_read_tx_budget(Some(&budget), |tx| {
+            self.with_read_tx_budget(Some(&budget), |tx| {
                 Box::pin(async move {
                     let space = load_space_record(tx, &cutoff.scope.space_id).await?;
                     space.scope.check(&cutoff.scope)?;
@@ -2000,7 +2005,7 @@ impl CanonicalStore {
                         return Err(DomainError::validation(ValidationReason::CursorStale).into());
                     }
                     let mut current = crate::domain::common::FolderAncestryCache::default();
-                    let mut seed_taint = boundary;
+                    let mut extra_taint = notarium_core::auth::PendingTaint::CLEAN;
                     for note in &mut hydrated_notes {
                         let (facts, lifecycle) = current
                             .live_note_facts(
@@ -2014,26 +2019,29 @@ impl CanonicalStore {
                                 DomainError::validation(ValidationReason::CursorStale)
                             })?;
                         if let Some(auth) = &space_auth {
-                            seed_taint.merge(auth.check_read(&facts)?);
+                            extra_taint.merge(auth.check_read(&facts)?);
                         }
                         note.document.bind_current(facts, lifecycle)?;
                     }
                     if let Some(auth) = &space_auth {
                         for thread in &thread_items {
-                            let tainted = crate::chats::can_view_live_thread_tx(
+                            let mut mask = crate::chats::can_view_live_thread_tx(
                                 tx,
                                 &space.space,
                                 auth,
                                 &thread.id,
                             )
                             .await?;
-                            seed_taint.merge(auth.check_chat_thread_read(
+                            if thread.tainted && mask == 0 {
+                                mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
+                            }
+                            extra_taint.merge(auth.check_chat_thread_read_mask(
                                 &space.space,
                                 &thread.id,
                                 thread.kind,
                                 &thread.owner,
                                 thread.project_folder.as_ref(),
-                                tainted || thread.tainted,
+                                mask,
                             )?);
                         }
                     }
@@ -2044,12 +2052,31 @@ impl CanonicalStore {
                             cutoff: pinned_cutoff,
                             next: next_cursor,
                         },
-                        seed_taint,
+                        extra_taint,
                     ))
                 })
             })
-            .await?;
-        Ok((seed, seed_taint))
+            .await
+        }
+        .await;
+        match post_res {
+            Ok((seed, extra_taint)) => {
+                let mut seed_taint = boundary;
+                seed_taint.merge(extra_taint);
+                Ok((seed, seed_taint))
+            }
+            Err(err) => {
+                if let Some(auth) = &post_auth {
+                    if let Err(deadline_err) = deadline.remaining(&budget) {
+                        boundary.discard();
+                        return Err(deadline_err);
+                    }
+                    return boundary.finish_boundary(auth, Err(err));
+                }
+                boundary.discard();
+                Err(err)
+            }
+        }
     }
 }
 
