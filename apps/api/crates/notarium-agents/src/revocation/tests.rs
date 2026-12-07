@@ -823,3 +823,423 @@ async fn run_lease_check_enforces_backing_leases_and_release_clears_is_run_live(
     );
     drop(run_lease);
 }
+
+#[test]
+fn pending_stage_reconcile_and_watermark_protects_in_flight_unknown_and_handoff() {
+    let hub = RevocationHub::new_local();
+    let space = SpaceId::from_bytes([0x81; 16]);
+    let scope = HistoryScope {
+        space_id: space.clone(),
+        incarnation: HistoryIncarnation::from_bytes([0x82; 16]),
+    };
+    let thread = ChatThreadId::from_bytes([0x83; 16]);
+    let auth = caller(0x84, &space, AuthenticatedCredential::TrustedNone);
+    let make_id = |b: u8| CommandIdentity {
+        scope: scope.clone(),
+        actor: auth.principal().clone(),
+        key: CommandKey::from_bytes([b; 16]),
+        hash: ContentDigest::from_bytes([b; 32]),
+    };
+    let make_key = |b: u8| PendingCredentialKey {
+        scope: scope.clone(),
+        thread: thread.clone(),
+        input: PendingInputId::from_bytes([b; 16]),
+    };
+
+    // 1. Register 4 entries in each of the 4 stages:
+    //    - in_flight (InFlight)
+    //    - unknown (UnknownCommit)
+    //    - queued_old (Queued { settled_seq <= watermark })
+    //    - handoff (AppendedHandoff)
+    let k_inflight = make_key(1);
+    let _r_inflight = hub
+        .register_pending(
+            context(1),
+            k_inflight.clone(),
+            auth.clone(),
+            &make_id(1),
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+
+    let k_unknown = make_key(2);
+    let r_unknown = hub
+        .register_pending(
+            context(2),
+            k_unknown.clone(),
+            auth.clone(),
+            &make_id(2),
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    hub.mark_pending_unknown(r_unknown);
+
+    let k_queued_old = make_key(3);
+    let r_queued_old = hub
+        .register_pending(
+            context(3),
+            k_queued_old.clone(),
+            auth.clone(),
+            &make_id(3),
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    hub.mark_pending_queued(r_queued_old);
+
+    let k_handoff = make_key(4);
+    let r_handoff = hub
+        .register_pending(
+            context(4),
+            k_handoff.clone(),
+            auth.clone(),
+            &make_id(4),
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    hub.mark_pending_appended(r_handoff);
+
+    // Snapshot watermark BEFORE registering/promoting a newer Queued entry.
+    let watermark = hub.pending_watermark();
+
+    let k_queued_new = make_key(5);
+    let r_queued_new = hub
+        .register_pending(
+            context(5),
+            k_queued_new.clone(),
+            auth.clone(),
+            &make_id(5),
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    hub.mark_pending_queued(r_queued_new);
+
+    // Reconcile against an EMPTY live pending set at `watermark`:
+    // ONLY `k_queued_old` (`Queued` with `settled_seq <= watermark`) may be retired!
+    let live = BTreeSet::new();
+    hub.reconcile_thread_pending(&scope, &thread, &live, watermark);
+    assert!(
+        hub.pending(&k_queued_old).is_none(),
+        "Queued entry <= watermark absent from live rows must be retired"
+    );
+    assert!(
+        hub.pending(&k_inflight).is_some(),
+        "InFlight entry must survive reconcile_thread_pending"
+    );
+    assert!(
+        hub.pending(&k_unknown).is_some(),
+        "UnknownCommit entry must survive reconcile_thread_pending when absent"
+    );
+    assert!(
+        hub.pending(&k_handoff).is_some(),
+        "AppendedHandoff entry must survive reconcile_thread_pending"
+    );
+    assert!(
+        hub.pending(&k_queued_new).is_some(),
+        "Queued entry > watermark must survive reconcile_thread_pending"
+    );
+}
+
+#[test]
+fn pending_stage_settle_reclaimed_cleared_vs_changed() {
+    let hub = RevocationHub::new_local();
+    let space = SpaceId::from_bytes([0x85; 16]);
+    let scope = HistoryScope {
+        space_id: space.clone(),
+        incarnation: HistoryIncarnation::from_bytes([0x86; 16]),
+    };
+    let thread = ChatThreadId::from_bytes([0x87; 16]);
+    let auth = caller(0x88, &space, AuthenticatedCredential::TrustedNone);
+    let make_id = |b: u8| CommandIdentity {
+        scope: scope.clone(),
+        actor: auth.principal().clone(),
+        key: CommandKey::from_bytes([b; 16]),
+        hash: ContentDigest::from_bytes([b; 32]),
+    };
+    let make_key = |b: u8| PendingCredentialKey {
+        scope: scope.clone(),
+        thread: thread.clone(),
+        input: PendingInputId::from_bytes([b; 16]),
+    };
+
+    let k_explicit = make_key(10);
+    let r_explicit = hub
+        .register_pending(
+            context(10),
+            k_explicit.clone(),
+            auth.clone(),
+            &make_id(10),
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    hub.mark_pending_queued(r_explicit);
+
+    let k_absent_cleared = make_key(11);
+    let r_absent_cleared = hub
+        .register_pending(
+            context(11),
+            k_absent_cleared.clone(),
+            auth.clone(),
+            &make_id(11),
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    hub.mark_pending_queued(r_absent_cleared);
+
+    let k_handoff = make_key(12);
+    let r_handoff = hub
+        .register_pending(
+            context(12),
+            k_handoff.clone(),
+            auth.clone(),
+            &make_id(12),
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    hub.mark_pending_appended(r_handoff);
+
+    let wm = hub.pending_watermark();
+
+    // `Changed`: retires ONLY explicitly listed `cancelled_inputs`, NOT other Queued entries.
+    hub.settle_reclaimed_pending(
+        &scope,
+        &thread,
+        &ReclaimChatRunOutcome {
+            outcome: FinishChatRunOutcome::Changed,
+            cancelled_inputs: vec![k_explicit.input.clone()],
+        },
+        wm,
+    );
+    assert!(hub.pending(&k_explicit).is_none());
+    assert!(
+        hub.pending(&k_absent_cleared).is_some(),
+        "Changed must NOT retire uncancelled Queued entries"
+    );
+    assert!(hub.pending(&k_handoff).is_some());
+
+    // `Cleared` with empty `cancelled_inputs` (e.g. previously dismissed via lost ack):
+    // retires `k_absent_cleared` (`Queued <= wm`), preserves `AppendedHandoff`.
+    hub.settle_reclaimed_pending(
+        &scope,
+        &thread,
+        &ReclaimChatRunOutcome {
+            outcome: FinishChatRunOutcome::Cleared,
+            cancelled_inputs: Vec::new(),
+        },
+        wm,
+    );
+    assert!(
+        hub.pending(&k_absent_cleared).is_none(),
+        "Cleared must retire Queued entries <= watermark even with empty cancelled_inputs"
+    );
+    assert!(
+        hub.pending(&k_handoff).is_some(),
+        "Cleared must preserve AppendedHandoff until handoff explicitly finishes"
+    );
+}
+
+#[test]
+fn pending_stage_unknown_commit_auto_promotes_on_observation_then_retires() {
+    let hub = RevocationHub::new_local();
+    let space = SpaceId::from_bytes([0x89; 16]);
+    let scope = HistoryScope {
+        space_id: space.clone(),
+        incarnation: HistoryIncarnation::from_bytes([0x8A; 16]),
+    };
+    let thread = ChatThreadId::from_bytes([0x8B; 16]);
+    let auth = caller(0x8C, &space, AuthenticatedCredential::TrustedNone);
+    let id = CommandIdentity {
+        scope: scope.clone(),
+        actor: auth.principal().clone(),
+        key: CommandKey::from_bytes([20; 16]),
+        hash: ContentDigest::from_bytes([20; 32]),
+    };
+    let key = PendingCredentialKey {
+        scope: scope.clone(),
+        thread: thread.clone(),
+        input: PendingInputId::from_bytes([20; 16]),
+    };
+    let reg = hub
+        .register_pending(
+            context(20),
+            key.clone(),
+            auth,
+            &id,
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    hub.mark_pending_unknown(reg);
+
+    // Observing `key.input` in `list_pending_chat_inputs` promotes `UnknownCommit -> Queued`.
+    let wm_before = hub.pending_watermark();
+    let live_with_key = BTreeSet::from([key.input.clone()]);
+    hub.reconcile_thread_pending(&scope, &thread, &live_with_key, wm_before);
+    assert!(
+        hub.pending(&key).is_some(),
+        "live entry observed during promotion must remain present"
+    );
+
+    // Next snapshot after promotion sees `key.input` absent -> retires it cleanly!
+    let wm_after = hub.pending_watermark();
+    assert!(wm_after > wm_before);
+    hub.reconcile_thread_pending(&scope, &thread, &BTreeSet::new(), wm_after);
+    assert!(
+        hub.pending(&key).is_none(),
+        "promoted UnknownCommit entry must retire once absent from a later snapshot"
+    );
+}
+
+#[test]
+fn pending_stage_duplicate_submitter_rollback_preserves_live_entry() {
+    let hub = RevocationHub::new_local();
+    let space = SpaceId::from_bytes([0x8D; 16]);
+    let scope = HistoryScope {
+        space_id: space.clone(),
+        incarnation: HistoryIncarnation::from_bytes([0x8E; 16]),
+    };
+    let thread = ChatThreadId::from_bytes([0x8F; 16]);
+    let auth = caller(0x90, &space, AuthenticatedCredential::TrustedNone);
+    let id = CommandIdentity {
+        scope: scope.clone(),
+        actor: auth.principal().clone(),
+        key: CommandKey::from_bytes([30; 16]),
+        hash: ContentDigest::from_bytes([30; 32]),
+    };
+    let key = PendingCredentialKey {
+        scope: scope.clone(),
+        thread: thread.clone(),
+        input: PendingInputId::from_bytes([30; 16]),
+    };
+    let reg1 = hub
+        .register_pending(
+            context(30),
+            key.clone(),
+            auth.clone(),
+            &id,
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    let reg2 = hub
+        .register_pending(
+            context(31),
+            key.clone(),
+            auth,
+            &id,
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+
+    // First submitter succeeds (`Queued`), second submitter fails and rolls back:
+    // entry must NOT be deleted because stage is now `Queued` (not `InFlight`).
+    hub.mark_pending_queued(reg1);
+    hub.rollback_pending(reg2);
+    assert!(
+        hub.pending(&key).is_some(),
+        "rollback of duplicate submitter after first submitter queued must preserve entry"
+    );
+
+    // Separate key: two InFlight submitters -> rolling back only the first preserves entry;
+    // rolling back the second removes it.
+    let key2 = PendingCredentialKey {
+        scope,
+        thread,
+        input: PendingInputId::from_bytes([31; 16]),
+    };
+    let id2 = CommandIdentity {
+        key: CommandKey::from_bytes([31; 16]),
+        hash: ContentDigest::from_bytes([31; 32]),
+        ..id
+    };
+    let auth2 = caller(0x90, &space, AuthenticatedCredential::TrustedNone);
+    let a1 = hub
+        .register_pending(
+            context(32),
+            key2.clone(),
+            auth2.clone(),
+            &id2,
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    let a2 = hub
+        .register_pending(
+            context(33),
+            key2.clone(),
+            auth2,
+            &id2,
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    hub.rollback_pending(a1);
+    assert!(
+        hub.pending(&key2).is_some(),
+        "rollback while another submitter is still InFlight must preserve entry"
+    );
+    hub.rollback_pending(a2);
+    assert!(
+        hub.pending(&key2).is_none(),
+        "rolling back final InFlight submitter must remove entry"
+    );
+}
+
+#[test]
+fn pending_stage_sweep_skips_in_flight_submitters_and_handoff() {
+    let hub = RevocationHub::new_local();
+    let space = SpaceId::from_bytes([0x91; 16]);
+    let scope = HistoryScope {
+        space_id: space.clone(),
+        incarnation: HistoryIncarnation::from_bytes([0x92; 16]),
+    };
+    let thread = ChatThreadId::from_bytes([0x93; 16]);
+    let auth = caller(0x94, &space, AuthenticatedCredential::TrustedNone);
+    let make_id = |b: u8| CommandIdentity {
+        scope: scope.clone(),
+        actor: auth.principal().clone(),
+        key: CommandKey::from_bytes([b; 16]),
+        hash: ContentDigest::from_bytes([b; 32]),
+    };
+    let k_active = PendingCredentialKey {
+        scope: scope.clone(),
+        thread: thread.clone(),
+        input: PendingInputId::from_bytes([40; 16]),
+    };
+    let _r_active = hub
+        .register_pending(
+            context(40),
+            k_active.clone(),
+            auth.clone(),
+            &make_id(40),
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    let k_idle = PendingCredentialKey {
+        scope: scope.clone(),
+        thread,
+        input: PendingInputId::from_bytes([41; 16]),
+    };
+    let r_idle = hub
+        .register_pending(
+            context(41),
+            k_idle.clone(),
+            auth.clone(),
+            &make_id(41),
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    hub.mark_pending_queued(r_idle);
+
+    // Advance sweep clock past PENDING_CREDENTIAL_TTL: `k_idle` (`submitters == 0`) expires,
+    // `k_active` (`submitters == 1`) is protected.
+    let future = Instant::now() + PENDING_CREDENTIAL_TTL + Duration::from_secs(1);
+    {
+        let mut state = hub.inner.lock();
+        let expired = state.sweep_expired_pending(future);
+        assert_eq!(expired.len(), 1);
+    }
+    assert!(
+        hub.pending(&k_active).is_some(),
+        "InFlight submitter (submitters > 0) must never be swept by TTL"
+    );
+    assert!(
+        hub.pending(&k_idle).is_none(),
+        "settled Queued entry past TTL with no active thread must be swept"
+    );
+}

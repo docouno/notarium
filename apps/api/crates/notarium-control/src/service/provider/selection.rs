@@ -1256,9 +1256,12 @@ impl ProviderService {
                         .or(primary_grant.project_root.as_ref());
                     let candidate_spaces: Vec<String> = auth
                         .spaces()
-                        .keys()
-                        .filter(|id| !auth.is_instance_space(id))
-                        .map(|id| id.as_str().to_owned())
+                        .iter()
+                        .filter(|(id, grant)| {
+                            !auth.is_instance_space(id)
+                                && (**id == request.primary_space || grant.project_root.is_none())
+                        })
+                        .map(|(id, _)| id.as_str().to_owned())
                         .collect();
                     let attachment_rows: Vec<ProviderAttachmentsRow> = if candidate_spaces.is_empty()
                     {
@@ -1343,8 +1346,10 @@ impl ProviderService {
                     let shared_audience = auth.chat_audience() == Some(ChatAudience::Shared);
                     let mut consented_spaces: BTreeMap<SpaceId, ProviderSpaceGrant> =
                         BTreeMap::new();
-                    for space_id in auth.spaces().keys() {
-                        if auth.is_instance_space(space_id) {
+                    for (space_id, grant) in auth.spaces() {
+                        if auth.is_instance_space(space_id)
+                            || (*space_id != request.primary_space && grant.project_root.is_some())
+                        {
                             continue;
                         }
                         let Some(mut personal_classes) = personal_by_space.remove(space_id) else {

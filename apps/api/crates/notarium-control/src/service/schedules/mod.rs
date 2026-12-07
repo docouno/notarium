@@ -375,8 +375,7 @@ impl ControlService {
                             .await?
                             .ok_or_else(denied)?;
                         if row.admission_epoch != admission.admission_epoch
-                            || (source.instance_space().is_some()
-                                && auth.instance_space() != source.instance_space())
+                            || auth.instance_space() != source.instance_space()
                         {
                             return Err(denied());
                         }
@@ -634,8 +633,7 @@ impl ControlService {
         if prechecked.space != space
             || prechecked.project != project_folder
             || prechecked.config_revision != running.config_revision
-            || (source.instance_space().is_some()
-                && prechecked.probe_auth.instance_space() != source.instance_space())
+            || prechecked.probe_auth.instance_space() != source.instance_space()
         {
             return Err(denied());
         }

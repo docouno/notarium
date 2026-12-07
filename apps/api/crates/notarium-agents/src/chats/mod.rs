@@ -6,7 +6,7 @@ mod run;
 pub mod stream;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -1826,7 +1826,6 @@ impl AgentRunSupervisor {
         let mut delay = Duration::from_millis(25);
         let mut dismiss_rounds = 0u8;
         let mut empty_rechecks = 0u8;
-        let mut uncertain_dismissed: Vec<PendingCredentialKey> = Vec::new();
         loop {
             let owner_live = run.owner.check().is_ok();
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1837,29 +1836,19 @@ impl AgentRunSupervisor {
                     ClaimSettlement::Abandoned
                 };
             }
+            let through_seq = self.inner.revocations.pending_watermark();
             let result = match run.settlement_context_bounded(remaining) {
                 Ok(ctx) => engine.finish_run_if_queue_empty(ctx, request.clone()).await,
                 Err(error) => Err(error),
             };
             let result = match result {
                 Ok(reclaimed) => {
-                    if matches!(
-                        reclaimed.outcome,
-                        FinishChatRunOutcome::Cleared | FinishChatRunOutcome::Changed
-                    ) {
-                        for input in reclaimed.cancelled_inputs {
-                            self.inner
-                                .revocations
-                                .finish_pending(&PendingCredentialKey {
-                                    scope: run.scope.clone(),
-                                    thread: run.thread.clone(),
-                                    input,
-                                });
-                        }
-                        for key in uncertain_dismissed.drain(..) {
-                            self.inner.revocations.finish_pending(&key);
-                        }
-                    }
+                    self.inner.revocations.settle_reclaimed_pending(
+                        &run.scope,
+                        &run.thread,
+                        &reclaimed,
+                        through_seq,
+                    );
                     Ok(reclaimed.outcome)
                 }
                 Err(error) => Err(error),
@@ -1890,11 +1879,22 @@ impl AgentRunSupervisor {
                             ClaimSettlement::Abandoned
                         };
                     };
+                    let list_through_seq = self.inner.revocations.pending_watermark();
                     let (items, list_succeeded) = match engine
                         .list_pending_chat_inputs(list_ctx, run.thread.clone())
                         .await
                     {
-                        Ok(items) => (items, true),
+                        Ok(items) => {
+                            let live_ids: BTreeSet<PendingInputId> =
+                                items.iter().map(|item| item.id.clone()).collect();
+                            self.inner.revocations.reconcile_thread_pending(
+                                &run.scope,
+                                &run.thread,
+                                &live_ids,
+                                list_through_seq,
+                            );
+                            (items, true)
+                        }
                         Err(error) => {
                             if should_retry_cleanup(&error, internal_retries)
                                 && run.owner.check().is_ok()
@@ -1915,9 +1915,6 @@ impl AgentRunSupervisor {
                     if !list_succeeded {
                         // Fall through to bounded exponential backoff below.
                     } else if items.is_empty() {
-                        for key in uncertain_dismissed.drain(..) {
-                            self.inner.revocations.finish_pending(&key);
-                        }
                         if empty_rechecks < 2 {
                             empty_rechecks += 1;
                             continue;
@@ -1929,14 +1926,6 @@ impl AgentRunSupervisor {
                             return ClaimSettlement::Uncertain;
                         }
                     } else {
-                        uncertain_dismissed.retain(|key| {
-                            if items.iter().any(|item| item.id == key.input) {
-                                true
-                            } else {
-                                self.inner.revocations.finish_pending(key);
-                                false
-                            }
-                        });
                         empty_rechecks = 0;
                         let mut dismissed_any = false;
                         let mut saw_retryable_err = false;
@@ -1981,7 +1970,6 @@ impl AgentRunSupervisor {
                                     dismissed_any = true;
                                 }
                                 Err(err) if should_retry_cleanup(&err, internal_retries) => {
-                                    uncertain_dismissed.push(key);
                                     saw_retryable_err = true;
                                 }
                                 Err(_) => {}
@@ -2098,6 +2086,7 @@ impl AgentRunSupervisor {
             }
         };
         human.budget = refresh_budget(&human.budget, op_deadline)?;
+        let through_seq = self.inner.revocations.pending_watermark();
         let first = dispatch(human.clone(), recovery.clone()).await;
         let reclaimed = match first {
             Err(error) if queue::unknown_commit(&error) => {
@@ -2121,20 +2110,9 @@ impl AgentRunSupervisor {
             }
             other => other,
         }?;
-        if matches!(
-            reclaimed.outcome,
-            FinishChatRunOutcome::Cleared | FinishChatRunOutcome::Changed
-        ) {
-            for input in reclaimed.cancelled_inputs {
-                self.inner
-                    .revocations
-                    .finish_pending(&PendingCredentialKey {
-                        scope: scope.clone(),
-                        thread: thread.clone(),
-                        input,
-                    });
-            }
-        }
+        self.inner
+            .revocations
+            .settle_reclaimed_pending(scope, thread, &reclaimed, through_seq);
         Ok(reclaimed.outcome)
     }
 

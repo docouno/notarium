@@ -2726,7 +2726,7 @@ async fn postgres_pinned_schedule_cursors_and_control_next_slot() {
 
 async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
     let _serial = AUTH_TEST_LOCK.lock().await;
-    let fixture = Fixture::new(pg, "schedules_instance_and_empty_read").await;
+    let mut fixture = Fixture::new(pg, "schedules_instance_and_empty_read").await;
     let t0 = 1_767_225_600_000_i64;
     fixture.clock.0.store(t0, Ordering::SeqCst);
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
@@ -3494,7 +3494,7 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
         .await
         .unwrap()
         .value;
-    let (claimed_sched, keeper_ctx) = match service
+    let (claimed_sched, keeper_ctx, claimed_run_id) = match service
         .claim_schedule(
             scheduler(),
             ClaimSchedule {
@@ -3508,8 +3508,11 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
         .unwrap()
     {
         ScheduleClaim::Claimed {
-            schedule, context, ..
-        } => (schedule, context),
+            schedule,
+            context,
+            run,
+            ..
+        } => (schedule, context, run),
         other => panic!("pg={pg}: expected Claimed for precheck ordering test, got {other:?}"),
     };
     let keeper_acct = AccountContext::new(keeper_ctx.auth().clone(), budget());
@@ -3529,6 +3532,250 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
     assert!(
         narrowed_whoami.is_ok(),
         "pg={pg}: project-narrowed Space-wide Keeper must pass precheck_keeper_catalog, got {narrowed_whoami:?}"
+    );
+    // Paired positive control vs forged `GrantId` Keeper (differing ONLY in `GrantId`).
+    let build_keeper_with_grant = |grant: GrantId| {
+        EngineAuthContext::for_human(
+            VerifiedHuman::attest(
+                auth.principal().clone(),
+                grant,
+                auth.spaces().clone(),
+                false,
+            )
+            .with_instance_space(auth.instance_space().cloned())
+            .with_credential(keeper_ctx.auth().credential().cloned().unwrap()),
+        )
+        .for_keeper_with_abilities(
+            claimed_run_id.clone(),
+            personal.space.id.clone(),
+            None,
+            BTreeSet::new(),
+            BTreeSet::from(["inst-guard-role".to_owned()]),
+        )
+        .unwrap()
+        .with_verified_keeper_log(keeper_ctx.auth().keeper_log().cloned().unwrap())
+        .unwrap()
+    };
+    let legit_rebuilt_whoami = service
+        .whoami(AccountContext::new(
+            build_keeper_with_grant(keeper_ctx.auth().grant().clone()),
+            budget(),
+        ))
+        .await;
+    assert!(
+        legit_rebuilt_whoami.is_ok(),
+        "pg={pg}: Keeper rebuilt with authentic GrantId must pass whoami, got {legit_rebuilt_whoami:?}"
+    );
+    let forged_grant_whoami = service
+        .whoami(AccountContext::new(
+            build_keeper_with_grant(GrantId::from_bytes([0xE9; 16])),
+            budget(),
+        ))
+        .await;
+    assert!(
+        matches!(
+            forged_grant_whoami,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "pg={pg}: Keeper with forged GrantId must fail AuthenticationFailed, got {forged_grant_whoami:?}"
+    );
+
+    // 0b. Symmetric `instance_space` divergence (`Some(I1) -> None` and `None -> Some(I1)`)
+    //     must fail closed with `AuthenticationFailed` in BOTH `precheck_keeper_catalog`
+    //     and `scheduled_context`.
+    let deactivate_inst_sql = if pg {
+        "UPDATE v1_control.space_admission SET state = 'archived' WHERE space_id IN (SELECT space_id FROM v1_control.instance_space)"
+    } else {
+        "UPDATE space_admission SET state = 'archived' WHERE space_id IN (SELECT space_id FROM instance_space)"
+    };
+    let reactivate_inst_sql = if pg {
+        "UPDATE v1_control.space_admission SET state = 'active' WHERE space_id IN (SELECT space_id FROM v1_control.instance_space)"
+    } else {
+        "UPDATE space_admission SET state = 'active' WHERE space_id IN (SELECT space_id FROM instance_space)"
+    };
+    // Mid-probe `Some(I1) -> None` (catches `scheduled_context` divergence after `precheck` succeeded):
+    fixture
+        .catalog
+        .ability_tip_gate
+        .enabled
+        .store(true, Ordering::SeqCst);
+    let (mid_probe_diverge, ()) = tokio::join!(service.whoami(keeper_acct.clone()), async {
+        fixture
+            .catalog
+            .ability_tip_gate
+            .entered
+            .acquire()
+            .await
+            .unwrap()
+            .forget();
+        fixture.observer.execute(deactivate_inst_sql).await;
+        fixture.catalog.ability_tip_gate.release.add_permits(1);
+    });
+    assert!(
+        matches!(
+            mid_probe_diverge,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "pg={pg}: mid-probe Some(I1)->None instance_space divergence in scheduled_context must fail AuthenticationFailed, got {mid_probe_diverge:?}"
+    );
+    // Pre-probe `Some(I1) -> None` (catches `precheck_keeper_catalog` while Instance Space is inactive):
+    let precheck_some_to_none = service.whoami(keeper_acct.clone()).await;
+    assert!(
+        matches!(
+            precheck_some_to_none,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "pg={pg}: Some(I1)->None instance_space divergence in precheck_keeper_catalog must fail AuthenticationFailed, got {precheck_some_to_none:?}"
+    );
+    // Claim a fresh schedule while Instance Space is inactive so its Keeper has `instance_space == None`,
+    // confirm positive control while inactive, then reactivate Instance Space (`None -> Some(I1)`):
+    let no_inst_sched_id = ScheduleId::from_bytes([0x7D; 16]);
+    let mut no_inst_def = base_def.clone();
+    no_inst_def.title = "No Instance Space Divergence".into();
+    // Create the schedule after briefly reactivating (minting requires Instance Skill read), then deactivate before claim.
+    fixture.observer.execute(reactivate_inst_sql).await;
+    let no_inst_created = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 239).await,
+                input: CreateSchedule {
+                    id: no_inst_sched_id.clone(),
+                    definition: no_inst_def,
+                    approved_skills: Vec::new(),
+                    next_slot: exp_slot,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    fixture.observer.execute(deactivate_inst_sql).await;
+    let no_inst_keeper_ctx = match service
+        .claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: no_inst_sched_id,
+                slot: exp_slot,
+                current_role: role.clone(),
+                expected: no_inst_created.revision,
+            },
+        )
+        .await
+        .unwrap()
+    {
+        ScheduleClaim::Claimed { context, .. } => context,
+        other => panic!("pg={pg}: expected Claimed while Instance Space archived, got {other:?}"),
+    };
+    assert!(
+        no_inst_keeper_ctx.auth().instance_space().is_none(),
+        "pg={pg}: Keeper claimed with archived Instance Space must have instance_space == None"
+    );
+    let no_inst_keeper_acct = AccountContext::new(no_inst_keeper_ctx.auth().clone(), budget());
+    assert!(
+        service.whoami(no_inst_keeper_acct.clone()).await.is_ok(),
+        "pg={pg}: positive control — Keeper with instance_space == None must pass whoami while Instance Space stays inactive"
+    );
+    // Reactivate Instance Space (`None -> Some(I1)`) -> must fail AuthenticationFailed!
+    fixture.observer.execute(reactivate_inst_sql).await;
+    let precheck_none_to_some = service.whoami(no_inst_keeper_acct).await;
+    assert!(
+        matches!(
+            precheck_none_to_some,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "pg={pg}: None->Some(I1) instance_space divergence in precheck_keeper_catalog must fail AuthenticationFailed, got {precheck_none_to_some:?}"
+    );
+
+    // 0c. Project-scoped `schedule_history_checked` on `sibling_proj_ref` with rotated
+    //     `history.incarnation` must fail `HistoryIncarnationMismatch` BEFORE calling `Catalog::project`.
+    let rotated_proj_sched_id = ScheduleId::from_bytes([0x7E; 16]);
+    let mut rotated_proj_def = base_def.clone();
+    rotated_proj_def.title = "Project History Checked".into();
+    rotated_proj_def.project = Some(sibling_proj_ref.clone());
+    let rotated_proj_created = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 238).await,
+                input: CreateSchedule {
+                    id: rotated_proj_sched_id.clone(),
+                    definition: rotated_proj_def,
+                    approved_skills: Vec::new(),
+                    next_slot: exp_slot,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let proj_keeper_ctx = match service
+        .claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: rotated_proj_sched_id,
+                slot: exp_slot,
+                current_role: role.clone(),
+                expected: rotated_proj_created.revision,
+            },
+        )
+        .await
+        .unwrap()
+    {
+        ScheduleClaim::Claimed { context, .. } => context,
+        other => panic!("pg={pg}: expected Claimed for project-scoped schedule, got {other:?}"),
+    };
+    let proj_keeper_acct = AccountContext::new(proj_keeper_ctx.auth().clone(), budget());
+    let orig_proj_history = {
+        let mut entries = fixture.catalog.entries.lock().unwrap();
+        let entry = entries.get_mut(&personal.space.id).unwrap();
+        let old = entry.2.history.clone();
+        entry.2.history.incarnation = HistoryIncarnation::from_bytes([0xFC; 16]);
+        old
+    };
+    let project_calls_before = fixture.catalog.project_calls.load(Ordering::SeqCst);
+    let stale_proj_whoami = service.whoami(proj_keeper_acct.clone()).await;
+    assert!(
+        matches!(
+            stale_proj_whoami,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+        ),
+        "pg={pg}: project-scoped Keeper with rotated Space incarnation must fail HistoryIncarnationMismatch, got {stale_proj_whoami:?}"
+    );
+    assert_eq!(
+        fixture.catalog.project_calls.load(Ordering::SeqCst),
+        project_calls_before,
+        "pg={pg}: rotated history incarnation must fail closed BEFORE calling Catalog::project"
+    );
+    // Paired control: restore history incarnation and remove `sibling_proj_ref` -> calls Catalog::project once and returns ResourceNotFound.
+    fixture
+        .catalog
+        .entries
+        .lock()
+        .unwrap()
+        .get_mut(&personal.space.id)
+        .unwrap()
+        .2
+        .history = orig_proj_history;
+    fixture.catalog.project_entries.lock().unwrap().remove(&(
+        sibling_proj_ref.space_id.clone(),
+        sibling_proj_ref.folder_id.clone(),
+    ));
+    let restored_missing_proj = service.whoami(proj_keeper_acct).await;
+    assert!(
+        matches!(
+            restored_missing_proj,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: restored history with missing project must reach Catalog::project and fail ResourceNotFound, got {restored_missing_proj:?}"
+    );
+    assert_eq!(
+        fixture.catalog.project_calls.load(Ordering::SeqCst),
+        project_calls_before + 1,
+        "pg={pg}: restored history control must invoke Catalog::project exactly once"
     );
     // Drift the approved role's revision in the catalog so `probe_schedule_approval`
     // would return `RoleModifiedReconsent` if reached.

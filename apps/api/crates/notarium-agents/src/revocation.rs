@@ -8,10 +8,10 @@ use notarium_core::{
     ids::*,
     model::HistoryScope,
     ports::{
-        AuthorityVersion, CallBudget, Cancellation, MaintenanceContext, PortFuture,
-        ProviderSelection, RevocationLease, RevocationNotice, RevocationReason, RevocationSelector,
-        RevocationSubscriber, ServiceAuthority, ServicePurpose, SessionRevocationPort,
-        VersionedSelector,
+        AuthorityVersion, CallBudget, Cancellation, FinishChatRunOutcome, MaintenanceContext,
+        PortFuture, ProviderSelection, ReclaimChatRunOutcome, RevocationLease, RevocationNotice,
+        RevocationReason, RevocationSelector, RevocationSubscriber, ServiceAuthority,
+        ServicePurpose, SessionRevocationPort, VersionedSelector,
     },
     receipt::CommandIdentity,
 };
@@ -90,6 +90,25 @@ pub(crate) struct PendingCredentialKey {
     pub(crate) input: PendingInputId,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingStage {
+    /// Registered before `publish_input` completes (`submitters > 0`).
+    /// Never retired by queue reconciliation.
+    InFlight,
+    /// `publish_input` returned `Err(CommitEffect::Unknown)` and has not yet been
+    /// observed in `chat_pending_inputs`. Protected from queue reconciliation (it may
+    /// still be in flight or may have committed `Appended`); auto-promoted to `Queued`
+    /// once observed in `list_pending_chat_inputs` or `lookup_user_chat_input`.
+    UnknownCommit,
+    /// Durably proven to exist in `chat_pending_inputs` with a monotonic watermark
+    /// allocated strictly after DB visibility. Eligible for thread-level retirement
+    /// once `settled_seq <= through_seq` and the input is absent from live pending rows.
+    Queued { settled_seq: RegistrationId },
+    /// Committed as `Appended` (directly or via `ConsumedPending::Appended` handoff).
+    /// Protected from queue reconciliation while run-launch handoff is active.
+    AppendedHandoff,
+}
+
 /// Store the durable enqueue fingerprint alongside the credential. The same
 /// input ID cannot be rebound to a new sender or credentials during replay.
 #[derive(Clone)]
@@ -104,6 +123,7 @@ pub(crate) struct PendingCredential {
     command_key: CommandKey,
     command_hash: ContentDigest,
     submitters: usize,
+    stage: PendingStage,
 }
 
 impl PendingCredential {
@@ -173,7 +193,8 @@ impl State {
             let live_handoff = entry.handoff.try_lock().is_err();
             let active_thread = active_threads.contains(&(&key.scope, &key.thread));
             if entry.cancellation.is_cancelled()
-                || (!live_handoff
+                || (entry.submitters == 0
+                    && !live_handoff
                     && !active_thread
                     && now.saturating_duration_since(entry.registered_at) >= PENDING_CREDENTIAL_TTL)
             {
@@ -460,6 +481,7 @@ impl RevocationHub {
                         registered_at: now,
                         handoff: Arc::default(),
                         submitters: 1,
+                        stage: PendingStage::InFlight,
                     },
                 );
                 Ok(PendingRegistration {
@@ -550,7 +572,231 @@ impl RevocationHub {
     }
 
     pub(crate) fn finish_registered_pending(&self, registration: PendingRegistration) {
-        self.rollback_pending(registration);
+        let removed = {
+            let mut state = self.inner.lock();
+            if let Some(entry) = state.pending.get_mut(&registration.key)
+                && entry.registration == registration.id
+            {
+                entry.submitters = entry.submitters.saturating_sub(1);
+                if entry.submitters == 0
+                    && matches!(
+                        entry.stage,
+                        PendingStage::InFlight | PendingStage::UnknownCommit
+                    )
+                {
+                    state.pending.remove(&registration.key)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = removed {
+            entry.cancellation.cancel();
+        }
+    }
+
+    pub(crate) fn mark_pending_queued(&self, registration: PendingRegistration) {
+        let mut state = self.inner.lock();
+        let should_promote = state.pending.get(&registration.key).is_some_and(|entry| {
+            entry.registration == registration.id
+                && matches!(
+                    entry.stage,
+                    PendingStage::InFlight | PendingStage::UnknownCommit
+                )
+        });
+        let settled_seq = if should_promote {
+            state.allocate().ok()
+        } else {
+            None
+        };
+        if let Some(entry) = state.pending.get_mut(&registration.key)
+            && entry.registration == registration.id
+        {
+            entry.submitters = entry.submitters.saturating_sub(1);
+            if should_promote {
+                entry.stage = match settled_seq {
+                    Some(seq) => PendingStage::Queued { settled_seq: seq },
+                    None => PendingStage::UnknownCommit,
+                };
+            }
+        }
+    }
+
+    pub(crate) fn mark_pending_appended(&self, registration: PendingRegistration) {
+        let mut state = self.inner.lock();
+        if let Some(entry) = state.pending.get_mut(&registration.key)
+            && entry.registration == registration.id
+        {
+            entry.submitters = entry.submitters.saturating_sub(1);
+            if matches!(
+                entry.stage,
+                PendingStage::InFlight | PendingStage::UnknownCommit
+            ) {
+                entry.stage = PendingStage::AppendedHandoff;
+            }
+        }
+    }
+
+    pub(crate) fn mark_pending_unknown(&self, registration: PendingRegistration) {
+        let mut state = self.inner.lock();
+        if let Some(entry) = state.pending.get_mut(&registration.key)
+            && entry.registration == registration.id
+        {
+            entry.submitters = entry.submitters.saturating_sub(1);
+            if entry.stage == PendingStage::InFlight {
+                entry.stage = PendingStage::UnknownCommit;
+            }
+        }
+    }
+
+    pub(crate) fn mark_pending_appended_by_key(&self, key: &PendingCredentialKey) {
+        let mut state = self.inner.lock();
+        if let Some(entry) = state.pending.get_mut(key) {
+            entry.stage = PendingStage::AppendedHandoff;
+        }
+    }
+
+    pub(crate) fn promote_replayed_queued(
+        &self,
+        key: &PendingCredentialKey,
+        identity: &CommandIdentity,
+    ) {
+        let mut state = self.inner.lock();
+        let should_promote = state.pending.get(key).is_some_and(|entry| {
+            entry.command_key == identity.key
+                && entry.command_hash == identity.hash
+                && matches!(
+                    entry.stage,
+                    PendingStage::InFlight | PendingStage::UnknownCommit
+                )
+        });
+        if should_promote
+            && let Ok(settled_seq) = state.allocate()
+            && let Some(entry) = state.pending.get_mut(key)
+        {
+            entry.stage = PendingStage::Queued { settled_seq };
+        }
+    }
+
+    pub(crate) fn promote_replayed_appended(
+        &self,
+        key: &PendingCredentialKey,
+        identity: &CommandIdentity,
+    ) {
+        let mut state = self.inner.lock();
+        if let Some(entry) = state.pending.get_mut(key)
+            && entry.command_key == identity.key
+            && entry.command_hash == identity.hash
+            && matches!(
+                entry.stage,
+                PendingStage::InFlight | PendingStage::UnknownCommit
+            )
+        {
+            entry.stage = PendingStage::AppendedHandoff;
+        }
+    }
+
+    pub(crate) fn pending_watermark(&self) -> RegistrationId {
+        self.inner.lock().next
+    }
+
+    /// Reconcile local `PendingCredential` entries for `(scope, thread)` against a
+    /// canonical `list_pending_chat_inputs` snapshot whose query began strictly after
+    /// `through_seq` was captured via `pending_watermark()`.
+    pub(crate) fn reconcile_thread_pending(
+        &self,
+        scope: &HistoryScope,
+        thread: &ChatThreadId,
+        live_inputs: &BTreeSet<PendingInputId>,
+        through_seq: RegistrationId,
+    ) {
+        let to_cancel = {
+            let mut state = self.inner.lock();
+            let promote_keys: Vec<PendingCredentialKey> = state
+                .pending
+                .iter()
+                .filter(|(key, entry)| {
+                    key.scope == *scope
+                        && key.thread == *thread
+                        && entry.stage == PendingStage::UnknownCommit
+                        && live_inputs.contains(&key.input)
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in promote_keys {
+                if let Ok(settled_seq) = state.allocate()
+                    && let Some(entry) = state.pending.get_mut(&key)
+                {
+                    entry.stage = PendingStage::Queued { settled_seq };
+                }
+            }
+            let mut cancelled = Vec::new();
+            state.pending.retain(|key, entry| {
+                if key.scope == *scope
+                    && key.thread == *thread
+                    && let PendingStage::Queued { settled_seq } = entry.stage
+                    && settled_seq <= through_seq
+                    && !live_inputs.contains(&key.input)
+                {
+                    cancelled.push(entry.cancellation.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            cancelled
+        };
+        cancel_all(to_cancel);
+    }
+
+    /// Retire pending credentials proved dead by a canonical `finish_run_if_queue_empty` /
+    /// `recover_active_run` / `reclaim_local_abandoned_run` result whose query began
+    /// strictly after `through_seq` was captured via `pending_watermark()`.
+    pub(crate) fn settle_reclaimed_pending(
+        &self,
+        scope: &HistoryScope,
+        thread: &ChatThreadId,
+        reclaimed: &ReclaimChatRunOutcome,
+        through_seq: RegistrationId,
+    ) {
+        if !matches!(
+            reclaimed.outcome,
+            FinishChatRunOutcome::Cleared | FinishChatRunOutcome::Changed
+        ) {
+            return;
+        }
+        let to_cancel = {
+            let mut state = self.inner.lock();
+            let mut cancelled = Vec::new();
+            for input in &reclaimed.cancelled_inputs {
+                let key = PendingCredentialKey {
+                    scope: scope.clone(),
+                    thread: thread.clone(),
+                    input: input.clone(),
+                };
+                if let Some(entry) = state.pending.remove(&key) {
+                    cancelled.push(entry.cancellation);
+                }
+            }
+            if reclaimed.outcome == FinishChatRunOutcome::Cleared {
+                state.pending.retain(|key, entry| {
+                    if key.scope == *scope
+                        && key.thread == *thread
+                        && let PendingStage::Queued { settled_seq } = entry.stage
+                        && settled_seq <= through_seq
+                    {
+                        cancelled.push(entry.cancellation.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            cancelled
+        };
+        cancel_all(to_cancel);
     }
 
     fn remove_pending_when(
@@ -578,7 +824,7 @@ impl RevocationHub {
                 && entry.registration == registration.id
             {
                 entry.submitters = entry.submitters.saturating_sub(1);
-                if entry.submitters == 0 {
+                if entry.submitters == 0 && entry.stage == PendingStage::InFlight {
                     state.pending.remove(&registration.key)
                 } else {
                     None

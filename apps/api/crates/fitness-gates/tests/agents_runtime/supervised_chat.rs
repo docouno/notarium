@@ -1959,6 +1959,7 @@ async fn sqlite_claim_settlement_uncertain_retries_and_shutdown_dismisses_all_pe
         faults.push_back(Some(DomainError::AccessDenied.into()));
     }
     fixture.projections.dismiss_calls.store(0, Ordering::SeqCst);
+    *fixture.projections.lose_dismiss_ack_once.lock().unwrap() = true;
     send_ollama(
         &mut wire_a,
         json!({"role":"assistant","content":"Done A."}),
@@ -1968,6 +1969,17 @@ async fn sqlite_claim_settlement_uncertain_retries_and_shutdown_dismisses_all_pe
     drop(wire_a);
 
     let _idle_a = idle_leaf(&fixture, &personal, &thread_a).await;
+    timeout(Duration::from_secs(15), async {
+        while supervisor_a.active_task_count() > 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !*fixture.projections.lose_dismiss_ack_once.lock().unwrap(),
+        "lost-ack dismiss_chat_input fault must have fired"
+    );
     assert!(
         fixture
             .projections
@@ -1980,6 +1992,11 @@ async fn sqlite_claim_settlement_uncertain_retries_and_shutdown_dismisses_all_pe
     assert!(
         fixture.projections.dismiss_calls.load(Ordering::SeqCst) >= 1,
         "DismissBlockingPending must dismiss the blocking pending input after Uncertain retries"
+    );
+    assert_eq!(
+        fixture.revocations.pending_credential_count(),
+        0,
+        "subsequent Cleared drain after lost-ack dismiss Uncertain exit must retire PendingCredential via watermark"
     );
     supervisor_a.shutdown();
 

@@ -4594,3 +4594,171 @@ fn attached_skills_match_links_note_precedence_and_system_duplicates() {
         Some(&inst_space),
     ));
 }
+
+#[test]
+fn in_app_provider_secondary_project_pin_invariants_and_local_restrict_to_project() {
+    let principal = PrincipalId::from_bytes([0x91; 16]);
+    let grant_id = GrantId::from_bytes([0x92; 16]);
+    let s_prim = SpaceId::from_bytes([0x93; 16]);
+    let s_sec_pinned = SpaceId::from_bytes([0x94; 16]);
+    let s_sec_wide = SpaceId::from_bytes([0x95; 16]);
+    let p_prim = FolderId::from_bytes([0x96; 16]);
+    let p_sec = FolderId::from_bytes([0x97; 16]);
+    let p_sec_wide = FolderId::from_bytes([0x98; 16]);
+
+    let make_grant = |project_root: Option<FolderId>| SpaceGrant {
+        role: SpaceRole::Editor,
+        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+        write_classes: BTreeSet::from([DocClass::UserDoc]),
+        project_root,
+    };
+    let cred = AuthenticatedCredential::TrustedNone;
+    let human = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            principal.clone(),
+            grant_id.clone(),
+            BTreeMap::from([
+                (s_prim.clone(), make_grant(Some(p_prim.clone()))),
+                (s_sec_pinned.clone(), make_grant(Some(p_sec.clone()))),
+                (s_sec_wide.clone(), make_grant(None)),
+            ]),
+            true,
+        )
+        .with_credential(cred.clone()),
+    );
+    let agent = human
+        .for_agent_run(
+            AgentRunId::from_bytes([0x99; 16]),
+            s_prim.clone(),
+            ChatAudience::Personal,
+            human.spaces().clone(),
+        )
+        .unwrap();
+
+    // 1. `for_in_app_provider` must unconditionally drop any pre-pinned secondary
+    //    Space (`s_sec_pinned`) while preserving primary (`s_prim` with `p_prim`)
+    //    and unpinned secondary (`s_sec_wide`), and record `spaces_narrowed`.
+    let provider_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes([0x9A; 16]),
+        model: ModelProfileId::from_bytes([0x9B; 16]),
+        primary_space: s_prim.clone(),
+        primary_project: Some(FolderRef {
+            space_id: s_prim.clone(),
+            folder_id: p_prim.clone(),
+        }),
+        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    };
+    let consents = BTreeMap::from([
+        (
+            s_prim.clone(),
+            ProviderSpaceGrant {
+                read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                project_root: Some(p_prim.clone()),
+            },
+        ),
+        (
+            s_sec_pinned.clone(),
+            ProviderSpaceGrant {
+                read_classes: BTreeSet::from([DocClass::UserDoc]),
+                project_root: None,
+            },
+        ),
+        (
+            s_sec_wide.clone(),
+            ProviderSpaceGrant {
+                read_classes: BTreeSet::from([DocClass::UserDoc]),
+                project_root: None,
+            },
+        ),
+    ]);
+    let iap = agent
+        .for_in_app_provider(provider_scope, consents)
+        .expect("for_in_app_provider must succeed and drop pre-pinned secondary Space");
+    assert!(iap.spaces().contains_key(&s_prim));
+    assert_eq!(
+        iap.spaces().get(&s_prim).unwrap().project_root.as_ref(),
+        Some(&p_prim)
+    );
+    assert!(
+        !iap.spaces().contains_key(&s_sec_pinned),
+        "pre-pinned secondary Space must be dropped under InAppProvider"
+    );
+    assert!(iap.spaces().contains_key(&s_sec_wide));
+    assert_eq!(iap.spaces().get(&s_sec_wide).unwrap().project_root, None);
+    assert!(
+        iap.is_space_narrowed(),
+        "dropping a pre-pinned secondary Space must set spaces_narrowed"
+    );
+
+    // 2. Local `restrict_to_project` on a consented unpinned secondary Space must
+    //    drop `primary_space`, keep `{ s_sec_wide: Some(p_sec_wide) }`, and survive
+    //    `intersect_current` with fresh unpinned authority.
+    let local_sec_pin = iap
+        .restrict_to_project(&FolderRef {
+            space_id: s_sec_wide.clone(),
+            folder_id: p_sec_wide.clone(),
+        })
+        .expect("local restrict_to_project on consented secondary Space must succeed");
+    assert!(!local_sec_pin.spaces().contains_key(&s_prim));
+    assert_eq!(local_sec_pin.spaces().len(), 1);
+    assert_eq!(
+        local_sec_pin
+            .spaces()
+            .get(&s_sec_wide)
+            .unwrap()
+            .project_root
+            .as_ref(),
+        Some(&p_sec_wide)
+    );
+    assert!(local_sec_pin.is_space_narrowed());
+    assert!(local_sec_pin.is_explicitly_project_pinned());
+    let fresh_unpinned = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            principal.clone(),
+            grant_id.clone(),
+            BTreeMap::from([
+                (s_prim.clone(), make_grant(Some(p_prim.clone()))),
+                (s_sec_wide.clone(), make_grant(None)),
+            ]),
+            true,
+        )
+        .with_credential(cred.clone()),
+    );
+    let refreshed_local = local_sec_pin
+        .intersect_current(&fresh_unpinned)
+        .expect("intersect_current must preserve single locally pinned secondary Space");
+    assert_eq!(refreshed_local.spaces().len(), 1);
+    assert_eq!(
+        refreshed_local
+            .spaces()
+            .get(&s_sec_wide)
+            .unwrap()
+            .project_root
+            .as_ref(),
+        Some(&p_sec_wide)
+    );
+
+    // 3. `intersect_current` on a multi-Space `InAppProvider` must drop a secondary
+    //    Space that became project-pinned in `current` instead of leaking a pinned
+    //    secondary grant into the multi-Space context.
+    let fresh_pinned_sec = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            principal,
+            grant_id,
+            BTreeMap::from([
+                (s_prim.clone(), make_grant(Some(p_prim))),
+                (s_sec_wide.clone(), make_grant(Some(p_sec_wide))),
+            ]),
+            true,
+        )
+        .with_credential(cred),
+    );
+    let refreshed_multi = iap
+        .intersect_current(&fresh_pinned_sec)
+        .expect("intersect_current must keep primary and drop newly pinned secondary Space");
+    assert!(refreshed_multi.spaces().contains_key(&s_prim));
+    assert!(
+        !refreshed_multi.spaces().contains_key(&s_sec_wide),
+        "secondary Space that acquired project_root on refresh must be dropped under InAppProvider"
+    );
+}

@@ -667,6 +667,28 @@ impl EngineAuthContext {
                 debug_assert!(grant.write_classes.iter().all(|c| *c == DocClass::Skill));
             }
         }
+        if let Some(iap) = self.in_app_provider.as_deref() {
+            if let Some(primary_grant) = self.spaces.get(&iap.primary_space) {
+                debug_assert_eq!(
+                    iap.primary_project.as_ref().map(|p| &p.folder_id),
+                    primary_grant.project_root.as_ref(),
+                    "EngineAuthContext invariant violated: primary_project disagrees with primary grant.project_root"
+                );
+                for (id, grant) in &self.spaces {
+                    if id != &iap.primary_space {
+                        debug_assert!(
+                            grant.project_root.is_none(),
+                            "EngineAuthContext invariant violated: secondary Space {id} carries project_root under InAppProvider"
+                        );
+                    }
+                }
+            } else if self.spaces.values().any(|g| g.project_root.is_some()) {
+                debug_assert!(
+                    self.spaces.len() == 1 && self.spaces_narrowed && self.explicit_project_pinned,
+                    "EngineAuthContext invariant violated: non-primary project_root under InAppProvider must be single locally pinned Space"
+                );
+            }
+        }
     }
 
     pub fn for_human(verified: VerifiedHuman) -> Self {
@@ -1183,13 +1205,13 @@ impl EngineAuthContext {
         if let Some(keeper) = narrowed.keeper.as_deref_mut() {
             keeper.readonly_abilities_in_project_only = true;
         }
-        narrowed.reconcile_in_app_provider_infallible();
+        narrowed.reconcile_in_app_provider_infallible(true);
         narrowed.ability_write = self.ability_write && Self::has_writable_space(&narrowed.spaces);
         narrowed.normalize(true);
         Ok(narrowed)
     }
 
-    fn reconcile_in_app_provider_infallible(&mut self) {
+    fn reconcile_in_app_provider_infallible(&mut self, allow_single_secondary_project_pin: bool) {
         let Some(mut effective) = self.in_app_provider.take() else {
             return;
         };
@@ -1198,11 +1220,25 @@ impl EngineAuthContext {
         if shared_audience {
             effective.primary_classes.remove(&DocClass::Profile);
         }
+        let keep_single_secondary_pin = allow_single_secondary_project_pin
+            && !self.spaces.contains_key(&effective.primary_space)
+            && self
+                .spaces
+                .keys()
+                .filter(|id| !self.is_instance_space(id))
+                .count()
+                <= 1;
         let mut next_spaces = BTreeMap::new();
         let mut instance_entry: Option<(SpaceId, SpaceGrant)> = None;
         for (space_id, mut grant) in std::mem::take(&mut self.spaces) {
             if self.is_instance_space(&space_id) {
                 instance_entry = Some((space_id, grant));
+                continue;
+            }
+            if space_id != effective.primary_space
+                && grant.project_root.is_some()
+                && !keep_single_secondary_pin
+            {
                 continue;
             }
             grant.read_classes.remove(&DocClass::EncryptedNote);
@@ -1226,9 +1262,13 @@ impl EngineAuthContext {
                 primary_grant.write_classes.clear();
                 next_spaces.remove(&effective.primary_space);
             } else {
-                if effective.primary_project.is_none()
-                    && let Some(grant_root) = &primary_grant.project_root
-                {
+                if let Some(req_proj) = &effective.primary_project {
+                    if primary_grant.project_root.is_none()
+                        && req_proj.space_id == effective.primary_space
+                    {
+                        primary_grant.project_root = Some(req_proj.folder_id.clone());
+                    }
+                } else if let Some(grant_root) = &primary_grant.project_root {
                     effective.primary_project = Some(FolderRef {
                         space_id: effective.primary_space.clone(),
                         folder_id: grant_root.clone(),
@@ -1273,6 +1313,14 @@ impl EngineAuthContext {
     }
 
     fn reconcile_in_app_provider(&mut self, require_primary_space: bool) -> DomainResult<()> {
+        self.reconcile_in_app_provider_with(require_primary_space, false)
+    }
+
+    fn reconcile_in_app_provider_with(
+        &mut self,
+        require_primary_space: bool,
+        allow_single_secondary_project_pin: bool,
+    ) -> DomainResult<()> {
         if let Some(scope) = self.in_app_provider.as_deref()
             && require_primary_space
             && scope
@@ -1284,7 +1332,9 @@ impl EngineAuthContext {
                 ValidationReason::ProviderConsentRequired,
             ));
         }
-        self.reconcile_in_app_provider_infallible();
+        self.reconcile_in_app_provider_infallible(
+            !require_primary_space && allow_single_secondary_project_pin,
+        );
         if require_primary_space
             && let Some(scope) = self.in_app_provider.as_deref()
             && (!self.spaces.contains_key(&scope.primary_space) || scope.primary_classes.is_empty())
@@ -1350,6 +1400,9 @@ impl EngineAuthContext {
                 next_spaces.insert(space_id, grant);
                 continue;
             }
+            if space_id != effective.primary_space && grant.project_root.is_some() {
+                continue;
+            }
             let Some(consent) = consented_spaces.get(&space_id) else {
                 continue;
             };
@@ -1406,10 +1459,10 @@ impl EngineAuthContext {
             keeper.readonly_abilities_in_project_only = true;
         }
         narrowed.reconcile_in_app_provider(true)?;
-        narrowed.normalize(false);
         narrowed.spaces_narrowed = self.spaces_narrowed || narrowed.spaces.len() < before_len;
         narrowed.explicit_project_pinned = self.explicit_project_pinned
             || Self::has_project_pin(&narrowed.spaces, narrowed.instance_space.as_ref());
+        narrowed.normalize(false);
         Ok(narrowed)
     }
     /// Monotonically mark this context as space-narrowed so downstream
@@ -1442,7 +1495,7 @@ impl EngineAuthContext {
         {
             iap.primary_classes.retain(|class| allowed.contains(class));
         }
-        narrowed.reconcile_in_app_provider_infallible();
+        narrowed.reconcile_in_app_provider_infallible(true);
         narrowed.normalize(false);
         if narrowed.spaces.len() < before_len {
             narrowed.spaces_narrowed = true;
@@ -1508,7 +1561,7 @@ impl EngineAuthContext {
             spaces_narrowed: true,
             ..self.clone()
         };
-        narrowed.reconcile_in_app_provider_infallible();
+        narrowed.reconcile_in_app_provider_infallible(true);
         narrowed.ability_write = self.ability_write && Self::has_writable_space(&narrowed.spaces);
         narrowed.normalize(true);
         narrowed
@@ -1596,6 +1649,14 @@ impl EngineAuthContext {
     }
 
     fn narrow(&self, requested: BTreeMap<SpaceId, SpaceGrant>) -> DomainResult<Self> {
+        self.narrow_inner(requested, false)
+    }
+
+    fn narrow_inner(
+        &self,
+        requested: BTreeMap<SpaceId, SpaceGrant>,
+        allow_single_secondary_project_pin: bool,
+    ) -> DomainResult<Self> {
         if self.proposal_read || self.inactive_management_space.is_some() {
             return Err(DomainError::AccessDenied);
         }
@@ -1641,7 +1702,7 @@ impl EngineAuthContext {
             bearer_scope: self.bearer_scope,
             ..self.clone()
         };
-        narrowed.reconcile_in_app_provider_infallible();
+        narrowed.reconcile_in_app_provider_infallible(allow_single_secondary_project_pin);
         narrowed.normalize(true);
         Ok(narrowed)
     }
@@ -1691,7 +1752,7 @@ impl EngineAuthContext {
         scoped.spaces_narrowed = true;
         scoped.explicit_project_pinned = self.explicit_project_pinned
             || Self::has_project_pin(&scoped.spaces, scoped.instance_space.as_ref());
-        scoped.reconcile_in_app_provider_infallible();
+        scoped.reconcile_in_app_provider_infallible(true);
         scoped.ability_write = self.ability_write && Self::has_writable_space(&scoped.spaces);
         scoped.normalize(true);
         Ok(scoped)
@@ -1742,7 +1803,12 @@ impl EngineAuthContext {
                 Some((id.clone(), wanted))
             })
             .collect();
-        let mut result = self.narrow(requested)?;
+        let preserve_local_secondary_pin = self.in_app_provider.as_deref().is_some_and(|iap| {
+            !self.spaces.contains_key(&iap.primary_space)
+                && self.spaces.len() == 1
+                && self.spaces.values().all(|g| g.project_root.is_some())
+        });
+        let mut result = self.narrow_inner(requested, preserve_local_secondary_pin)?;
         result.write_space = write_space;
         result.chat_episode = chat_episode;
         result.instance_space = match (&self.instance_space, &current.instance_space) {
@@ -1828,7 +1894,7 @@ impl EngineAuthContext {
                     ValidationReason::ProviderConsentRequired,
                 ));
             }
-            result.reconcile_in_app_provider(had_primary)?;
+            result.reconcile_in_app_provider_with(had_primary, preserve_local_secondary_pin)?;
         }
         result.human_management = self.human_management()
             && current.human_management()
@@ -1877,10 +1943,10 @@ impl EngineAuthContext {
             taint.merge(&current.taint);
             result.taint = taint;
         }
-        result.normalize(false);
         result.spaces_narrowed = self.spaces_narrowed
             || current.spaces_narrowed
             || result.spaces.len() < current.spaces.len();
+        result.normalize(false);
         Ok(result)
     }
     pub fn chat_audience(&self) -> Option<ChatAudience> {

@@ -107,6 +107,7 @@ pub struct Catalog {
     pub ability_tip_gate: CallbackGate,
     pub pin_schedule_gate: CallbackGate,
     pub abilities_calls: AtomicUsize,
+    pub project_calls: AtomicUsize,
     pub space_read_fault: AtomicU8,
     pub space_reads: AtomicUsize,
     lifecycle_receipts:
@@ -255,6 +256,7 @@ impl ControlCatalogPort for Catalog {
     }
     fn project(&self, ctx: SpaceContext, project: FolderRef) -> PortFuture<'_, ProjectInfo> {
         Box::pin(async move {
+            self.project_calls.fetch_add(1, Ordering::SeqCst);
             if project.space_id != ctx.scope().space_id {
                 return Err(DomainError::ResourceNotFound.into());
             }

@@ -108,6 +108,7 @@ pub struct ProjectionFixtures {
     pub fail_finish_other_run_sleep_deadline: Mutex<Option<AgentRunId>>,
     pub observed_finish_outcomes: Mutex<Vec<(AgentRunId, FinishChatRunOutcome)>>,
     pub list_pending_faults: Mutex<std::collections::VecDeque<Option<PortError>>>,
+    pub lose_dismiss_ack_once: Mutex<bool>,
     pub dismiss_calls: std::sync::atomic::AtomicUsize,
 }
 
@@ -598,7 +599,19 @@ canonical_port!(ChatPort;
             self.1
                 .dismiss_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            ChatPort::dismiss_chat_input(&self.0, ctx, request).await
+            let dismissed = ChatPort::dismiss_chat_input(&self.0, ctx, request).await?;
+            if std::mem::take(&mut *self.1.lose_dismiss_ack_once.lock().unwrap()) {
+                return Err(PortError::Unavailable(
+                    OperationalFailure::new(
+                        ContentDigest::from_bytes([173; 32]),
+                        CommitEffect::Unknown,
+                        RetryAdvice::RetrySameCommand,
+                        true,
+                    )
+                    .unwrap(),
+                ));
+            }
+            Ok(dismissed)
         })
     }
     fn append_chat(

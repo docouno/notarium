@@ -103,7 +103,9 @@ impl AgentRunSupervisor {
                             | ClaimSettlement::Abandoned
                             | ClaimSettlement::Uncertain
                             | ClaimSettlement::Pending) => {
-                                if let Some(attempt) = unsettled.take() {
+                                if let Some(attempt) = unsettled.take()
+                                    && attempt.in_handoff
+                                {
                                     self.inner.revocations.finish_pending(&attempt.key);
                                 }
                                 let restore_if_live = |prev: &ActiveRun| {
@@ -141,7 +143,9 @@ impl AgentRunSupervisor {
                                 return;
                             }
                             ClaimSettlement::Cleared => {
-                                if let Some(attempt) = unsettled.take() {
+                                if let Some(attempt) = unsettled.take()
+                                    && attempt.in_handoff
+                                {
                                     self.inner.revocations.finish_pending(&attempt.key);
                                 }
                                 if let Some((prev, prev_err)) = fallback_predecessor.take() {
@@ -157,7 +161,9 @@ impl AgentRunSupervisor {
                         }
                     }
                     Ok(DrainOutcome::Changed) => {
-                        if let Some(attempt) = unsettled.take() {
+                        if let Some(attempt) = unsettled.take()
+                            && attempt.in_handoff
+                        {
                             self.inner.revocations.finish_pending(&attempt.key);
                         }
                         if let Some((prev, prev_err)) = fallback_predecessor.take() {
@@ -192,7 +198,9 @@ impl AgentRunSupervisor {
                         return;
                     }
                     Ok(DrainOutcome::HandedOffUncertain) => {
-                        if let Some(attempt) = unsettled.take() {
+                        if let Some(attempt) = unsettled.take()
+                            && attempt.in_handoff
+                        {
                             self.inner.revocations.finish_pending(&attempt.key);
                         }
                         if let Some((prev, prev_err)) = fallback_predecessor.take() {
@@ -202,7 +210,9 @@ impl AgentRunSupervisor {
                         return;
                     }
                     Ok(DrainOutcome::Settled) => {
-                        if let Some(attempt) = unsettled.take() {
+                        if let Some(attempt) = unsettled.take()
+                            && attempt.in_handoff
+                        {
                             self.inner.revocations.finish_pending(&attempt.key);
                         }
                         if let Some((prev, prev_err)) = fallback_predecessor.take() {

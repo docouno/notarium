@@ -2,7 +2,7 @@ use super::*;
 use crate::revocation::PendingRegistration;
 use notarium_core::auth::{SpaceLifecycle, SpaceRole};
 
-#[must_use = "disarm or finish PendingSlotGuard once publish outcome is known"]
+#[must_use = "settle PendingSlotGuard once publish outcome is known"]
 struct PendingSlotGuard<'a> {
     revocations: &'a RevocationHub,
     token: Option<PendingRegistration>,
@@ -16,8 +16,22 @@ impl<'a> PendingSlotGuard<'a> {
         }
     }
 
-    fn disarm(mut self) {
-        self.token = None;
+    fn mark_queued(mut self) {
+        if let Some(token) = self.token.take() {
+            self.revocations.mark_pending_queued(token);
+        }
+    }
+
+    fn mark_appended(mut self) {
+        if let Some(token) = self.token.take() {
+            self.revocations.mark_pending_appended(token);
+        }
+    }
+
+    fn mark_unknown(mut self) {
+        if let Some(token) = self.token.take() {
+            self.revocations.mark_pending_unknown(token);
+        }
     }
 
     fn finish(mut self) {
@@ -39,6 +53,7 @@ pub(super) struct ConsumeAttempt {
     item: QueuedChatInput,
     pub(super) key: PendingCredentialKey,
     command: Mutation<ConsumePending>,
+    pub(super) in_handoff: bool,
 }
 
 impl AgentRunSupervisor {
@@ -110,6 +125,19 @@ impl AgentRunSupervisor {
         let (outcome, may_start) = if let Some(outcome) =
             engine.lookup_user_chat_input(lookup, &input).await?
         {
+            match &outcome {
+                SubmitUserChatOutcome::Queued(_) => {
+                    self.inner
+                        .revocations
+                        .promote_replayed_queued(&key, &identity);
+                }
+                SubmitUserChatOutcome::Appended(_) => {
+                    self.inner
+                        .revocations
+                        .promote_replayed_appended(&key, &identity);
+                }
+                SubmitUserChatOutcome::Full { .. } | SubmitUserChatOutcome::Changed => {}
+            }
             (outcome, true)
         } else {
             refresh_account(&mut account, op_deadline)?;
@@ -254,18 +282,21 @@ impl AgentRunSupervisor {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     if unknown_commit(&error) {
-                        pending_guard.disarm();
+                        pending_guard.mark_unknown();
                     }
                     return Err(error);
                 }
             };
-            if matches!(
-                outcome,
-                SubmitUserChatOutcome::Full { .. } | SubmitUserChatOutcome::Changed
-            ) {
-                pending_guard.finish();
-            } else {
-                pending_guard.disarm();
+            match &outcome {
+                SubmitUserChatOutcome::Full { .. } | SubmitUserChatOutcome::Changed => {
+                    pending_guard.finish();
+                }
+                SubmitUserChatOutcome::Queued(_) => {
+                    pending_guard.mark_queued();
+                }
+                SubmitUserChatOutcome::Appended(_) => {
+                    pending_guard.mark_appended();
+                }
             }
             (
                 outcome,
@@ -443,6 +474,7 @@ impl AgentRunSupervisor {
         let engine = self.inner.registry.engine();
         for _ in 0..32 {
             if unsettled.is_none() {
+                let through_seq = self.inner.revocations.pending_watermark();
                 let finished = engine
                     .finish_run_if_queue_empty(
                         run.cleanup_context()?,
@@ -452,32 +484,29 @@ impl AgentRunSupervisor {
                         },
                     )
                     .await?;
-                if matches!(
-                    finished.outcome,
-                    FinishChatRunOutcome::Cleared | FinishChatRunOutcome::Changed
-                ) {
-                    for input in finished.cancelled_inputs {
-                        self.inner
-                            .revocations
-                            .finish_pending(&PendingCredentialKey {
-                                scope: run.scope.clone(),
-                                thread: run.thread.clone(),
-                                input,
-                            });
-                    }
-                }
+                self.inner.revocations.settle_reclaimed_pending(
+                    &run.scope,
+                    &run.thread,
+                    &finished,
+                    through_seq,
+                );
                 match finished.outcome {
-                    // Queue is empty and every consumed/dismissed/closing-cancelled entry
-                    // retired its own pending credential; do not clear newer submissions on
-                    // the same thread that may have raced in on another supervisor after
-                    // `active_run_id` cleared.
                     FinishChatRunOutcome::Cleared => return Ok(DrainOutcome::Settled),
                     FinishChatRunOutcome::Changed => return Ok(DrainOutcome::Changed),
                     FinishChatRunOutcome::Pending => (),
                 }
+                let list_through_seq = self.inner.revocations.pending_watermark();
                 let queue = engine
                     .list_pending_chat_inputs(run.cleanup_context()?, run.thread.clone())
                     .await?;
+                let live_ids: BTreeSet<PendingInputId> =
+                    queue.iter().map(|item| item.id.clone()).collect();
+                self.inner.revocations.reconcile_thread_pending(
+                    &run.scope,
+                    &run.thread,
+                    &live_ids,
+                    list_through_seq,
+                );
                 let Some(item) = queue.into_iter().next() else {
                     continue;
                 };
@@ -509,7 +538,12 @@ impl AgentRunSupervisor {
                     thread: run.thread.clone(),
                     input: item.id.clone(),
                 };
-                *unsettled = Some(ConsumeAttempt { item, key, command });
+                *unsettled = Some(ConsumeAttempt {
+                    item,
+                    key,
+                    command,
+                    in_handoff: false,
+                });
             }
 
             // An admitted consume can commit before the caller receives its reply.
@@ -567,9 +601,18 @@ impl AgentRunSupervisor {
                     continue;
                 }
                 Err(error) if queue_row_changed(&error) => {
+                    let list_through_seq = self.inner.revocations.pending_watermark();
                     let remaining = engine
                         .list_pending_chat_inputs(run.cleanup_context()?, run.thread.clone())
                         .await?;
+                    let live_ids: BTreeSet<PendingInputId> =
+                        remaining.iter().map(|item| item.id.clone()).collect();
+                    self.inner.revocations.reconcile_thread_pending(
+                        &run.scope,
+                        &run.thread,
+                        &live_ids,
+                        list_through_seq,
+                    );
                     if remaining
                         .first()
                         .is_some_and(|item| item.id == attempt.item.id)
@@ -577,9 +620,6 @@ impl AgentRunSupervisor {
                         self.dismiss(run, &attempt.key).await?;
                         *unsettled = None;
                         continue;
-                    }
-                    if remaining.iter().all(|item| item.id != attempt.item.id) {
-                        self.inner.revocations.finish_pending(&attempt.key);
                     }
                     *unsettled = None;
                     continue;
@@ -618,6 +658,12 @@ impl AgentRunSupervisor {
                     if !intervening_human
                         && (run.kind == ChatThreadKind::Personal || mentions_agent)
                     {
+                        self.inner
+                            .revocations
+                            .mark_pending_appended_by_key(&attempt_key);
+                        if let Some(current_attempt) = unsettled.as_mut() {
+                            current_attempt.in_handoff = true;
+                        }
                         let next = StartChatRun {
                             scope: run.scope.clone(),
                             thread: run.thread.clone(),
