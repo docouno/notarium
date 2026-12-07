@@ -417,7 +417,12 @@ async fn route_inner(
         match corpus::note_in_space(call, &scope, &route.note).await {
             Ok(catalog) => {
                 corpus::admit_note_write(call, &scope, &catalog).await?;
-                authorize_note_write(&scope, &catalog.facts)?;
+                if let Err(err) = authorize_note_write(&scope, &catalog.facts) {
+                    if !matches!(err, PortError::Domain(DomainError::ResourceNotFound)) {
+                        corpus::record_note_origin_by_id(call, &scope, &route.note).await?;
+                    }
+                    return Err(err);
+                }
             }
             Err(PortError::Domain(DomainError::ResourceNotFound)) if replayed => {
                 let observed = metadata_snapshot(
@@ -680,35 +685,7 @@ async fn admit_destination_anchor(
     if matches!(call.target, EgressTarget::ExternalMcp) {
         return Ok(());
     }
-    let base_snap = call
-        .registry
-        .engine
-        .resolve_folder_path(scope.clone(), base.clone(), String::new())
-        .await?
-        .ok_or(DomainError::ResourceNotFound)?;
-    let expected_path = corpus::join_folder_path(&base_snap.path, path);
-    let anchor = if !path.is_empty()
-        && let Some(exact) = call
-            .registry
-            .engine
-            .resolve_folder_path(scope.clone(), base.clone(), path.to_owned())
-            .await?
-        && corpus::same_folder_path(&exact.path, &expected_path)
-    {
-        exact
-    } else if base.is_none()
-        && let Some(first) = path.split('/').next().filter(|seg| !seg.is_empty())
-        && let Some(top) = call
-            .registry
-            .engine
-            .resolve_folder_path(scope.clone(), None, first.to_owned())
-            .await?
-        && corpus::same_folder_path(&top.path, first)
-    {
-        top
-    } else {
-        base_snap
-    };
+    let (anchor, _) = corpus::resolve_nearest_live_folder(call, scope, base.clone(), path).await?;
     corpus::admit_folder_write(
         call,
         scope,

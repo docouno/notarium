@@ -26,6 +26,12 @@ struct Cursor {
 }
 pub(crate) const RESOURCE_VISIBLE_SQLITE_SQL: &str = "SELECT CAST(1 AS BIGINT) FROM provider_attachments p INDEXED BY attachment_resource JOIN space_members m ON m.space_id=p.target_space AND m.user_id=$2 JOIN space_admission a ON a.space_id=m.space_id WHERE p.resource_id=$1 AND p.target_space IN (SELECT value FROM json_each($3)) AND m.admission='active' AND a.state='active' AND ((p.target_kind='personal' AND p.target_owner=$2) OR (p.target_kind IN ('space','project') AND p.target_owner IS NULL AND m.role='owner')) LIMIT 1";
 pub(crate) const RESOURCE_VISIBLE_POSTGRES_SQL: &str = "SELECT 1::BIGINT FROM v1_control.provider_attachments p JOIN v1_control.space_members m ON m.space_id=p.target_space AND m.user_id=$2 JOIN v1_control.space_admission a ON a.space_id=m.space_id WHERE p.resource_id=$1 AND p.target_space = ANY($3::TEXT[]) AND m.admission='active' AND a.state='active' AND ((p.target_kind='personal' AND p.target_owner=$2) OR (p.target_kind IN ('space','project') AND p.target_owner IS NULL AND m.role='owner')) LIMIT 1";
+pub(crate) const LIST_CREDENTIALS_SQLITE_SQL: &str = "SELECT * FROM credentials WHERE owner_id=$1 AND kind='provider-header-v1' AND id>$2 ORDER BY id LIMIT $3";
+pub(crate) const LIST_CREDENTIALS_POSTGRES_SQL: &str = "SELECT * FROM v1_control.credentials WHERE owner_id=$1 AND kind='provider-header-v1' AND id>$2 ORDER BY id LIMIT $3";
+pub(crate) const LIST_RESOURCES_SQLITE_SQL: &str =
+    "SELECT * FROM provider_resources WHERE owner_id=$1 AND id>$2 ORDER BY id LIMIT $3";
+pub(crate) const LIST_RESOURCES_POSTGRES_SQL: &str =
+    "SELECT * FROM v1_control.provider_resources WHERE owner_id=$1 AND id>$2 ORDER BY id LIMIT $3";
 
 pub(super) async fn resource_visible(
     tx: &mut Transaction,
@@ -129,8 +135,8 @@ impl ProviderService {
     ) -> Result<ControlPage<ProviderCredentialInfo>, PortError> {
         let (mut tx, budget, cursor) = self.inventory(&ctx, "credentials", None, &page).await?;
         let rows=budget.run(async {page_rows!(tx.inner_mut(),CredentialsRow,TargetTable::Credentials,page.limit(),
-            "SELECT * FROM credentials WHERE owner_id=$1 AND kind='provider-header-v1' AND id>$2 ORDER BY id LIMIT $3",
-            "SELECT * FROM v1_control.credentials WHERE owner_id=$1 AND kind='provider-header-v1' AND id>$2 ORDER BY id LIMIT $3";ctx.auth().principal().as_str(),&cursor.last,i64::from(page.limit())+1)},CommitEffect::NotCommitted).await?;
+            LIST_CREDENTIALS_SQLITE_SQL,
+            LIST_CREDENTIALS_POSTGRES_SQL;ctx.auth().principal().as_str(),&cursor.last,i64::from(page.limit())+1)},CommitEffect::NotCommitted).await?;
         let continuation = continuation(
             cursor,
             rows.has_more,
@@ -156,8 +162,8 @@ impl ProviderService {
     ) -> Result<ControlPage<ProviderResourceInfo>, PortError> {
         let (mut tx, budget, cursor) = self.inventory(&ctx, "resources", None, &page).await?;
         let rows=budget.run(async {page_rows!(tx.inner_mut(),ProviderResourcesRow,TargetTable::ProviderResources,page.limit(),
-            "SELECT * FROM provider_resources WHERE owner_id=$1 AND id>$2 ORDER BY id LIMIT $3",
-            "SELECT * FROM v1_control.provider_resources WHERE owner_id=$1 AND id>$2 ORDER BY id LIMIT $3";ctx.auth().principal().as_str(),&cursor.last,i64::from(page.limit())+1)},CommitEffect::NotCommitted).await?;
+            LIST_RESOURCES_SQLITE_SQL,
+            LIST_RESOURCES_POSTGRES_SQL;ctx.auth().principal().as_str(),&cursor.last,i64::from(page.limit())+1)},CommitEffect::NotCommitted).await?;
         let continuation = continuation(
             cursor,
             rows.has_more,

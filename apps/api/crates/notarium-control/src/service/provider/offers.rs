@@ -1,8 +1,8 @@
 //! Read-only, Space-scoped disclosure metadata before a sender's first consent.
-pub(crate) const LIST_OFFERS_PROJECT_PINNED_SQLITE_SQL: &str = "SELECT p.* FROM provider_attachments p INDEXED BY attachment_target_project_approved_id CROSS JOIN provider_resources r CROSS JOIN users u LEFT JOIN credentials c ON c.id=r.credential_id WHERE r.id=p.resource_id AND u.user_id=r.owner_id AND p.target_space=$1 AND p.target_kind='project' AND p.target_project=$2 AND p.id>$3 AND p.state='approved' AND (p.expires_at IS NULL OR p.expires_at>$4) AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND p.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND p.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND p.credential_epoch=c.consent_epoch)) ORDER BY p.id LIMIT $5";
-pub(crate) const LIST_OFFERS_PROJECT_PINNED_POSTGRES_SQL: &str = "SELECT p.* FROM v1_control.provider_attachments p JOIN v1_control.provider_resources r ON r.id=p.resource_id JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id WHERE p.target_space=$1 AND p.target_kind='project' AND p.target_project=$2 AND p.id>$3 AND p.state='approved' AND (p.expires_at IS NULL OR p.expires_at>$4) AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND p.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND p.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND p.credential_epoch=c.consent_epoch)) ORDER BY p.id LIMIT $5";
-pub(crate) const LIST_OFFERS_SPACE_SQLITE_SQL: &str = "SELECT p.* FROM provider_attachments p INDEXED BY attachment_target_approved_id CROSS JOIN provider_resources r CROSS JOIN users u LEFT JOIN credentials c ON c.id=r.credential_id WHERE r.id=p.resource_id AND u.user_id=r.owner_id AND p.target_space=$1 AND (p.target_kind='space' OR (p.target_kind='project' AND p.target_project=$2)) AND p.id>$3 AND p.state='approved' AND (p.expires_at IS NULL OR p.expires_at>$4) AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND p.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND p.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND p.credential_epoch=c.consent_epoch)) ORDER BY p.id LIMIT $5";
-pub(crate) const LIST_OFFERS_SPACE_POSTGRES_SQL: &str = "SELECT p.* FROM v1_control.provider_attachments p JOIN v1_control.provider_resources r ON r.id=p.resource_id JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id WHERE p.target_space=$1 AND (p.target_kind='space' OR (p.target_kind='project' AND p.target_project=$2)) AND p.id>$3 AND p.state='approved' AND (p.expires_at IS NULL OR p.expires_at>$4) AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND p.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND p.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND p.credential_epoch=c.consent_epoch)) ORDER BY p.id LIMIT $5";
+pub(crate) const LIST_OFFERS_PROJECT_PINNED_SQLITE_SQL: &str = "SELECT p.*, r.id AS res_id, r.owner_id AS res_owner_id, r.name AS res_name, r.wire AS res_wire, r.base_url AS res_base_url, r.headers AS res_headers, r.credential_id AS res_credential_id, r.consent_epoch AS res_consent_epoch, r.runtime_epoch AS res_runtime_epoch, r.default_model AS res_default_model, r.timeouts AS res_timeouts, r.rpm AS res_rpm, r.tpm AS res_tpm, r.disabled_at AS res_disabled_at, r.revision AS res_revision, c.consent_epoch AS cur_credential_consent_epoch FROM provider_attachments p INDEXED BY attachment_target_project_approved_id CROSS JOIN provider_resources r CROSS JOIN users u LEFT JOIN credentials c ON c.id=r.credential_id WHERE r.id=p.resource_id AND u.user_id=r.owner_id AND p.target_space=$1 AND p.target_kind='project' AND p.target_project=$2 AND p.id>$3 AND p.state='approved' AND (p.expires_at IS NULL OR p.expires_at>$4) AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND p.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND p.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND p.credential_epoch=c.consent_epoch)) ORDER BY p.id LIMIT $5";
+pub(crate) const LIST_OFFERS_PROJECT_PINNED_POSTGRES_SQL: &str = "SELECT p.*, r.id AS res_id, r.owner_id AS res_owner_id, r.name AS res_name, r.wire AS res_wire, r.base_url AS res_base_url, r.headers AS res_headers, r.credential_id AS res_credential_id, r.consent_epoch AS res_consent_epoch, r.runtime_epoch AS res_runtime_epoch, r.default_model AS res_default_model, r.timeouts AS res_timeouts, r.rpm AS res_rpm, r.tpm AS res_tpm, r.disabled_at AS res_disabled_at, r.revision AS res_revision, c.consent_epoch AS cur_credential_consent_epoch FROM v1_control.provider_attachments p JOIN v1_control.provider_resources r ON r.id=p.resource_id JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id WHERE p.target_space=$1 AND p.target_kind='project' AND p.target_project=$2 AND p.id>$3 AND p.state='approved' AND (p.expires_at IS NULL OR p.expires_at>$4) AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND p.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND p.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND p.credential_epoch=c.consent_epoch)) ORDER BY p.id LIMIT $5";
+pub(crate) const LIST_OFFERS_SPACE_SQLITE_SQL: &str = "SELECT p.*, r.id AS res_id, r.owner_id AS res_owner_id, r.name AS res_name, r.wire AS res_wire, r.base_url AS res_base_url, r.headers AS res_headers, r.credential_id AS res_credential_id, r.consent_epoch AS res_consent_epoch, r.runtime_epoch AS res_runtime_epoch, r.default_model AS res_default_model, r.timeouts AS res_timeouts, r.rpm AS res_rpm, r.tpm AS res_tpm, r.disabled_at AS res_disabled_at, r.revision AS res_revision, c.consent_epoch AS cur_credential_consent_epoch FROM provider_attachments p INDEXED BY attachment_target_approved_id CROSS JOIN provider_resources r CROSS JOIN users u LEFT JOIN credentials c ON c.id=r.credential_id WHERE r.id=p.resource_id AND u.user_id=r.owner_id AND p.target_space=$1 AND (p.target_kind='space' OR (p.target_kind='project' AND p.target_project=$2)) AND p.id>$3 AND p.state='approved' AND (p.expires_at IS NULL OR p.expires_at>$4) AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND p.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND p.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND p.credential_epoch=c.consent_epoch)) ORDER BY p.id LIMIT $5";
+pub(crate) const LIST_OFFERS_SPACE_POSTGRES_SQL: &str = "SELECT p.*, r.id AS res_id, r.owner_id AS res_owner_id, r.name AS res_name, r.wire AS res_wire, r.base_url AS res_base_url, r.headers AS res_headers, r.credential_id AS res_credential_id, r.consent_epoch AS res_consent_epoch, r.runtime_epoch AS res_runtime_epoch, r.default_model AS res_default_model, r.timeouts AS res_timeouts, r.rpm AS res_rpm, r.tpm AS res_tpm, r.disabled_at AS res_disabled_at, r.revision AS res_revision, c.consent_epoch AS cur_credential_consent_epoch FROM v1_control.provider_attachments p JOIN v1_control.provider_resources r ON r.id=p.resource_id JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id WHERE p.target_space=$1 AND (p.target_kind='space' OR (p.target_kind='project' AND p.target_project=$2)) AND p.id>$3 AND p.state='approved' AND (p.expires_at IS NULL OR p.expires_at>$4) AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND p.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND p.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND p.credential_epoch=c.consent_epoch)) ORDER BY p.id LIMIT $5";
 use super::{ProviderService, attachments, records::*};
 use crate::{
     error::invalid,
@@ -22,6 +22,101 @@ use notarium_core::{
     ports::{control::*, *},
 };
 use serde::{Deserialize, Serialize};
+
+#[derive(sqlx::FromRow, Serialize)]
+struct OfferedAttachmentRow {
+    id: String,
+    resource_id: String,
+    target_kind: String,
+    target_owner: Option<String>,
+    target_space: String,
+    target_project: Option<String>,
+    resource_epoch: i64,
+    credential_epoch: Option<i64>,
+    state: String,
+    disclosure: String,
+    expires_at: Option<i64>,
+    revision: i64,
+    #[serde(skip)]
+    res_id: String,
+    #[serde(skip)]
+    res_owner_id: String,
+    #[serde(skip)]
+    res_name: String,
+    #[serde(skip)]
+    res_wire: String,
+    #[serde(skip)]
+    res_base_url: String,
+    #[serde(skip)]
+    res_headers: String,
+    #[serde(skip)]
+    res_credential_id: Option<String>,
+    #[serde(skip)]
+    res_consent_epoch: i64,
+    #[serde(skip)]
+    res_runtime_epoch: i64,
+    #[serde(skip)]
+    res_default_model: Option<String>,
+    #[serde(skip)]
+    res_timeouts: String,
+    #[serde(skip)]
+    res_rpm: Option<i64>,
+    #[serde(skip)]
+    res_tpm: Option<i64>,
+    #[serde(skip)]
+    res_disabled_at: Option<i64>,
+    #[serde(skip)]
+    res_revision: i64,
+    #[serde(skip)]
+    cur_credential_consent_epoch: Option<i64>,
+}
+
+impl OfferedAttachmentRow {
+    fn into_review(self, kind: SpaceKind) -> Result<Option<ProviderAttachmentReview>, PortError> {
+        let attachment_row = ProviderAttachmentsRow {
+            id: self.id,
+            resource_id: self.resource_id,
+            target_kind: self.target_kind,
+            target_owner: self.target_owner,
+            target_space: self.target_space,
+            target_project: self.target_project,
+            resource_epoch: self.resource_epoch,
+            credential_epoch: self.credential_epoch,
+            state: self.state,
+            disclosure: self.disclosure,
+            expires_at: self.expires_at,
+            revision: self.revision,
+        };
+        let resource_row = ProviderResourcesRow {
+            id: self.res_id,
+            owner_id: self.res_owner_id,
+            name: self.res_name,
+            wire: self.res_wire,
+            base_url: self.res_base_url,
+            headers: self.res_headers,
+            credential_id: self.res_credential_id,
+            consent_epoch: self.res_consent_epoch,
+            runtime_epoch: self.res_runtime_epoch,
+            default_model: self.res_default_model,
+            timeouts: self.res_timeouts,
+            rpm: self.res_rpm,
+            tpm: self.res_tpm,
+            disabled_at: self.res_disabled_at,
+            revision: self.res_revision,
+        };
+        let attachment = attachment_info(&attachment_row)?;
+        if attachments::disclosure(&attachment.disclosure, kind).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(ProviderAttachmentReview {
+            attachment,
+            resource: resource_info(&resource_row)?,
+            current_credential_consent_epoch: self
+                .cur_credential_consent_epoch
+                .map(|epoch| epoch as u64),
+        }))
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -280,20 +375,20 @@ impl ProviderService {
                 .is_some_and(|grant| grant.project_root.is_some());
             let now = self.control.clock.now_ms()?;
             let page = if project_pinned {
-                page_rows!(tx.inner_mut(), ProviderAttachmentsRow, TargetTable::ProviderAttachments, query.page.limit(),
+                page_rows!(tx.inner_mut(), OfferedAttachmentRow, TargetTable::ProviderAttachments, query.page.limit(),
                     LIST_OFFERS_PROJECT_PINNED_SQLITE_SQL,
                     LIST_OFFERS_PROJECT_PINNED_POSTGRES_SQL;
                     ctx.scope().space_id.as_str(), project, &last, now, i64::from(query.page.limit())+1)?
             } else {
-                page_rows!(tx.inner_mut(), ProviderAttachmentsRow, TargetTable::ProviderAttachments, query.page.limit(),
+                page_rows!(tx.inner_mut(), OfferedAttachmentRow, TargetTable::ProviderAttachments, query.page.limit(),
                     LIST_OFFERS_SPACE_SQLITE_SQL,
                     LIST_OFFERS_SPACE_POSTGRES_SQL;
                     ctx.scope().space_id.as_str(), project, &last, now, i64::from(query.page.limit())+1)?
             };
             let last = page.rows.last().map(|row| row.id.clone());
             let mut items = Vec::with_capacity(page.rows.len());
-            for row in &page.rows {
-                if let Some(review) = self.offered_review(tx.inner_mut(), row, catalog.space.kind).await? {
+            for row in page.rows {
+                if let Some(review) = row.into_review(catalog.space.kind)? {
                     items.push(review);
                 }
             }

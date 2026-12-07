@@ -286,7 +286,9 @@ impl ControlService {
             target = Some((id, grant));
         }
         let (space, grant) = target.ok_or_else(denied)?;
-        if auth.keeper_log().is_none() {
+        if auth.keeper_log().is_none()
+            || auth.grant() != &super::authority::grant("scheduled-run", run.as_str())
+        {
             return Err(denied());
         }
         budget
@@ -313,7 +315,10 @@ impl ControlService {
                         let info = schedule_info(&observed)?;
                         let scope = ScheduleScope::from(&info.definition);
                         let schedule_project = scope.project.map(|p| &p.folder_id);
-                        if scope.space != space || grant.project_root.as_ref() != schedule_project {
+                        if scope.space != space
+                            || schedule_project
+                                .is_some_and(|p| grant.project_root.as_ref() != Some(p))
+                        {
                             return Err(denied());
                         }
                         let expected_log = schedule_log_id(
@@ -369,7 +374,10 @@ impl ControlService {
                             )
                             .await?
                             .ok_or_else(denied)?;
-                        if row.admission_epoch != admission.admission_epoch {
+                        if row.admission_epoch != admission.admission_epoch
+                            || (source.instance_space().is_some()
+                                && auth.instance_space() != source.instance_space())
+                        {
                             return Err(denied());
                         }
                         let mutes =
@@ -415,8 +423,9 @@ impl ControlService {
                         .with_verified_keeper_log(expected_log)?
                         .with_schedule_version(config_revision as u64);
                     let ctx = AccountContext::new(probe_auth.clone(), budget.context(request.clone()));
-                    let history = self.schedule_history(&ctx, scope).await?;
-                    history.check(&expected_history)?;
+                    let history = self
+                        .schedule_history_checked(&ctx, scope, Some(&expected_history))
+                        .await?;
                     let (summaries, has_slug_links) = self
                         .probe_schedule_approval(
                             &ctx,
@@ -625,6 +634,8 @@ impl ControlService {
         if prechecked.space != space
             || prechecked.project != project_folder
             || prechecked.config_revision != running.config_revision
+            || (source.instance_space().is_some()
+                && prechecked.probe_auth.instance_space() != source.instance_space())
         {
             return Err(denied());
         }

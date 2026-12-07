@@ -2103,11 +2103,13 @@ impl ViewGraphPort for ProjectionEngine {
                         let Some(permit) = pre_permit else {
                             return Err(DomainError::validation(ValidationReason::NotReady).into());
                         };
+                        let space = permit.space().clone();
+                        drop(permit);
                         let staged = ctx.with_staged_taint();
                         let res: Result<ViewResult, PortError> = async {
                             staged
                                 .auth()
-                                .check_space_boundary(permit.space())?
+                                .check_space_boundary(&space)?
                                 .commit(staged.auth());
                             let state = self.reads.get(&cursor, &staged)?;
                             let RetainedQuery::View(query) = &state.query else {
@@ -2121,7 +2123,7 @@ impl ViewGraphPort for ProjectionEngine {
                                     DomainError::validation(ValidationReason::NotReady).into()
                                 );
                             }
-                            let _live = state.cut.live.try_read()?;
+                            let _live = state.cut.live.read(&staged.budget).await?;
                             ensure_active_head(&_live, result.rows.canonical_seq)?;
                             Ok(result)
                         }
@@ -2203,11 +2205,13 @@ impl ProjectionEngine {
                         let Some(permit) = pre_permit else {
                             return Err(DomainError::validation(ValidationReason::NotReady).into());
                         };
+                        let space = permit.space().clone();
+                        drop(permit);
                         let staged = ctx.with_staged_taint();
                         let res: Result<FolderPage, PortError> = async {
                             staged
                                 .auth()
-                                .check_space_boundary(permit.space())?
+                                .check_space_boundary(&space)?
                                 .commit(staged.auth());
                             let state = self.reads.get(&cursor, &staged)?;
                             let RetainedQuery::Notes(query) = &state.query else {
@@ -2221,7 +2225,7 @@ impl ProjectionEngine {
                                     DomainError::validation(ValidationReason::NotReady).into()
                                 );
                             }
-                            let _live = state.cut.live.try_read()?;
+                            let _live = state.cut.live.read(&staged.budget).await?;
                             ensure_active_head(&_live, result.children.canonical_seq)?;
                             Ok(result)
                         }
@@ -3320,6 +3324,11 @@ impl StructuralReadPort for ProjectionEngine {
                             .commit(staged.auth());
                         if snapshot.projected_seq < permit.required_erasure_seq() {
                             return Err(stale());
+                        }
+                        if snapshot.projected_seq > permit.head() {
+                            return Err(
+                                DomainError::validation(ValidationReason::InvalidCutoff).into()
+                            );
                         }
                         permit.head()
                     };

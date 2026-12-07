@@ -1597,7 +1597,13 @@ async fn leases_run_preserves_unknown_commit_effect_on_revocation() {
 }
 
 async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
-    let server = HttpsFixture::start(|_| Reply::json(json!({})));
+    let server = HttpsFixture::start(|_| {
+        Reply::json(json!({
+            "model": "fixture-embedding",
+            "data": [{"index": 0, "embedding": [0.25, -0.5]}],
+            "usage": {"prompt_tokens": 2, "total_tokens": 2}
+        }))
+    });
     let mut setup = Setup::new(
         pg,
         "dispatch_oracle",
@@ -1703,7 +1709,8 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
         .expect_err("unauthorized resource with wrong runtime_epochs must fail Unavailable");
     // Model-spec-dependent failures inside `job.encode(&snapshot)` (wrong model kind
     // or exceeding `model.max_output_tokens`) AND `embed` targeting a real Completion
-    // model on an unauthorized Space must NOT leak before `validate_dispatch`.
+    // model on an unauthorized Space (both DirectHuman AND InAppProvider) must NOT leak
+    // before `validate_dispatch`.
     let err_embed_completion_model = setup
         .provider
         .embed(
@@ -1717,6 +1724,50 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
         )
         .await
         .expect_err("unauthorized embed targeting Completion model must fail Unavailable");
+    let in_app_unattached_auth = refreshed_auth
+        .for_agent_run(
+            AgentRunId::from_bytes([0xD8; 16]),
+            unconsented.history.space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            refreshed_auth.spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: setup.selection.provider.clone(),
+                model: setup.selection.model.clone(),
+                primary_space: unconsented.history.space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            std::collections::BTreeMap::from([(
+                unconsented.history.space_id.clone(),
+                notarium_core::auth::ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let in_app_unattached_space = SpaceContext::new(
+        in_app_unattached_auth,
+        unconsented.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let err_in_app_embed_completion_unattached = setup
+        .provider
+        .embed(
+            in_app_unattached_space.clone(),
+            make_embed(
+                0xD8,
+                setup.selection.provider.clone(),
+                setup.selection.model.clone(),
+                None,
+            ),
+        )
+        .await
+        .expect_err("InAppProvider embed targeting Completion model on unattached Space must fail Unavailable");
     let mut wrong_kind_completion = setup.completion(0xD3);
     wrong_kind_completion.selection.model = ModelProfileId::from_bytes([4; 16]);
     let err_wrong_kind = complete(
@@ -1739,6 +1790,10 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
         ("missing", err_missing),
         ("wrong_epochs", err_wrong_epochs),
         ("embed_completion_model", err_embed_completion_model),
+        (
+            "in_app_embed_completion_unattached",
+            err_in_app_embed_completion_unattached,
+        ),
         ("wrong_kind", err_wrong_kind),
         ("over_cap", err_over_cap),
     ] {
@@ -1751,6 +1806,96 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
                 })
             ),
             "pg={pg}: unauthorized-Space {label} must uniformly return Provider(Unavailable), got {err:?}"
+        );
+    }
+
+    // Positive control for `InAppProvider`:
+    //   - `embed` targeting a Completion model on a consented Space fails `AccessDenied`
+    //     after `selection::policy` (`admission.rs:435-442`);
+    //   - `complete` from `InAppProvider` fails `AccessDenied` BEFORE `existing_read` and
+    //     `snapshot()` for BOTH existent and nonexistent `(resource_id, model_id)`.
+    let setup_space_catalog = setup
+        .fixture
+        .catalog
+        .space(budget(), setup.space.scope().space_id.clone())
+        .await
+        .unwrap();
+    *setup.egress.verified_spaces.lock().unwrap() = vec![setup_space_catalog.space.clone()];
+    let in_app_consented_auth = refreshed_auth
+        .for_agent_run(
+            AgentRunId::from_bytes([0xD9; 16]),
+            setup.space.scope().space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            refreshed_auth.spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: setup.selection.provider.clone(),
+                model: setup.selection.model.clone(),
+                primary_space: setup.space.scope().space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            std::collections::BTreeMap::from([(
+                setup.space.scope().space_id.clone(),
+                notarium_core::auth::ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let in_app_consented_space =
+        SpaceContext::new(in_app_consented_auth, setup.space.scope().clone(), budget()).unwrap();
+    let err_in_app_embed_completion_consented = setup
+        .provider
+        .embed(
+            in_app_consented_space.clone(),
+            make_embed(
+                0xD9,
+                setup.selection.provider.clone(),
+                setup.selection.model.clone(),
+                None,
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            err_in_app_embed_completion_consented,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "pg={pg}: consented InAppProvider embed on Completion model must fail AccessDenied, got {err_in_app_embed_completion_consented:?}"
+    );
+    for (label, res, mdl, tag) in [
+        (
+            "existent",
+            setup.selection.provider.clone(),
+            setup.selection.model.clone(),
+            0xDA,
+        ),
+        (
+            "missing",
+            missing_resource.clone(),
+            missing_model.clone(),
+            0xDB,
+        ),
+    ] {
+        let mut probe_req = setup.completion(tag);
+        probe_req.selection.provider = res.clone();
+        probe_req.selection.policy.provider = res;
+        probe_req.selection.model = mdl;
+        probe_req.messages = vec![CompletionMessage {
+            role: CompletionRole::System,
+            instruction: Some(ProviderInstruction::from_orchestrator("ping".into()).unwrap()),
+            parts: vec![],
+            tool_calls: vec![],
+            result_for: None,
+        }];
+        let err = complete(&setup.provider, in_app_consented_space.clone(), probe_req).await;
+        assert!(
+            matches!(err, Err(PortError::Domain(DomainError::AccessDenied))),
+            "pg={pg}: InAppProvider completion ({label}) must fail AccessDenied before snapshot, got {err:?}"
         );
     }
 
@@ -1872,11 +2017,12 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
 
     // 2. Scope/grant/project_root checks MUST run BEFORE `accounting::existing_read`
     //    and `self.snapshot(...)` — even when replaying an ALREADY-SETTLED `intent` key!
-    //    Seed a completed call record on `setup.space` (`intent = 0xD7`) first so any
-    //    replay hitting `accounting::existing_read` early would return
-    //    `ProviderCallAlreadyStarted` / `IdempotencyKeyReused`.
+    //    Restrict `verified_spaces` to `[setup_space_catalog.space]` and seed a completed
+    //    call record on `setup.space` (`intent = 0xD7`), verifying via positive control
+    //    that a conflicting replay hits `accounting::existing_read` (`IdempotencyKeyReused`).
+    *setup.egress.verified_spaces.lock().unwrap() = vec![setup_space_catalog.space.clone()];
     let settled_intent = CommandKey::from_bytes([0xD7; 16]);
-    let _ = setup
+    setup
         .provider
         .embed(
             setup.space.clone(),
@@ -1893,8 +2039,33 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
                 },
             ),
         )
+        .await
+        .expect("seeding settled_intent on consented setup.space must succeed");
+    let positive_control = setup
+        .provider
+        .embed(
+            setup.space.clone(),
+            EmbeddingRequest::query(
+                settled_intent.clone(),
+                ModelProfileId::from_bytes([4; 16]),
+                setup.selection.provider.clone(),
+                EmbeddingQueryInput {
+                    text: "different payload triggers existing_read".into(),
+                    tokens: 2,
+                    classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_scope: None,
+                    folder: None,
+                },
+            ),
+        )
         .await;
-    //    (a) Stale auth whose Space membership was removed -> AccessDenied (even with settled intent!)
+    assert!(
+        matches!(
+            positive_control,
+            Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+        ),
+        "pg={pg}: positive control replay on setup.space must hit accounting::existing_read (IdempotencyKeyReused), got {positive_control:?}"
+    );
     let mut missing_res_req = setup.completion(0xD4);
     missing_res_req.intent = settled_intent.clone();
     missing_res_req.selection.provider = missing_resource.clone();
@@ -1907,25 +2078,6 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
         tool_calls: vec![],
         result_for: None,
     }];
-    let sql = if pg {
-        "DELETE FROM v1_control.space_members WHERE space_id NOT IN (SELECT personal_space_id FROM v1_control.users WHERE personal_space_id IS NOT NULL)"
-    } else {
-        "DELETE FROM space_members WHERE space_id NOT IN (SELECT personal_space_id FROM users WHERE personal_space_id IS NOT NULL)"
-    };
-    setup.fixture.observer.execute(sql).await;
-    let err_no_space = complete(
-        &setup.provider,
-        unconsented_space.clone(),
-        missing_res_req.clone(),
-    )
-    .await;
-    assert!(
-        matches!(
-            err_no_space,
-            Err(PortError::Domain(DomainError::AccessDenied))
-        ),
-        "pg={pg}: stale SpaceContext after membership removal must fail AccessDenied before existing_read/snapshot, got {err_no_space:?}"
-    );
 
     //    (b) project.space_id != scope.space_id -> ScopeMismatch (even with settled intent!)
     let mut wrong_space_proj = missing_res_req.clone();
@@ -1960,7 +2112,7 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
     let err_project_none = complete(
         &setup.provider,
         SpaceContext::new(pinned_auth, setup.space.scope().clone(), budget()).unwrap(),
-        missing_res_req,
+        missing_res_req.clone(),
     )
     .await;
     assert!(
@@ -1969,6 +2121,24 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
         "pg={pg}: project_root=Some with project=None must fail ResourceNotFound before existing_read/snapshot, got {err_project_none:?}"
+    );
+
+    //    (a) Stale auth whose membership on the SAME Space (`setup.space`, where
+    //        `settled_intent` was proven live above) is removed -> AccessDenied before
+    //        `accounting::existing_read` / `snapshot()`.
+    let sql = if pg {
+        "DELETE FROM v1_control.space_members"
+    } else {
+        "DELETE FROM space_members"
+    };
+    setup.fixture.observer.execute(sql).await;
+    let err_no_space = complete(&setup.provider, setup.space.clone(), missing_res_req).await;
+    assert!(
+        matches!(
+            err_no_space,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "pg={pg}: stale SpaceContext after membership removal on settled scope must fail AccessDenied before existing_read/snapshot, got {err_no_space:?}"
     );
 
     setup.close().await;

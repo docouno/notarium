@@ -138,7 +138,8 @@ projection and canonical reads enforce the unified Two-Phase Space Boundary
 Gate: Space membership, active lifecycle, history incarnation and pure filter
 syntax are validated before tainting, and entering a foreign Active Space
 commits branch taint regardless of hit count, recipient filtering, recall
-packing or post-boundary domain errors (`InvalidCutoff`, `ResourceNotFound`),
+packing, lookahead chat overflow truncation witnesses, or post-boundary domain
+errors (`InvalidCutoff`, `ResourceNotFound`),
 while remote query embedding remains confined to the run's pinned Space
 (`authorize_remote_embedding_query`). An unavailable remote embedding leaves
 full-text matches available and reports `provider_unavailable`. A scheduled
@@ -149,8 +150,13 @@ embedding request carries only the query text.
 
 `AgentRunSupervisor` drives completion and tool calls for a canonical branch.
 A Personal run pins writes to its thread's Space (Personal or Shared). External
-content reads from other Spaces taint the thread monotonically
-(`chat_threads.ext_space_tainted_mask`). In a
+Space reads (`TAINT_EXTERNAL_SPACE`) and secret-content reads
+(`TAINT_SECRET_CONTENT`) taint the thread monotonically via distinct bits in
+`chat_threads.ext_space_tainted_mask` (secret-only proposals persist bit 1
+without fabricating external-Space bit 0), and run settlement retires exact
+run-cancelled pending credentials via `cancelled_by_run_id` across `Cleared` and
+`Changed` retries (including closing/archived Space retries) while tracking
+uncertain dismisses. In a
 Personal chat anchored in a Personal Space (`SpaceKind::Personal`), a
 reversible note or memory action with a tainted thread or an out-of-Space
 target can produce a proposal when the interactive owner has permission on the

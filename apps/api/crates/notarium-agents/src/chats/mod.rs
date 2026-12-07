@@ -1142,9 +1142,7 @@ impl AgentRunSupervisor {
                 (tail_ctx, branch.thread.head)
             }
         };
-        let tail_taint = ctx.auth().taint().clone();
         let tail = self.thread_at(ctx, &run.thread, head).await?;
-        run.auth.taint().merge(&tail_taint);
         if tail
             .thread
             .active_run
@@ -1152,6 +1150,9 @@ impl AgentRunSupervisor {
             .is_some_and(|active_id| active_id != &run.id)
         {
             return Ok(());
+        }
+        if tail.thread.taint_mask != 0 {
+            run.auth.taint().mark_bits(tail.thread.taint_mask);
         }
         if tail.thread.head == head {
             if let Some(entry) = tail.entries.iter().find(|entry| {
@@ -1825,6 +1826,7 @@ impl AgentRunSupervisor {
         let mut delay = Duration::from_millis(25);
         let mut dismiss_rounds = 0u8;
         let mut empty_rechecks = 0u8;
+        let mut uncertain_dismissed: Vec<PendingCredentialKey> = Vec::new();
         loop {
             let owner_live = run.owner.check().is_ok();
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1853,6 +1855,9 @@ impl AgentRunSupervisor {
                                     thread: run.thread.clone(),
                                     input,
                                 });
+                        }
+                        for key in uncertain_dismissed.drain(..) {
+                            self.inner.revocations.finish_pending(&key);
                         }
                     }
                     Ok(reclaimed.outcome)
@@ -1910,6 +1915,9 @@ impl AgentRunSupervisor {
                     if !list_succeeded {
                         // Fall through to bounded exponential backoff below.
                     } else if items.is_empty() {
+                        for key in uncertain_dismissed.drain(..) {
+                            self.inner.revocations.finish_pending(&key);
+                        }
                         if empty_rechecks < 2 {
                             empty_rechecks += 1;
                             continue;
@@ -1921,6 +1929,14 @@ impl AgentRunSupervisor {
                             return ClaimSettlement::Uncertain;
                         }
                     } else {
+                        uncertain_dismissed.retain(|key| {
+                            if items.iter().any(|item| item.id == key.input) {
+                                true
+                            } else {
+                                self.inner.revocations.finish_pending(key);
+                                false
+                            }
+                        });
                         empty_rechecks = 0;
                         let mut dismissed_any = false;
                         let mut saw_retryable_err = false;
@@ -1965,6 +1981,7 @@ impl AgentRunSupervisor {
                                     dismissed_any = true;
                                 }
                                 Err(err) if should_retry_cleanup(&err, internal_retries) => {
+                                    uncertain_dismissed.push(key);
                                     saw_retryable_err = true;
                                 }
                                 Err(_) => {}

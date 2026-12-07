@@ -4266,7 +4266,8 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
     //    - `link` `SpaceReadOnly` on Viewer Space records `egress.notes` witness
     //    - `rename_folder` `PathConflict` on existing folder records `egress.folders` witness
     //    - tainted Personal `InAppProvider` proposals for `remember_about_user` enforce
-    //      `admit_user_boundary` (`ResourceNotFound` when project-pinned, `SpaceReadOnly` on Viewer).
+    //      `admit_user_boundary` (`ResourceNotFound` when project-pinned or missing
+    //      `AgentMemory` consent for `versionToken`).
     {
         let witness_auth = human
             .auth()
@@ -4350,6 +4351,10 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
         assert!(
             !fp_egress.notes.is_empty(),
             "pg={pg}: folderPage PathConflict must witness existing cover note in egress.notes"
+        );
+        assert!(
+            !fp_egress.folders.is_empty(),
+            "pg={pg}: folderPage PathConflict must also witness destination folder in egress.folders"
         );
 
         // (b) `edit_note` AbilityWriteForbidden on a Skill note without ability_write
@@ -4657,7 +4662,7 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                         model: local.model.clone(),
                         primary_project: Some(notarium_core::model::FolderRef {
                             space_id: personal.scope().space_id.clone(),
-                            folder_id: proj_id,
+                            folder_id: proj_id.clone(),
                         }),
                     },
                     request_key: CommandKey::from_bytes([
@@ -4682,6 +4687,185 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
             "pg={pg}: tainted project-pinned Personal remember_about_user proposal must fail ResourceNotFound, got {:?}",
             tainted_proj_user_mem.err()
         );
+
+        // (f) Nested folder witness in `admit_destination_anchor` (`create_notes`),
+        //     `project_root`-pinned foreign Space miss without `space_projects` witness,
+        //     and `remember_about_user` `SpaceReadOnly` root-folder witness.
+        Box::pin(async {
+            // (f1) `create_notes` hitting a write-locked nested subfolder `"locked/child"`
+            //      must witness the nested locked folder in `egress.folders`.
+            let locked_folder_id =
+                FolderId::from_bytes([0xD5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            fixture
+                .canonical
+                .create_folder(CreateFolderSpec {
+                    scope: personal.scope().clone(),
+                    active_epoch: personal_rec.active_epoch,
+                    folder_id: locked_folder_id.clone(),
+                    parent: Some(proj_id.clone()),
+                    slug: "locked-sub".into(),
+                    display_name: "Locked Sub".into(),
+                    is_project: false,
+                    project_slug: None,
+                    actor: actor.clone(),
+                    timestamp: None,
+                })
+                .await
+                .unwrap();
+            fixture
+                .canonical
+                .set_folder_write_lock(personal.clone(), locked_folder_id.clone(), true)
+                .await
+                .unwrap();
+            let batch_res = local
+                .registry
+                .call_tool_with_egress_for_test(
+                    make_w_ctx(witness_auth.clone(), 80),
+                    "create_notes",
+                    json!({
+                        "project": proj_handle,
+                        "notes": [{
+                            "title": "Nested Lock Probe",
+                            "body": "x",
+                            "path": "locked-sub/child"
+                        }],
+                    }),
+                )
+                .await
+                .expect("create_notes batch returns per-item result JSON");
+            assert_eq!(batch_res.structured_content["results"][0]["ok"], json!(false));
+            assert_eq!(
+                batch_res.structured_content["results"][0]["error"],
+                json!("space_read_only")
+            );
+            assert!(
+                batch_res
+                    .egress
+                    .folders
+                    .iter()
+                    .any(|w| w.reference.folder_id == locked_folder_id),
+                "pg={pg}: create_notes nested write-locked path must witness locked-sub folder, got {:?}",
+                batch_res.egress.folders
+            );
+
+            // (f2) `project_root`-pinned secondary foreign Space miss is denied pre-catalog
+            //      by `admit_in_app_address` -> `select_provider` (ResourceNotFound, zero
+            //      taint, NO illegal `space_projects` witness), whereas an unpinned consented
+            //      foreign Space miss crosses into `catalog.project_by_slug`, commits external
+            //      read taint, and emits `space_projects` witness (positive control).
+            let mut pinned_foreign_grants = human.auth().spaces().clone();
+            pinned_foreign_grants
+                .get_mut(&consented_shared.history.space_id)
+                .unwrap()
+                .project_root = Some(shared_proj.clone());
+            let pinned_foreign_auth = human
+                .auth()
+                .for_agent_run(
+                    AgentRunId::from_bytes([0xD5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10]),
+                    personal.scope().space_id.clone(),
+                    ChatAudience::Personal,
+                    pinned_foreign_grants,
+                )
+                .unwrap();
+            let (miss_err, miss_egress) = *local
+                .registry
+                .call_tool_with_egress_for_test(
+                    make_w_ctx(pinned_foreign_auth.clone(), 81),
+                    "list_notes",
+                    json!({
+                        "project": format!("{}/nonexistent-pinned-proj", consented_shared.slug)
+                    }),
+                )
+                .await
+                .err()
+                .expect("project_root-pinned foreign project miss must fail ResourceNotFound");
+            assert!(
+                matches!(miss_err, PortError::Domain(DomainError::ResourceNotFound)),
+                "pg={pg}: expected ResourceNotFound on pinned foreign miss, got {miss_err:?}"
+            );
+            assert!(
+                !pinned_foreign_auth.taint().is_tainted(),
+                "pg={pg}: pinned secondary foreign Space denied pre-catalog must stay untainted"
+            );
+            assert!(
+                miss_egress.space_projects.is_empty(),
+                "pg={pg}: project_root-pinned foreign miss must NOT emit space_projects witness, got {:?}",
+                miss_egress.space_projects
+            );
+            let unpinned_foreign_auth = human
+                .auth()
+                .for_agent_run(
+                    AgentRunId::from_bytes([0xD5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12]),
+                    personal.scope().space_id.clone(),
+                    ChatAudience::Personal,
+                    human.auth().spaces().clone(),
+                )
+                .unwrap();
+            let (unpinned_err, unpinned_egress) = *local
+                .registry
+                .call_tool_with_egress_for_test(
+                    make_w_ctx(unpinned_foreign_auth.clone(), 83),
+                    "list_notes",
+                    json!({
+                        "project": format!("{}/nonexistent-unpinned-proj", consented_shared.slug)
+                    }),
+                )
+                .await
+                .err()
+                .expect("unpinned foreign project miss must fail ResourceNotFound");
+            assert!(
+                matches!(unpinned_err, PortError::Domain(DomainError::ResourceNotFound)),
+                "pg={pg}: expected ResourceNotFound on unpinned foreign miss, got {unpinned_err:?}"
+            );
+            assert!(
+                unpinned_foreign_auth.taint().has_external_read(),
+                "pg={pg}: unpinned foreign project miss must commit external read taint"
+            );
+            assert!(
+                unpinned_egress
+                    .space_projects
+                    .contains(&consented_shared.history.space_id),
+                "pg={pg}: unpinned foreign project miss must witness space_projects, got {:?}",
+                unpinned_egress.space_projects
+            );
+
+            // (f3) `remember_about_user` hitting `SpaceReadOnly` on a Viewer Personal Space
+            //      must witness the Space root folder in `egress.folders`.
+            let mut viewer_personal_grants = human.auth().spaces().clone();
+            let pg_grant = viewer_personal_grants
+                .get_mut(&personal.scope().space_id)
+                .unwrap();
+            pg_grant.role = SpaceRole::Viewer;
+            pg_grant.write_classes.clear();
+            let viewer_personal_auth = human
+                .auth()
+                .for_agent_run(
+                    AgentRunId::from_bytes([0xD5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11]),
+                    personal.scope().space_id.clone(),
+                    ChatAudience::Personal,
+                    viewer_personal_grants,
+                )
+                .unwrap();
+            let (mem_ro_err, mem_ro_egress) = *local
+                .registry
+                .call_tool_with_egress_for_test(
+                    make_w_ctx(viewer_personal_auth, 82),
+                    "remember_about_user",
+                    json!({ "observation": "viewer space read only witness" }),
+                )
+                .await
+                .err()
+                .expect("Viewer Personal remember_about_user must fail SpaceReadOnly");
+            assert!(
+                matches!(mem_ro_err, PortError::Domain(DomainError::SpaceReadOnly)),
+                "pg={pg}: expected SpaceReadOnly on Viewer remember_about_user, got {mem_ro_err:?}"
+            );
+            assert!(
+                !mem_ro_egress.folders.is_empty(),
+                "pg={pg}: remember_about_user SpaceReadOnly must witness root folder in egress.folders"
+            );
+        })
+        .await;
     }
 
     // Genuine post-narrowing `ToolCallContext::collapse_hidden`: pause inside

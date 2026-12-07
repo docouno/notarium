@@ -427,9 +427,12 @@ impl ControlStore {
                             read_pool.begin().await.map_err(database_not_committed)?,
                         ),
                         Backend::Postgres { read_pool, .. } => Transaction::Postgres(
-                            PgTransaction::begin_pool(read_pool, "BEGIN TRANSACTION READ ONLY")
-                                .await
-                                .map_err(database_not_committed)?,
+                            PgTransaction::begin_pool(
+                                read_pool,
+                                "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+                            )
+                            .await
+                            .map_err(database_not_committed)?,
                         ),
                     };
                     budget.configure(&mut inner).await?;

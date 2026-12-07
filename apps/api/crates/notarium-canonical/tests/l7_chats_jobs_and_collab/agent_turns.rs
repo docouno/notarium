@@ -620,6 +620,60 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
         "dismissed inputs must NOT appear in cancelled_inputs, got {:?}",
         closing_finish.cancelled_inputs
     );
+    // Retry `finish_run_if_queue_empty` while the Space is STILL `Archived`
+    // (real `CommitEffect::Unknown` closing-Space retry): `ClosingClaimRelease`
+    // must prove prior cancellation via `cancelled_inputs_for_run` and return
+    // `Cleared` with the exact run-cancelled inputs, while an unrelated run
+    // with no cancelled inputs is still rejected with `ResourceNotFound`.
+    let archived_retry_cleared = store
+        .finish_run_if_queue_empty(
+            runner.clone(),
+            ChatRunRequest {
+                thread: thread.clone(),
+                expected_run: successor.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        archived_retry_cleared.outcome,
+        FinishChatRunOutcome::Cleared
+    );
+    assert_eq!(
+        archived_retry_cleared.cancelled_inputs,
+        closing_finish.cancelled_inputs
+    );
+    let unrelated_run = sample_run_id(254);
+    let unrelated_runner = SpaceContext::new(
+        human
+            .auth()
+            .for_agent_run(
+                unrelated_run.clone(),
+                scope.space_id.clone(),
+                ChatAudience::Shared,
+                human.auth().spaces().clone(),
+            )
+            .unwrap(),
+        scope.clone(),
+        make_budget(),
+    )
+    .unwrap();
+    let unrelated_archived_err = store
+        .finish_run_if_queue_empty(
+            unrelated_runner,
+            ChatRunRequest {
+                thread: thread.clone(),
+                expected_run: unrelated_run,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            unrelated_archived_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "archived thread retry with no cancelled inputs for that run must fail ResourceNotFound, got {unrelated_archived_err:?}"
+    );
     store
         .change_lifecycle(
             make_budget(),
@@ -1663,36 +1717,143 @@ async fn secret_taint_proposal_and_cross_space_egress_cap(store: &CanonicalStore
     assert_validation_err(&untainted_prop, ValidationReason::InvalidState);
 
     // Commit secret-only taint onto `agent` and append `ProposedDiff` with `tainted: false`.
+    // Keep a fresh untainted `SpaceContext` for the same run so we can verify idempotent
+    // replay (`content::prepare` must not reject `tainted: false` before receipt lookup).
+    let fresh_untainted_agent = SpaceContext::new(
+        owner_ctx(&scope, owner.clone())
+            .auth()
+            .for_agent_run(
+                run.clone(),
+                scope.space_id.clone(),
+                ChatAudience::Personal,
+                owner_ctx(&scope, owner.clone()).auth().spaces().clone(),
+            )
+            .unwrap(),
+        scope.clone(),
+        make_budget(),
+    )
+    .unwrap();
     notarium_core::auth::PendingTaint::from_bits(notarium_core::auth::TAINT_SECRET_CONTENT)
         .commit(agent.auth());
     assert!(agent.auth().taint().bits() & notarium_core::auth::TAINT_SECRET_CONTENT != 0);
     assert!(!agent.auth().taint().has_external_read());
+    let secret_prop_mutation = next_mutation(
+        &scope,
+        &owner,
+        AppendChat {
+            thread: thread.clone(),
+            parent: model.seq,
+            kind: ChatEntryKind::Tool { call_id },
+            body: ChatInputBody::Text("Secret-only confirmation".into()),
+            tool_calls: Vec::new(),
+            compacts_through: None,
+            egress_delta: None,
+            interruption: None,
+            proposed_diff: Some("secret-only proposal".into()),
+            proposed_effect: Some(ConfirmedEffectKind::CreateNote),
+            referenced_notes: Vec::new(),
+            tainted: false,
+        },
+    );
     let secret_tool = store
-        .append_chat(
-            agent.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                AppendChat {
-                    thread: thread.clone(),
-                    parent: model.seq,
-                    kind: ChatEntryKind::Tool { call_id },
-                    body: ChatInputBody::Text("Secret-only confirmation".into()),
-                    tool_calls: Vec::new(),
-                    compacts_through: None,
-                    egress_delta: None,
-                    interruption: None,
-                    proposed_diff: Some("secret-only proposal".into()),
-                    proposed_effect: Some(ConfirmedEffectKind::CreateNote),
-                    referenced_notes: Vec::new(),
-                    tainted: false,
-                },
-            ),
-        )
+        .append_chat(agent.clone(), secret_prop_mutation.clone())
         .await
         .expect("secret-tainted Personal run must persist ProposedDiff with tainted=false")
         .value;
     assert!(secret_tool.tainted);
+
+    // Replaying the committed secret-only proposal (`tainted: false`) with a fresh
+    // untainted `SpaceContext` MUST replay cleanly and deliver `TAINT_SECRET_CONTENT`.
+    let replayed_secret_tool = store
+        .append_chat(fresh_untainted_agent.clone(), secret_prop_mutation)
+        .await
+        .expect("replaying secret-only proposal with clean context must succeed")
+        .value;
+    assert_eq!(replayed_secret_tool.seq, secret_tool.seq);
+    assert!(
+        fresh_untainted_agent.auth().taint().bits() & notarium_core::auth::TAINT_SECRET_CONTENT
+            != 0,
+        "replayed secret-only proposal must commit TAINT_SECRET_CONTENT"
+    );
+
+    // Post-admit state-disclosing `DomainError`s (`RevisionConflict` / `ResourceNotFound`)
+    // on a tainted thread MUST commit `th.taint_mask()` via `PendingTaint::finish_boundary`.
+    let stale_rev = notarium_core::ids::RevisionId::from_bytes([0xEE; 16]);
+    let probe_append = owner_ctx(&scope, owner.clone());
+    let mut bad_append = next_mutation(
+        &scope,
+        &owner,
+        AppendChat {
+            thread: thread.clone(),
+            parent: secret_tool.seq,
+            kind: ChatEntryKind::Human,
+            body: ChatInputBody::Text("probe rev".into()),
+            tool_calls: Vec::new(),
+            compacts_through: None,
+            egress_delta: None,
+            interruption: None,
+            proposed_diff: None,
+            proposed_effect: None,
+            referenced_notes: Vec::new(),
+            tainted: false,
+        },
+    );
+    bad_append.preconditions.revision = Some(stale_rev.clone());
+    let bad_append_err = store.append_chat(probe_append.clone(), bad_append).await;
+    assert!(matches!(
+        bad_append_err,
+        Err(PortError::Domain(DomainError::RevisionConflict { .. }))
+    ));
+    assert!(
+        probe_append.auth().taint().bits() & notarium_core::auth::TAINT_SECRET_CONTENT != 0,
+        "append_chat RevisionConflict on tainted thread must commit thread taint"
+    );
+
+    let probe_redact = owner_ctx(&scope, owner.clone());
+    let bad_redact_err = store
+        .redact_chat_entry(
+            probe_redact.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                notarium_core::ports::RedactChatEntry {
+                    thread: thread.clone(),
+                    entry: secret_tool.seq,
+                    expected_thread_revision: stale_rev.clone(),
+                },
+            ),
+        )
+        .await;
+    assert!(matches!(
+        bad_redact_err,
+        Err(PortError::Domain(DomainError::RevisionConflict { .. }))
+    ));
+    assert!(
+        probe_redact.auth().taint().bits() & notarium_core::auth::TAINT_SECRET_CONTENT != 0,
+        "redact_chat_entry RevisionConflict on tainted thread must commit thread taint"
+    );
+
+    let probe_read = owner_ctx(&scope, owner.clone());
+    let missing_leaf_err = store
+        .read_chat(
+            probe_read.clone(),
+            ChatRead {
+                thread: thread.clone(),
+                leaf: ThreadEntrySeq::new(999).unwrap(),
+                before: None,
+                after: None,
+                max_entries: PageLimit::new(4).unwrap(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        missing_leaf_err,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(
+        probe_read.auth().taint().bits() & notarium_core::auth::TAINT_SECRET_CONTENT != 0,
+        "read_chat missing leaf on tainted thread must commit thread taint"
+    );
 
     // Reading the thread into a fresh context must observe ONLY `TAINT_SECRET_CONTENT` (not bit 0).
     let fresh_reader_1 = owner_ctx(&scope, owner.clone());
@@ -1797,6 +1958,74 @@ async fn secret_taint_proposal_and_cross_space_egress_cap(store: &CanonicalStore
     let entries_per_space = 20u16;
     let mut origins_a = Vec::new();
     let mut origins_b = Vec::new();
+    // 2a. Zero-taint oracle regression for `acquire_egress`: probing a foreign Space's
+    //     nonexistent note in `origins` fails `ResourceNotFound` AND must commit
+    //     `TAINT_EXTERNAL_SPACE` via `PendingTaint::finish_boundary`.
+    {
+        let mut grants = BTreeMap::new();
+        grants.insert(
+            scope_a.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        );
+        grants.insert(
+            scope_b.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Viewer,
+                read_classes: DocClass::all(),
+                write_classes: BTreeSet::new(),
+                project_root: None,
+            },
+        );
+        let probe_parent = EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner_eg.clone(),
+            GrantId::from_bytes([0xf4u8; 16]),
+            grants.clone(),
+            true,
+        ));
+        let probe_auth = probe_parent
+            .for_agent_run(
+                sample_run_id(0xf4),
+                scope_a.space_id.clone(),
+                ChatAudience::Personal,
+                grants,
+            )
+            .unwrap();
+        let probe_err = store
+            .acquire_egress(
+                AccountContext::new(probe_auth.clone(), make_budget()),
+                notarium_core::ports::ProviderEgressRequest {
+                    primary: scope_a.clone(),
+                    project: None,
+                    project_folders: BTreeSet::new(),
+                    extra_spaces: BTreeSet::new(),
+                    origins: vec![notarium_core::classes::ProviderOrigin::Note {
+                        reference: NoteRef {
+                            space_id: scope_b.space_id.clone(),
+                            note_id: NoteId::from_bytes([0xf4; 16]),
+                        },
+                        revision: notarium_core::ids::RevisionId::from_bytes([0xf4; 16]),
+                        digest: ContentDigest::from_bytes([0xf4; 32]),
+                        placement: None,
+                    }],
+                    approved_abilities: None,
+                },
+                notarium_core::ports::Cancellation::default(),
+            )
+            .await;
+        assert!(matches!(
+            probe_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+        assert!(
+            probe_auth.taint().has_external_read(),
+            "acquire_egress post-boundary DomainError on foreign Space must commit TAINT_EXTERNAL_SPACE"
+        );
+    }
     for i in 0..entries_per_space {
         let mut ta_bytes = [0xf2u8; 16];
         ta_bytes[14..16].copy_from_slice(&i.to_be_bytes());

@@ -3513,6 +3513,23 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
         other => panic!("pg={pg}: expected Claimed for precheck ordering test, got {other:?}"),
     };
     let keeper_acct = AccountContext::new(keeper_ctx.auth().clone(), budget());
+    // 0. Monotonic `restrict_to_project` narrowing on a Space-wide Keeper MUST succeed
+    //    through `precheck_keeper_catalog` (`whoami` / `query_disclosure` / `embed`),
+    //    while a forged `GrantId` must fail closed with `AuthenticationFailed`.
+    let narrowed_keeper_auth = keeper_ctx
+        .auth()
+        .restrict_to_project(&FolderRef {
+            space_id: personal.space.id.clone(),
+            folder_id: FolderId::from_bytes([0xFB; 16]),
+        })
+        .expect("Space-wide Keeper must support restrict_to_project narrowing");
+    let narrowed_whoami = service
+        .whoami(AccountContext::new(narrowed_keeper_auth, budget()))
+        .await;
+    assert!(
+        narrowed_whoami.is_ok(),
+        "pg={pg}: project-narrowed Space-wide Keeper must pass precheck_keeper_catalog, got {narrowed_whoami:?}"
+    );
     // Drift the approved role's revision in the catalog so `probe_schedule_approval`
     // would return `RoleModifiedReconsent` if reached.
     let orig_role_rev = {

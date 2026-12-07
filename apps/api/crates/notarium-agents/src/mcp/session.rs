@@ -166,8 +166,10 @@ pub(super) async fn witness_unavailable_episode_project(
     {
         return Ok(());
     }
-    let Ok(scope) = space(call, space_id).await else {
-        return Ok(());
+    let scope = match space(call, space_id).await {
+        Ok(scope) => scope,
+        Err(err) if corpus::hidden(&err) => return Ok(()),
+        Err(err) => return Err(err),
     };
     let selection = match call.provider_selection(&scope).await {
         Ok(Some(sel)) => sel,
@@ -175,11 +177,18 @@ pub(super) async fn witness_unavailable_episode_project(
         Err(err) if corpus::hidden(&err) => return Ok(()),
         Err(err) => return Err(err),
     };
+    let project_pinned_grant = call
+        .auth
+        .spaces()
+        .get(space_id)
+        .is_none_or(|grant| grant.project_root.is_some());
     if require_skill_consent
-        && (!selection
-            .policy
-            .allowed_classes
-            .contains(&notarium_core::classes::DocClass::Skill)
+        && (selection.project_only.is_some()
+            || project_pinned_grant
+            || !selection
+                .policy
+                .allowed_classes
+                .contains(&notarium_core::classes::DocClass::Skill)
             || call.auth.spaces().get(space_id).is_none_or(|grant| {
                 !grant
                     .read_classes
@@ -189,17 +198,15 @@ pub(super) async fn witness_unavailable_episode_project(
         return Ok(());
     }
     call.commit_external_read();
-    if selection.project_only.is_none()
-        && call
-            .auth
-            .spaces()
-            .get(space_id)
-            .is_some_and(|grant| grant.project_root.is_none())
-    {
-        let _ = corpus::record_space_origin(call, &scope).await;
-        let _ = call.record_space_projects_witness(space_id);
+    if selection.project_only.is_none() && !project_pinned_grant {
+        if let Err(err) = corpus::record_space_origin(call, &scope).await
+            && !corpus::hidden(&err)
+        {
+            return Err(err);
+        }
+        call.record_space_projects_witness(space_id)?;
         if require_skill_consent {
-            let _ = call.record_skill_space_witness(space_id);
+            call.record_skill_space_witness(space_id)?;
         }
     }
     Ok(())
@@ -381,7 +388,9 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     }
     .await;
     if let Err(error) = collected {
-        commit_pending_taints_on_error(call, pending_taints);
+        if notarium_core::auth::PendingTaint::commits_on_error(&error) {
+            commit_pending_taints_on_error(call, pending_taints);
+        }
         return Err(error);
     }
     for taint in pending_taints {
@@ -535,7 +544,9 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     }
     .await;
     if let Err(error) = collected {
-        commit_pending_taints_on_error(call, pending_taints);
+        if notarium_core::auth::PendingTaint::commits_on_error(&error) {
+            commit_pending_taints_on_error(call, pending_taints);
+        }
         return Err(error);
     }
     for taint in pending_taints {
@@ -604,7 +615,7 @@ async fn project_metadata(
         Ok(proof) => proof,
         Err(error) if corpus::hidden(&error) => return Ok(None),
         Err(error) => {
-            if foreign_space {
+            if foreign_space && notarium_core::auth::PendingTaint::commits_on_error(&error) {
                 call.commit_external_read();
             }
             return Err(error);

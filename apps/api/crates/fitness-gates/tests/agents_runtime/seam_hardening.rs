@@ -9458,9 +9458,11 @@ async fn staged_taint_list_notes_cursor_and_proposal_preflight_probes(
         ]),
     };
 
-    // (1) list_notes stale cursor rejected in engine.list_child_folders must NOT
-    //     flip BranchTaint on a fresh untainted AgentRun handle, while the
-    //     succeeding cross-Space page 1 call MUST commit staged taint.
+    // (1) Pre-boundary cursor scope mismatch (Stage 1, zero foreign-Space I/O)
+    //     must NOT flip BranchTaint on a fresh untainted AgentRun handle, while
+    //     both the succeeding cross-Space page 1 call AND a post-boundary
+    //     `CursorStale` observing a foreign Space folder mutation MUST commit
+    //     external read taint (closing the 1-bit cross-Space mutation oracle).
     //     With 1 note + 2 child folders and limit=1, page 1 opens `folders_cut`
     //     (leaving `child-b` for page 2).
     let (open_auth, open_acc) = make_run(1);
@@ -9483,6 +9485,28 @@ async fn staged_taint_list_notes_cursor_and_proposal_preflight_probes(
         .as_str()
         .expect("1 note + 2 child folders at limit=1 must produce folder continuation nextCursor")
         .to_owned();
+    let (mismatch_auth, mismatch_acc) = make_run(1);
+    let mismatch_err = local
+        .registry
+        .call_tool(
+            make_ctx(&mismatch_acc, 21),
+            "list_notes",
+            json!({ "project": p1_handle, "limit": 2, "cursor": valid_cursor }),
+        )
+        .await;
+    assert!(
+        matches!(
+            &mismatch_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::CursorScopeMismatch
+        ),
+        "Stage 1 cursor limit mismatch must fail CursorScopeMismatch, got {:?}",
+        mismatch_err.as_ref().err()
+    );
+    assert!(
+        !mismatch_auth.taint().is_tainted(),
+        "pre-boundary Stage 1 CursorScopeMismatch must leave BranchTaint untainted"
+    );
     // Create a 3rd sibling child folder under p1 to invalidate `folders_cut`.
     fixture
         .canonical
@@ -9521,8 +9545,8 @@ async fn staged_taint_list_notes_cursor_and_proposal_preflight_probes(
         stale_err.as_ref().err()
     );
     assert!(
-        !stale_auth.taint().is_tainted(),
-        "list_notes failing mid-call with CursorStale must not flip BranchTaint"
+        stale_auth.taint().has_external_read(),
+        "post-boundary CursorStale observing a foreign Space mutation MUST commit external read taint"
     );
 
     // (2) proposals::prepare must reject invalid arguments and unconsented MoveNote
@@ -15886,14 +15910,22 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
     assert!(
-        matches!(
-            fixture
-                .control
-                .get_episode_by_name(pat_s1.clone(), "hidden-s2-ep".into())
-                .await,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ),
-        "get_episode_by_name must reject excluded-Space sessions for narrowed callers"
+        fixture
+            .control
+            .get_episode_by_name(pat_s1.clone(), "hidden-s2-ep".into())
+            .await
+            .unwrap()
+            .is_none(),
+        "get_episode_by_name must hide excluded-Space sessions as Ok(None) for narrowed callers"
+    );
+    assert!(
+        fixture
+            .control
+            .get_episode_by_name(pat_s1.clone(), "absent-s2-ep-probe".into())
+            .await
+            .unwrap()
+            .is_none(),
+        "get_episode_by_name must return Ok(None) identically for absent names"
     );
 
     // (3) Cleartext pagination cursors in list_favorites, list_context_entries (notes),

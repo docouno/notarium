@@ -150,17 +150,23 @@ Key schema invariants enforced directly in the v1 baseline:
   `(space_id, note_id, payload_kind, payload_id)` with a partial job index for
   job-to-note lookups.
 - `chat_entries` and `chat_pending_inputs` store payloads up to `32 KiB` inline
-  and enforce the `64 MiB` verified CAS decode cap; `chat_entries` also stores
+  and enforce the `64 MiB` verified CAS decode cap (with `16 MiB` aggregate
+  hydration bounds for chat content and search reads); `chat_entries` also stores
   `compacts_through` for compaction cuts, `branch_egress_json` and
-  `egress_anchor_seq` for branch disclosure proofs, `idx_chat_entries_thread_compaction_created`
-  for branch compaction lookup, and `redacted_at_seq` (indexed per-thread by
+  `egress_anchor_seq` for branch disclosure proofs (decoded under a shared
+  `8 MiB` cross-Space aggregate anchor cap in `acquire_egress`),
+  `idx_chat_entries_thread_compaction_created` for branch compaction lookup,
+  and `redacted_at_seq` (indexed per-thread by
   `idx_chat_entries_thread_redacted` and Space-wide by
   `idx_chat_entries_redacted_change`) for temporal redaction checks;
-  `chat_proposals` stores typed tool proposals in SQL rather than
-  sentinel-framed message text; `chat_threads` records `active_run_epoch` and
-  `active_run_generation`; `chat_entry_note_refs` indexes each note reference's
-  source creation sequence for fixed-cut scans; `COLLATE "C"` aligns keyset
-  pagination across SQLite and PostgreSQL.
+  `chat_pending_inputs` records `cancelled_by_run_id` (indexed by
+  `idx_chat_pending_inputs_cancelled_by_run`) to return exact run-cancelled
+  pending IDs across handoffs and `Cleared`/`Changed` retries while excluding
+  dismissed inputs; `chat_proposals` stores typed tool proposals in SQL rather
+  than sentinel-framed message text; `chat_threads` records `active_run_epoch`
+  and `active_run_generation`; `chat_entry_note_refs` indexes each note
+  reference's source creation sequence for fixed-cut scans; `COLLATE "C"` aligns
+  keyset pagination across SQLite and PostgreSQL.
 - `collab_checkpoints` tracks per-note collaboration watermarks alongside
   `collab_sessions`, and `backup_holds` carries `owner_generation` fencing.
 - Singleton `SpaceKind::Instance` uniqueness is enforced in the schema;
@@ -548,15 +554,20 @@ recoverable.
   The committed receipt remains available within the caller's remaining budget.
   Retries share the same retirement worker for a given history, lease epoch and
   retirement ID. The store recovers outstanding work after restart or takeover.
-  `chat_threads.ext_space_tainted_mask` is the single monotonic thread-level
-  taint bitmask (`TAINT_EXTERNAL_SPACE = 1 << 0`, with `TAINT_SECRET_CONTENT =
-  1 << 1` reserved). Once a thread observes external Space content, every
-  subsequent read, fork, append, claim, queued-input replay and direct-write
-  gate on that thread inherits the monotonic mask; clean autonomous writes start
-  a new thread. `ChatPort::reclaim_local_abandoned_run` (gated by
+  `chat_threads.ext_space_tainted_mask` is the single monotonic 32-bit
+  thread-level taint bitmask separating `TAINT_EXTERNAL_SPACE = 1 << 0` and
+  `TAINT_SECRET_CONTENT = 1 << 1` (secret-only proposals persist
+  `TAINT_SECRET_CONTENT` without fabricating bit 0, while explicit
+  `AppendChat { tainted: true }` adds `TAINT_EXTERNAL_SPACE`). Once a thread
+  acquires any taint bit, every subsequent read, fork, append, claim,
+  queued-input replay, post-admission state-disclosing error, and direct-write
+  gate on that thread inherits the exact monotonic mask; clean autonomous writes
+  start a new thread. `ChatPort::reclaim_local_abandoned_run` (gated by
   `ServicePurpose::ChatRecovery` and current writer generation/epoch) clears a
   local abandoned active run claim and its pending inputs atomically in one
-  canonical transaction.
+  canonical transaction, stamping `cancelled_by_run_id` so retries across
+  `Cleared`/`Changed` outcomes return the exact run-cancelled pending IDs
+  without returning dismissed inputs.
 - **Paired backup (`BackupParticipantPort`).** Prepare both participants and acquire
   their holds before pausing control, then canonical. PostgreSQL uses a dedicated
   connection to fence writers across runtimes sharing the canonical schema. Pin

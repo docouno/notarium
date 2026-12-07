@@ -1764,6 +1764,17 @@ async fn attach_peer(
             Ok(None) => return None,
             Err(error) => {
                 match &error {
+                    PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                        if diagnostic.reason == ValidationReason::NotReady =>
+                    {
+                        tracing::warn!(
+                            code = error.code(),
+                            space_id = %ctx.scope().space_id,
+                            note_id = %note,
+                            "collaboration peer admission temporarily unavailable"
+                        );
+                        guard.close(SessionClose::UNAVAILABLE);
+                    }
                     PortError::Domain(_) => {
                         guard.close(SessionClose::POLICY);
                     }

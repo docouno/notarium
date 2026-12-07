@@ -12,7 +12,11 @@ use super::{
     episodes::{SESSION_BY_OWNER_NAME_POSTGRES_SQL, SESSION_BY_OWNER_NAME_SQLITE_SQL},
     provider::{
         admission::{CALL_RUN_EPOCHS_POSTGRES_SQL, CALL_RUN_EPOCHS_SQLITE_SQL},
-        inventory::{RESOURCE_VISIBLE_POSTGRES_SQL, RESOURCE_VISIBLE_SQLITE_SQL},
+        inventory::{
+            LIST_CREDENTIALS_POSTGRES_SQL, LIST_CREDENTIALS_SQLITE_SQL,
+            LIST_RESOURCES_POSTGRES_SQL, LIST_RESOURCES_SQLITE_SQL, RESOURCE_VISIBLE_POSTGRES_SQL,
+            RESOURCE_VISIBLE_SQLITE_SQL,
+        },
         offers::{
             LIST_OFFERS_PROJECT_PINNED_POSTGRES_SQL, LIST_OFFERS_PROJECT_PINNED_SQLITE_SQL,
             LIST_OFFERS_SPACE_POSTGRES_SQL, LIST_OFFERS_SPACE_SQLITE_SQL,
@@ -537,6 +541,38 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             phase,
             "list_offers_project_pinned",
             "USING INDEX attachment_target_project_approved_id",
+            &rows,
+        );
+
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {LIST_CREDENTIALS_SQLITE_SQL}"
+        )))
+        .bind(&first_uid)
+        .bind("")
+        .bind(65i64)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        check_plan(
+            phase,
+            "list_credentials",
+            "USING INDEX credentials_owner_id",
+            &rows,
+        );
+
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {LIST_RESOURCES_SQLITE_SQL}"
+        )))
+        .bind(&first_uid)
+        .bind("")
+        .bind(65i64)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        check_plan(
+            phase,
+            "list_resources",
+            "USING INDEX provider_resources_owner_id",
             &rows,
         );
 
@@ -1558,6 +1594,30 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
         "attachment_target_project_approved_id",
         &rows,
     );
+
+    // 7b. list_credentials
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_CREDENTIALS_POSTGRES_SQL}"
+    )))
+    .bind(&first_uid)
+    .bind("")
+    .bind(65i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("list_credentials", "credentials_owner_id", &rows);
+
+    // 7c. list_resources
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_RESOURCES_POSTGRES_SQL}"
+    )))
+    .bind(&first_uid)
+    .bind("")
+    .bind(65i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("list_resources", "provider_resources_owner_id", &rows);
 
     // 8. call_run
     let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(

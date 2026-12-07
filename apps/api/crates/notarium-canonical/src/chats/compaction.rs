@@ -484,8 +484,6 @@ async fn oldest_prefix(
                             th.project_folder.as_ref(),
                             false,
                         )?;
-                        require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
-                            .await?;
                         let thread_taint_mask = th.taint_mask();
                         let thread_tainted = thread_taint_mask != 0;
                         taint.stage(auth.check_chat_thread_read_mask(
@@ -496,6 +494,8 @@ async fn oldest_prefix(
                             th.project_folder.as_ref(),
                             thread_taint_mask,
                         )?);
+                        require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
+                            .await?;
 
                         deadline.remaining(&budget)?;
                         let mut any_tainted = thread_tainted;
@@ -820,6 +820,7 @@ async fn oldest_prefix(
                             revision: th.head_rev_id.clone(),
                             updated_seq: th.updated_seq,
                             tainted: thread_tainted,
+                            taint_mask: thread_taint_mask,
                             title: th.title.clone(),
                             active_run: th.active_run_id.clone(),
                         };

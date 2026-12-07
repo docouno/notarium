@@ -94,8 +94,7 @@ impl ProjectionChatHead {
         live_taint_mask: Option<i64>,
     ) -> Self {
         let live_mask = live_taint_mask
-            .filter(|&raw| raw > 0)
-            .map(|raw| u32::try_from(raw).unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE))
+            .map(crate::chats::decode_chat_taint_mask)
             .unwrap_or(0);
         let taint_mask = if live_mask != 0 {
             live_mask
@@ -120,6 +119,7 @@ impl ProjectionChatHead {
                 revision,
                 updated_seq,
                 tainted: taint_mask != 0,
+                taint_mask,
             },
         }
     }

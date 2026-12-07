@@ -1899,6 +1899,11 @@ impl CanonicalStore {
                                         revision: rev_rec.revision_id,
                                         updated_seq: rev_rec.visibility_seq,
                                         tainted,
+                                        taint_mask: if tainted {
+                                            notarium_core::auth::TAINT_EXTERNAL_SPACE
+                                        } else {
+                                            0
+                                        },
                                     });
                                 }
 

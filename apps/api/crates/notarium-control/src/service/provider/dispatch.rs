@@ -424,6 +424,11 @@ impl ProviderService {
         runtime
             .run(
                 async {
+                    if auth.in_app_provider().is_some()
+                        && !matches!(job.request, Request::Embedding(_))
+                    {
+                        return Err(DomainError::AccessDenied.into());
+                    }
                     if let Some(scope) = &job.scope {
                         let grant = auth
                             .spaces()

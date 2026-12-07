@@ -285,6 +285,30 @@ impl ControlService {
         ctx: &AccountContext,
         project: &FolderRef,
     ) -> Result<ProjectInfo, PortError> {
+        self.check_project_grant(ctx, project)?;
+        let space = self.catalog_space(ctx, &project.space_id).await?;
+        self.catalog_project_at_history(ctx, &space.history, project)
+            .await
+    }
+    pub(super) async fn catalog_project_at_history(
+        &self,
+        ctx: &AccountContext,
+        history: &notarium_core::model::HistoryScope,
+        project: &FolderRef,
+    ) -> Result<ProjectInfo, PortError> {
+        self.check_project_grant(ctx, project)?;
+        let scoped = SpaceContext::new(ctx.auth().clone(), history.clone(), ctx.budget.clone())?;
+        let value = self.catalog.project(scoped, project.clone()).await?;
+        if value.folder != *project || value.name.len() > 4096 {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        Ok(value)
+    }
+    fn check_project_grant(
+        &self,
+        ctx: &AccountContext,
+        project: &FolderRef,
+    ) -> Result<(), PortError> {
         let grant = ctx
             .auth()
             .spaces()
@@ -297,13 +321,7 @@ impl ControlService {
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let space = self.catalog_space(ctx, &project.space_id).await?;
-        let scoped = SpaceContext::new(ctx.auth().clone(), space.history, ctx.budget.clone())?;
-        let value = self.catalog.project(scoped, project.clone()).await?;
-        if value.folder != *project || value.name.len() > 4096 {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        Ok(value)
+        Ok(())
     }
     pub(super) async fn catalog_note(
         &self,

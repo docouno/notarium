@@ -134,14 +134,23 @@ pub(super) async fn submit(
         let input_id = request.id.clone();
         let scope = space.scope.clone();
         let store_check = store.clone();
+        let precheck_taint_bits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let observe_precheck_taint = Arc::clone(&precheck_taint_bits);
         let precheck = deadline
             .prepare(&ctx.budget, || {
                 store.with_read_tx_budget(Some(&ctx.budget), move |tx| {
                     Box::pin(async move {
                         let live = load_space_record(tx, &scope.space_id).await?;
                         live.scope.check(&scope)?;
-                        let (head, leaf_taint) =
-                            authorize_input_thread_tx(tx, &live, &reader, &thread, leaf).await?;
+                        let (head, leaf_taint) = authorize_input_thread_tx(
+                            tx,
+                            &live,
+                            &reader,
+                            &thread,
+                            leaf,
+                            &observe_precheck_taint,
+                        )
+                        .await?;
                         if head.head_leaf_seq != leaf {
                             return Ok(Some((SubmitUserChatOutcome::Changed, leaf_taint)));
                         }
@@ -195,7 +204,19 @@ pub(super) async fn submit(
             taint.commit(ctx.auth());
             return Ok(replayed.into_outcome_with_replay(ctx.auth(), true));
         }
-        if let Some((outcome, leaf_taint)) = precheck? {
+        let precheck_outcome = match precheck {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let bits = precheck_taint_bits.load(Ordering::Acquire);
+                let pending = notarium_core::auth::PendingTaint::from_bits(bits);
+                if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
+                    pending.discard();
+                    return Err(deadline_err);
+                }
+                return pending.finish_boundary(ctx.auth(), Err(err));
+            }
+        };
+        if let Some((outcome, leaf_taint)) = precheck_outcome {
             leaf_taint.commit(ctx.auth());
             return Ok(outcome);
         }
@@ -262,7 +283,15 @@ pub(super) async fn submit(
                 limit: PENDING_CHAT_QUEUE_LIMIT,
             })
         }
-        Err(other) => Err(other),
+        Err(other) => {
+            let bits = conflict_taint_bits.load(Ordering::Acquire);
+            let pending = notarium_core::auth::PendingTaint::from_bits(bits);
+            if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
+                pending.discard();
+                return Err(deadline_err);
+            }
+            pending.finish_boundary(ctx.auth(), Err(other))
+        }
     }
 }
 
@@ -272,6 +301,7 @@ async fn authorize_input_thread_tx(
     auth: &EngineAuthContext,
     thread: &ChatThreadId,
     leaf: ThreadEntrySeq,
+    boundary_taint_bits: &std::sync::atomic::AtomicU32,
 ) -> Result<(ThreadHeadRow, notarium_core::auth::PendingTaint), PortError> {
     authorize_chat_write_on_space(auth, &space.space)?;
     forbid_project_agent_run(auth, &space.space)?;
@@ -281,6 +311,7 @@ async fn authorize_input_thread_tx(
         thread_taint.discard();
         return Err(DomainError::SpaceReadOnly.into());
     }
+    boundary_taint_bits.fetch_or(thread_taint.bits(), Ordering::Release);
     if let Err(err) = require_leaf_exists_tx(tx, &space.scope.space_id, thread, leaf).await {
         thread_taint.discard();
         return Err(err);
@@ -299,9 +330,15 @@ async fn submit_tx(
 ) -> Result<ItemCommitArtifacts, PortError> {
     let scope = &item_ctx.scope;
     let space = load_space_record(tx, &scope.space_id).await?;
-    let (head, leaf_taint) =
-        authorize_input_thread_tx(tx, &space, &auth, &request.thread, request.expected_leaf)
-            .await?;
+    let (head, leaf_taint) = authorize_input_thread_tx(
+        tx,
+        &space,
+        &auth,
+        &request.thread,
+        request.expected_leaf,
+        &conflict_taint_bits,
+    )
+    .await?;
     let changed = || DomainError::RevisionConflict {
         current: head.head_rev_id.clone(),
         lineage: None,

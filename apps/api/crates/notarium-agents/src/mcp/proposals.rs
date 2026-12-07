@@ -434,6 +434,7 @@ pub(super) async fn prepare(
             }
         },
     };
+    call.commit_staged_taint();
     let id = proposal_id(&binding.thread, call_id, &action)?;
     let preview = if let ProposedAction::Notes(notes) = &action {
         Box::pin(note_tools::preview_proposal(call, notes)).await?

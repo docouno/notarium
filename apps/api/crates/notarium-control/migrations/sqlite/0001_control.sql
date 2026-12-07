@@ -266,8 +266,10 @@ CREATE TABLE credentials (
     CHECK (instr(secret,char(0))=0),
     CHECK (instr(injection,char(0))=0),
     CHECK (coalesce(length(CAST(id AS BLOB)),0) <= 2048),
-    CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + coalesce(length(CAST(name AS BLOB)),0) <= 2048)
+    CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + coalesce(length(CAST(name AS BLOB)),0) <= 2048),
+    CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + coalesce(length(CAST(kind AS BLOB)),0) + coalesce(length(CAST(id AS BLOB)),0) <= 2048)
 ) STRICT;
+CREATE INDEX credentials_owner_id ON credentials(owner_id,kind,id);
 CREATE TABLE provider_resources (
     id TEXT NOT NULL PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(user_id), name TEXT NOT NULL,
     wire TEXT NOT NULL CHECK (length(CAST(wire AS BLOB)) BETWEEN 1 AND 64), base_url TEXT NOT NULL,
@@ -286,9 +288,11 @@ CREATE TABLE provider_resources (
     CHECK (instr(timeouts,char(0))=0),
     CHECK (coalesce(length(CAST(id AS BLOB)),0) <= 2048),
     CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + coalesce(length(CAST(name AS BLOB)),0) <= 2048),
+    CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + coalesce(length(CAST(id AS BLOB)),0) <= 2048),
     CHECK (coalesce(length(CAST(credential_id AS BLOB)),0) <= 2048)
 ) STRICT;
 CREATE INDEX resource_credential ON provider_resources(credential_id);
+CREATE INDEX provider_resources_owner_id ON provider_resources(owner_id,id);
 CREATE TABLE provider_models (
     resource_id TEXT NOT NULL REFERENCES provider_resources(id) ON DELETE CASCADE,
     model_id TEXT NOT NULL, wire_model_name TEXT NOT NULL,

@@ -264,9 +264,55 @@ impl CommandIdentitySpec {
         if crate::runtime::are_any_notes_purge_fenced_tx(tx, &scope.space_id, &ids).await? {
             return Err(DomainError::ResourceNotFound.into());
         }
+        let heads =
+            crate::domain::common::load_note_heads_batch_tx(tx, &scope.space_id, &ids).await?;
+        let seeds: Vec<FolderId> = heads
+            .values()
+            .map(|head| head.parent_folder_id.clone())
+            .collect();
+        let mut folder_cache = crate::domain::common::FolderAncestryCache::default();
+        folder_cache
+            .preload_batch_tx(tx, &scope.space_id, &seeds)
+            .await?;
         let mut taint = notarium_core::auth::PendingTaint::CLEAN;
         for note in notes {
-            taint.merge(authorize_resource(tx, &space, auth, &ReplayResource::Read(note)).await?);
+            let Some(head) = heads.get(&note) else {
+                taint.discard();
+                return Err(DomainError::ResourceNotFound.into());
+            };
+            let (facts, ancestry) = match folder_cache
+                .build_resource_facts_tx(
+                    tx,
+                    &space.space,
+                    &head.parent_folder_id,
+                    head.doc_class,
+                    Some(head.note_id.clone()),
+                    false,
+                )
+                .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    taint.discard();
+                    return Err(err);
+                }
+            };
+            if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
+                taint.discard();
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            match authorize_head(
+                auth,
+                &ReplayResource::Read(note),
+                &facts,
+                crate::domain::common::combine_lifecycle(head.lifecycle, ancestry.folder_lifecycle),
+            ) {
+                Ok(read_taint) => taint.merge(read_taint),
+                Err(err) => {
+                    taint.discard();
+                    return Err(err);
+                }
+            }
         }
         Ok(taint)
     }
@@ -305,6 +351,9 @@ impl CommandIdentitySpec {
                 taint.merge(thread_taint);
                 if !hash_matches {
                     return Ok(taint);
+                }
+                if let Some(bits) = boundary_taint_bits {
+                    bits.fetch_or(taint.bits(), std::sync::atomic::Ordering::Release);
                 }
                 let mut reads_by_space: std::collections::BTreeMap<
                     notarium_core::ids::SpaceId,

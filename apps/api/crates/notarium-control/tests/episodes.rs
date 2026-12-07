@@ -416,11 +416,95 @@ async fn exercise(pg: bool) {
         amb_ctx.auth().restrict_to_space(&personal).unwrap(),
         budget(),
     );
-    not_found(
+    assert!(
         service
             .get_episode_by_name(personal_only_ctx.clone(), "shared-only-name".into())
-            .await,
+            .await
+            .unwrap()
+            .is_none(),
+        "get_episode_by_name must map excluded-Space episodes to Ok(None) for narrowed callers"
     );
+    assert!(
+        service
+            .get_episode_by_name(personal_only_ctx.clone(), "absent-narrowed-probe".into())
+            .await
+            .unwrap()
+            .is_none(),
+        "get_episode_by_name must match Ok(None) parity for absent names"
+    );
+    for probe_name in ["shared-only-name", "absent-narrowed-probe"] {
+        let name_err = service
+            .start_or_resume_episode(
+                personal_only_ctx.clone(),
+                AccountMutation {
+                    identity: identity(
+                        &service,
+                        &amb_ctx,
+                        if probe_name == "shared-only-name" {
+                            147
+                        } else {
+                            148
+                        },
+                    )
+                    .await,
+                    input: StartEpisode {
+                        selector: EpisodeSelector::Name(probe_name.into()),
+                        project_hint: None,
+                        active_role: None,
+                        expected_project_hint: ExpectedEpisodeProject::Unavailable,
+                    },
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                name_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::ScopeMismatch
+            ),
+            "start_or_resume_episode(Name={probe_name}) must validate create preconditions before hidden collision: {name_err:?}"
+        );
+        let new_err = service
+            .start_or_resume_episode(
+                personal_only_ctx.clone(),
+                AccountMutation {
+                    identity: identity(
+                        &service,
+                        &amb_ctx,
+                        if probe_name == "shared-only-name" {
+                            149
+                        } else {
+                            150
+                        },
+                    )
+                    .await,
+                    input: StartEpisode {
+                        selector: EpisodeSelector::New {
+                            requested: EpisodeId::from_bytes(
+                                [if probe_name == "shared-only-name" {
+                                    0xE1
+                                } else {
+                                    0xE2
+                                }; 16],
+                            ),
+                            name: Some(probe_name.into()),
+                        },
+                        project_hint: None,
+                        active_role: None,
+                        expected_project_hint: ExpectedEpisodeProject::Unavailable,
+                    },
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                new_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::ScopeMismatch
+            ),
+            "start_or_resume_episode(New={probe_name}) must validate create preconditions before name collision: {new_err:?}"
+        );
+    }
     not_found(
         service
             .start_or_resume_episode(
@@ -1022,14 +1106,16 @@ async fn exercise_shared_isolation_and_revoked_space(
         )
         .unwrap()
         .with_chat_episode(ep_a.id.clone());
-    not_found(
-        service
-            .get_episode_by_name(
-                AccountContext::new(in_app_personal_run, budget()),
-                "concurrent-name-proj-role".into(),
-            )
-            .await,
-    );
+    for probe in ["concurrent-name-proj-role", "absent-episode-oracle-probe"] {
+        not_found(
+            service
+                .get_episode_by_name(
+                    AccountContext::new(in_app_personal_run.clone(), budget()),
+                    probe.into(),
+                )
+                .await,
+        );
+    }
     let shared_audience_run = amb_ctx
         .auth()
         .for_agent_run(
@@ -1040,14 +1126,16 @@ async fn exercise_shared_isolation_and_revoked_space(
         )
         .unwrap()
         .with_chat_episode(ep_a.id.clone());
-    not_found(
-        service
-            .get_episode_by_name(
-                AccountContext::new(shared_audience_run, budget()),
-                "concurrent-name-proj-role".into(),
-            )
-            .await,
-    );
+    for probe in ["concurrent-name-proj-role", "absent-episode-oracle-probe"] {
+        not_found(
+            service
+                .get_episode_by_name(
+                    AccountContext::new(shared_audience_run.clone(), budget()),
+                    probe.into(),
+                )
+                .await,
+        );
+    }
     let zero_space_auth = EngineAuthContext::for_human(
         VerifiedHuman::attest(
             amb_ctx.auth().principal().clone(),
@@ -1058,14 +1146,16 @@ async fn exercise_shared_isolation_and_revoked_space(
         .with_credential(amb_ctx.auth().credential().cloned().unwrap()),
     )
     .mark_spaces_narrowed();
-    not_found(
-        service
-            .get_episode_by_name(
-                AccountContext::new(zero_space_auth, budget()),
-                "concurrent-name-proj-role".into(),
-            )
-            .await,
-    );
+    for probe in ["concurrent-name-proj-role", "absent-episode-oracle-probe"] {
+        not_found(
+            service
+                .get_episode_by_name(
+                    AccountContext::new(zero_space_auth.clone(), budget()),
+                    probe.into(),
+                )
+                .await,
+        );
+    }
 }
 #[tokio::test]
 async fn sqlite_episode_state_and_authority() {

@@ -109,6 +109,7 @@ fn authorize_chat_thread_header(
             revision: thread.head_rev_id,
             updated_seq: thread.updated_seq,
             tainted: taint_mask != 0,
+            taint_mask,
             title: thread.title,
             active_run: thread.active_run_id,
         },
@@ -609,11 +610,11 @@ pub(super) async fn read_chat_impl(
                             th.project_folder.as_ref(),
                             false,
                         )?;
-                        require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
-                            .await?;
                         let (thread_out, header_taint) =
                             authorize_chat_thread_header(&auth, &srec.space, th)?;
                         taint.stage(header_taint);
+                        require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
+                            .await?;
 
                         if let Some(empty) = handle_zero_leaf(&request, thread_out.clone())? {
                             return Ok(empty);
@@ -919,11 +920,11 @@ async fn read_chat_pg_single_query(
             false,
         )?;
 
+        let (thread_out, header_taint) = authorize_chat_thread_header(auth, &space, th)?;
+        taint.stage(header_taint);
         if hdr.get::<Option<i64>, usize>(10) != Some(tip_i64) {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let (thread_out, header_taint) = authorize_chat_thread_header(auth, &space, th)?;
-        taint.stage(header_taint);
         if request.after == Some(request.leaf) {
             return Ok(finalize_branch(thread_out, Vec::new(), request.after));
         }
@@ -1061,6 +1062,8 @@ fn read_chat_rusqlite(
             th.project_folder.as_ref(),
             false,
         )?;
+        let (thread_out, header_taint) = authorize_chat_thread_header(auth, &srec.space, th)?;
+        taint.stage(header_taint);
         if request.leaf != ThreadEntrySeq::ZERO {
             conn.prepare_cached(
                 "SELECT 1 FROM chat_entries
@@ -1082,8 +1085,6 @@ fn read_chat_rusqlite(
             })?
             .ok_or(DomainError::ResourceNotFound)?;
         }
-        let (thread_out, header_taint) = authorize_chat_thread_header(auth, &srec.space, th)?;
-        taint.stage(header_taint);
 
         if let Some(empty) = handle_zero_leaf(request, thread_out.clone())? {
             return Ok(empty);

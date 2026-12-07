@@ -353,7 +353,11 @@ impl ControlService {
                 Ok(_) => Some(reference),
                 Err(error) if hidden(&error) => {
                     diagnostics.push(EpisodeDiagnostic::ProjectUnavailable);
-                    unavailable_project_space = Some(reference.space_id);
+                    unavailable_project_space = ctx
+                        .auth()
+                        .spaces()
+                        .contains_key(&reference.space_id)
+                        .then_some(reference.space_id);
                     None
                 }
                 Err(error) => return Err(error),
@@ -491,8 +495,11 @@ impl ControlService {
                     else {
                         return Ok(None);
                     };
-                    self.finish_loaded_row(&current, &owner, row, None)
-                        .map(Some)
+                    match self.finish_loaded_row(&current, &owner, row, None) {
+                        Ok(loaded) => Ok(Some(loaded)),
+                        Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(None),
+                        Err(error) => Err(error),
+                    }
                 },
                 CommitEffect::NotCommitted,
             )
@@ -709,8 +716,65 @@ impl ControlService {
                         return Ok((revision, current, None, Some(loaded)));
                     }
                     let now = self.clock.now_ms()?;
+                    let validate_create_preconditions = async |tx: &mut Transaction,
+                                                               chosen_name: Option<&str>,
+                                                               prechecked_project: Result<(), PortError>,
+                                                               prechecked_role: Result<Option<AbilitySummary>, PortError>|
+                           -> Result<Option<String>, PortError> {
+                        if !request
+                            .input
+                            .expected_project_hint
+                            .matches(request.input.project_hint.as_ref())
+                        {
+                            return Err(invalid(ValidationReason::ScopeMismatch));
+                        }
+                        prechecked_project?;
+                        if !episode_project_admitted(
+                            current.auth(),
+                            owner.personal_space_id.as_deref(),
+                            request.input.project_hint.as_ref(),
+                            chosen_name,
+                            None,
+                        ) {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        if let Some(summary) = prechecked_role? {
+                            if !super::abilities::role_admitted_by_auth(
+                                current.auth(),
+                                &summary.reference,
+                            ) || !super::abilities::role_scope_matches_project(
+                                &summary.reference.scope,
+                                request.input.project_hint.as_ref(),
+                            ) || super::abilities::is_ability_muted_db(
+                                tx,
+                                current.auth().principal(),
+                                &summary.reference.identity,
+                            )
+                            .await?
+                            {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            Ok(Some(
+                                serde_json::to_string(&summary.reference)
+                                    .map_err(|_| invalid(ValidationReason::InvalidQuery))?,
+                            ))
+                        } else {
+                            Ok(None)
+                        }
+                    };
+                    let mut validated_create_role: Option<Option<String>> = None;
+                    let mut prechecked_project = Some(prechecked_project);
+                    let mut prechecked_role = Some(prechecked_role);
                     let (existing, requested, chosen_name) = match &request.input.selector {
                         EpisodeSelector::New { requested, name } => {
+                            let active_role_id = validate_create_preconditions(
+                                tx.inner_mut(),
+                                name.as_deref(),
+                                prechecked_project.take().expect("project precheck"),
+                                prechecked_role.take().expect("role precheck"),
+                            )
+                            .await?;
+                            validated_create_role = Some(active_role_id);
                             if let Some(name_str) = name.as_deref()
                                 && let Some(conflict) =
                                     session_by_name(tx.inner_mut(), &owner.user_id, name_str)
@@ -750,6 +814,15 @@ impl ControlService {
                             old.name.as_deref(),
                             None,
                         ) {
+                            if matches!(&request.input.selector, EpisodeSelector::Name(_)) {
+                                let _ = validate_create_preconditions(
+                                    tx.inner_mut(),
+                                    chosen_name.as_deref(),
+                                    prechecked_project.take().expect("project precheck"),
+                                    prechecked_role.take().expect("role precheck"),
+                                )
+                                .await?;
+                            }
                             return Err(DomainError::ResourceNotFound.into());
                         }
                         if let Some(project) = &request.input.project_hint
@@ -762,12 +835,12 @@ impl ControlService {
                             old_project.as_ref(),
                             prechecked_preserved.as_ref(),
                         )?;
-                        if let Some(summary) = prechecked_role? {
+                        if let Some(summary) = prechecked_role.take().expect("role precheck")? {
                             if let Some(preserved) = &old_project {
                                 if needs_project_precheck
                                     && request.input.project_hint.as_ref() == Some(preserved)
                                 {
-                                    prechecked_project?;
+                                    prechecked_project.take().expect("project precheck")?;
                                 } else {
                                     match prechecked_preserved {
                                         Some(PrecheckedOldProject::Live(checked))
@@ -826,45 +899,17 @@ impl ControlService {
                         }
                         Started::Resumed(EpisodeId::parse(&old.session_id)?)
                     } else {
-                        if !request
-                            .input
-                            .expected_project_hint
-                            .matches(request.input.project_hint.as_ref())
-                        {
-                            return Err(invalid(ValidationReason::ScopeMismatch));
-                        }
-                        prechecked_project?;
-                        if !episode_project_admitted(
-                            current.auth(),
-                            owner.personal_space_id.as_deref(),
-                            request.input.project_hint.as_ref(),
-                            chosen_name.as_deref(),
-                            None,
-                        ) {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        let active_role_id = if let Some(summary) = prechecked_role? {
-                            if !super::abilities::role_admitted_by_auth(
-                                current.auth(),
-                                &summary.reference,
-                            ) || !super::abilities::role_scope_matches_project(
-                                &summary.reference.scope,
-                                request.input.project_hint.as_ref(),
-                            ) || super::abilities::is_ability_muted_db(
-                                tx.inner_mut(),
-                                current.auth().principal(),
-                                &summary.reference.identity,
-                            )
-                            .await?
-                            {
-                                return Err(DomainError::ResourceNotFound.into());
+                        let active_role_id = match validated_create_role {
+                            Some(role_id) => role_id,
+                            None => {
+                                validate_create_preconditions(
+                                    tx.inner_mut(),
+                                    chosen_name.as_deref(),
+                                    prechecked_project.take().expect("project precheck"),
+                                    prechecked_role.take().expect("role precheck"),
+                                )
+                                .await?
                             }
-                            Some(
-                                serde_json::to_string(&summary.reference)
-                                    .map_err(|_| invalid(ValidationReason::InvalidQuery))?,
-                            )
-                        } else {
-                            None
                         };
                         let collision = rows!(
                             tx.inner_mut(),

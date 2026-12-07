@@ -478,7 +478,14 @@ async fn authorize(
     let source_class = match corpus::note_in_space_preflight(call, scope, &plan.source).await {
         Ok(source) => {
             corpus::admit_note_write(call, scope, &source).await?;
-            super::super::note_tools::authorize_note_write(scope, &source.facts)?;
+            if let Err(err) = super::super::note_tools::authorize_note_write(scope, &source.facts) {
+                if call.is_in_app()
+                    && !matches!(err, PortError::Domain(DomainError::ResourceNotFound))
+                {
+                    corpus::record_note_origin_by_id(call, scope, &plan.source).await?;
+                }
+                return Err(err);
+            }
             source.facts.class
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_trashed_replay => {

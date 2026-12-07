@@ -33,7 +33,9 @@ before shutting down canonical storage.
   filter browses notes in stable ID order using per-segment term ordinals.
   Personal chat hits enter the ranking only for an authorized personal
   audience. Final delivery verifies note visibility and chat branch access at
-  a consistent canonical head and applies the current taint of returned chats. A
+  a consistent canonical head and applies the exact taint masks of both
+  returned chats and any lookahead chat overflow witness that marks the result
+  `truncated = true`. A
   project-scoped Keeper running under a Space-wide provider can search its
   explicitly pinned skills outside the project when no folder is requested.
 - For provider-recipient search and recall, the output limit counts notes

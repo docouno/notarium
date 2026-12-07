@@ -493,6 +493,12 @@ impl ProviderService {
         let mut seen_scope_ptrs = std::collections::HashSet::new();
         let mut verified_scope_pairs = std::collections::HashSet::new();
         let mut chat_scopes = Vec::new();
+        let mut present_skill_docs: std::collections::HashSet<(
+            &notarium_core::model::NoteRef,
+            &RevisionId,
+        )> = std::collections::HashSet::new();
+        let mut present_system_abilities: std::collections::HashSet<(&str, &RevisionId)> =
+            std::collections::HashSet::new();
         for part in parts {
             let origin = json(&part.origin())?;
             used.insert(origin.clone());
@@ -515,6 +521,22 @@ impl ProviderService {
                 metadata,
                 &mut verified_scope_pairs,
             )?;
+            match (part, metadata) {
+                (ProviderMessage::Document(_), ProviderCurrentContent::Note(meta))
+                    if meta.class() == DocClass::Skill =>
+                {
+                    present_skill_docs.insert((meta.reference(), meta.revision()));
+                }
+                (
+                    ProviderMessage::SystemAbility(_),
+                    ProviderCurrentContent::SystemAbility {
+                        ability, revision, ..
+                    },
+                ) => {
+                    present_system_abilities.insert((ability.as_str(), revision));
+                }
+                _ => {}
+            }
             if let Some(scope) = metadata.egress_scope_arc()
                 && seen_scope_ptrs.insert(std::sync::Arc::as_ptr(scope) as usize)
             {
@@ -654,30 +676,15 @@ impl ProviderService {
                 .all(|input| matches!(input, EmbeddingInput::Query(_)));
         if let Some(keeper) = keeper.filter(|_| !query_only) {
             for approved in keeper.approved() {
-                if !parts.iter().any(|part| {
-                    let Ok(key) = json(&part.origin()) else {
-                        return false;
-                    };
-                    match (part, &approved.identity, metadata.get(&key).copied()) {
-                        (
-                            ProviderMessage::Document(_),
-                            AbilityIdentity::Note { note },
-                            Some(ProviderCurrentContent::Note(meta)),
-                        ) => {
-                            meta.reference() == note
-                                && meta.revision() == &approved.revision
-                                && meta.class() == DocClass::Skill
-                        }
-                        (
-                            ProviderMessage::SystemAbility(_),
-                            AbilityIdentity::System { name },
-                            Some(ProviderCurrentContent::SystemAbility {
-                                ability, revision, ..
-                            }),
-                        ) => ability == name && revision == &approved.revision,
-                        _ => false,
+                let present = match &approved.identity {
+                    AbilityIdentity::Note { note } => {
+                        present_skill_docs.contains(&(note, &approved.revision))
                     }
-                }) {
+                    AbilityIdentity::System { name } => {
+                        present_system_abilities.contains(&(name.as_str(), &approved.revision))
+                    }
+                };
+                if !present {
                     return Err(invalid(ValidationReason::SourceMismatch));
                 }
             }

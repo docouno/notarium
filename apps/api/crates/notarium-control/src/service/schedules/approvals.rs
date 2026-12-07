@@ -617,12 +617,25 @@ impl ControlService {
         ctx: &AccountContext,
         scope: ScheduleScope<'_>,
     ) -> Result<HistoryScope, PortError> {
+        self.schedule_history_checked(ctx, scope, None).await
+    }
+
+    pub(super) async fn schedule_history_checked(
+        &self,
+        ctx: &AccountContext,
+        scope: ScheduleScope<'_>,
+        expected: Option<&HistoryScope>,
+    ) -> Result<HistoryScope, PortError> {
         let space = self.catalog_space(ctx, scope.space).await?;
         if space.space.kind == SpaceKind::Instance {
             return Err(access_denied());
         }
+        if let Some(expected) = expected {
+            space.history.check(expected)?;
+        }
         if let Some(project) = scope.project {
-            self.catalog_project(ctx, project).await?;
+            self.catalog_project_at_history(ctx, &space.history, project)
+                .await?;
         }
         Ok(space.history)
     }

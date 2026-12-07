@@ -133,7 +133,9 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             if loaded
                 .project_hint
                 .as_ref()
-                .is_some_and(|hint| prev.scope.space_id != hint.space_id)
+                .map(|hint| &hint.space_id)
+                .or(loaded.unavailable_project_space.as_ref())
+                .is_some_and(|space_id| &prev.scope.space_id != space_id)
             {
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -231,7 +233,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     if let Some(previous) = &previous
         && let Err(error) = scope.scope().check(&previous.scope)
     {
-        if foreign_space && targeted_project && !matches!(error, DomainError::ResourceNotFound) {
+        if foreign_space && targeted_project {
             call.commit_external_read();
         }
         return Err(error.into());
@@ -822,19 +824,10 @@ fn commit_post_target_err(
     call: &ToolCallContext<'_>,
     foreign_space: bool,
     targeted_project: bool,
-    has_previous: bool,
-    error: &PortError,
+    _has_previous: bool,
+    _error: &PortError,
 ) {
-    if foreign_space
-        && targeted_project
-        && !matches!(error, PortError::Domain(DomainError::ResourceNotFound))
-        && !(has_previous
-            && matches!(
-                error,
-                PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                    if diagnostic.reason == ValidationReason::CursorStale
-            ))
-    {
+    if foreign_space && targeted_project {
         call.commit_external_read();
     }
 }

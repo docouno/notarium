@@ -273,10 +273,7 @@ pub(super) async fn finish(
                             ctx.auth(),
                             &space.space,
                             &thread,
-                            ThreadAccessMode::ClosingClaimRelease {
-                                expected_run: &request.expected_run,
-                                valid_claim: valid_owner,
-                            },
+                            ThreadAccessMode::ClosingClaimRelease,
                         )?
                     } else if mode == FinishMode::ActiveOwner {
                         admit_thread(
@@ -288,6 +285,39 @@ pub(super) async fn finish(
                     } else {
                         admit_thread(ctx.auth(), &space.space, &thread, ThreadAccessMode::Mutate)?
                     };
+                    if closing
+                        && (thread.active_run_id.as_ref() != Some(&request.expected_run)
+                            || !valid_owner)
+                    {
+                        if thread.active_run_id.as_ref() == Some(&request.expected_run) {
+                            pending_taint.discard();
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        let cancelled_inputs = cancelled_inputs_for_run(
+                            tx,
+                            &space.scope.space_id,
+                            &request.thread,
+                            &request.expected_run,
+                        )
+                        .await?;
+                        if cancelled_inputs.is_empty() {
+                            pending_taint.discard();
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        let outcome = if thread.active_run_id.is_none() {
+                            FinishChatRunOutcome::Cleared
+                        } else {
+                            FinishChatRunOutcome::Changed
+                        };
+                        return Ok((
+                            notarium_core::ports::ReclaimChatRunOutcome {
+                                outcome,
+                                cancelled_inputs,
+                            },
+                            None,
+                            pending_taint,
+                        ));
+                    }
                     if thread.active_run_id.is_none() {
                         let cancelled_inputs = cancelled_inputs_for_run(
                             tx,

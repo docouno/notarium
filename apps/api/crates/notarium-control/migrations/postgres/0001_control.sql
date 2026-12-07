@@ -192,8 +192,10 @@ CREATE TABLE v1_control.credentials (
     revision BIGINT NOT NULL CHECK (revision>=0), created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
     UNIQUE(owner_id,name),
     CHECK (coalesce(octet_length(id),0) <= 2048),
-    CHECK (coalesce(octet_length(owner_id),0) + coalesce(octet_length(name),0) <= 2048)
+    CHECK (coalesce(octet_length(owner_id),0) + coalesce(octet_length(name),0) <= 2048),
+    CHECK (coalesce(octet_length(owner_id),0) + coalesce(octet_length(kind),0) + coalesce(octet_length(id),0) <= 2048)
 );
+CREATE INDEX credentials_owner_id ON v1_control.credentials(owner_id,kind,id);
 CREATE TABLE v1_control.provider_resources (
     id TEXT COLLATE "C" NOT NULL PRIMARY KEY, owner_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id), name TEXT COLLATE "C" NOT NULL,
     wire TEXT COLLATE "C" NOT NULL CHECK (octet_length(wire) BETWEEN 1 AND 64), base_url TEXT COLLATE "C" NOT NULL,
@@ -203,9 +205,11 @@ CREATE TABLE v1_control.provider_resources (
     disabled_at BIGINT, revision BIGINT NOT NULL CHECK (revision>=0), UNIQUE(owner_id,name),
     CHECK (coalesce(octet_length(id),0) <= 2048),
     CHECK (coalesce(octet_length(owner_id),0) + coalesce(octet_length(name),0) <= 2048),
+    CHECK (coalesce(octet_length(owner_id),0) + coalesce(octet_length(id),0) <= 2048),
     CHECK (coalesce(octet_length(credential_id),0) <= 2048)
 );
 CREATE INDEX resource_credential ON v1_control.provider_resources(credential_id);
+CREATE INDEX provider_resources_owner_id ON v1_control.provider_resources(owner_id,id);
 CREATE TABLE v1_control.provider_models (
     resource_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.provider_resources(id) ON DELETE CASCADE,
     model_id TEXT COLLATE "C" NOT NULL, wire_model_name TEXT COLLATE "C" NOT NULL,

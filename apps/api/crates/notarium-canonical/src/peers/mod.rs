@@ -1052,7 +1052,11 @@ async fn authorize_export_notes_tx(
     space: &Space,
     auth: &EngineAuthContext,
     notes: &[NoteId],
+    folders: &mut FolderAncestryCache,
 ) -> Result<notarium_core::auth::PendingTaint, PortError> {
+    if notes.is_empty() {
+        return Ok(notarium_core::auth::PendingTaint::CLEAN);
+    }
     if crate::runtime::are_any_notes_purge_fenced_tx(tx, &space.id, notes).await? {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -1060,7 +1064,11 @@ async fn authorize_export_notes_tx(
     if notes.iter().any(|note| !heads.contains_key(note)) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let mut folders = FolderAncestryCache::default();
+    let seeds: Vec<notarium_core::ids::FolderId> = heads
+        .values()
+        .map(|head| head.parent_folder_id.clone())
+        .collect();
+    folders.preload_batch_tx(tx, &space.id, &seeds).await?;
     let mut verified_facts = Vec::with_capacity(heads.len());
     for head in heads.into_values() {
         if head.lifecycle != Lifecycle::Active {
@@ -1091,10 +1099,11 @@ async fn authorize_job_payload_tx(
     space: &Space,
     auth: &EngineAuthContext,
     job: &ContentJob,
+    folders: &mut FolderAncestryCache,
 ) -> Result<notarium_core::auth::PendingTaint, PortError> {
     auth.can_view_job_kind(space, &job.kind)?;
     if let ContentJobKind::Export { notes, .. } = &job.kind {
-        return authorize_export_notes_tx(tx, space, auth, notes).await;
+        return authorize_export_notes_tx(tx, space, auth, notes, folders).await;
     }
     Ok(notarium_core::auth::PendingTaint::CLEAN)
 }
@@ -1108,15 +1117,16 @@ pub(crate) async fn authorize_job_replay_tx(
     kind: Option<&ContentJobKind>,
 ) -> Result<notarium_core::auth::PendingTaint, PortError> {
     authorize_job_write_on_space(auth, space, kind)?;
+    let mut folders = FolderAncestryCache::default();
     let mut pending = notarium_core::auth::PendingTaint::CLEAN;
     if let Some(id) = job {
         let (current, ..) = load_job_row_opt_tx(tx, &space.id, id)
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
-        pending.merge(authorize_job_payload_tx(tx, space, auth, &current).await?);
+        pending.merge(authorize_job_payload_tx(tx, space, auth, &current, &mut folders).await?);
         authorize_job_write_on_space(auth, space, Some(&current.kind))?;
     }
-    pending.merge(authorize_export_notes_tx(tx, space, auth, notes).await?);
+    pending.merge(authorize_export_notes_tx(tx, space, auth, notes, &mut folders).await?);
     Ok(pending)
 }
 
@@ -1165,8 +1175,15 @@ async fn create_job_impl(
                 let mut total_units: Option<u64> = None;
 
                 if let ContentJobKind::Export { notes, .. } = &input {
-                    let taint =
-                        authorize_export_notes_tx(tx, &live_space.space, &auth, notes).await?;
+                    let mut folders = FolderAncestryCache::default();
+                    let taint = authorize_export_notes_tx(
+                        tx,
+                        &live_space.space,
+                        &auth,
+                        notes,
+                        &mut folders,
+                    )
+                    .await?;
                     item_ctx.record_delivery_taint(auth.clone(), taint);
                     let mut seen = BTreeSet::new();
                     owner_notes.extend(notes.iter().filter(|note| seen.insert(*note)).cloned());
@@ -1201,18 +1218,19 @@ async fn create_job_impl(
                         .await
                         .map_err(|err| internal_not_committed("sqlite_create_job", err.to_string()))?;
 
-                        for nid in &owner_notes {
-                            sqlx::query(
+                        for chunk in owner_notes.chunks(200) {
+                            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
                                 "INSERT OR IGNORE INTO payload_owners (
-                                    space_id, payload_kind, payload_id, note_id
-                                 ) VALUES (?, 'content_job', ?, ?)",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(job_id.as_str())
-                            .bind(nid.as_str())
-                            .execute(&mut **conn)
-                            .await
-                            .map_err(|err| {
+                                        space_id, payload_kind, payload_id, note_id
+                                     ) ",
+                            );
+                            qb.push_values(chunk, |mut b, nid| {
+                                b.push_bind(scope.space_id.as_str())
+                                    .push_bind("content_job")
+                                    .push_bind(job_id.as_str())
+                                    .push_bind(nid.as_str());
+                            });
+                            qb.build().execute(&mut **conn).await.map_err(|err| {
                                 internal_not_committed("sqlite_job_payload_owner", err.to_string())
                             })?;
                         }
@@ -1236,16 +1254,20 @@ async fn create_job_impl(
                         .await
                         .map_err(|err| internal_not_committed("pg_create_job", err.to_string()))?;
 
-                        for nid in &owner_notes {
+                        if !owner_notes.is_empty() {
+                            let note_ids: Vec<&str> =
+                                owner_notes.iter().map(NoteId::as_str).collect();
                             sqlx::query(
                                 "INSERT INTO payload_owners (
                                     space_id, payload_kind, payload_id, note_id
-                                 ) VALUES ($1, 'content_job', $2, $3)
+                                 )
+                                 SELECT $1, 'content_job', $2, note_id
+                                 FROM UNNEST($3::text[]) AS note_id
                                  ON CONFLICT DO NOTHING",
                             )
                             .bind(scope.space_id.as_str())
                             .bind(job_id.as_str())
-                            .bind(nid.as_str())
+                            .bind(&note_ids[..])
                             .execute(&mut **conn)
                             .await
                             .map_err(|err| {
@@ -1345,7 +1367,8 @@ pub(crate) async fn read_visible_job_tx(
         return Err(DomainError::ResourceNotFound.into());
     };
     auth.can_view_job_kind(space, &found.kind)?;
-    let mut taint = authorize_job_payload_tx(tx, space, auth, &found).await?;
+    let mut folders = FolderAncestryCache::default();
+    let mut taint = authorize_job_payload_tx(tx, space, auth, &found, &mut folders).await?;
     taint.merge(auth.check_job_read(space, Some(&found.kind))?);
     Ok((found, taint))
 }
@@ -1499,6 +1522,7 @@ async fn list_jobs_impl(
                                     overlay: Vec::new(),
                                 };
                                 cursor.check(&eff)?;
+                                let mut continue_folders = FolderAncestryCache::default();
                                 if retained.base_cut != srec.last_seq
                                     || retained.progress_digest
                                         != job_progress_digest(
@@ -1506,6 +1530,7 @@ async fn list_jobs_impl(
                                             &srec.space,
                                             &auth,
                                             &retained.states,
+                                            &mut continue_folders,
                                         )
                                         .await?
                                 {
@@ -1551,43 +1576,48 @@ async fn list_jobs_impl(
                     let mut items = Vec::with_capacity(page_cap);
                     let mut scan_after = after_key_opt.clone();
                     let mut last_seq_for_cursor = 0;
+                    let mut folders = FolderAncestryCache::default();
                     // Read ahead to the next visible job; hidden exports must not become cursor keys.
-                    let has_more =
-                        'pages: loop {
-                            let rows = query_jobs_page_tx(
+                    let has_more = 'pages: loop {
+                        let rows = query_jobs_page_tx(
+                            tx,
+                            &srec.scope.space_id,
+                            base_cut_i64,
+                            &states,
+                            scan_after.as_ref(),
+                            fetch_limit,
+                        )
+                        .await?;
+                        let exhausted = rows.len() < fetch_limit as usize;
+                        for (seq, job) in rows {
+                            scan_after = Some((seq, job.id.as_str().to_owned()));
+                            let item_taint = match authorize_job_payload_tx(
                                 tx,
-                                &srec.scope.space_id,
-                                base_cut_i64,
-                                &states,
-                                scan_after.as_ref(),
-                                fetch_limit,
+                                &srec.space,
+                                &auth,
+                                &job,
+                                &mut folders,
                             )
-                            .await?;
-                            let exhausted = rows.len() < fetch_limit as usize;
-                            for (seq, job) in rows {
-                                scan_after = Some((seq, job.id.as_str().to_owned()));
-                                let item_taint =
-                                    match authorize_job_payload_tx(tx, &srec.space, &auth, &job)
-                                        .await
-                                    {
-                                        Ok(taint) => taint,
-                                        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                                            continue;
-                                        }
-                                        Err(err) => return Err(err),
-                                    };
-                                if items.len() == page_cap {
-                                    item_taint.discard();
-                                    break 'pages true;
+                            .await
+                            {
+                                Ok(taint) => taint,
+                                Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                                    continue;
                                 }
-                                page_taint.merge(item_taint);
-                                last_seq_for_cursor = seq;
-                                items.push(job);
+                                Err(err) => return Err(err),
+                            };
+                            if items.len() == page_cap {
+                                item_taint.discard();
+                                break 'pages true;
                             }
-                            if exhausted {
-                                break false;
-                            }
-                        };
+                            page_taint.merge(item_taint);
+                            last_seq_for_cursor = seq;
+                            items.push(job);
+                        }
+                        if exhausted {
+                            break false;
+                        }
+                    };
 
                     let next = if has_more {
                         let last_job = items.last().expect("non-empty page when has_more");
@@ -1603,6 +1633,7 @@ async fn list_jobs_impl(
                                     &srec.space,
                                     &auth,
                                     &states,
+                                    &mut folders,
                                 )
                                 .await?,
                                 states,
@@ -1652,6 +1683,7 @@ async fn job_progress_digest(
     space: &notarium_core::auth::Space,
     auth: &EngineAuthContext,
     states: &[JobState],
+    folders: &mut FolderAncestryCache,
 ) -> Result<Option<ContentDigest>, PortError> {
     if !states.is_empty() && !states.contains(&JobState::Running) {
         return Ok(None);
@@ -1701,7 +1733,7 @@ async fn job_progress_digest(
             lease,
             artifacts,
         )?;
-        match authorize_job_payload_tx(tx, space, auth, &job).await {
+        match authorize_job_payload_tx(tx, space, auth, &job, folders).await {
             Ok(taint) => {
                 taint.discard();
                 hash.update(job_id.as_bytes());
@@ -1950,8 +1982,10 @@ async fn cancel_job_impl(
                     return Err(DomainError::ResourceNotFound.into());
                 };
 
+                let mut folders = FolderAncestryCache::default();
                 let taint =
-                    authorize_job_payload_tx(tx, &live_space.space, &auth, &cur_job).await?;
+                    authorize_job_payload_tx(tx, &live_space.space, &auth, &cur_job, &mut folders)
+                        .await?;
                 item_ctx.record_delivery_taint(auth.clone(), taint);
                 authorize_job_write_on_space(&auth, &live_space.space, Some(&cur_job.kind))?;
 

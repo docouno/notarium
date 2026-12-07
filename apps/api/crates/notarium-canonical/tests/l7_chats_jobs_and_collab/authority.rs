@@ -200,9 +200,11 @@ pub(super) async fn check(store: &CanonicalStore) {
 
     // Phase-0 cursor validation must reject `cursor.version != 1` with `CursorScopeMismatch`
     // and mismatched `cursor.scope.incarnation` with `HistoryIncarnationMismatch` cleanly
-    // with zero taint (before retained-read lookup).
+    // BEFORE `job_reads.get` (verified with unregistered `EffectiveReadId` values so a
+    // premature retained-read lookup would fail `CursorStale` instead).
     let mut bad_ver_cursor = cursor.clone();
     bad_ver_cursor.version = 2;
+    bad_ver_cursor.effective_read = notarium_core::ids::EffectiveReadId::from_bytes([0xee; 16]);
     let bad_ver_err = store
         .list_jobs(
             restricted.clone(),
@@ -212,12 +214,9 @@ pub(super) async fn check(store: &CanonicalStore) {
         )
         .await;
     assert_validation_err(&bad_ver_err, ValidationReason::CursorScopeMismatch);
-    assert!(
-        !restricted.auth().taint().is_tainted(),
-        "Phase-0 bad cursor.version in list_jobs must not commit taint"
-    );
     let mut bad_scope_cursor = cursor;
     bad_scope_cursor.scope.incarnation = sample_incarnation(229);
+    bad_scope_cursor.effective_read = notarium_core::ids::EffectiveReadId::from_bytes([0xef; 16]);
     let bad_scope_err = store
         .list_jobs(
             restricted,

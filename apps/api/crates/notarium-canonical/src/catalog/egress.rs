@@ -643,6 +643,7 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 )
                 .await?;
             let deadline = guard.snapshot_deadline;
+            let boundary_taint_bits = std::sync::atomic::AtomicU32::new(0);
             let snapshot_result = {
                 let mut connection = guard.connection();
                 tokio::select! {
@@ -658,15 +659,20 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                         &disclosure_space_ids,
                         &ability_space_ids,
                         optional_shadow_instance.as_ref(),
+                        &boundary_taint_bits,
                     ) => rows,
                 }
             };
             let (current, verified_spaces, pending_taint) = match snapshot_result {
                 Ok(ok) => ok,
                 Err(error) => {
-                    return Err(guard
+                    let err = guard
                         .finish_snapshot_error(error, &ctx.budget.cancellation)
-                        .await);
+                        .await;
+                    let pending = notarium_core::auth::PendingTaint::from_bits(
+                        boundary_taint_bits.load(std::sync::atomic::Ordering::Acquire),
+                    );
+                    return pending.finish_boundary(ctx.auth(), Err(err));
                 }
             };
             guard.finish_snapshot().await;
@@ -923,6 +929,7 @@ async fn snapshot(
     disclosure_space_ids: &BTreeSet<SpaceId>,
     ability_space_ids: &BTreeSet<SpaceId>,
     optional_shadow_instance: Option<&SpaceId>,
+    boundary_taint_bits: &std::sync::atomic::AtomicU32,
 ) -> Result<
     (
         Vec<ProviderCurrentContent>,
@@ -959,7 +966,15 @@ async fn snapshot(
         .await?;
     }
 
-    verify_disclosure_origins_tx(tx, ctx, disclosure_spaces, request, &mut live_ancestry).await
+    verify_disclosure_origins_tx(
+        tx,
+        ctx,
+        disclosure_spaces,
+        request,
+        &mut live_ancestry,
+        boundary_taint_bits,
+    )
+    .await
 }
 
 async fn verify_disclosure_origins_tx(
@@ -968,6 +983,7 @@ async fn verify_disclosure_origins_tx(
     disclosure_spaces: DisclosureSpaces,
     request: &ProviderEgressRequest,
     live_ancestry: &mut FolderAncestryCache,
+    boundary_taint_bits: &std::sync::atomic::AtomicU32,
 ) -> Result<
     (
         Vec<ProviderCurrentContent>,
@@ -1058,6 +1074,12 @@ async fn verify_disclosure_origins_tx(
         }
     }
 
+    let record_space_boundary = |record: &SpaceRecord| -> Result<(), PortError> {
+        let boundary = ctx.auth().check_space_boundary(&record.space)?;
+        boundary_taint_bits.fetch_or(boundary.bits(), std::sync::atomic::Ordering::Release);
+        boundary.discard();
+        Ok(())
+    };
     let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
     let mut aggregate_anchor_bytes = 0usize;
     let mut preloaded_chats: BTreeMap<
@@ -1072,12 +1094,14 @@ async fn verify_disclosure_origins_tx(
         let record = disclosure_spaces
             .get(&space_id)
             .ok_or(DomainError::ResourceNotFound)?;
+        record_space_boundary(record)?;
         let batch = crate::chats::load_current_chats_for_egress_space_batch_tx(
             tx,
             ctx.auth(),
             record,
             &entries_by_thread,
             &mut taint,
+            boundary_taint_bits,
             &mut aggregate_anchor_bytes,
         )
         .await?;
@@ -1098,9 +1122,7 @@ async fn verify_disclosure_origins_tx(
         let record = disclosure_spaces
             .get(&space_id)
             .ok_or(DomainError::ResourceNotFound)?;
-        if !ctx.auth().spaces().contains_key(&space_id) {
-            return Err(DomainError::ResourceNotFound.into());
-        }
+        record_space_boundary(record)?;
         note_ids.sort();
         note_ids.dedup();
         rev_ids.sort();
@@ -1133,6 +1155,9 @@ async fn verify_disclosure_origins_tx(
     // Preload full recursive ancestor chains BEFORE loading individual folder
     // head rows so depth > 1 ancestors never fall back to per-hop SQL lookups.
     for (space_id, seeds) in ancestry_seeds_by_space {
+        if let Some(record) = disclosure_spaces.get(&space_id) {
+            record_space_boundary(record)?;
+        }
         live_ancestry
             .preload_batch_tx(tx, &space_id, &seeds)
             .await?;
@@ -1140,6 +1165,9 @@ async fn verify_disclosure_origins_tx(
     let mut preloaded_folder_heads: BTreeMap<(SpaceId, FolderId), crate::runtime::FolderHeadRow> =
         BTreeMap::new();
     for (space_id, mut folder_ids) in origin_folders_by_space {
+        if let Some(record) = disclosure_spaces.get(&space_id) {
+            record_space_boundary(record)?;
+        }
         folder_ids.sort();
         folder_ids.dedup();
         let rows =
@@ -1155,6 +1183,7 @@ async fn verify_disclosure_origins_tx(
         let record = disclosure_spaces
             .get(origin.space_id().ok_or(DomainError::ResourceNotFound)?)
             .ok_or(DomainError::ResourceNotFound)?;
+        record_space_boundary(record)?;
         let current = match origin {
             ProviderOrigin::Note {
                 reference,
@@ -1238,6 +1267,7 @@ async fn verify_disclosure_origins_tx(
         &result,
         live_ancestry,
         &mut taint,
+        boundary_taint_bits,
     )
     .await?;
     verify_derived_chat_redacted_ancestors_tx(tx, &derived_entries).await?;
@@ -1253,6 +1283,7 @@ async fn verify_chat_branch_egress_scopes_tx(
     current: &[ProviderCurrentContent],
     live_ancestry: &mut FolderAncestryCache,
     taint: &mut notarium_core::auth::TaintScope<'_>,
+    boundary_taint_bits: &std::sync::atomic::AtomicU32,
 ) -> Result<(), PortError> {
     use notarium_core::{
         auth::SpaceKind,
@@ -1308,6 +1339,9 @@ async fn verify_chat_branch_egress_scopes_tx(
 
     for space_id in space_wide {
         let record = records.get(space_id).ok_or_else(mismatch)?;
+        let boundary = auth.check_space_boundary(&record.space)?;
+        boundary_taint_bits.fetch_or(boundary.bits(), std::sync::atomic::Ordering::Release);
+        boundary.discard();
         taint.stage(auth.check_folder_read(&record.space, &record.root_folder_id, &[])?);
     }
     for space_id in skill_spaces {
@@ -1319,11 +1353,23 @@ async fn verify_chat_branch_egress_scopes_tx(
         {
             return Err(DomainError::ResourceNotFound.into());
         }
+        let boundary = auth.check_space_boundary(&record.space)?;
+        boundary_taint_bits.fetch_or(boundary.bits(), std::sync::atomic::Ordering::Release);
+        boundary.discard();
         taint.stage(auth.check_folder_read(&record.space, &record.root_folder_id, &[])?);
     }
 
-    verify_exact_witnesses_live_tx(tx, auth, records, &notes, &folders, live_ancestry, taint)
-        .await?;
+    verify_exact_witnesses_live_tx(
+        tx,
+        auth,
+        records,
+        &notes,
+        &folders,
+        live_ancestry,
+        taint,
+        boundary_taint_bits,
+    )
+    .await?;
 
     if !note_buckets.is_empty() || !folder_buckets.is_empty() {
         // Conservative fail-closed watermark check: any incarnation change,
@@ -1334,6 +1380,9 @@ async fn verify_chat_branch_egress_scopes_tx(
         let mut min_verified_by_space: BTreeMap<&SpaceId, SpaceSeq> = BTreeMap::new();
         for bucket in &note_buckets {
             let record = records.get(&bucket.space_id).ok_or_else(mismatch)?;
+            let boundary = auth.check_space_boundary(&record.space)?;
+            boundary_taint_bits.fetch_or(boundary.bits(), std::sync::atomic::Ordering::Release);
+            boundary.discard();
             if bucket.verified_incarnation != record.scope.incarnation
                 || record.last_seq < bucket.verified_at_seq
             {
@@ -1346,6 +1395,9 @@ async fn verify_chat_branch_egress_scopes_tx(
         }
         for bucket in &folder_buckets {
             let record = records.get(&bucket.space_id).ok_or_else(mismatch)?;
+            let boundary = auth.check_space_boundary(&record.space)?;
+            boundary_taint_bits.fetch_or(boundary.bits(), std::sync::atomic::Ordering::Release);
+            boundary.discard();
             if bucket.verified_incarnation != record.scope.incarnation
                 || record.last_seq < bucket.verified_at_seq
             {
@@ -1509,11 +1561,13 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
         &folder_refs,
         &mut live_ancestry,
         &mut taint,
+        boundary_taint_bits,
     )
     .await?;
     Ok((watermarks, taint.into_pending()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn verify_exact_witnesses_live_tx(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
@@ -1522,6 +1576,7 @@ async fn verify_exact_witnesses_live_tx(
     folders: &BTreeSet<&notarium_core::ports::FolderEgressWitness>,
     live_ancestry: &mut FolderAncestryCache,
     taint: &mut notarium_core::auth::TaintScope<'_>,
+    boundary_taint_bits: &std::sync::atomic::AtomicU32,
 ) -> Result<(), PortError> {
     use notarium_core::{auth::SpaceKind, classes::DocClass};
     let mismatch = || PortError::from(DomainError::validation(ValidationReason::SourceMismatch));
@@ -1537,6 +1592,10 @@ async fn verify_exact_witnesses_live_tx(
         BTreeMap::new();
     let mut witness_folders_by_space: BTreeMap<&SpaceId, Vec<FolderId>> = BTreeMap::new();
     for (space_id, mut note_ids) in witness_notes_by_space {
+        let record = records.get(space_id).ok_or_else(mismatch)?;
+        let boundary = auth.check_space_boundary(&record.space)?;
+        boundary_taint_bits.fetch_or(boundary.bits(), std::sync::atomic::Ordering::Release);
+        boundary.discard();
         note_ids.sort();
         note_ids.dedup();
         let fenced =
@@ -1562,6 +1621,11 @@ async fn verify_exact_witnesses_live_tx(
             .push(witness.reference.folder_id.clone());
     }
     for (space_id, folder_ids) in witness_folders_by_space {
+        if let Some(record) = records.get(space_id) {
+            let boundary = auth.check_space_boundary(&record.space)?;
+            boundary_taint_bits.fetch_or(boundary.bits(), std::sync::atomic::Ordering::Release);
+            boundary.discard();
+        }
         live_ancestry
             .preload_batch_tx(tx, space_id, &folder_ids)
             .await?;

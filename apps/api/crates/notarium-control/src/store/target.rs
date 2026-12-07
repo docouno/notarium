@@ -787,6 +787,7 @@ target_tables! {
         indexes(|r| {
             validate_index(r.id.len())?;
             validate_index(r.owner_id.len() + r.name.len())?;
+            validate_index(r.owner_id.len() + r.kind.len() + r.id.len())?;
         })
     },
     ProviderResources (ProviderResourcesRow, "provider_resources") {
@@ -813,6 +814,7 @@ target_tables! {
         indexes(|r| {
             validate_index(r.id.len())?;
             validate_index(r.owner_id.len() + r.name.len())?;
+            validate_index(r.owner_id.len() + r.id.len())?;
             validate_index(r.credential_id.as_ref().map_or(0, String::len))?;
         })
     },

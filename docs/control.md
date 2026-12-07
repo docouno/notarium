@@ -645,12 +645,16 @@ updated_at)` with a partial unique index `session_owner_name` on
 (`EpisodeSelector::Id`) resumes an existing row (failing with
 `ResourceNotFound` if absent); starting by unique `name` finds or creates the
 row in place without forking, idle timeouts, or closed lifecycle states; unnamed
-starts (`name = NULL`) open a fresh session per command key. `get_episode_by_name` performs an indexed O(1) lookup by
-`(owner_id, name)` and returns `ResourceNotFound` when a named session belongs
-to a Space outside a narrowed caller's visibility (never revealing or duplicating
-hidden sessions). `StartEpisode` binds an explicit `active_role` atomically
-inside the same episode write transaction (read-scoped bearer tokens are denied
-persisted role bindings). Management updates and MCP starts serialize under the
+starts (`name = NULL`) open a fresh session per command key. `get_episode_by_name`
+rejects callers categorically barred from named sessions (`Keeper`, `InAppProvider`
+and `Shared` `AgentRun`s, and zero-non-Instance-Space narrowed contexts) with
+uniform `ResourceNotFound` before querying `agent_sessions`, and otherwise
+performs an indexed O(1) lookup by `(owner_id, name)` that maps sessions outside
+a Space-narrowed or project-pinned caller's visibility to `Ok(None)`
+(indistinguishable from absent names). `StartEpisode` validates create
+preconditions before checking hidden `(owner_id, name)` collisions and binds an
+explicit `active_role` atomically inside the same episode write transaction
+(read-scoped bearer tokens are denied persisted role bindings). Management updates and MCP starts serialize under the
 owner lock, and reads project saved references through current authority:
 unavailable project or role selections surface diagnostics instead of disclosing
 metadata or silently choosing a replacement.
@@ -754,10 +758,17 @@ history expires. Retention protects receipts for a live schedule within the 48
 hours up to and including its saved due. Replayed receipts confer inspection only.
 The next distinct due slot can still be claimed through its fresh revision.
 
-Each scheduled effect checks the owner auth version, current membership, Space
-admission/history, run lease/status/expiry and schedule configuration revision,
-then intersects the original delegation. The context has one Space, an optional
-project pin, no `AbilityWrite`, AgentMemory writes and read-only approved abilities.
+Each scheduled effect runs a single-transaction Control-before-Canonical precheck
+(`precheck_keeper_catalog`) verifying grant identity, schedule pause/delete state,
+run lease/status/expiry, owner auth version, Space `admission_epoch`, active
+Instance Space alignment, and direct `ability_mutes` in a closed Control read
+transaction before probing Canonical, then validates the pinned `history_scope`
+incarnation before checking project/approval summaries so revoked, muted, or
+stale Keepers fail closed without disclosing Canonical state or
+`RoleModifiedReconsent`, and intersects the original delegation (preserving
+monotonic `restrict_to_project` narrowing on Space-wide Keepers). The context
+has one Space, an optional project pin, no `AbilityWrite`, AgentMemory writes
+and read-only approved abilities.
 Each run snapshots a Keeper log ID for that schedule, Space and project. Changing
 the project starts a separate log. A project-scoped reader cannot discover the
 old log through a run receipt. Provider deadlines also respect run expiry. Advancing

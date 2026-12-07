@@ -495,6 +495,7 @@ pub struct ChatThread {
     pub revision: RevisionId,
     pub updated_seq: SpaceSeq,
     pub tainted: bool,
+    pub taint_mask: u32,
     pub active_run: Option<AgentRunId>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]

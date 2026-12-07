@@ -210,6 +210,16 @@ pub(super) async fn admit_user_boundary(
         has_version_token.then_some(DocClass::AgentMemory),
     )
     .await?;
+    let root = call
+        .registry
+        .engine
+        .resolve_folder_path(scope.with_preflight_taint(), None, String::new())
+        .await
+        .map_err(|err| call.collapse_hidden(err))?
+        .ok_or(DomainError::ResourceNotFound)?;
+    corpus::record_folder_origin(call, &scope, &root.reference)
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     Ok(())
 }
 

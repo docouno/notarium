@@ -301,6 +301,21 @@ async fn group_turn(
     .await
     .unwrap();
     drop(connected);
+    // A tainted read-only viewer subscribing to a live untainted `SpaceGroup` run
+    // must NOT poison `run.auth.taint()` or `run.stream` via `refresh_head`.
+    let tainted_peer = AccountContext::new(peer.auth().with_staged_taint(), peer.budget.clone());
+    notarium_core::auth::PendingTaint::external().commit(tainted_peer.auth());
+    let tainted_sub = supervisor
+        .subscribe(
+            tainted_peer,
+            scope.scope().clone(),
+            thread.clone(),
+            Some(&first.cursor()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    drop(tainted_sub);
     connected = supervisor
         .subscribe(
             human.clone(),
@@ -312,6 +327,10 @@ async fn group_turn(
         .unwrap()
         .unwrap();
     let refreshed = checkpoint(&mut connected).await;
+    assert!(
+        !human.auth().taint().is_tainted(),
+        "untainted subscriber must not inherit another viewer's ambient taint through run.stream"
+    );
     assert_eq!(refreshed.run, run);
     assert_eq!(refreshed.committed_leaf, sender.value.seq);
     assert_eq!(refreshed.incomplete_step, Some(0));

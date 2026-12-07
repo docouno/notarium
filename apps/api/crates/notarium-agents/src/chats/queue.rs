@@ -39,7 +39,6 @@ pub(super) struct ConsumeAttempt {
     item: QueuedChatInput,
     pub(super) key: PendingCredentialKey,
     command: Mutation<ConsumePending>,
-    pub(super) consumed: bool,
 }
 
 impl AgentRunSupervisor {
@@ -313,12 +312,19 @@ impl AgentRunSupervisor {
             };
             if sender_live()? {
                 let handoff_result: Result<(), PortError> = async {
-                    let submitted_taint = ctx.auth().taint().clone();
                     let active = self.active(&scope, &thread);
-                    let branch = if active.is_none() && may_start {
+                    let need_canonical_taint = active.as_ref().is_some_and(|active| {
+                        entry.value.tainted && entry.receipt.seq() >= active.admitted_seq
+                    });
+                    let branch = if (active.is_none() && may_start) || need_canonical_taint {
                         ctx.budget = refresh_budget(&ctx.budget, deadline).map_err(after_append)?;
+                        let leaf = if active.is_none() {
+                            entry.value.seq
+                        } else {
+                            ThreadEntrySeq::ZERO
+                        };
                         Some(
-                            self.thread_at(ctx, &thread, entry.value.seq)
+                            self.thread_at(ctx, &thread, leaf)
                                 .await
                                 .map_err(after_append)?,
                         )
@@ -326,7 +332,12 @@ impl AgentRunSupervisor {
                         None
                     };
                     if let Some(active) = active {
-                        active.auth.taint().merge(&submitted_taint);
+                        if need_canonical_taint
+                            && let Some(branch) = &branch
+                            && branch.thread.taint_mask != 0
+                        {
+                            active.auth.taint().mark_bits(branch.thread.taint_mask);
+                        }
                         active
                             .stream
                             .committed(
@@ -498,12 +509,7 @@ impl AgentRunSupervisor {
                     thread: run.thread.clone(),
                     input: item.id.clone(),
                 };
-                *unsettled = Some(ConsumeAttempt {
-                    item,
-                    key,
-                    command,
-                    consumed: false,
-                });
+                *unsettled = Some(ConsumeAttempt { item, key, command });
             }
 
             // An admitted consume can commit before the caller receives its reply.
@@ -602,7 +608,6 @@ impl AgentRunSupervisor {
                 } => {
                     let mentions_agent = attempt.item.mentions_agent;
                     let attempt_key = attempt.key.clone();
-                    unsettled.as_mut().expect("an input was selected").consumed = true;
                     run.auth.taint().merge(reader.taint());
                     run.stream.committed(
                         &entry,

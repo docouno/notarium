@@ -52,7 +52,6 @@ pub(super) struct PreparedProposal {
 
 pub(super) fn prepare(
     input: &mut AppendChat,
-    caller_tainted: bool,
 ) -> Result<(BodyFormat, Option<PreparedProposal>), PortError> {
     if input.compacts_through.is_some() != (input.kind == ChatEntryKind::Compaction) {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
@@ -81,7 +80,6 @@ pub(super) fn prepare(
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
         };
         if !matches!(input.kind, ChatEntryKind::Tool { .. })
-            || !(input.tainted || caller_tainted)
             || envelope.is_empty()
             || envelope.len() > MAX_TURN_BYTES
             || envelope.contains('\0')
@@ -525,6 +523,7 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
     space: &SpaceRecord,
     entries_by_thread: &std::collections::BTreeMap<ChatThreadId, Vec<ThreadEntrySeq>>,
     taint: &mut notarium_core::auth::TaintScope<'_>,
+    boundary_taint_bits: &std::sync::atomic::AtomicU32,
     aggregate_anchor_bytes: &mut usize,
 ) -> Result<
     HashMap<(ChatThreadId, ThreadEntrySeq), (ProviderCurrentContent, Option<DerivedChatEntryMeta>)>,
@@ -578,14 +577,16 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
             if row.ext_space_tainted != 0 && entry_taint_mask == 0 {
                 entry_taint_mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
             }
-            taint.stage(auth.check_chat_thread_read_mask(
+            let read_taint = auth.check_chat_thread_read_mask(
                 &space.space,
                 &thread_id,
                 thread.kind,
                 &thread.owner,
                 thread.project_folder.as_ref(),
                 entry_taint_mask,
-            )?);
+            )?;
+            boundary_taint_bits.fetch_or(read_taint.bits(), std::sync::atomic::Ordering::Release);
+            taint.stage(read_taint);
             let seq = row.seq()?;
             let is_human = row.kind == "human";
             if !is_human && let Some(anchor) = row.egress_anchor_seq {
@@ -732,7 +733,7 @@ async fn load_space_payloads_chunk_tx(
     Ok(out)
 }
 
-const MAX_CHAT_READ_HYDRATE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_CHAT_READ_HYDRATE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) async fn hydrate_body(
     store: &CanonicalStore,
@@ -845,8 +846,6 @@ pub(super) async fn read_chat_contents(
                         thread.project_folder.as_ref(),
                         false,
                     )?;
-                    require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
-                        .await?;
                     let taint_mask = thread.taint_mask();
                     boundary.merge(auth.check_chat_thread_read_mask(
                         &space.space,
@@ -856,6 +855,8 @@ pub(super) async fn read_chat_contents(
                         thread.project_folder.as_ref(),
                         taint_mask,
                     )?);
+                    require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
+                        .await?;
                     let payloads = load_branch_payloads(tx, &scope.space_id, &request).await?;
                     if taint_mask == 0 && payloads.iter().any(|row| row.ext_space_tainted != 0) {
                         boundary.merge(auth.check_chat_thread_read_mask(

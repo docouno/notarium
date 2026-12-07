@@ -970,20 +970,21 @@ async fn list_with_project(
                 .get_episode(call.account(), ep_id.clone())
                 .await?;
             if resolved_explicit_space.is_none() {
-                if loaded
-                    .diagnostics
-                    .contains(&EpisodeDiagnostic::ProjectUnavailable)
+                let episode_space = loaded
+                    .project_hint
+                    .as_ref()
+                    .map(|hint| &hint.space_id)
+                    .or(loaded.unavailable_project_space.as_ref());
+                if let Some(space_id) = episode_space
+                    && cross_space_mismatch(space_id)
                 {
-                    Box::pin(session::witness_unavailable_episode_project(
-                        call, &loaded, true,
-                    ))
-                    .await?;
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                if let Some(hint) = loaded.project_hint.as_ref() {
-                    if cross_space_mismatch(&hint.space_id) {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
+                if loaded.project_hint.is_some()
+                    || loaded
+                        .diagnostics
+                        .contains(&EpisodeDiagnostic::ProjectUnavailable)
+                {
                     has_project_target = true;
                 }
             }
@@ -1706,16 +1707,16 @@ async fn witness_ambiguous_abilities(
             if !sel.policy.allowed_classes.contains(&DocClass::Skill) {
                 return Ok(false);
             }
-            let can_witness_skill_space = call.auth.is_instance_space(&space_id)
-                || (!matches!(
-                    call.auth.kind(),
-                    notarium_core::auth::PrincipalKind::Keeper(_)
-                ) && sel.project_only.is_none()
+            let can_witness_skill_space = !matches!(
+                call.auth.kind(),
+                notarium_core::auth::PrincipalKind::Keeper(_)
+            ) && (call.auth.is_instance_space(&space_id)
+                || (sel.project_only.is_none()
                     && call
                         .auth
                         .spaces()
                         .get(&space_id)
-                        .is_some_and(|grant| grant.project_root.is_none()));
+                        .is_some_and(|grant| grant.project_root.is_none())));
             if can_witness_skill_space {
                 if is_foreign_non_instance(call, &space_id) {
                     call.commit_external_read();
@@ -2649,7 +2650,7 @@ async fn load_pinned_role_snapshot(
             {
                 Ok(summary) => summary,
                 Err(err) => {
-                    if foreign {
+                    if foreign && notarium_core::auth::PendingTaint::commits_on_error(&err) {
                         call.commit_external_read();
                     }
                     return Err(err);

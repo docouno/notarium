@@ -14,6 +14,8 @@ use crate::{
     },
     sql_exec::BackendConn,
 };
+use futures_util::stream::{self, StreamExt};
+use notarium_core::ports::ChatInputBody;
 use notarium_core::{
     DomainError,
     auth::{Space, SpaceKind, SpaceLifecycle},
@@ -25,7 +27,8 @@ use notarium_core::{
     },
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
     time::Duration,
 };
 
@@ -316,6 +319,7 @@ impl CanonicalStore {
         let deadline = CommandDeadline::start(budget, "read_search_chat_chain");
         let key = thread.clone();
         let history = scope.clone();
+        let uses_s3 = self.uses_s3_blobs();
         let planned = self
             .with_read_tx_budget(Some(&tx_budget(budget, &deadline)?), |tx| {
                 Box::pin(async move {
@@ -354,6 +358,7 @@ impl CanonicalStore {
                             meta.project_folder_id,
                             meta.owner_id,
                             Vec::new(),
+                            HashMap::new(),
                             None,
                         )));
                     }
@@ -364,28 +369,64 @@ impl CanonicalStore {
                         .map(entry_seq)
                         .transpose()?
                         .filter(|parent| Some(*parent) != stop_at);
+                    let digests = collect_search_blob_digests(&rows)?;
+                    let blob_reads = crate::blobs::load_active_blob_reads_batch_tx(
+                        tx,
+                        &space.space.id,
+                        &digests,
+                        uses_s3,
+                    )
+                    .await?;
                     Ok(Some((
                         meta.kind,
                         meta.project_folder_id,
                         meta.owner_id,
                         rows,
+                        blob_reads,
                         next,
                     )))
                 })
             })
             .await?;
-        let Some((kind, project, owner, rows, next_before)) = planned else {
+        let Some((kind, project, owner, mut rows, blob_reads, mut next_before)) = planned else {
             return Ok(SearchChatEntriesPage {
                 entries: vec![],
                 next_before: None,
             });
         };
-        let mut entries = Vec::new();
-        for entry in rows.into_iter().filter(Entry::searchable) {
-            if let Some(text) = self
-                .read_search_chat_text(scope, budget, &deadline, &entry)
-                .await?
+        let mut hydrated_bytes = 0usize;
+        let mut kept_searchable = 0usize;
+        let mut cut_index = rows.len();
+        for (idx, entry) in rows.iter().enumerate() {
+            if !entry.searchable() {
+                continue;
+            }
+            let entry_bytes = search_entry_raw_bytes(entry, &blob_reads)?;
+            if kept_searchable > 0
+                && hydrated_bytes.saturating_add(entry_bytes)
+                    > super::content::MAX_CHAT_READ_HYDRATE_BYTES
             {
+                next_before = Some(entry.seq()?);
+                cut_index = idx;
+                break;
+            }
+            hydrated_bytes = hydrated_bytes.saturating_add(entry_bytes);
+            kept_searchable += 1;
+        }
+        rows.truncate(cut_index);
+        let searchable_rows: Vec<Entry> = rows.into_iter().filter(Entry::searchable).collect();
+        let fetched_blobs = self
+            .fetch_search_chat_blobs(
+                &scope.space_id,
+                budget,
+                &deadline,
+                &searchable_rows,
+                &blob_reads,
+            )
+            .await?;
+        let mut entries = Vec::with_capacity(searchable_rows.len());
+        for entry in searchable_rows {
+            if let Some(text) = decode_search_chat_text(&entry, &fetched_blobs)? {
                 entries.push(make_hit(
                     thread,
                     kind,
@@ -436,7 +477,7 @@ impl CanonicalStore {
         }
         let deadline = CommandDeadline::start(&ctx.budget, "filter_search_chat");
         let planned = self
-            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), candidates.len())
+            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), candidates.len(), false)
             .await?;
         planned
             .rows
@@ -472,7 +513,7 @@ impl CanonicalStore {
         }
         let deadline = CommandDeadline::start(&ctx.budget, "admit_search_delivery");
         let planned = self
-            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), candidates.len())
+            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), candidates.len(), false)
             .await?;
         let entries = planned
             .rows
@@ -560,16 +601,48 @@ impl CanonicalStore {
         }
         let deadline = CommandDeadline::start(&ctx.budget, "hydrate_search_chat");
         let max = usize::from(limit.get());
-        let planned = self
-            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), max)
+        let mut planned = self
+            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), max, true)
+            .await?;
+        let mut hydrated_bytes = 0usize;
+        let mut kept_rows = Vec::with_capacity(planned.rows.len());
+        let mut overflow_from_cap = Vec::new();
+        let mut capped = false;
+        for (thread, row) in planned.rows {
+            if capped {
+                overflow_from_cap.push((thread.thread_id, row.seq()?));
+                continue;
+            }
+            let entry_bytes = search_entry_raw_bytes(&row, &planned.blob_reads)?;
+            if !kept_rows.is_empty()
+                && hydrated_bytes.saturating_add(entry_bytes)
+                    > super::content::MAX_CHAT_READ_HYDRATE_BYTES
+            {
+                capped = true;
+                overflow_from_cap.push((thread.thread_id, row.seq()?));
+                continue;
+            }
+            hydrated_bytes = hydrated_bytes.saturating_add(entry_bytes);
+            kept_rows.push((thread, row));
+        }
+        if !overflow_from_cap.is_empty() {
+            overflow_from_cap.append(&mut planned.remaining);
+            planned.remaining = overflow_from_cap;
+        }
+        let entries_to_fetch: Vec<&Entry> = kept_rows.iter().map(|(_, row)| row).collect();
+        let fetched_blobs = self
+            .fetch_search_chat_blobs_refs(
+                &ctx.scope().space_id,
+                &ctx.budget,
+                &deadline,
+                &entries_to_fetch,
+                &planned.blob_reads,
+            )
             .await?;
         let mut hydrated = BTreeMap::new();
         let mut keys = Vec::new();
-        for (thread, row) in planned.rows {
-            if let Some(text) = self
-                .read_search_chat_text(ctx.scope(), &ctx.budget, &deadline, &row)
-                .await?
-            {
+        for (thread, row) in kept_rows {
+            if let Some(text) = decode_search_chat_text(&row, &fetched_blobs)? {
                 let key = (thread.thread_id, row.seq()?);
                 keys.push(key.clone());
                 hydrated.insert(key, text);
@@ -623,9 +696,11 @@ impl CanonicalStore {
         deadline: &CommandDeadline,
         candidates: Vec<(ChatThreadId, ThreadEntrySeq)>,
         limit: usize,
+        load_blobs: bool,
     ) -> Result<PlannedChatHits, PortError> {
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
+        let uses_s3 = self.uses_s3_blobs();
         self.with_read_tx_budget(Some(&tx_budget(&ctx.budget, deadline)?), |tx| {
             Box::pin(async move {
                 let record = active_space(tx, &scope).await?;
@@ -670,6 +745,7 @@ impl CanonicalStore {
                     jump_to_ancestors_at_depth_batch_tx(tx, &space.id, &jump_requests).await?;
                 let mut rows = Vec::new();
                 let mut verified_tips = BTreeMap::new();
+                let mut remaining = Vec::new();
                 for (index, head, row, reach) in prefiltered {
                     let seq = row.seq()?;
                     let is_reachable = match reach {
@@ -683,22 +759,26 @@ impl CanonicalStore {
                     }
                     verified_tips.insert((head.thread_id.clone(), seq), head.head_leaf_seq);
                     if rows.len() == limit {
-                        return Ok(PlannedChatHits {
-                            space,
-                            head: record.last_seq,
-                            rows,
-                            remaining: deduped[index..].to_vec(),
-                            verified_tips,
-                        });
+                        remaining = deduped[index..].to_vec();
+                        break;
                     }
                     rows.push((head, row));
                 }
+                let blob_reads = if load_blobs {
+                    let entry_refs: Vec<&Entry> = rows.iter().map(|(_, row)| row).collect();
+                    let digests = collect_search_blob_digests_refs(&entry_refs)?;
+                    crate::blobs::load_active_blob_reads_batch_tx(tx, &space.id, &digests, uses_s3)
+                        .await?
+                } else {
+                    HashMap::new()
+                };
                 Ok(PlannedChatHits {
                     space,
                     head: record.last_seq,
                     rows,
-                    remaining: Vec::new(),
+                    remaining,
                     verified_tips,
+                    blob_reads,
                 })
             })
         })
@@ -782,7 +862,10 @@ impl CanonicalStore {
                         }
                     }
                 }
-                if verified_overflow.is_none() {
+                let needs_remaining_jumps = verified_overflow
+                    .as_ref()
+                    .is_none_or(|(_, mask)| *mask != 0);
+                if needs_remaining_jumps {
                     for (head, _, tip, depth) in &remaining_jumps {
                         jump_set.insert((head.thread_id.clone(), *tip, *depth));
                     }
@@ -803,8 +886,8 @@ impl CanonicalStore {
                         current.push((head, row));
                     }
                 }
-                let mut overflow_witness = verified_overflow;
-                if overflow_witness.is_none() {
+                let mut overflow_witness = None;
+                if needs_remaining_jumps {
                     for (head, row, tip, depth) in remaining_jumps {
                         let seq = row.seq()?;
                         if landed.get(&(head.thread_id.clone(), tip, depth)) == Some(&seq) {
@@ -814,48 +897,161 @@ impl CanonicalStore {
                         }
                     }
                 }
+                if overflow_witness.is_none() {
+                    overflow_witness = verified_overflow;
+                }
                 Ok((space, current, overflow_witness))
             })
         })
         .await
     }
 
-    async fn read_search_chat_text(
+    async fn fetch_search_chat_blobs(
         &self,
-        scope: &HistoryScope,
+        space_id: &SpaceId,
         budget: &CallBudget,
         deadline: &CommandDeadline,
-        entry: &Entry,
-    ) -> Result<Option<String>, PortError> {
-        let visible_text = |body| {
-            super::content::decode_turn(entry.body_format, &entry.kind, body)
-                .map(|turn| Some(turn.text))
-        };
-        if let Some(text) = &entry.inline_text {
-            return visible_text(text.clone());
-        }
-        let digest = ContentDigest::from_bytes(
-            entry
-                .payload_blake3
-                .as_deref()
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(|| {
-                    internal_not_committed("search_chat_payload", "invalid payload digest")
-                })?,
-        );
-        let mut budget = budget.clone();
-        budget.remaining = deadline.remaining(&budget)?;
-        match self
-            .read_verified_blob_with_budget(scope, digest, Some(&budget))
+        entries: &[Entry],
+        blob_reads: &HashMap<ContentDigest, crate::blobs::PreparedBlobRead>,
+    ) -> Result<HashMap<ContentDigest, Option<String>>, PortError> {
+        let refs: Vec<&Entry> = entries.iter().collect();
+        self.fetch_search_chat_blobs_refs(space_id, budget, deadline, &refs, blob_reads)
             .await
-        {
-            Ok(bytes) => visible_text(String::from_utf8(bytes).map_err(|_| {
-                internal_not_committed("search_chat_payload", "payload is not UTF-8")
-            })?),
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(None),
-            Err(error) => Err(error),
+    }
+
+    async fn fetch_search_chat_blobs_refs(
+        &self,
+        space_id: &SpaceId,
+        budget: &CallBudget,
+        deadline: &CommandDeadline,
+        entries: &[&Entry],
+        blob_reads: &HashMap<ContentDigest, crate::blobs::PreparedBlobRead>,
+    ) -> Result<HashMap<ContentDigest, Option<String>>, PortError> {
+        const SEARCH_CHAT_BLOB_FETCH_CONCURRENCY: usize = 8;
+        const MAX_INFLIGHT_SEARCH_BLOB_KIB: u32 = 16 * 1024;
+        let digests = collect_search_blob_digests_refs(entries)?;
+        if digests.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut to_fetch = Vec::with_capacity(digests.len());
+        let mut out = HashMap::with_capacity(digests.len());
+        for digest in digests {
+            if let Some(plan) = blob_reads.get(&digest) {
+                to_fetch.push((digest, plan.clone()));
+            } else {
+                out.insert(digest, None);
+            }
+        }
+        let byte_limiter = Arc::new(tokio::sync::Semaphore::new(
+            MAX_INFLIGHT_SEARCH_BLOB_KIB as usize,
+        ));
+        let mut fetched = stream::iter(to_fetch.into_iter().map(|(digest, plan)| {
+            let space_id_cl = space_id.clone();
+            let budget_cl = budget.clone();
+            let limiter_cl = Arc::clone(&byte_limiter);
+            async move {
+                let permits =
+                    (plan.raw_size.div_ceil(1024) as u32).clamp(1, MAX_INFLIGHT_SEARCH_BLOB_KIB);
+                let _permit = limiter_cl
+                    .acquire_many_owned(permits)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("search_chat_blob_byte_sem", err.to_string())
+                    })?;
+                let mut call_budget = budget_cl;
+                call_budget.remaining = deadline.remaining(&call_budget)?;
+                match self
+                    .read_prepared_blob_bounded(
+                        &space_id_cl,
+                        &plan,
+                        Some(&call_budget),
+                        MAX_SEARCH_CHAT_ENTRY_BYTES,
+                    )
+                    .await
+                {
+                    Ok(bytes) => {
+                        let text = String::from_utf8(bytes).map_err(|_| {
+                            internal_not_committed("search_chat_payload", "payload is not UTF-8")
+                        })?;
+                        Ok::<_, PortError>((digest, Some(text)))
+                    }
+                    Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok((digest, None)),
+                    Err(error) => Err(error),
+                }
+            }
+        }))
+        .buffer_unordered(SEARCH_CHAT_BLOB_FETCH_CONCURRENCY);
+        while let Some(item) = fetched.next().await {
+            let (digest, text) = item?;
+            out.insert(digest, text);
+        }
+        Ok(out)
+    }
+}
+
+const MAX_SEARCH_CHAT_ENTRY_BYTES: u64 = ChatInputBody::MAX_ENTRY_BYTES as u64;
+
+fn entry_payload_digest(entry: &Entry) -> Result<ContentDigest, PortError> {
+    let bytes: [u8; 32] = entry
+        .payload_blake3
+        .as_deref()
+        .and_then(|raw| raw.try_into().ok())
+        .ok_or_else(|| internal_not_committed("search_chat_payload", "invalid payload digest"))?;
+    Ok(ContentDigest::from_bytes(bytes))
+}
+
+fn collect_search_blob_digests(entries: &[Entry]) -> Result<Vec<ContentDigest>, PortError> {
+    let refs: Vec<&Entry> = entries.iter().collect();
+    collect_search_blob_digests_refs(&refs)
+}
+
+fn collect_search_blob_digests_refs(entries: &[&Entry]) -> Result<Vec<ContentDigest>, PortError> {
+    let mut seen = BTreeSet::new();
+    let mut digests = Vec::new();
+    for entry in entries {
+        if !entry.searchable() || entry.inline_text.is_some() {
+            continue;
+        }
+        let digest = entry_payload_digest(entry)?;
+        if seen.insert(digest) {
+            digests.push(digest);
         }
     }
+    Ok(digests)
+}
+
+fn search_entry_raw_bytes(
+    entry: &Entry,
+    blob_reads: &HashMap<ContentDigest, crate::blobs::PreparedBlobRead>,
+) -> Result<usize, PortError> {
+    if let Some(text) = &entry.inline_text {
+        return Ok(text.len());
+    }
+    let digest = entry_payload_digest(entry)?;
+    let Some(plan) = blob_reads.get(&digest) else {
+        return Ok(0);
+    };
+    if plan.raw_size > MAX_SEARCH_CHAT_ENTRY_BYTES {
+        return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+    }
+    usize::try_from(plan.raw_size)
+        .map_err(|_| DomainError::validation(ValidationReason::BudgetExceeded).into())
+}
+
+fn decode_search_chat_text(
+    entry: &Entry,
+    fetched_blobs: &HashMap<ContentDigest, Option<String>>,
+) -> Result<Option<String>, PortError> {
+    let raw = if let Some(text) = &entry.inline_text {
+        text.clone()
+    } else {
+        let digest = entry_payload_digest(entry)?;
+        let Some(Some(text)) = fetched_blobs.get(&digest) else {
+            return Ok(None);
+        };
+        text.clone()
+    };
+    super::content::decode_turn(entry.body_format, &entry.kind, raw).map(|turn| Some(turn.text))
 }
 
 struct HydratedChatPage {
@@ -871,6 +1067,7 @@ struct PlannedChatHits {
     rows: Vec<(ThreadHeadRow, Entry)>,
     remaining: Vec<(ChatThreadId, ThreadEntrySeq)>,
     verified_tips: BTreeMap<(ChatThreadId, ThreadEntrySeq), ThreadEntrySeq>,
+    blob_reads: HashMap<ContentDigest, crate::blobs::PreparedBlobRead>,
 }
 
 #[derive(Clone, Copy)]
@@ -936,7 +1133,7 @@ fn prefilter_chat_candidate(
     if !row.searchable() {
         return Ok(None);
     }
-    let tainted = head.tainted_mask != 0 || row.tainted();
+    let tainted = head.taint_mask() != 0 || row.tainted();
     if auth
         .can_view_chat_thread(
             space,

@@ -369,6 +369,7 @@ fn paginated_seed_and_jobs_preserve_their_own_identity_types_and_cut() {
                     revision: RevisionId::from_bytes([n; 16]),
                     updated_seq: SpaceSeq::new(u64::from(n)).unwrap(),
                     tainted: false,
+                    taint_mask: 0,
                 })
                 .collect(),
             jobs: (1..=201)
