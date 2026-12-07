@@ -96,13 +96,8 @@ impl ProjectionChatHead {
         let live_mask = live_taint_mask
             .map(crate::chats::decode_chat_taint_mask)
             .unwrap_or(0);
-        let taint_mask = if live_mask != 0 {
-            live_mask
-        } else if meta.tainted {
-            notarium_core::auth::TAINT_EXTERNAL_SPACE
-        } else {
-            0
-        };
+        let taint_mask =
+            crate::chats::merge_thread_taint_mask(live_mask, meta.taint_mask, meta.tainted);
         Self {
             title: meta.title.clone(),
             taint_mask,

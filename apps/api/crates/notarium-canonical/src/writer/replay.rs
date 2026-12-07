@@ -15,9 +15,15 @@ use crate::{
         common::{build_resource_facts_tx, load_note_head_row_opt_tx},
         folders::folder_mutation_class,
     },
-    runtime::{SpaceRecord, load_space_record},
+    runtime::{SpaceRecord, load_space_record, taint::BoundaryTaint},
     sql_exec::BackendConn,
 };
+
+fn take_pending_bits(taint: notarium_core::auth::PendingTaint) -> u32 {
+    let bits = taint.bits();
+    taint.discard();
+    bits
+}
 
 #[derive(Clone, Debug)]
 pub(crate) enum ReplayResource {
@@ -40,11 +46,7 @@ pub(crate) enum ReplayPolicy {
     RollbackRun(AgentRunId),
     Schema(Vec<ReplayResource>),
     Memory(ResolvedMemoryTarget),
-    Chat(
-        ChatThreadId,
-        Vec<NoteRef>,
-        Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
-    ),
+    Chat(ChatThreadId, Vec<NoteRef>, BoundaryTaint),
     Job(
         Option<JobId>,
         Vec<NoteId>,
@@ -165,8 +167,12 @@ impl UnboundCommand {
         auth: &EngineAuthContext,
         thread: &ChatThreadId,
         reads: Vec<NoteRef>,
+        boundary: &BoundaryTaint,
     ) -> CommandIdentitySpec {
-        self.with_policy(auth, ReplayPolicy::Chat(thread.clone(), reads, None))
+        self.with_policy(
+            auth,
+            ReplayPolicy::Chat(thread.clone(), reads, boundary.clone()),
+        )
     }
 
     pub(crate) fn for_link(
@@ -274,13 +280,12 @@ impl CommandIdentitySpec {
         folder_cache
             .preload_batch_tx(tx, &scope.space_id, &seeds)
             .await?;
-        let mut taint = notarium_core::auth::PendingTaint::CLEAN;
+        let mut taint_bits = 0u32;
         for note in notes {
             let Some(head) = heads.get(&note) else {
-                taint.discard();
                 return Err(DomainError::ResourceNotFound.into());
             };
-            let (facts, ancestry) = match folder_cache
+            let (facts, ancestry) = folder_cache
                 .build_resource_facts_tx(
                     tx,
                     &space.space,
@@ -289,32 +294,19 @@ impl CommandIdentitySpec {
                     Some(head.note_id.clone()),
                     false,
                 )
-                .await
-            {
-                Ok(pair) => pair,
-                Err(err) => {
-                    taint.discard();
-                    return Err(err);
-                }
-            };
+                .await?;
             if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
-                taint.discard();
                 return Err(DomainError::ResourceNotFound.into());
             }
-            match authorize_head(
+            let read_taint = authorize_head(
                 auth,
                 &ReplayResource::Read(note),
                 &facts,
                 crate::domain::common::combine_lifecycle(head.lifecycle, ancestry.folder_lifecycle),
-            ) {
-                Ok(read_taint) => taint.merge(read_taint),
-                Err(err) => {
-                    taint.discard();
-                    return Err(err);
-                }
-            }
+            )?;
+            taint_bits |= take_pending_bits(read_taint);
         }
-        Ok(taint)
+        Ok(notarium_core::auth::PendingTaint::from_bits(taint_bits))
     }
 
     pub(crate) async fn authorize_replay(
@@ -329,7 +321,7 @@ impl CommandIdentitySpec {
         };
         let srec = load_space_record(tx, &scope.space_id).await?;
         srec.scope.check(scope)?;
-        let mut taint = notarium_core::auth::PendingTaint::CLEAN;
+        let mut taint_bits = 0u32;
         match policy {
             ReplayPolicy::RollbackRun(run) => {
                 // `rollback_agent_run_by_id` replay intentionally enforces live active-folder
@@ -345,15 +337,14 @@ impl CommandIdentitySpec {
                     return Err(DomainError::ResourceNotFound.into());
                 }
             }
-            ReplayPolicy::Chat(thread, reads, boundary_taint_bits) => {
+            ReplayPolicy::Chat(thread, reads, boundary) => {
                 let (thread_taint, shared_or_group) =
                     crate::chats::authorize_chat_replay_tx(tx, &srec.space, auth, thread).await?;
-                taint.merge(thread_taint);
+                let thread_bits = thread_taint.bits();
+                boundary.stage(thread_taint);
+                taint_bits |= thread_bits;
                 if !hash_matches {
-                    return Ok(taint);
-                }
-                if let Some(bits) = boundary_taint_bits {
-                    bits.fetch_or(taint.bits(), std::sync::atomic::Ordering::Release);
+                    return Ok(notarium_core::auth::PendingTaint::from_bits(taint_bits));
                 }
                 let mut reads_by_space: std::collections::BTreeMap<
                     notarium_core::ids::SpaceId,
@@ -385,48 +376,29 @@ impl CommandIdentitySpec {
                                 .get(&note.space_id)
                                 .is_none_or(|g| g.read_classes.is_empty())
                             {
-                                taint.discard();
                                 return Err(DomainError::ResourceNotFound.into());
                             }
                             let target_space =
-                                match crate::runtime::load_space_record(tx, &note.space_id).await {
-                                    Ok(space) => space,
-                                    Err(err) => {
-                                        taint.discard();
-                                        return Err(err);
-                                    }
-                                };
+                                crate::runtime::load_space_record(tx, &note.space_id).await?;
                             if target_space.space.lifecycle
                                 != notarium_core::auth::SpaceLifecycle::Active
                             {
-                                taint.discard();
                                 return Err(DomainError::ResourceNotFound.into());
                             }
                             if shared_or_group
                                 && target_space.space.kind
                                     != notarium_core::auth::SpaceKind::Instance
                             {
-                                taint.discard();
                                 return Err(DomainError::CrossSpaceTainted.into());
                             }
                             let mut ref_boundary =
-                                match auth.check_space_boundary(&target_space.space) {
-                                    Ok(boundary) => boundary,
-                                    Err(err) => {
-                                        taint.discard();
-                                        return Err(err.into());
-                                    }
-                                };
+                                auth.check_space_boundary(&target_space.space)?;
                             if target_space.space.kind != notarium_core::auth::SpaceKind::Instance {
                                 ref_boundary.merge(notarium_core::auth::PendingTaint::external());
                             }
-                            if let Some(bits) = boundary_taint_bits {
-                                bits.fetch_or(
-                                    ref_boundary.bits(),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                            }
-                            taint.merge(ref_boundary);
+                            let ref_bits = ref_boundary.bits();
+                            boundary.stage(ref_boundary);
+                            taint_bits |= ref_bits;
                             target_space.space
                         };
                         let mut note_ids = reads_by_space
@@ -435,41 +407,23 @@ impl CommandIdentitySpec {
                             .unwrap_or_default();
                         note_ids.sort();
                         note_ids.dedup();
-                        let fenced = match crate::domain::common::load_purge_fenced_notes_batch_tx(
+                        let fenced = crate::domain::common::load_purge_fenced_notes_batch_tx(
                             tx,
                             &note.space_id,
                             &note_ids,
                         )
-                        .await
-                        {
-                            Ok(fenced) => fenced,
-                            Err(err) => {
-                                taint.discard();
-                                return Err(err);
-                            }
-                        };
-                        let heads = match crate::domain::common::load_note_heads_batch_tx(
+                        .await?;
+                        let heads = crate::domain::common::load_note_heads_batch_tx(
                             tx,
                             &note.space_id,
                             &note_ids,
                         )
-                        .await
-                        {
-                            Ok(heads) => heads,
-                            Err(err) => {
-                                taint.discard();
-                                return Err(err);
-                            }
-                        };
+                        .await?;
                         let seeds: Vec<FolderId> =
                             heads.values().map(|h| h.parent_folder_id.clone()).collect();
-                        if let Err(err) = folder_cache
+                        folder_cache
                             .preload_batch_tx(tx, &note.space_id, &seeds)
-                            .await
-                        {
-                            taint.discard();
-                            return Err(err);
-                        }
+                            .await?;
                         loaded_spaces.insert(
                             note.space_id.clone(),
                             LoadedReplaySpace {
@@ -483,14 +437,12 @@ impl CommandIdentitySpec {
                         .get(&note.space_id)
                         .expect("replay space preloaded above");
                     if loaded.fenced.contains(&note.note_id) {
-                        taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
                     }
                     let Some(head) = loaded.heads.get(&note.note_id) else {
-                        taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
                     };
-                    let (facts, ancestry) = match folder_cache
+                    let (facts, ancestry) = folder_cache
                         .build_resource_facts_tx(
                             tx,
                             &loaded.space,
@@ -499,19 +451,11 @@ impl CommandIdentitySpec {
                             Some(head.note_id.clone()),
                             false,
                         )
-                        .await
-                    {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            taint.discard();
-                            return Err(err);
-                        }
-                    };
+                        .await?;
                     if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
-                        taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    match authorize_head(
+                    let read_taint = authorize_head(
                         auth,
                         &ReplayResource::Read(note.note_id.clone()),
                         &facts,
@@ -519,17 +463,12 @@ impl CommandIdentitySpec {
                             head.lifecycle,
                             ancestry.folder_lifecycle,
                         ),
-                    ) {
-                        Ok(read_taint) => taint.merge(read_taint),
-                        Err(err) => {
-                            taint.discard();
-                            return Err(err);
-                        }
-                    }
+                    )?;
+                    taint_bits |= take_pending_bits(read_taint);
                 }
             }
             ReplayPolicy::Job(job, notes, kind) => {
-                taint.merge(
+                taint_bits |= take_pending_bits(
                     crate::peers::authorize_job_replay_tx(
                         tx,
                         &srec.space,
@@ -547,11 +486,12 @@ impl CommandIdentitySpec {
                     authorize_schema_space(auth, &srec.space)?;
                 }
                 for target in targets {
-                    taint.merge(authorize_resource(tx, &srec, auth, target).await?);
+                    taint_bits |=
+                        take_pending_bits(authorize_resource(tx, &srec, auth, target).await?);
                 }
             }
         }
-        Ok(taint)
+        Ok(notarium_core::auth::PendingTaint::from_bits(taint_bits))
     }
 
     pub(crate) async fn authorize_replayed_placement(

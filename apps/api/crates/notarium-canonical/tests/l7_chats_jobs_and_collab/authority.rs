@@ -219,13 +219,231 @@ pub(super) async fn check(store: &CanonicalStore) {
     bad_scope_cursor.effective_read = notarium_core::ids::EffectiveReadId::from_bytes([0xef; 16]);
     let bad_scope_err = store
         .list_jobs(
-            restricted,
+            restricted.clone(),
             ReadRequest::Continue {
                 cursor: bad_scope_cursor,
             },
         )
         .await;
     assert_validation_err(&bad_scope_err, ValidationReason::HistoryIncarnationMismatch);
+
+    // `content_jobs` class-mask visibility: `Export { notes: [encrypted_note], encrypted: false }`
+    // MUST compute `required_classes_mask` with the `EncryptedNote` bit so a caller lacking
+    // `DocClass::EncryptedNote` cannot observe, progress-probe, or cancel the job, while
+    // `list_jobs(Continue)` fails `CursorStale` if caller `read_classes` changes between
+    // `Open` and `Continue`, and both SQLite & PG use `idx_content_jobs_created_seq` cleanly.
+    const AGE_ARMOR: &str = "-----BEGIN AGE ENCRYPTED FILE-----\n\
+YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBURWlGMHlwcXIrYnB2Y3FY\n\
+TnlDVkpwTDdPdXdQZFZ3UEw3S1FFYkZET0NjCmhqYWJHWHdTTFE5YzNTNkx3Mmkr\n\
+UzJUdTJmaXdRSEhzbGJCTjZCNDFGTEUKLS0tIFd5SnA5Ri85Rk9aaDdnSmRoZXEy\n\
+V0lKY3dIZ1ljOE5JVmgzZGR3aHJjTmcK7s9ix86RtDMnTmjU8vkTTLdMW/73vqpS\n\
+yPC8DpksHoMx+2Y=\n\
+-----END AGE ENCRYPTED FILE-----\n";
+    let enc_note = sample_note_id(230);
+    store
+        .create_note(
+            admitted.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    folder_page: false,
+                    note: enc_note.clone(),
+                    parent: None,
+                    slug: "enc-export-target".into(),
+                    class: DocClass::EncryptedNote,
+                    carrier: format!(
+                        "---\nclass: encrypted-note\ntitle: Encrypted\n---\n# Encrypted\n\n```age\n{AGE_ARMOR}```\n"
+                    ),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let enc_export_job = store
+        .create_job(
+            admitted.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                ContentJobKind::Export {
+                    notes: vec![enc_note],
+                    encrypted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+
+    let mut no_enc_grants = admitted.auth().spaces().clone();
+    let no_enc_grant = no_enc_grants.get_mut(&scope.space_id).unwrap();
+    no_enc_grant.read_classes.remove(&DocClass::EncryptedNote);
+    let no_enc_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([230; 16]),
+            no_enc_grants,
+            false,
+        )),
+        scope.clone(),
+        make_budget(),
+    )
+    .unwrap();
+
+    assert!(
+        matches!(
+            store
+                .get_job(no_enc_ctx.clone(), enc_export_job.id.clone())
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "no_enc_ctx must get ResourceNotFound from get_job on Export containing EncryptedNote"
+    );
+    let no_enc_list = store
+        .list_jobs(
+            no_enc_ctx.clone(),
+            ReadRequest::Open {
+                query: JobQuery {
+                    states: vec![],
+                    limit: PageLimit::new(200).unwrap(),
+                },
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !no_enc_list.items.iter().any(|j| j.id == enc_export_job.id),
+        "no_enc_ctx list_jobs must omit Export containing EncryptedNote even when encrypted=false"
+    );
+    assert!(
+        matches!(
+            store
+                .cancel_job(
+                    no_enc_ctx.clone(),
+                    next_mutation(
+                        &scope,
+                        &owner,
+                        CancelJob {
+                            job: enc_export_job.id.clone(),
+                            expected_lease: enc_export_job.lease,
+                        },
+                    ),
+                )
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "no_enc_ctx must get ResourceNotFound from cancel_job on Export containing EncryptedNote"
+    );
+
+    // Claim `enc_export_job` BEFORE opening `no_enc_cursor` (claiming advances SpaceSeq),
+    // then heartbeat the hidden running encrypted export and verify `job_progress_digest`
+    // ignores it so `no_enc_ctx`'s `list_jobs(Continue)` succeeds!
+    let mut claimed_enc = None;
+    for _ in 0..8 {
+        let Some(c) = store
+            .claim_next_job(
+                &make_budget(),
+                &scope,
+                "enc-hb-worker",
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+        else {
+            break;
+        };
+        if c.job.id == enc_export_job.id {
+            claimed_enc = Some(c);
+            break;
+        }
+    }
+    let claimed_enc = claimed_enc.expect("must claim enc_export_job");
+    let no_enc_page1 = store
+        .list_jobs(
+            no_enc_ctx.clone(),
+            ReadRequest::Open {
+                query: JobQuery {
+                    states: vec![],
+                    limit: PageLimit::new(1).unwrap(),
+                },
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            },
+        )
+        .await
+        .unwrap();
+    let no_enc_cursor = no_enc_page1
+        .next
+        .expect("no_enc_ctx has multiple visible jobs");
+    store
+        .heartbeat_job_lease(
+            &make_budget(),
+            &scope,
+            &claimed_enc.job.id,
+            "enc-hb-worker",
+            claimed_enc.job.lease,
+            Duration::from_secs(30),
+            4,
+            Some(10),
+        )
+        .await
+        .unwrap();
+    store
+        .list_jobs(
+            no_enc_ctx,
+            ReadRequest::Continue {
+                cursor: no_enc_cursor.clone(),
+            },
+        )
+        .await
+        .expect("heartbeating hidden encrypted export must not stale no_enc_ctx cursor");
+
+    // Changing `read_classes` between Open (`no_enc_ctx`) and Continue (`restricted`)
+    // MUST fail closed with `CursorStale`.
+    let mask_changed_err = store
+        .list_jobs(
+            restricted,
+            ReadRequest::Continue {
+                cursor: no_enc_cursor,
+            },
+        )
+        .await;
+    assert_validation_err(&mask_changed_err, ValidationReason::CursorStale);
+
+    // Dual-DB EXPLAIN plan verification for production `list_jobs` SQL:
+    // both first-page and continuation queries must use `idx_content_jobs_created_seq`
+    // without `TEMP B-TREE` (SQLite) or `Sort` (PostgreSQL).
+    let head_seq = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let first_plan = store
+        .explain_list_jobs_plan_for_test(&scope.space_id, head_seq, 31, &[], None, 20)
+        .await
+        .unwrap();
+    let cont_plan = store
+        .explain_list_jobs_plan_for_test(
+            &scope.space_id,
+            head_seq,
+            31,
+            &[],
+            Some((head_seq, enc_export_job.id.clone())),
+            20,
+        )
+        .await
+        .unwrap();
+    for (label, plan) in [("first-page", &first_plan), ("continuation", &cont_plan)] {
+        assert!(
+            plan.contains("idx_content_jobs_created_seq"),
+            "list_jobs {label} plan must use idx_content_jobs_created_seq, got:\n{plan}"
+        );
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "SQLite list_jobs {label} plan must not build a TEMP B-TREE, got:\n{plan}"
+        );
+        assert!(
+            !plan.contains("Sort"),
+            "PostgreSQL list_jobs {label} plan must not add a Sort node, got:\n{plan}"
+        );
+    }
 
     let thread = sample_thread_id(226);
     store

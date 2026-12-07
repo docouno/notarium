@@ -855,19 +855,24 @@ async fn read_note_collab_admission_meta_staged(
     ctx: &SpaceContext,
     note: &NoteId,
     verify_base_rev: Option<&RevisionId>,
-) -> Result<(NoteCollabAdmissionMeta, notarium_core::auth::PendingTaint), PortError> {
+    boundary: &crate::runtime::taint::BoundaryTaint,
+) -> Result<NoteCollabAdmissionMeta, PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
     let note = note.clone();
     let base = verify_base_rev.cloned();
-    let (head, can_write, session, verified_base_rev_id, pending_taint) = store
+    let tx_boundary = boundary.clone();
+    let (head, can_write, session, verified_base_rev_id) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let srec = load_space_record(tx, &scope.space_id).await?;
                 srec.scope.check(&scope)?;
+                if srec.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                tx_boundary.stage(auth.check_space_boundary(&srec.space)?);
                 let (head, facts) = load_room_note_facts_tx(tx, &srec.space, &note, true).await?;
-                let mut taint = notarium_core::auth::TaintScope::new(&auth);
-                taint.stage(auth.check_read(&facts)?);
+                tx_boundary.stage(auth.check_read(&facts)?);
                 if head.doc_class != DocClass::UserDoc {
                     return Err(DomainError::validation(ValidationReason::ClassMismatch).into());
                 }
@@ -882,24 +887,21 @@ async fn read_note_collab_admission_meta_staged(
                     Some(_) | None => None,
                 };
                 let room = load_collab_snapshot_tx(tx, &scope, &note).await?;
-                Ok((head, can_write, room, verified, taint.into_pending()))
+                Ok((head, can_write, room, verified))
             })
         })
         .await?;
     let carrier_digest = note_carrier_digest(&head)?;
-    Ok((
-        NoteCollabAdmissionMeta {
-            scope: ctx.scope().clone(),
-            head_rev_id: head.head_rev_id,
-            doc_class: head.doc_class,
-            slug: head.slug,
-            can_write,
-            carrier_digest,
-            session,
-            verified_base_rev_id,
-        },
-        pending_taint,
-    ))
+    Ok(NoteCollabAdmissionMeta {
+        scope: ctx.scope().clone(),
+        head_rev_id: head.head_rev_id,
+        doc_class: head.doc_class,
+        slug: head.slug,
+        can_write,
+        carrier_digest,
+        session,
+        verified_base_rev_id,
+    })
 }
 
 async fn read_note_collab_admission_meta(
@@ -908,10 +910,10 @@ async fn read_note_collab_admission_meta(
     note: &NoteId,
     verify_base_rev: Option<&RevisionId>,
 ) -> Result<NoteCollabAdmissionMeta, PortError> {
-    let (meta, pending_taint) =
-        read_note_collab_admission_meta_staged(store, ctx, note, verify_base_rev).await?;
-    pending_taint.commit(ctx.auth());
-    Ok(meta)
+    let boundary = crate::runtime::taint::BoundaryTaint::new();
+    let result =
+        read_note_collab_admission_meta_staged(store, ctx, note, verify_base_rev, &boundary).await;
+    boundary.finish(ctx.auth(), result)
 }
 
 async fn read_note_collab_admission(
@@ -921,24 +923,29 @@ async fn read_note_collab_admission(
     verify_base_rev: Option<&RevisionId>,
 ) -> Result<NoteCollabAdmission, PortError> {
     let deadline = CommandDeadline::start(&ctx.budget, "collab_admission");
-    let (meta, pending_taint) =
-        read_note_collab_admission_meta_staged(store, ctx, note, verify_base_rev).await?;
-    let mut blob_budget = ctx.budget.clone();
-    blob_budget.remaining = deadline.remaining(&ctx.budget)?;
-    let carrier = store
-        .load_collab_carrier(&meta.scope, meta.carrier_digest, Some(&blob_budget))
-        .await?;
-    pending_taint.commit(ctx.auth());
-    Ok(NoteCollabAdmission {
-        scope: meta.scope,
-        head_rev_id: meta.head_rev_id,
-        doc_class: meta.doc_class,
-        slug: meta.slug,
-        can_write: meta.can_write,
-        carrier,
-        session: meta.session,
-        verified_base_rev_id: meta.verified_base_rev_id,
-    })
+    let boundary = crate::runtime::taint::BoundaryTaint::new();
+    let result: Result<NoteCollabAdmission, PortError> = async {
+        let meta =
+            read_note_collab_admission_meta_staged(store, ctx, note, verify_base_rev, &boundary)
+                .await?;
+        let mut blob_budget = ctx.budget.clone();
+        blob_budget.remaining = deadline.remaining(&ctx.budget)?;
+        let carrier = store
+            .load_collab_carrier(&meta.scope, meta.carrier_digest, Some(&blob_budget))
+            .await?;
+        Ok(NoteCollabAdmission {
+            scope: meta.scope,
+            head_rev_id: meta.head_rev_id,
+            doc_class: meta.doc_class,
+            slug: meta.slug,
+            can_write: meta.can_write,
+            carrier,
+            session: meta.session,
+            verified_base_rev_id: meta.verified_base_rev_id,
+        })
+    }
+    .await;
+    boundary.finish_with_deadline(ctx.auth(), &deadline, &ctx.budget, result)
 }
 
 async fn collab_base_revision_exists_tx(

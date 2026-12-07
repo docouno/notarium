@@ -481,10 +481,7 @@ fn transcript(
     anchors: &HashMap<i64, Arc<BranchEgressScope>>,
     empty_scope: &Arc<BranchEgressScope>,
 ) -> Result<CanonicalChatContent, PortError> {
-    let mut taint_mask = thread.taint_mask();
-    if taint_mask == 0 && row.ext_space_tainted != 0 {
-        taint_mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
-    }
+    let taint_mask = entry_effective_taint_mask(thread.taint_mask(), row.ext_space_tainted != 0);
     let mut content = CanonicalChatContent::from_canonical_mask(
         space.clone(),
         thread.thread_id.clone(),
@@ -523,7 +520,7 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
     space: &SpaceRecord,
     entries_by_thread: &std::collections::BTreeMap<ChatThreadId, Vec<ThreadEntrySeq>>,
     taint: &mut notarium_core::auth::TaintScope<'_>,
-    boundary_taint_bits: &std::sync::atomic::AtomicU32,
+    boundary: &crate::runtime::taint::BoundaryTaint,
     aggregate_anchor_bytes: &mut usize,
 ) -> Result<
     HashMap<(ChatThreadId, ThreadEntrySeq), (ProviderCurrentContent, Option<DerivedChatEntryMeta>)>,
@@ -573,10 +570,8 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
                 return Err(DomainError::ResourceNotFound.into());
             }
             let thread = heads.get(&thread_id).ok_or(DomainError::ResourceNotFound)?;
-            let mut entry_taint_mask = thread.taint_mask();
-            if row.ext_space_tainted != 0 && entry_taint_mask == 0 {
-                entry_taint_mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
-            }
+            let entry_taint_mask =
+                entry_effective_taint_mask(thread.taint_mask(), row.ext_space_tainted != 0);
             let read_taint = auth.check_chat_thread_read_mask(
                 &space.space,
                 &thread_id,
@@ -585,7 +580,7 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
                 thread.project_folder.as_ref(),
                 entry_taint_mask,
             )?;
-            boundary_taint_bits.fetch_or(read_taint.bits(), std::sync::atomic::Ordering::Release);
+            boundary.stage_bits(read_taint.bits());
             taint.stage(read_taint);
             let seq = row.seq()?;
             let is_human = row.kind == "human";

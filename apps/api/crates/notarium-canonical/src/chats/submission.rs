@@ -1,5 +1,8 @@
 use super::*;
-use crate::{runtime::SpaceRecord, writer::CommandIdentitySpec};
+use crate::{
+    runtime::{SpaceRecord, taint::BoundaryTaint},
+    writer::CommandIdentitySpec,
+};
 
 const COMMAND: &str = "submit_user_chat_input";
 
@@ -52,6 +55,7 @@ impl StoredUserChatSubmissionV1 {
 pub(super) fn identity(
     ctx: &SpaceContext,
     request: &SubmitUserChatInput,
+    boundary: &BoundaryTaint,
 ) -> Result<CommandIdentitySpec, PortError> {
     validate_mutation_identity(ctx, &request.identity)?;
     forbid_keeper_chat_mutation(ctx.auth())?;
@@ -77,16 +81,17 @@ pub(super) fn identity(
         COMMAND,
         fingerprint.finalize().as_bytes(),
     )
-    .for_chat(ctx.auth(), &request.thread, Vec::new()))
+    .for_chat(ctx.auth(), &request.thread, Vec::new(), boundary))
 }
 
 pub(super) async fn lookup(
     store: &CanonicalStore,
     ctx: SpaceContext,
     idemp: CommandIdentitySpec,
+    boundary: BoundaryTaint,
 ) -> Result<Option<SubmitUserChatOutcome>, PortError> {
     let deadline = CommandDeadline::start(&ctx.budget, "lookup_user_chat_input");
-    let value = deadline
+    let value = match deadline
         .prepare_read(&ctx.budget, || {
             try_replay_completed_receipt_staged::<StoredUserChatSubmissionV1>(
                 store,
@@ -95,7 +100,13 @@ pub(super) async fn lookup(
                 Some(&ctx.budget),
             )
         })
-        .await?;
+        .await
+    {
+        Ok(value) => value,
+        Err(err) => {
+            return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
+        }
+    };
     Ok(value.map(|(stored, taint)| {
         taint.commit(ctx.auth());
         stored.into_outcome_with_replay(ctx.auth(), true)
@@ -108,8 +119,9 @@ pub(super) async fn submit(
     request: SubmitUserChatInput,
 ) -> Result<SubmitUserChatOutcome, PortError> {
     let deadline = CommandDeadline::start(&ctx.budget, COMMAND);
-    let idemp = identity(&ctx, &request)?;
-    let (space, receipt) = deadline
+    let boundary = BoundaryTaint::new();
+    let idemp = identity(&ctx, &request, &boundary)?;
+    let (space, receipt) = match deadline
         .prepare_read(&ctx.budget, || {
             read_space_and_receipt_staged::<StoredUserChatSubmissionV1>(
                 store,
@@ -118,7 +130,13 @@ pub(super) async fn submit(
                 Some(&ctx.budget),
             )
         })
-        .await?;
+        .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
+        }
+    };
     if let Some((receipt, taint)) = receipt {
         taint.commit(ctx.auth());
         return Ok(receipt.into_outcome_with_replay(ctx.auth(), true));
@@ -134,8 +152,7 @@ pub(super) async fn submit(
         let input_id = request.id.clone();
         let scope = space.scope.clone();
         let store_check = store.clone();
-        let precheck_taint_bits = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let observe_precheck_taint = Arc::clone(&precheck_taint_bits);
+        let precheck_boundary = boundary.clone();
         let precheck = deadline
             .prepare(&ctx.budget, || {
                 store.with_read_tx_budget(Some(&ctx.budget), move |tx| {
@@ -148,7 +165,7 @@ pub(super) async fn submit(
                             &reader,
                             &thread,
                             leaf,
-                            &observe_precheck_taint,
+                            &precheck_boundary,
                         )
                         .await?;
                         if head.head_leaf_seq != leaf {
@@ -186,8 +203,8 @@ pub(super) async fn submit(
                 Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                     if diagnostic.reason == ValidationReason::DuplicateKey
             );
-        if check_replay
-            && let Some((replayed, taint)) = deadline
+        if check_replay {
+            let replayed = match deadline
                 .prepare(&ctx.budget, || {
                     try_replay_completed_receipt_staged::<StoredUserChatSubmissionV1>(
                         store,
@@ -196,24 +213,33 @@ pub(super) async fn submit(
                         Some(&ctx.budget),
                     )
                 })
-                .await?
-        {
-            if let Ok(Some((_, precheck_taint))) = precheck {
-                precheck_taint.discard();
+                .await
+            {
+                Ok(replayed) => replayed,
+                Err(err) => {
+                    if let Ok(Some((_, precheck_taint))) = precheck {
+                        precheck_taint.discard();
+                    }
+                    return boundary.finish_err_with_deadline(
+                        ctx.auth(),
+                        &deadline,
+                        &ctx.budget,
+                        err,
+                    );
+                }
+            };
+            if let Some((replayed, taint)) = replayed {
+                if let Ok(Some((_, precheck_taint))) = precheck {
+                    precheck_taint.discard();
+                }
+                taint.commit(ctx.auth());
+                return Ok(replayed.into_outcome_with_replay(ctx.auth(), true));
             }
-            taint.commit(ctx.auth());
-            return Ok(replayed.into_outcome_with_replay(ctx.auth(), true));
         }
         let precheck_outcome = match precheck {
             Ok(outcome) => outcome,
             Err(err) => {
-                let bits = precheck_taint_bits.load(Ordering::Acquire);
-                let pending = notarium_core::auth::PendingTaint::from_bits(bits);
-                if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
-                    pending.discard();
-                    return Err(deadline_err);
-                }
-                return pending.finish_boundary(ctx.auth(), Err(err));
+                return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
             }
         };
         if let Some((outcome, leaf_taint)) = precheck_outcome {
@@ -239,8 +265,7 @@ pub(super) async fn submit(
     let discard = staged.as_ref().and_then(StagedBlobTicket::discard);
     let owned = store.clone();
     let auth = ctx.auth().clone();
-    let conflict_taint_bits = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let observe_conflict_taint = Arc::clone(&conflict_taint_bits);
+    let tx_boundary = boundary.clone();
     let intent = PreparedWriteIntent {
         scope: space.scope,
         active_epoch: space.active_epoch,
@@ -250,16 +275,7 @@ pub(super) async fn submit(
         required_semantic_cut: None,
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
-                submit_tx(
-                    &owned,
-                    tx,
-                    item_ctx,
-                    auth,
-                    request,
-                    staged,
-                    observe_conflict_taint,
-                )
-                .await
+                submit_tx(&owned, tx, item_ctx, auth, request, staged, tx_boundary).await
             })
         }),
     };
@@ -270,28 +286,18 @@ pub(super) async fn submit(
     match result {
         Ok((stored, replayed)) => Ok(stored.into_outcome_with_replay(ctx.auth(), replayed)),
         Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {
-            let bits = conflict_taint_bits.load(Ordering::Acquire);
-            ctx.auth().taint().mark_bits(bits);
+            ctx.auth().taint().mark_bits(boundary.bits());
             Ok(SubmitUserChatOutcome::Changed)
         }
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::InvalidLimit =>
         {
-            let bits = conflict_taint_bits.load(Ordering::Acquire);
-            ctx.auth().taint().mark_bits(bits);
+            ctx.auth().taint().mark_bits(boundary.bits());
             Ok(SubmitUserChatOutcome::Full {
                 limit: PENDING_CHAT_QUEUE_LIMIT,
             })
         }
-        Err(other) => {
-            let bits = conflict_taint_bits.load(Ordering::Acquire);
-            let pending = notarium_core::auth::PendingTaint::from_bits(bits);
-            if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
-                pending.discard();
-                return Err(deadline_err);
-            }
-            pending.finish_boundary(ctx.auth(), Err(other))
-        }
+        Err(other) => boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, other),
     }
 }
 
@@ -301,17 +307,17 @@ async fn authorize_input_thread_tx(
     auth: &EngineAuthContext,
     thread: &ChatThreadId,
     leaf: ThreadEntrySeq,
-    boundary_taint_bits: &std::sync::atomic::AtomicU32,
+    boundary: &BoundaryTaint,
 ) -> Result<(ThreadHeadRow, notarium_core::auth::PendingTaint), PortError> {
     authorize_chat_write_on_space(auth, &space.space)?;
     forbid_project_agent_run(auth, &space.space)?;
     let head = load_thread_head_tx(tx, &space.scope.space_id, thread).await?;
     let thread_taint = admit_thread(auth, &space.space, &head, ThreadAccessMode::Mutate)?;
+    boundary.stage_bits(thread_taint.bits());
     if head.kind == ChatThreadKind::KeeperLog {
         thread_taint.discard();
         return Err(DomainError::SpaceReadOnly.into());
     }
-    boundary_taint_bits.fetch_or(thread_taint.bits(), Ordering::Release);
     if let Err(err) = require_leaf_exists_tx(tx, &space.scope.space_id, thread, leaf).await {
         thread_taint.discard();
         return Err(err);
@@ -326,7 +332,7 @@ async fn submit_tx(
     auth: EngineAuthContext,
     request: SubmitUserChatInput,
     staged: Option<StagedBlobTicket>,
-    conflict_taint_bits: Arc<std::sync::atomic::AtomicU32>,
+    boundary: BoundaryTaint,
 ) -> Result<ItemCommitArtifacts, PortError> {
     let scope = &item_ctx.scope;
     let space = load_space_record(tx, &scope.space_id).await?;
@@ -336,7 +342,7 @@ async fn submit_tx(
         &auth,
         &request.thread,
         request.expected_leaf,
-        &conflict_taint_bits,
+        &boundary,
     )
     .await?;
     let changed = || DomainError::RevisionConflict {
@@ -344,22 +350,27 @@ async fn submit_tx(
         lineage: None,
     };
     if head.head_leaf_seq != request.expected_leaf {
-        conflict_taint_bits.fetch_or(leaf_taint.bits(), Ordering::Release);
         leaf_taint.discard();
         return Err(changed().into());
     }
     if let Some(run) = &head.active_run_id {
         if queue::authorize_run_claim(store, &space, &head, run).is_err() {
-            conflict_taint_bits.fetch_or(leaf_taint.bits(), Ordering::Release);
             leaf_taint.discard();
             return Err(changed().into());
         }
         let count =
             queue_admission_count_tx(tx, &scope.space_id, &request.thread, &request.id).await?;
         if count >= i64::from(PENDING_CHAT_QUEUE_LIMIT) {
-            conflict_taint_bits.fetch_or(leaf_taint.bits(), Ordering::Release);
             leaf_taint.discard();
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+        }
+        let shared_or_group =
+            head.kind == ChatThreadKind::SpaceGroup || space.space.kind == SpaceKind::Shared;
+        let caller_taint_bits = auth.taint().bits();
+        let new_taint_bits = head.taint_mask() | caller_taint_bits | leaf_taint.bits();
+        leaf_taint.discard();
+        if new_taint_bits != 0 && shared_or_group {
+            return Err(DomainError::CrossSpaceTainted.into());
         }
         let input = PendingChatInput {
             id: request.id,
@@ -370,10 +381,11 @@ async fn submit_tx(
             in_flight_run: run.clone(),
             mentions_agent: request.mentions_agent,
         };
-        let persisted_taint_bits = head.taint_mask() | auth.taint().bits() | leaf_taint.bits();
-        let artifacts =
-            enqueue_chat_tx(tx, item_ctx, input, &head, persisted_taint_bits, staged).await?;
-        item_ctx.record_delivery_taint(auth.clone(), leaf_taint);
+        let artifacts = enqueue_chat_tx(tx, item_ctx, input, &head, new_taint_bits, staged).await?;
+        item_ctx.record_delivery_taint(
+            auth,
+            notarium_core::auth::PendingTaint::from_bits(new_taint_bits),
+        );
         return Ok(artifacts);
     }
 
@@ -404,7 +416,7 @@ async fn submit_tx(
             proposal: None,
             staged,
             receipt_kind: UserInputReceipt::Submission,
-            boundary_taint_bits: conflict_taint_bits,
+            boundary,
         },
     )
     .await

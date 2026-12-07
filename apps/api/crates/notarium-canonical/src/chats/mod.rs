@@ -520,8 +520,9 @@ impl ChatPort for CanonicalStore {
         ctx: SpaceContext,
         request: &SubmitUserChatInput,
     ) -> PortFuture<'_, Option<SubmitUserChatOutcome>> {
-        let idemp = submission::identity(&ctx, request);
-        Box::pin(async move { submission::lookup(self, ctx, idemp?).await })
+        let boundary = crate::runtime::taint::BoundaryTaint::new();
+        let idemp = submission::identity(&ctx, request, &boundary);
+        Box::pin(async move { submission::lookup(self, ctx, idemp?, boundary).await })
     }
 
     fn consume_chat_input(
@@ -819,11 +820,11 @@ async fn require_leaf_exists_tx(
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct ThreadHeadRow {
-    thread_id: ChatThreadId,
-    kind: ChatThreadKind,
-    owner: PrincipalId,
-    project_folder: Option<FolderId>,
+pub(crate) struct ThreadHeadRow {
+    pub(crate) thread_id: ChatThreadId,
+    pub(crate) kind: ChatThreadKind,
+    pub(crate) owner: PrincipalId,
+    pub(crate) project_folder: Option<FolderId>,
     title: String,
     head_leaf_seq: ThreadEntrySeq,
     head_rev_id: RevisionId,
@@ -843,8 +844,39 @@ pub(crate) fn decode_chat_taint_mask(raw: i64) -> u32 {
     }
 }
 
+/// Authoritative thread taint mask merge across live `chat_threads` state and
+/// a historical `ThreadRevisionMetadata` snapshot.
+///
+/// Legacy revisions predating explicit `taint_mask` serialization store
+/// `(tainted: true, taint_mask: 0)`. Keeping `rev_explicit_mask` and
+/// `rev_tainted` separate prevents fabricating `TAINT_EXTERNAL_SPACE` when the
+/// live head already records a more specific mask (e.g. `TAINT_SECRET_CONTENT`).
+pub(crate) fn merge_thread_taint_mask(
+    live_mask: u32,
+    rev_explicit_mask: u32,
+    rev_tainted: bool,
+) -> u32 {
+    let mut mask = live_mask | rev_explicit_mask;
+    if mask == 0 && rev_tainted {
+        mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
+    }
+    mask
+}
+
+/// Authoritative per-entry taint mask combining the thread's monotonic mask
+/// with the entry's boolean `ext_space_tainted` flag.
+pub(crate) fn entry_effective_taint_mask(thread_mask: u32, entry_tainted: bool) -> u32 {
+    if thread_mask != 0 {
+        thread_mask
+    } else if entry_tainted {
+        notarium_core::auth::TAINT_EXTERNAL_SPACE
+    } else {
+        0
+    }
+}
+
 impl ThreadHeadRow {
-    pub(super) fn taint_mask(&self) -> u32 {
+    pub(crate) fn taint_mask(&self) -> u32 {
         decode_chat_taint_mask(self.tainted_mask)
     }
 }
@@ -929,7 +961,7 @@ fn parse_thread_head_row(
     })
 }
 
-async fn load_thread_heads_batch_tx(
+pub(crate) async fn load_thread_heads_batch_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     thread_ids: &[ChatThreadId],
@@ -994,21 +1026,22 @@ async fn load_thread_heads_batch_tx(
             acc
         }
         BackendConn::Postgres(conn) => {
-            let id_strs: Vec<&str> = thread_ids.iter().map(ChatThreadId::as_str).collect();
-            let part = sqlx::query(
-                "SELECT thread_id, kind, owner_id, project_folder_id, title, head_leaf_seq,
-                        head_rev_id, updated_seq, next_entry_seq, active_run_id, ext_space_tainted_mask::BIGINT AS tainted_mask,
-                        active_run_epoch, active_run_generation
-                 FROM chat_threads WHERE space_id = $1 AND thread_id = ANY($2)",
-            )
-            .bind(space_id.as_str())
-            .bind(&id_strs)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| crate::runtime::pg_read_error("pg_load_threads_batch", err))?;
-            part.into_iter()
-                .map(|row| {
-                    (
+            let mut acc = Vec::with_capacity(thread_ids.len());
+            for chunk in thread_ids.chunks(200) {
+                let id_strs: Vec<&str> = chunk.iter().map(ChatThreadId::as_str).collect();
+                let part = sqlx::query(
+                    "SELECT thread_id, kind, owner_id, project_folder_id, title, head_leaf_seq,
+                            head_rev_id, updated_seq, next_entry_seq, active_run_id, ext_space_tainted_mask::BIGINT AS tainted_mask,
+                            active_run_epoch, active_run_generation
+                     FROM chat_threads WHERE space_id = $1 AND thread_id = ANY($2)",
+                )
+                .bind(space_id.as_str())
+                .bind(&id_strs)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_load_threads_batch", err))?;
+                for row in part {
+                    acc.push((
                         row.get("thread_id"),
                         row.get("kind"),
                         row.get("owner_id"),
@@ -1022,9 +1055,10 @@ async fn load_thread_heads_batch_tx(
                         row.get("tainted_mask"),
                         row.get("active_run_epoch"),
                         row.get("active_run_generation"),
-                    )
-                })
-                .collect()
+                    ));
+                }
+            }
+            acc
         }
     };
     for (
@@ -1472,20 +1506,20 @@ async fn create_chat_impl(
     }
     fp.update(&[0]);
     fp.update(request.input.title.as_bytes());
+    let boundary = crate::runtime::taint::BoundaryTaint::new();
     let idemp = derive_command_identity_spec(
         &ctx,
         &request.identity,
         "create_chat",
         fp.finalize().as_bytes(),
     )
-    .for_chat(ctx.auth(), &request.input.thread, Vec::new());
+    .for_chat(ctx.auth(), &request.input.thread, Vec::new(), &boundary);
 
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
     let auth = ctx.auth().clone();
     let input = request.input;
-    let boundary_taint_bits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let observe_boundary_taint = std::sync::Arc::clone(&boundary_taint_bits);
+    let tx_boundary = boundary.clone();
 
     let intent = PreparedWriteIntent {
         scope: scope.clone(),
@@ -1500,14 +1534,6 @@ async fn create_chat_impl(
                 authorize_chat_write_on_space(&auth, &live_space.space)?;
                 forbid_agent_run_chat_mutation(&auth)?;
                 forbid_project_agent_run(&auth, &live_space.space)?;
-
-                let tainted = auth.taint().is_tainted();
-                if tainted
-                    && (input.kind == ChatThreadKind::SpaceGroup
-                        || live_space.space.kind == SpaceKind::Shared)
-                {
-                    return Err(DomainError::CrossSpaceTainted.into());
-                }
 
                 let keeper =
                     matches!(auth.kind(), PrincipalKind::Keeper(_)) || auth.keeper_log().is_some();
@@ -1539,9 +1565,7 @@ async fn create_chat_impl(
                         &existing,
                         ThreadAccessMode::Mutate,
                     )?;
-                    observe_boundary_taint
-                        .fetch_or(dup_taint.bits(), std::sync::atomic::Ordering::Release);
-                    dup_taint.discard();
+                    tx_boundary.stage(dup_taint);
                     return Err(DomainError::validation(ValidationReason::DuplicateKey).into());
                 }
 
@@ -1552,13 +1576,22 @@ async fn create_chat_impl(
                     }
                 }
 
+                let caller_taint_bits = auth.taint().bits();
+                let tainted = caller_taint_bits != 0;
+                if tainted
+                    && (input.kind == ChatThreadKind::SpaceGroup
+                        || live_space.space.kind == SpaceKind::Shared)
+                {
+                    return Err(DomainError::CrossSpaceTainted.into());
+                }
+
                 let seq = item_ctx.alloc_next_seq()?;
                 let rev_id = new_revision_id()?;
                 let now_ts = now_utc_timestamp()?;
                 let (sec, nsec) = encode_timestamp_parts(now_ts);
                 let seq_i64 = seq.get() as i64;
                 let kind_str = chat_thread_kind_to_db(input.kind);
-                let taint_mask: i64 = i64::from(auth.taint().bits());
+                let taint_mask: i64 = i64::from(caller_taint_bits);
 
                 match tx {
                     BackendConn::Sqlite(conn) => {
@@ -1629,6 +1662,7 @@ async fn create_chat_impl(
                         title: input.title.clone(),
                         head_leaf_seq: ThreadEntrySeq::ZERO,
                         tainted,
+                        taint_mask: caller_taint_bits,
                     },
                 ))
                 .encode()?;
@@ -1664,7 +1698,7 @@ async fn create_chat_impl(
                     revision: rev_id.clone(),
                     updated_seq: seq,
                     tainted,
-                    taint_mask: auth.taint().bits(),
+                    taint_mask: caller_taint_bits,
                 };
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
                 let stored_resp = StoredCommittedChatThreadV1 {
@@ -1712,17 +1746,12 @@ async fn create_chat_impl(
         match deadline.submit(store, &ctx.budget, intent).await {
             Ok(ok) => ok,
             Err(err) => {
-                let bits = boundary_taint_bits.load(std::sync::atomic::Ordering::Acquire);
-                let pending = notarium_core::auth::PendingTaint::from_bits(bits);
-                if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
-                    pending.discard();
-                    return Err(deadline_err);
-                }
-                return pending.finish_boundary(ctx.auth(), Err(err));
+                return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
             }
         };
-    if stored.value.tainted && !ctx.auth().taint().is_tainted() {
-        ctx.auth().taint().mark_external_read();
+    let committed_mask = merge_thread_taint_mask(0, stored.value.taint_mask, stored.value.tainted);
+    if committed_mask != 0 {
+        ctx.auth().taint().mark_bits(committed_mask);
     }
     Ok(stored.into_committed())
 }
@@ -1750,17 +1779,17 @@ async fn fork_chat_impl(
         request.input.thread.as_str(),
         request.input.parent.get()
     );
+    let boundary = crate::runtime::taint::BoundaryTaint::new();
     let idemp = derive_command_identity_spec(&ctx, &request.identity, "fork_chat", fp.as_bytes())
         .with_preconditions(&request.preconditions)
-        .for_chat(ctx.auth(), &request.input.thread, Vec::new());
+        .for_chat(ctx.auth(), &request.input.thread, Vec::new(), &boundary);
 
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
     let auth = ctx.auth().clone();
     let preconditions = request.preconditions;
     let input = request.input;
-    let boundary_taint_bits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let observe_boundary_taint = std::sync::Arc::clone(&boundary_taint_bits);
+    let tx_boundary = boundary.clone();
 
     let intent = PreparedWriteIntent {
         scope: scope.clone(),
@@ -1779,14 +1808,13 @@ async fn fork_chat_impl(
                 let th = load_thread_head_tx(tx, &scope.space_id, &input.thread).await?;
                 let fork_taint =
                     admit_thread(&auth, &live_space.space, &th, ThreadAccessMode::Mutate)?;
+                tx_boundary.stage_bits(fork_taint.bits());
                 if th.kind == ChatThreadKind::KeeperLog
                     && !matches!(auth.kind(), PrincipalKind::Keeper(_))
                 {
                     fork_taint.discard();
                     return Err(DomainError::SpaceReadOnly.into());
                 }
-                observe_boundary_taint
-                    .fetch_or(fork_taint.bits(), std::sync::atomic::Ordering::Release);
                 if th.active_run_id.is_some() || auth.taint().is_tainted() {
                     fork_taint.discard();
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
@@ -1808,6 +1836,10 @@ async fn fork_chat_impl(
                     }
                     .into());
                 }
+                if auth.taint().is_tainted() {
+                    fork_taint.discard();
+                    return Err(DomainError::validation(ValidationReason::InvalidState).into());
+                }
 
                 let seq = item_ctx.alloc_next_seq()?;
                 let new_rev = new_revision_id()?;
@@ -1815,8 +1847,9 @@ async fn fork_chat_impl(
                 let (sec, nsec) = encode_timestamp_parts(now_ts);
                 let seq_i64 = seq.get() as i64;
                 let leaf_i64 = input.parent.get() as i64;
-                let taint_mask: i64 = i64::from(th.taint_mask());
-                let ever_tainted = taint_mask != 0;
+                let th_taint_mask = th.taint_mask();
+                let taint_mask: i64 = i64::from(th_taint_mask);
+                let ever_tainted = th_taint_mask != 0;
 
                 match tx {
                     BackendConn::Sqlite(conn) => {
@@ -1870,6 +1903,7 @@ async fn fork_chat_impl(
                         title: th.title.clone(),
                         head_leaf_seq: input.parent,
                         tainted: ever_tainted,
+                        taint_mask: th_taint_mask,
                     },
                 ))
                 .encode()?;
@@ -1893,7 +1927,6 @@ async fn fork_chat_impl(
                 )
                 .await?;
 
-                let th_taint_mask = th.taint_mask();
                 let thread_val = ChatThread {
                     id: th.thread_id.clone(),
                     space: scope.space_id.clone(),
@@ -1955,17 +1988,12 @@ async fn fork_chat_impl(
         match deadline.submit(store, &ctx.budget, intent).await {
             Ok(ok) => ok,
             Err(err) => {
-                let bits = boundary_taint_bits.load(std::sync::atomic::Ordering::Acquire);
-                let pending = notarium_core::auth::PendingTaint::from_bits(bits);
-                if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
-                    pending.discard();
-                    return Err(deadline_err);
-                }
-                return pending.finish_boundary(ctx.auth(), Err(err));
+                return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
             }
         };
-    if stored.value.tainted && !ctx.auth().taint().is_tainted() {
-        ctx.auth().taint().mark_external_read();
+    let committed_mask = merge_thread_taint_mask(0, stored.value.taint_mask, stored.value.tainted);
+    if committed_mask != 0 {
+        ctx.auth().taint().mark_bits(committed_mask);
     }
     Ok(stored.into_committed())
 }
@@ -2057,7 +2085,7 @@ async fn append_chat_impl(
             fp.update(proposal.envelope.as_bytes());
         }
     }
-    let boundary_taint_bits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let boundary = crate::runtime::taint::BoundaryTaint::new();
     let idemp = derive_command_identity_spec(
         &ctx,
         &request.identity,
@@ -2066,13 +2094,11 @@ async fn append_chat_impl(
     )
     .with_preconditions(&request.preconditions)
     .with_chat_body(&request.input.body, &request.input.referenced_notes)
-    .with_policy(
+    .for_chat(
         ctx.auth(),
-        crate::writer::replay::ReplayPolicy::Chat(
-            request.input.thread.clone(),
-            request.input.referenced_notes.clone(),
-            Some(std::sync::Arc::clone(&boundary_taint_bits)),
-        ),
+        &request.input.thread,
+        request.input.referenced_notes.clone(),
+        &boundary,
     );
 
     let (space_rec, replayed) = match deadline
@@ -2088,13 +2114,7 @@ async fn append_chat_impl(
     {
         Ok(ok) => ok,
         Err(err) => {
-            let bits = boundary_taint_bits.load(std::sync::atomic::Ordering::Acquire);
-            let pending = notarium_core::auth::PendingTaint::from_bits(bits);
-            if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
-                pending.discard();
-                return Err(deadline_err);
-            }
-            return pending.finish_boundary(ctx.auth(), Err(err));
+            return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
         }
     };
     if let Some((mut replayed, replay_taint)) = replayed {
@@ -2177,7 +2197,7 @@ async fn append_chat_impl(
     let preconditions: Preconditions = request.preconditions;
     let input = request.input;
     let owner_store = store.clone();
-    let observe_boundary_taint = std::sync::Arc::clone(&boundary_taint_bits);
+    let tx_boundary = boundary.clone();
 
     let intent = PreparedWriteIntent {
         scope: scope.clone(),
@@ -2202,7 +2222,7 @@ async fn append_chat_impl(
                         proposal,
                         staged: large_text,
                         receipt_kind: UserInputReceipt::Standalone,
-                        boundary_taint_bits: observe_boundary_taint,
+                        boundary: tx_boundary,
                     },
                 )
                 .await
@@ -2217,13 +2237,7 @@ async fn append_chat_impl(
     let (stored, replayed) = match result {
         Ok(ok) => ok,
         Err(err) => {
-            let bits = boundary_taint_bits.load(std::sync::atomic::Ordering::Acquire);
-            let pending = notarium_core::auth::PendingTaint::from_bits(bits);
-            if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
-                pending.discard();
-                return Err(deadline_err);
-            }
-            return pending.finish_boundary(ctx.auth(), Err(err));
+            return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
         }
     };
     if stored.value.tainted && !ctx.auth().taint().is_tainted() {
@@ -2240,7 +2254,7 @@ struct AppendChatWrite {
     proposal: Option<content::PreparedProposal>,
     staged: Option<StagedBlobTicket>,
     receipt_kind: UserInputReceipt,
-    boundary_taint_bits: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    boundary: crate::runtime::taint::BoundaryTaint,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2254,6 +2268,36 @@ async fn validate_compaction_cut_tx(
     parent_depth: u32,
     through: ThreadEntrySeq,
     run_opt: Option<&AgentRunId>,
+) -> Result<(), PortError> {
+    validate_compaction_cut_tx_with_limits(
+        tx,
+        space_id,
+        thread_id,
+        th,
+        preconditions,
+        parent,
+        parent_depth,
+        through,
+        run_opt,
+        8,
+        100_000,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn validate_compaction_cut_tx_with_limits(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    thread_id: &ChatThreadId,
+    th: &ThreadHeadRow,
+    preconditions: &Preconditions,
+    parent: ThreadEntrySeq,
+    parent_depth: u32,
+    through: ThreadEntrySeq,
+    run_opt: Option<&AgentRunId>,
+    max_fast_candidate_pages: usize,
+    max_walk_hops: i64,
 ) -> Result<(), PortError> {
     let mismatch = || PortError::from(DomainError::validation(ValidationReason::SourceMismatch));
     if through == ThreadEntrySeq::ZERO || through > parent {
@@ -2405,12 +2449,11 @@ async fn validate_compaction_cut_tx(
     // Fast-scan at most 8 pages of live compactions with cached depth ancestors,
     // then fall back to walking the active branch directly if sibling forks
     // contain many unrelated compactions.
-    const MAX_FAST_CANDIDATE_PAGES: usize = 8;
     let mut cursor_max = parent.get() as i64;
     let mut depth_ancestors: BTreeMap<u32, Option<i64>> = BTreeMap::new();
     depth_ancestors.insert(parent_depth, Some(parent.get() as i64));
-    let mut fast_exhausted = false;
-    for _ in 0..MAX_FAST_CANDIDATE_PAGES {
+    let mut fast_exhausted = max_fast_candidate_pages == 0;
+    for _ in 0..max_fast_candidate_pages {
         let candidates: Vec<(i64, i32, Option<i64>)> = match tx {
             BackendConn::Sqlite(conn) => sqlx::query_as(
                 "SELECT entry_seq, CAST(branch_depth AS INTEGER), compacts_through
@@ -2509,16 +2552,17 @@ async fn validate_compaction_cut_tx(
                        ON e.space_id = ?1 AND e.thread_id = ?2 AND e.entry_seq = w.parent_seq
                      WHERE w.parent_seq IS NOT NULL
                        AND NOT (w.kind = 'compaction' AND w.checkpoint_stale = 0)
-                       AND w.hops < 100000
+                       AND w.hops < ?4
                  )
                  SELECT kind, checkpoint_stale, compacts_through, parent_seq, hops FROM walk
-                 WHERE (kind = 'compaction' AND checkpoint_stale = 0) OR hops = 100000
+                 WHERE (kind = 'compaction' AND checkpoint_stale = 0) OR hops = ?4
                  ORDER BY hops ASC
                  LIMIT 1",
             )
             .bind(space_id.as_str())
             .bind(thread_id.as_str())
             .bind(parent.get() as i64)
+            .bind(max_walk_hops)
             .fetch_optional(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("sqlite_prev_compaction_walk", err.to_string()))?,
@@ -2534,16 +2578,17 @@ async fn validate_compaction_cut_tx(
                        ON e.space_id = $1 AND e.thread_id = $2 AND e.entry_seq = w.parent_seq
                      WHERE w.parent_seq IS NOT NULL
                        AND NOT (w.kind = 'compaction' AND w.checkpoint_stale = 0)
-                       AND w.hops < 100000
+                       AND w.hops < $4
                  )
                  SELECT kind, checkpoint_stale::BIGINT, compacts_through, parent_seq, hops FROM walk
-                 WHERE (kind = 'compaction' AND checkpoint_stale = 0) OR hops = 100000
+                 WHERE (kind = 'compaction' AND checkpoint_stale = 0) OR hops = $4
                  ORDER BY hops ASC
                  LIMIT 1",
             )
             .bind(space_id.as_str())
             .bind(thread_id.as_str())
             .bind(parent.get() as i64)
+            .bind(max_walk_hops)
             .fetch_optional(&mut **conn)
             .await
             .map_err(|err| crate::runtime::pg_read_error("pg_prev_compaction_walk", err))?,
@@ -2553,7 +2598,7 @@ async fn validate_compaction_cut_tx(
                 if !prev.is_some_and(|p| p < through.get() as i64) {
                     return Err(mismatch());
                 }
-            } else if hops >= 100_000 && parent_seq.is_some() {
+            } else if hops >= max_walk_hops && parent_seq.is_some() {
                 return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
             }
         }
@@ -2571,7 +2616,7 @@ async fn compute_entry_egress_tx(
     entry_seq: ThreadEntrySeq,
     inherited_anchor: Option<ThreadEntrySeq>,
     delta: Option<&notarium_core::ports::BranchEgressScope>,
-    boundary_taint_bits: &std::sync::atomic::AtomicU32,
+    boundary: &crate::runtime::taint::BoundaryTaint,
 ) -> Result<
     (
         Option<String>,
@@ -2628,7 +2673,7 @@ async fn compute_entry_egress_tx(
                 chat_space_seq,
                 &covered_notes,
                 &covered_folders,
-                boundary_taint_bits,
+                boundary,
             )
             .await?;
             merged.check_bucket_incarnations(&watermarks)?;
@@ -2650,7 +2695,7 @@ async fn compute_entry_egress_tx(
             chat_space_seq,
             &collapse_notes,
             &collapse_folders,
-            boundary_taint_bits,
+            boundary,
         )
         .await?;
         merged.collapse_oversized_buckets_with_watermarks_and_options(
@@ -2677,7 +2722,7 @@ async fn append_chat_tx(
         proposal,
         staged,
         receipt_kind,
-        boundary_taint_bits,
+        boundary,
     } = write;
     let scope = item_ctx.scope.clone();
     let active_epoch = item_ctx.active_epoch;
@@ -2686,11 +2731,11 @@ async fn append_chat_tx(
 
     let th = load_thread_head_tx(tx, &scope.space_id, &input.thread).await?;
     let thread_taint = admit_thread(&auth, &live_space.space, &th, ThreadAccessMode::Mutate)?;
+    boundary.stage_bits(thread_taint.bits());
     if th.kind == ChatThreadKind::KeeperLog && !matches!(auth.kind(), PrincipalKind::Keeper(_)) {
         thread_taint.discard();
         return Err(DomainError::SpaceReadOnly.into());
     }
-    boundary_taint_bits.fetch_or(thread_taint.bits(), std::sync::atomic::Ordering::Release);
     if let PrincipalKind::AgentRun(run) = auth.kind()
         && let Err(err) = queue::authorize_run_claim(store, &live_space, &th, run)
     {
@@ -2851,8 +2896,7 @@ async fn append_chat_tx(
                     ref_boundary.merge(notarium_core::auth::PendingTaint::external());
                     effective_tainted = true;
                 }
-                boundary_taint_bits
-                    .fetch_or(ref_boundary.bits(), std::sync::atomic::Ordering::Release);
+                boundary.stage_bits(ref_boundary.bits());
                 ref_taint.stage(ref_boundary);
                 target_space.space
             };
@@ -2916,18 +2960,57 @@ async fn append_chat_tx(
     }
     let pending_ref_taint = ref_taint.into_pending();
     let pending_ref_bits = pending_ref_taint.bits();
+    pending_ref_taint.discard();
     if pending_ref_bits != 0 || auth.taint().is_tainted() {
         effective_tainted = true;
     }
 
     if effective_tainted && shared_or_group {
-        pending_ref_taint.discard();
         return Err(DomainError::CrossSpaceTainted.into());
     }
 
     let entry_seq = th.next_entry_seq;
     let next_entry_seq = entry_seq.checked_next()?;
+    let (preview_seq, _) = item_ctx.preview_seq_range(1)?;
+    let inherited_anchor = if th.kind == ChatThreadKind::KeeperLog
+        && skip.parent_run_id.as_deref() != run_opt.as_ref().map(AgentRunId::as_str)
+    {
+        None
+    } else {
+        skip.parent_egress_anchor
+    };
+    let (branch_egress_json, egress_anchor_seq, collapse_taint) = compute_entry_egress_tx(
+        tx,
+        &auth,
+        &scope.space_id,
+        preview_seq,
+        &input.thread,
+        entry_seq,
+        inherited_anchor,
+        input.egress_delta.as_ref(),
+        &boundary,
+    )
+    .await?;
+    let collapse_bits = collapse_taint.bits();
+    boundary.stage(collapse_taint);
+
+    // Single authoritative snapshot of ambient caller taint after all read-`.await`
+    // steps and strictly before allocating sequence numbers or mutating rows/blobs.
+    let caller_taint_bits = auth.taint().bits();
+    let mut new_taint_bits: u32 =
+        th.taint_mask() | caller_taint_bits | pending_ref_bits | collapse_bits;
+    if input.tainted || (skip.parent_tainted && new_taint_bits == 0) {
+        new_taint_bits |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
+    }
+    if new_taint_bits != 0 && shared_or_group {
+        return Err(DomainError::CrossSpaceTainted.into());
+    }
+    if proposal.is_some() && new_taint_bits == 0 {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+
     let seq = item_ctx.alloc_next_seq()?;
+    debug_assert_eq!(seq, preview_seq);
     let entry_rev = new_revision_id()?;
     let new_thread_rev = new_revision_id()?;
     let now_ts = now_utc_timestamp()?;
@@ -2962,40 +3045,7 @@ async fn append_chat_tx(
     let refs_json = serde_json::to_string(&input.referenced_notes)
         .map_err(|err| internal_not_committed("encode_chat_refs", err.to_string()))?;
 
-    let inherited_anchor = if th.kind == ChatThreadKind::KeeperLog
-        && skip.parent_run_id.as_deref() != run_opt.as_ref().map(AgentRunId::as_str)
-    {
-        None
-    } else {
-        skip.parent_egress_anchor
-    };
-    let (branch_egress_json, egress_anchor_seq, collapse_taint) = compute_entry_egress_tx(
-        tx,
-        &auth,
-        &scope.space_id,
-        seq,
-        &input.thread,
-        entry_seq,
-        inherited_anchor,
-        input.egress_delta.as_ref(),
-        &boundary_taint_bits,
-    )
-    .await?;
-    let collapse_bits = collapse_taint.bits();
-    boundary_taint_bits.fetch_or(collapse_bits, std::sync::atomic::Ordering::Release);
-    let mut new_taint_bits: u32 =
-        th.taint_mask() | auth.taint().bits() | pending_ref_bits | collapse_bits;
-    if input.tainted || (skip.parent_tainted && new_taint_bits == 0) {
-        new_taint_bits |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
-    }
-    if proposal.is_some() && new_taint_bits == 0 {
-        pending_ref_taint.discard();
-        collapse_taint.discard();
-        return Err(DomainError::validation(ValidationReason::InvalidState).into());
-    }
     let delivery_taint = notarium_core::auth::PendingTaint::from_bits(new_taint_bits);
-    pending_ref_taint.discard();
-    collapse_taint.discard();
     item_ctx.record_delivery_taint(auth.clone(), delivery_taint);
 
     insert_chat_entry_row_tx(
@@ -3066,6 +3116,7 @@ async fn append_chat_tx(
             title: th.title.clone(),
             head_leaf_seq: entry_seq,
             tainted: thread_tainted,
+            taint_mask: new_taint_bits,
         }))
         .encode()?;
 
@@ -3491,7 +3542,7 @@ async fn enqueue_chat_tx(
             if new_mask != current_mask {
                 let mask_i64 = i64::from(new_mask);
                 sqlx::query(
-                    "UPDATE chat_threads SET ext_space_tainted_mask = ?
+                    "UPDATE chat_threads SET ext_space_tainted_mask = ext_space_tainted_mask | ?
                      WHERE space_id = ? AND thread_id = ?",
                 )
                 .bind(mask_i64)
@@ -3531,7 +3582,7 @@ async fn enqueue_chat_tx(
             if new_mask != current_mask {
                 let mask_i64 = i64::from(new_mask);
                 sqlx::query(
-                    "UPDATE chat_threads SET ext_space_tainted_mask = $1
+                    "UPDATE chat_threads SET ext_space_tainted_mask = ext_space_tainted_mask | $1
                      WHERE space_id = $2 AND thread_id = $3",
                 )
                 .bind(mask_i64)
@@ -3619,12 +3670,13 @@ async fn consume_chat_input_impl(
         fp.push_str(";active=");
         fp.push_str(request.input.expected_active_run.as_str());
     }
+    let boundary = crate::runtime::taint::BoundaryTaint::new();
     let idemp =
         derive_command_identity_spec(&ctx, &request.identity, "consume_chat_input", fp.as_bytes())
             .with_preconditions(&request.preconditions)
-            .for_chat(ctx.auth(), &request.input.thread, Vec::new());
+            .for_chat(ctx.auth(), &request.input.thread, Vec::new(), &boundary);
 
-    if let Some((replayed, replay_taint)) = deadline
+    let replayed = match deadline
         .prepare(&ctx.budget, || {
             try_replay_completed_receipt_staged::<StoredCommittedConsumedPendingV1>(
                 store,
@@ -3633,8 +3685,14 @@ async fn consume_chat_input_impl(
                 Some(&ctx.budget),
             )
         })
-        .await?
+        .await
     {
+        Ok(replayed) => replayed,
+        Err(err) => {
+            return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
+        }
+    };
+    if let Some((replayed, replay_taint)) = replayed {
         replay_taint.commit(ctx.auth());
         return Ok(replayed.into_committed_with_replay(true));
     }
@@ -3645,8 +3703,7 @@ async fn consume_chat_input_impl(
     let preconditions = request.preconditions;
     let input = request.input;
     let owner_store = store.clone();
-    let conflict_taint_bits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let observe_conflict_taint = std::sync::Arc::clone(&conflict_taint_bits);
+    let tx_boundary = boundary.clone();
 
     let intent = PreparedWriteIntent {
         scope: scope.clone(),
@@ -3663,36 +3720,24 @@ async fn consume_chat_input_impl(
                 let th = load_thread_head_tx(tx, &scope.space_id, &input.thread).await?;
                 let consume_taint =
                     admit_thread(&auth, &live_space.space, &th, ThreadAccessMode::Mutate)?;
+                let consume_taint_bits = consume_taint.bits();
+                tx_boundary.stage(consume_taint);
                 if th.kind == ChatThreadKind::KeeperLog
                     && !matches!(auth.kind(), PrincipalKind::Keeper(_))
                 {
-                    consume_taint.discard();
                     return Err(DomainError::SpaceReadOnly.into());
                 }
-                observe_conflict_taint
-                    .fetch_or(consume_taint.bits(), std::sync::atomic::Ordering::Release);
-                if let Err(err) =
-                    require_leaf_exists_tx(tx, &scope.space_id, &input.thread, input.current_leaf)
-                        .await
-                {
-                    consume_taint.discard();
-                    return Err(err);
-                }
-                if let Err(err) = queue::authorize_run_claim(
+                require_leaf_exists_tx(tx, &scope.space_id, &input.thread, input.current_leaf)
+                    .await?;
+                queue::authorize_run_claim(
                     &owner_store,
                     &live_space,
                     &th,
                     &input.expected_active_run,
-                ) {
-                    consume_taint.discard();
-                    return Err(err);
-                }
+                )?;
                 if let Some(expected_rev) = &preconditions.revision
                     && *expected_rev != th.head_rev_id
                 {
-                    observe_conflict_taint
-                        .fetch_or(consume_taint.bits(), std::sync::atomic::Ordering::Release);
-                    consume_taint.discard();
                     return Err(DomainError::RevisionConflict {
                         current: th.head_rev_id,
                         lineage: None,
@@ -3766,12 +3811,10 @@ async fn consume_chat_input_impl(
                 let Some((author_raw, inline_opt, blob_opt, queued_raw, run_raw, status)) =
                     pending_row
                 else {
-                    consume_taint.discard();
                     return Err(DomainError::ResourceNotFound.into());
                 };
 
                 if author_raw != auth.principal().as_str() {
-                    consume_taint.discard();
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 if status == "consumed" {
@@ -3784,7 +3827,10 @@ async fn consume_chat_input_impl(
                     };
                     let resp_bytes = CanonicalStore::encode_command_outcome(&stored)?;
                     let cmd_id = new_prefixed_hex_id("cmd_")?;
-                    item_ctx.record_delivery_taint(auth.clone(), consume_taint);
+                    item_ctx.record_delivery_taint(
+                        auth.clone(),
+                        notarium_core::auth::PendingTaint::from_bits(consume_taint_bits),
+                    );
                     return Ok(ItemCommitArtifacts {
                         command_id: cmd_id,
                         command_kind: "consume_chat_input".to_owned(),
@@ -3805,30 +3851,20 @@ async fn consume_chat_input_impl(
                     });
                 }
                 if status != "pending" {
-                    consume_taint.discard();
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
                 }
                 if run_raw != input.expected_run.as_str() {
-                    consume_taint.discard();
                     return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
                 }
                 if input.current_leaf != th.head_leaf_seq {
-                    observe_conflict_taint
-                        .fetch_or(consume_taint.bits(), std::sync::atomic::Ordering::Release);
-                    consume_taint.discard();
                     return Err(DomainError::RevisionConflict {
                         current: th.head_rev_id,
                         lineage: None,
                     }
                     .into());
                 }
-                if let Err(err) =
-                    queue::require_oldest_pending(tx, &scope.space_id, &input.thread, &input.input)
-                        .await
-                {
-                    consume_taint.discard();
-                    return Err(err);
-                }
+                queue::require_oldest_pending(tx, &scope.space_id, &input.thread, &input.input)
+                    .await?;
 
                 let queued_leaf =
                     ThreadEntrySeq::new(u64::try_from(queued_raw).map_err(|_| {
@@ -3854,14 +3890,12 @@ async fn consume_chat_input_impl(
                         load_entry_depth_tx(tx, &scope.space_id, &input.thread, input.current_leaf)
                             .await?
                     else {
-                        consume_taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
                     };
                     let Some(queued_depth) =
                         load_entry_depth_tx(tx, &scope.space_id, &input.thread, queued_leaf)
                             .await?
                     else {
-                        consume_taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
                     };
                     if cur_depth < queued_depth {
@@ -3895,7 +3929,10 @@ async fn consume_chat_input_impl(
                     };
                     let resp_bytes = CanonicalStore::encode_command_outcome(&stored)?;
                     let cmd_id = new_prefixed_hex_id("cmd_")?;
-                    item_ctx.record_delivery_taint(auth.clone(), consume_taint);
+                    item_ctx.record_delivery_taint(
+                        auth.clone(),
+                        notarium_core::auth::PendingTaint::from_bits(consume_taint_bits),
+                    );
                     return Ok(ItemCommitArtifacts {
                         command_id: cmd_id,
                         command_kind: "consume_chat_input".to_owned(),
@@ -3933,13 +3970,43 @@ async fn consume_chat_input_impl(
                 )
                 .await?;
 
-                let effective_tainted =
-                    th.taint_mask() != 0 || auth.taint().is_tainted() || skip.parent_tainted;
+                let author = PrincipalId::parse(&author_raw).map_err(|_| {
+                    internal_not_committed("corrupt_pending_author", "invalid PrincipalId")
+                })?;
+                let verified_blob_digest = if inline_opt.is_none() {
+                    let Some(b) = blob_opt else {
+                        return Err(internal_not_committed(
+                            "corrupt_pending_body",
+                            "pending input missing body",
+                        ));
+                    };
+                    let arr: [u8; 32] = b.try_into().map_err(|_| {
+                        internal_not_committed("corrupt_pending_digest", "digest != 32B")
+                    })?;
+                    let digest = ContentDigest::from_bytes(arr);
+                    let meta =
+                        crate::blobs::load_active_blob_meta_tx(tx, &scope.space_id, digest).await?;
+                    if meta.raw_size > ChatInputBody::MAX_ENTRY_BYTES as u64 {
+                        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+                    }
+                    Some(digest)
+                } else {
+                    None
+                };
+
+                // Single authoritative snapshot of ambient caller taint after all read-`.await`
+                // steps and strictly before allocating sequence numbers or mutating DB state.
+                let caller_taint_bits = auth.taint().bits();
+                let mut new_taint_bits: u32 =
+                    th.taint_mask() | caller_taint_bits | consume_taint_bits;
+                if skip.parent_tainted && new_taint_bits == 0 {
+                    new_taint_bits |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
+                }
+                let effective_tainted = new_taint_bits != 0;
                 if effective_tainted
                     && (th.kind == ChatThreadKind::SpaceGroup
                         || live_space.space.kind == SpaceKind::Shared)
                 {
-                    consume_taint.discard();
                     return Err(DomainError::CrossSpaceTainted.into());
                 }
 
@@ -3951,9 +4018,6 @@ async fn consume_chat_input_impl(
                     th.project_folder.as_ref(),
                     effective_tainted,
                 )?;
-                let author = PrincipalId::parse(&author_raw).map_err(|_| {
-                    internal_not_committed("corrupt_pending_author", "invalid PrincipalId")
-                })?;
                 let entry_seq = th.next_entry_seq;
                 let next_entry_seq = entry_seq.checked_next()?;
                 let seq = item_ctx.alloc_next_seq()?;
@@ -3965,16 +4029,7 @@ async fn consume_chat_input_impl(
 
                 let (inline_for_entry, digest_opt, body_out) = if let Some(txt) = inline_opt {
                     (Some(txt.clone()), None, ChatBody::Inline(txt))
-                } else if let Some(b) = blob_opt {
-                    let arr: [u8; 32] = b.try_into().map_err(|_| {
-                        internal_not_committed("corrupt_pending_digest", "digest != 32B")
-                    })?;
-                    let digest = ContentDigest::from_bytes(arr);
-                    let meta =
-                        crate::blobs::load_active_blob_meta_tx(tx, &scope.space_id, digest).await?;
-                    if meta.raw_size > ChatInputBody::MAX_ENTRY_BYTES as u64 {
-                        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
-                    }
+                } else if let Some(digest) = verified_blob_digest {
                     let entry_owner = format!("{}:{}", input.thread.as_str(), entry_seq.get());
                     bind_existing_active_blob_ref_tx(
                         tx,
@@ -4065,12 +4120,7 @@ async fn consume_chat_input_impl(
                     }
                 }
 
-                let mut new_taint_bits: u32 =
-                    th.taint_mask() | auth.taint().bits() | consume_taint.bits();
-                if skip.parent_tainted && new_taint_bits == 0 {
-                    new_taint_bits |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
-                }
-                let thread_tainted = new_taint_bits != 0;
+                let thread_tainted = effective_tainted;
                 let taint_mask = i64::from(new_taint_bits);
                 update_thread_after_append_tx(
                     tx,
@@ -4095,6 +4145,7 @@ async fn consume_chat_input_impl(
                         title: th.title.clone(),
                         head_leaf_seq: entry_seq,
                         tainted: thread_tainted,
+                        taint_mask: new_taint_bits,
                     },
                 ))
                 .encode()?;
@@ -4159,7 +4210,10 @@ async fn consume_chat_input_impl(
                     Vec::new(),
                 )?;
 
-                item_ctx.record_delivery_taint(auth.clone(), consume_taint);
+                item_ctx.record_delivery_taint(
+                    auth.clone(),
+                    notarium_core::auth::PendingTaint::from_bits(new_taint_bits),
+                );
                 Ok(ItemCommitArtifacts {
                     command_id: cmd_id,
                     command_kind: "consume_chat_input".to_owned(),
@@ -4187,15 +4241,7 @@ async fn consume_chat_input_impl(
         .await;
     match result {
         Ok((stored, replayed)) => Ok(stored.into_committed_with_replay(replayed)),
-        Err(err) => {
-            let bits = conflict_taint_bits.load(std::sync::atomic::Ordering::Acquire);
-            let pending = notarium_core::auth::PendingTaint::from_bits(bits);
-            if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
-                pending.discard();
-                return Err(deadline_err);
-            }
-            pending.finish_boundary(ctx.auth(), Err(err))
-        }
+        Err(err) => boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err),
     }
 }
 
@@ -4242,13 +4288,14 @@ async fn redact_chat_entry_impl(
         request.input.entry.get(),
         request.input.expected_thread_revision.as_str()
     );
+    let boundary = crate::runtime::taint::BoundaryTaint::new();
     let idemp =
         derive_command_identity_spec(&ctx, &request.identity, "redact_chat_entry", fp.as_bytes())
             .with_preconditions(&request.preconditions)
-            .for_chat(ctx.auth(), &request.input.thread, Vec::new());
+            .for_chat(ctx.auth(), &request.input.thread, Vec::new(), &boundary);
 
-    if idemp.canonical_effect().is_none()
-        && let Some((replayed, replay_taint)) = deadline
+    if idemp.canonical_effect().is_none() {
+        let replayed = match deadline
             .prepare(&ctx.budget, || {
                 try_replay_completed_receipt_staged::<StoredCommittedRedactedChatV1>(
                     store,
@@ -4257,16 +4304,23 @@ async fn redact_chat_entry_impl(
                     Some(&ctx.budget),
                 )
             })
-            .await?
-    {
-        replay_taint.commit(ctx.auth());
-        let committed = replayed.into_committed(true);
-        store.inner.live_visibility.record_erasure(
-            committed.receipt.scope(),
-            committed.receipt.seq(),
-            false,
-        );
-        return Ok(committed);
+            .await
+        {
+            Ok(replayed) => replayed,
+            Err(err) => {
+                return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
+            }
+        };
+        if let Some((replayed, replay_taint)) = replayed {
+            replay_taint.commit(ctx.auth());
+            let committed = replayed.into_committed(true);
+            store.inner.live_visibility.record_erasure(
+                committed.receipt.scope(),
+                committed.receipt.seq(),
+                false,
+            );
+            return Ok(committed);
+        }
     }
 
     let scope = space_rec.scope.clone();
@@ -4279,8 +4333,7 @@ async fn redact_chat_entry_impl(
     let (attempted, first_attempt) = tokio::sync::oneshot::channel();
     let committed_in_writer = Arc::new(AtomicBool::new(false));
     let observe_commit = Arc::clone(&committed_in_writer);
-    let boundary_taint_bits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let observe_boundary_taint = std::sync::Arc::clone(&boundary_taint_bits);
+    let tx_boundary = boundary.clone();
     let intent = PreparedWriteIntent {
         scope: scope.clone(),
         active_epoch,
@@ -4298,8 +4351,7 @@ async fn redact_chat_entry_impl(
                 let th = load_thread_head_tx(tx, &scope.space_id, &input.thread).await?;
                 let redact_taint =
                     admit_thread(&auth, &live_space.space, &th, ThreadAccessMode::Mutate)?;
-                observe_boundary_taint
-                    .fetch_or(redact_taint.bits(), std::sync::atomic::Ordering::Release);
+                tx_boundary.stage_bits(redact_taint.bits());
                 if input.expected_thread_revision != th.head_rev_id {
                     redact_taint.discard();
                     return Err(DomainError::RevisionConflict {
@@ -4376,6 +4428,12 @@ async fn redact_chat_entry_impl(
                 let target_depth = u32::try_from(target_depth_raw).map_err(|_| {
                     internal_not_committed("corrupt_branch_depth", "invalid branch_depth")
                 })?;
+                let shared_or_group = th.kind == ChatThreadKind::SpaceGroup
+                    || live_space.space.kind == SpaceKind::Shared;
+                if shared_or_group && (th.taint_mask() | auth.taint().bits()) != 0 {
+                    redact_taint.discard();
+                    return Err(DomainError::CrossSpaceTainted.into());
+                }
 
                 let seq = item_ctx.alloc_next_seq()?;
                 let new_thread_rev = new_revision_id()?;
@@ -4549,6 +4607,7 @@ async fn redact_chat_entry_impl(
                     }
                 }
 
+                let th_taint_mask = th.taint_mask();
                 let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(
                     ThreadRevisionMetadata {
                         thread_id: th.thread_id.clone(),
@@ -4557,7 +4616,8 @@ async fn redact_chat_entry_impl(
                         project_folder_id: th.project_folder.clone(),
                         title: th.title.clone(),
                         head_leaf_seq: th.head_leaf_seq,
-                        tainted: th.taint_mask() != 0,
+                        tainted: th_taint_mask != 0,
+                        taint_mask: th_taint_mask,
                     },
                 ))
                 .encode()?;
@@ -4637,13 +4697,7 @@ async fn redact_chat_entry_impl(
     {
         Ok(ok) => ok,
         Err(err) => {
-            let bits = boundary_taint_bits.load(std::sync::atomic::Ordering::Acquire);
-            let pending = notarium_core::auth::PendingTaint::from_bits(bits);
-            if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
-                pending.discard();
-                return Err(deadline_err);
-            }
-            return pending.finish_boundary(ctx.auth(), Err(err));
+            return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
         }
     };
     let committed = stored.into_committed(replayed);
@@ -5456,4 +5510,233 @@ async fn mark_descendant_compactions_stale_tx(
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
+    use notarium_core::{
+        auth::{EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
+        classes::DocClass,
+        epoch::DataRoot,
+        ids::{
+            CommandKey, FolderId, GrantId, HistoryIncarnation, InstallationId, LeaseEpoch,
+            PrincipalId, RequestId, SpaceId,
+        },
+        ports::{CallBudget, Cancellation, ChatPort, Preconditions},
+        receipt::CommandIdentity,
+    };
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn validate_compaction_cut_enforces_hop_cap_and_allows_exact_depth_control() {
+        let dir = std::env::temp_dir().join(format!(
+            "notarium-compaction-hop-cap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = DataRoot::new(dir.clone());
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([0x65; 16]),
+            root,
+        ))
+        .await
+        .unwrap();
+
+        let owner = PrincipalId::from_bytes([0x65; 16]);
+        let scope = store
+            .create_space(CreateSpaceSpec {
+                space_id: SpaceId::from_bytes([0x65; 16]),
+                incarnation: HistoryIncarnation::from_bytes([0x65; 16]),
+                root_folder_id: FolderId::from_bytes([0x65; 16]),
+                slug: "hop-cap".into(),
+                kind: SpaceKind::Personal,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap()
+            .scope;
+        let grant = SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        };
+        let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([0x65; 16]),
+            BTreeMap::from([(scope.space_id.clone(), grant)]),
+            true,
+        ));
+        let ctx = SpaceContext::new(
+            auth,
+            scope.clone(),
+            CallBudget {
+                request: RequestId::from_bytes([0x65; 16]),
+                remaining: Duration::from_secs(10),
+                cancellation: Cancellation::default(),
+            },
+        )
+        .unwrap();
+
+        let thread = ChatThreadId::from_bytes([0x75; 16]);
+        store
+            .create_chat(
+                ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: scope.clone(),
+                        actor: owner.clone(),
+                        key: CommandKey::from_bytes([0x01; 16]),
+                        hash: ContentDigest::from_bytes([0x01; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateChat {
+                        thread: thread.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner: owner.clone(),
+                        project_folder: None,
+                        title: "Hop cap".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        // Build a 9-row chain (`e1 -> e2 -> ... -> e9`, 8 parent hops from `e9` to root `e1`).
+        let mut parent = ThreadEntrySeq::ZERO;
+        let mut first = ThreadEntrySeq::ZERO;
+        for step in 1u8..=9 {
+            let seq = store
+                .append_chat(
+                    ctx.clone(),
+                    Mutation {
+                        identity: CommandIdentity {
+                            scope: scope.clone(),
+                            actor: owner.clone(),
+                            key: CommandKey::from_bytes([step + 1; 16]),
+                            hash: ContentDigest::from_bytes([step + 1; 32]),
+                        },
+                        preconditions: Preconditions::default(),
+                        input: AppendChat {
+                            thread: thread.clone(),
+                            parent,
+                            kind: ChatEntryKind::Human,
+                            body: ChatInputBody::Text(format!("msg {step}")),
+                            referenced_notes: Vec::new(),
+                            tool_calls: Vec::new(),
+                            compacts_through: None,
+                            egress_delta: None,
+                            interruption: None,
+                            proposed_diff: None,
+                            proposed_effect: None,
+                            tainted: false,
+                        },
+                    },
+                )
+                .await
+                .unwrap()
+                .value
+                .seq;
+            if step == 1 {
+                first = seq;
+            }
+            parent = seq;
+        }
+        let tip = parent;
+        let space_id = scope.space_id.clone();
+
+        // Fallback walk with `max_walk_hops = 7` (< 8 hops to root) MUST fail with `BudgetExceeded`.
+        let capped_err = store
+            .with_read_tx(|tx| {
+                let space_id = space_id.clone();
+                let thread = thread.clone();
+                Box::pin(async move {
+                    let th = load_thread_head_tx(tx, &space_id, &thread).await?;
+                    validate_compaction_cut_tx_with_limits(
+                        tx,
+                        &space_id,
+                        &thread,
+                        &th,
+                        &Preconditions::default(),
+                        tip,
+                        9,
+                        first,
+                        None,
+                        0,
+                        7,
+                    )
+                    .await
+                })
+            })
+            .await;
+        assert!(
+            matches!(
+                capped_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::BudgetExceeded
+            ),
+            "fallback walk below chain depth must fail with BudgetExceeded, got {capped_err:?}"
+        );
+
+        // Exact-depth control: `max_walk_hops = 8` reaches root (`parent_seq IS NULL`) and succeeds.
+        store
+            .with_read_tx(|tx| {
+                let space_id = space_id.clone();
+                let thread = thread.clone();
+                Box::pin(async move {
+                    let th = load_thread_head_tx(tx, &space_id, &thread).await?;
+                    validate_compaction_cut_tx_with_limits(
+                        tx,
+                        &space_id,
+                        &thread,
+                        &th,
+                        &Preconditions::default(),
+                        tip,
+                        9,
+                        first,
+                        None,
+                        0,
+                        8,
+                    )
+                    .await
+                })
+            })
+            .await
+            .expect("exact-depth fallback walk must succeed");
+
+        // Fast-path control: with `max_fast_candidate_pages = 2`, no fallback walk is needed.
+        store
+            .with_read_tx(|tx| {
+                let space_id = space_id.clone();
+                let thread = thread.clone();
+                Box::pin(async move {
+                    let th = load_thread_head_tx(tx, &space_id, &thread).await?;
+                    validate_compaction_cut_tx_with_limits(
+                        tx,
+                        &space_id,
+                        &thread,
+                        &th,
+                        &Preconditions::default(),
+                        tip,
+                        9,
+                        first,
+                        None,
+                        2,
+                        3,
+                    )
+                    .await
+                })
+            })
+            .await
+            .expect("fast compaction candidate scan must succeed even with low fallback hop cap");
+
+        runtime.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

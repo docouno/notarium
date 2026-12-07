@@ -1,5 +1,6 @@
 pub(crate) mod disclosure;
 mod lease;
+pub(crate) mod taint;
 
 use std::{
     sync::{

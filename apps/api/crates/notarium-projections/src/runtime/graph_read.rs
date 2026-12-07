@@ -308,12 +308,21 @@ impl ProjectionEngine {
                 plan.result.nodes[position].card = Some(card.ok_or_else(stale)?);
             }
         }
-        let permit = cut.live.try_read()?;
-        if permit.head() != head {
-            lens_taint.discard();
-            return Err(stale());
-        }
-        let _admission = self.current_admission(cut.cut.generation)?;
+        let (permit, _admission) = match self
+            .finalize_delivery(
+                &cut.live,
+                &ctx.budget,
+                super::DeliveryAdmission::Generation(cut.cut.generation),
+                Some(head),
+            )
+            .await
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                lens_taint.discard();
+                return Err(error);
+            }
+        };
         authorize_graph_entry(&permit, ctx, &cut)?;
         lens_taint.commit(ctx.auth());
         Ok(plan.result)
@@ -472,7 +481,8 @@ impl ProjectionEngine {
         } else {
             None
         };
-        let _admission = self.current_admission(cut.cut.generation)?;
+        let _admission =
+            self.admit_delivery(super::DeliveryAdmission::Generation(cut.cut.generation))?;
         Ok(NoteLinkPage {
             cut: issued_cut,
             links,

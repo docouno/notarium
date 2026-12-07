@@ -224,10 +224,13 @@ impl ProjectionEngine {
             result = tokio::time::timeout(remaining, async {
                 let (mut verified, has_more) =
                     self.visible_backlinks(&staged, note, &target_cut, after, limit).await?;
-                let _admission = after
-                    .is_none()
-                    .then(|| self.current_admission(generation))
-                    .transpose()?;
+                #[cfg(any(test, feature = "test-support"))]
+                super::read::pause_after_read_payload(&target_cut, &staged).await;
+                let _admission = self.admit_delivery(if after.is_none() {
+                    super::DeliveryAdmission::Generation(generation)
+                } else {
+                    super::DeliveryAdmission::Continuation
+                })?;
                 // Commit target-Space and delivered source-Space taint strictly
                 // after final admission succeeds right before delivery.
                 let target = &verified

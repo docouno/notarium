@@ -587,6 +587,7 @@ impl CanonicalStore {
                             title: title_cl,
                             head_leaf_seq: leaf_seq,
                             tainted: false,
+                            taint_mask: 0,
                         },
                     ))
                     .encode()?;

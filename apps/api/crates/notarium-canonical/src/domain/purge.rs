@@ -1829,7 +1829,8 @@ async fn execute_sql_erasure_for_old_note_tx(
                     sqlx::query(
                         "UPDATE content_jobs
                          SET payload_msgpack = NULL, result_msgpack = NULL,
-                             artifacts_json = '[]', payload_erased_by_purge = 1
+                             artifacts_json = '[]', payload_erased_by_purge = 1,
+                             required_classes_mask = required_classes_mask | 2
                          WHERE space_id = ? AND job_id = ?",
                     )
                     .bind(scope.space_id.as_str())
@@ -1844,7 +1845,8 @@ async fn execute_sql_erasure_for_old_note_tx(
                     sqlx::query(
                         "UPDATE content_jobs
                          SET payload_msgpack = NULL, result_msgpack = NULL,
-                             artifacts_json = '[]', payload_erased_by_purge = 1
+                             artifacts_json = '[]', payload_erased_by_purge = 1,
+                             required_classes_mask = required_classes_mask | 2
                          WHERE space_id = $1 AND job_id = $2",
                     )
                     .bind(scope.space_id.as_str())

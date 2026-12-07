@@ -104,7 +104,7 @@ impl BoardCut {
         additional_notes: impl IntoIterator<Item = &'a NoteId>,
         deadline: &PlannerDeadline,
     ) -> Result<Self, PortError> {
-        let _ = engine.current_admission(engine.active_generation())?;
+        let _ = engine.admit_delivery(crate::runtime::DeliveryAdmission::Current)?;
         let views: BTreeSet<_> = views.into_iter().cloned().collect();
         let canonical = engine.canonical();
         let mut projection = engine.projection_context_for(ctx);
@@ -851,8 +851,8 @@ impl BoardCut {
         deadline: &PlannerDeadline,
     ) -> Result<LiveReadPermit, PortError> {
         deadline.check()?;
-        let _admission = engine.current_admission(engine.active_generation())?;
         let permit = engine.live_handle(&self.scope)?.try_read()?;
+        let _admission = engine.admit_delivery(crate::runtime::DeliveryAdmission::Current)?;
         if permit.space().lifecycle != SpaceLifecycle::Active {
             return Err(DomainError::ResourceNotFound.into());
         }

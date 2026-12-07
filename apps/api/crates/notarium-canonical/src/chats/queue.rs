@@ -98,7 +98,9 @@ pub(super) async fn claim(
     let owned = store.clone();
     let effect = ctx.canonical_effect().cloned();
     let post_auth = ctx.auth().clone();
-    let (outcome, pending_taint) = store
+    let boundary = crate::runtime::taint::BoundaryTaint::new();
+    let tx_boundary = boundary.clone();
+    let result = store
         .with_guarded_standalone_command(
             ctx.scope().space_id.clone(),
             None,
@@ -116,27 +118,28 @@ pub(super) async fn claim(
                         load_thread_head_tx(tx, &space.scope.space_id, &request.thread).await?;
                     let taint =
                         admit_thread(ctx.auth(), &space.space, &thread, ThreadAccessMode::Mutate)?;
+                    tx_boundary.stage(taint);
                     let current = thread.active_run_id.as_ref();
                     let valid_owner = use_current_claim(&thread, &owned, &space);
                     if current == Some(&request.run) && valid_owner {
-                        return Ok((ClaimChatRunOutcome::Claimed, taint));
+                        return Ok(ClaimChatRunOutcome::Claimed);
                     }
                     if let Some(current) = current
                         && (Some(current) != request.previous_run.as_ref() || !valid_owner)
                     {
-                        return Ok((ClaimChatRunOutcome::Busy(current.clone()), taint));
+                        return Ok(ClaimChatRunOutcome::Busy(current.clone()));
                     }
                     if current != request.previous_run.as_ref()
                         || thread.head_leaf_seq != request.expected_leaf
                     {
-                        return Ok((ClaimChatRunOutcome::Changed, taint));
+                        return Ok(ClaimChatRunOutcome::Changed);
                     }
                     if request.previous_run.is_some() {
                         let author = ctx.auth().principal();
                         let Some((base, mentions)) =
                             queued_human_leaf(tx, &space, &request, author).await?
                         else {
-                            return Ok((ClaimChatRunOutcome::Changed, taint));
+                            return Ok(ClaimChatRunOutcome::Changed);
                         };
                         if thread.kind == ChatThreadKind::SpaceGroup
                             && (mentions == 0
@@ -150,8 +153,13 @@ pub(super) async fn claim(
                                 )
                                 .await?)
                         {
-                            return Ok((ClaimChatRunOutcome::Changed, taint));
+                            return Ok(ClaimChatRunOutcome::Changed);
                         }
+                    }
+                    let shared_or_group = thread.kind == ChatThreadKind::SpaceGroup
+                        || space.space.kind == SpaceKind::Shared;
+                    if shared_or_group && (thread.taint_mask() | ctx.auth().taint().bits()) != 0 {
+                        return Err(DomainError::CrossSpaceTainted.into());
                     }
                     set_active(
                         tx,
@@ -161,14 +169,13 @@ pub(super) async fn claim(
                         &owned.inner.chat_run_generation,
                     )
                     .await?;
-                    Ok((ClaimChatRunOutcome::Claimed, taint))
+                    Ok(ClaimChatRunOutcome::Claimed)
                 })
             },
         )
         .await
-        .map_err(|error| crate::codec::retry_unknown_commit("claim_chat_run", error))?;
-    pending_taint.commit(&post_auth);
-    Ok(outcome)
+        .map_err(|error| crate::codec::retry_unknown_commit("claim_chat_run", error));
+    boundary.finish_with_deadline(&post_auth, &deadline, &budget, result)
 }
 
 async fn queued_human_leaf(
@@ -244,15 +251,17 @@ pub(super) async fn finish(
     let owned = store.clone();
     let effect = ctx.canonical_effect().cloned();
     let post_auth = ctx.auth().clone();
-    let (outcome, pending_taint) = store
+    let boundary = crate::runtime::taint::BoundaryTaint::new();
+    let tx_boundary = boundary.clone();
+    let result = store
         .with_guarded_standalone_command(
             ctx.scope().space_id.clone(),
             None,
             Some((&budget, deadline)),
             effect,
-            move |(outcome, cleanup, taint)| {
+            move |(outcome, cleanup)| {
                 drop(cleanup);
-                Ok((outcome, taint))
+                Ok(outcome)
             },
             move |tx, effect| {
                 Box::pin(async move {
@@ -304,6 +313,7 @@ pub(super) async fn finish(
                             pending_taint.discard();
                             return Err(DomainError::ResourceNotFound.into());
                         }
+                        tx_boundary.stage(pending_taint);
                         let outcome = if thread.active_run_id.is_none() {
                             FinishChatRunOutcome::Cleared
                         } else {
@@ -315,9 +325,9 @@ pub(super) async fn finish(
                                 cancelled_inputs,
                             },
                             None,
-                            pending_taint,
                         ));
                     }
+                    tx_boundary.stage(pending_taint);
                     if thread.active_run_id.is_none() {
                         let cancelled_inputs = cancelled_inputs_for_run(
                             tx,
@@ -332,7 +342,6 @@ pub(super) async fn finish(
                                 cancelled_inputs,
                             },
                             None,
-                            pending_taint,
                         ));
                     }
                     if thread.active_run_id.as_ref() != Some(&request.expected_run) {
@@ -349,7 +358,6 @@ pub(super) async fn finish(
                                 cancelled_inputs,
                             },
                             None,
-                            pending_taint,
                         ));
                     }
                     let expect_current_owner = matches!(
@@ -357,7 +365,6 @@ pub(super) async fn finish(
                         FinishMode::ActiveOwner | FinishMode::ReclaimLocalAbandoned
                     );
                     if valid_owner != expect_current_owner {
-                        pending_taint.discard();
                         return Err(
                             DomainError::validation(ValidationReason::InvalidAuthority).into()
                         );
@@ -370,7 +377,6 @@ pub(super) async fn finish(
                             .active_run_epoch
                             .is_some_and(|epoch| epoch >= space.active_epoch)
                     {
-                        pending_taint.discard();
                         return Err(
                             DomainError::validation(ValidationReason::InvalidAuthority).into()
                         );
@@ -383,7 +389,6 @@ pub(super) async fn finish(
                                 cancelled_inputs: Vec::new(),
                             },
                             None,
-                            pending_taint,
                         ));
                     }
                     let mut zero_refs = Vec::new();
@@ -416,15 +421,13 @@ pub(super) async fn finish(
                             cancelled_inputs,
                         },
                         cleanup,
-                        pending_taint,
                     ))
                 })
             },
         )
         .await
-        .map_err(|error| crate::codec::retry_unknown_commit("finish_chat_run", error))?;
-    pending_taint.commit(&post_auth);
-    Ok(outcome)
+        .map_err(|error| crate::codec::retry_unknown_commit("finish_chat_run", error));
+    boundary.finish_with_deadline(&post_auth, &deadline, &budget, result)
 }
 
 pub(super) async fn list_pending(
@@ -441,7 +444,9 @@ pub(super) async fn list_pending(
     let budget = ctx.budget.clone();
     let auth = ctx.auth().clone();
     let owned = store.clone();
-    let (rows, pending_taint) = store
+    let boundary = crate::runtime::taint::BoundaryTaint::new();
+    let tx_boundary = boundary.clone();
+    let rows_res = store
         .with_read_tx_budget(Some(&budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
@@ -457,29 +462,26 @@ pub(super) async fn list_pending(
                     &thread,
                     ThreadAccessMode::ClaimLifecycle,
                 )?;
-                if let Err(err) = authorize_run_claim(&owned, &space, &thread, &run) {
-                    thread_taint.discard();
-                    return Err(err);
-                }
-                let rows = pending_rows(tx, &scope.space_id, &thread_id).await?;
-                Ok((rows, thread_taint))
+                tx_boundary.stage(thread_taint);
+                authorize_run_claim(&owned, &space, &thread, &run)?;
+                pending_rows(tx, &scope.space_id, &thread_id).await
             })
         })
-        .await?;
-    let queued = rows
-        .into_iter()
-        .map(|(id, author, leaf, run, mentions)| {
-            Ok(QueuedChatInput {
-                id: PendingInputId::parse(&id)?,
-                sender: PrincipalId::parse(&author)?,
-                queued_base_leaf: seq_from_db(leaf)?,
-                in_flight_run: AgentRunId::parse(&run)?,
-                mentions_agent: mentions != 0,
+        .await;
+    let queued = rows_res.and_then(|rows| {
+        rows.into_iter()
+            .map(|(id, author, leaf, run, mentions)| {
+                Ok(QueuedChatInput {
+                    id: PendingInputId::parse(&id)?,
+                    sender: PrincipalId::parse(&author)?,
+                    queued_base_leaf: seq_from_db(leaf)?,
+                    in_flight_run: AgentRunId::parse(&run)?,
+                    mentions_agent: mentions != 0,
+                })
             })
-        })
-        .collect::<Result<Vec<_>, PortError>>()?;
-    pending_taint.commit(ctx.auth());
-    Ok(queued)
+            .collect::<Result<Vec<_>, PortError>>()
+    });
+    boundary.finish(ctx.auth(), queued)
 }
 
 pub(super) async fn dismiss_pending(
@@ -501,15 +503,17 @@ pub(super) async fn dismiss_pending(
     let owned = store.clone();
     let effect = ctx.canonical_effect().cloned();
     let post_auth = ctx.auth().clone();
-    let (changed, pending_taint) = store
+    let boundary = crate::runtime::taint::BoundaryTaint::new();
+    let tx_boundary = boundary.clone();
+    let result = store
         .with_guarded_standalone_command(
             ctx.scope().space_id.clone(),
             None,
             Some((&budget, deadline)),
             effect,
-            |(changed, cleanup, taint)| {
+            |(changed, cleanup)| {
                 drop(cleanup);
-                Ok((changed, taint))
+                Ok(changed)
             },
             move |tx, effect| {
                 Box::pin(async move {
@@ -520,28 +524,31 @@ pub(super) async fn dismiss_pending(
                     authorize_chat_write_on_space(ctx.auth(), &space.space)?;
                     let thread =
                         load_thread_head_tx(tx, &space.scope.space_id, &request.thread).await?;
-                    let pending_taint = if let PrincipalKind::AgentRun(id) = ctx.auth().kind() {
+                    if let PrincipalKind::AgentRun(id) = ctx.auth().kind() {
                         let taint = admit_thread(
                             ctx.auth(),
                             &space.space,
                             &thread,
                             ThreadAccessMode::ClaimLifecycle,
                         )?;
-                        if let Err(err) = authorize_run_claim(&owned, &space, &thread, id) {
-                            taint.discard();
-                            return Err(err);
-                        }
-                        taint
+                        tx_boundary.stage(taint);
+                        authorize_run_claim(&owned, &space, &thread, id)?;
                     } else {
-                        admit_thread(ctx.auth(), &space.space, &thread, ThreadAccessMode::Mutate)?
-                    };
+                        let taint = admit_thread(
+                            ctx.auth(),
+                            &space.space,
+                            &thread,
+                            ThreadAccessMode::Mutate,
+                        )?;
+                        tx_boundary.stage(taint);
+                    }
                     let Some((_, author, _, run, _)) =
                         pending_rows(tx, &space.scope.space_id, &request.thread)
                             .await?
                             .into_iter()
                             .find(|row| row.0 == request.input.as_str())
                     else {
-                        return Ok((false, None, pending_taint));
+                        return Ok((false, None));
                     };
                     let active_id = thread.active_run_id.as_ref().map(AgentRunId::as_str);
                     let stale = active_id != Some(run.as_str());
@@ -566,7 +573,6 @@ pub(super) async fn dismiss_pending(
                         _ => false,
                     };
                     if !allowed {
-                        pending_taint.discard();
                         return Err(DomainError::ResourceNotFound.into());
                     }
                     let zero_refs = cancel_input(
@@ -578,14 +584,13 @@ pub(super) async fn dismiss_pending(
                     )
                     .await?;
                     let cleanup = cleanup_refs(&owned, tx, &space, zero_refs).await?;
-                    Ok((true, cleanup, pending_taint))
+                    Ok((true, cleanup))
                 })
             },
         )
         .await
-        .map_err(|error| crate::codec::retry_unknown_commit("dismiss_chat_input", error))?;
-    pending_taint.commit(&post_auth);
-    Ok(changed)
+        .map_err(|error| crate::codec::retry_unknown_commit("dismiss_chat_input", error));
+    boundary.finish_with_deadline(&post_auth, &deadline, &budget, result)
 }
 
 pub(super) async fn require_oldest_pending(

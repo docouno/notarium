@@ -5727,10 +5727,30 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
             "foreign-Space empty-notes future-cutoff InvalidCutoff must commit external taint"
         );
 
-        // Concurrent canonical writes during `query_view(Continue)` and `list_notes(Continue)`:
-        // `pre_permit` MUST be dropped before `reads.get` / `.await` so a concurrent writer
-        // waiting on `LiveVisibilityFence::for_write` can NEVER trigger re-entrant RwLock
-        // self-deadlock or spurious `NotReady` during pagination.
+        // Deterministic pause-hook deadlock proofs for `list_notes(Continue)` and
+        // `query_view(Continue)`: pause each continuation mid-read (`AfterReadPayload`),
+        // then commit a canonical write BEFORE resuming the pause. If `pre_permit` were
+        // held across `notes_page`/`view_page` (or `publication` across `live.read()`),
+        // the canonical writer (`LiveVisibilityFence::for_write`) would deterministically
+        // deadlock until the timeout fires.
+        let (cont_dir, _) = create_folder(&store, &owner_a, None, "cont-pause-dir", false).await;
+        store
+            .create_note(
+                owner_a.clone(),
+                mutation(
+                    &owner_a,
+                    CreateNote {
+                        folder_page: true,
+                        note: NoteId::from_bytes([0xC8; 16]),
+                        parent: Some(cont_dir.clone()),
+                        slug: "index".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "---\ntitle: Cont Cover\n---\n\ncover body\n".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
         for idx in 0..4u8 {
             store
                 .create_note(
@@ -5742,7 +5762,7 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
                             note: NoteId::from_bytes([
                                 0xC9, idx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
                             ]),
-                            parent: None,
+                            parent: Some(cont_dir.clone()),
                             slug: format!("cont-race-note-{idx}"),
                             class: DocClass::UserDoc,
                             carrier: format!(
@@ -5766,334 +5786,477 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
         .await;
         sync(&store, &runtime, &scope_a).await;
 
-        let writer_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writer_commits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let writer_stop_cl = std::sync::Arc::clone(&writer_stop);
-        let writer_counter = std::sync::Arc::clone(&writer_commits);
-        let writer_store = store.clone();
-        let writer_ctx = owner_a.clone();
-        let writer_handle = tokio::spawn(async move {
-            let mut n = 0u16;
-            while !writer_stop_cl.load(std::sync::atomic::Ordering::Acquire) {
-                n = n.wrapping_add(1);
-                let res = writer_store
-                    .create_note(
-                        writer_ctx.clone(),
-                        mutation(
-                            &writer_ctx,
-                            CreateNote {
-                                folder_page: false,
-                                note: NoteId::from_bytes([
-                                    0xCA,
-                                    (n >> 8) as u8,
-                                    n as u8,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    0,
-                                    1,
-                                ]),
-                                parent: None,
-                                slug: format!("concurrent-writer-{n}"),
-                                class: DocClass::UserDoc,
-                                carrier: format!("---\ntitle: Writer {n}\n---\n\nbody\n"),
-                            },
-                        ),
-                    )
-                    .await;
-                if res.is_ok() {
-                    writer_counter.fetch_add(1, std::sync::atomic::Ordering::Release);
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        });
-
-        let is_transient_contention = |err: &PortError| {
-            matches!(
-                err,
-                PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                    if matches!(
-                        diagnostic.reason,
-                        notarium_core::error::ValidationReason::NotReady
-                            | notarium_core::error::ValidationReason::CursorStale
-                    )
+        // 1. `list_notes(Continue)` with `folder_page: true` cover note -> hits `AfterReadPayload`.
+        let list_page1 = runtime
+            .engine()
+            .list_notes(
+                owner_a.clone(),
+                ReadRequest::Open {
+                    query: NoteQuery {
+                        tag: None,
+                        folder: Some(cont_dir.clone()),
+                        recursive: false,
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                        lifecycle: LifecycleMask::Active,
+                        filter: empty_filter(),
+                        sort: SortSpec::new(vec![SortKey {
+                            column: SortColumn::UpdatedAt,
+                            direction: Direction::Desc,
+                        }])
+                        .unwrap(),
+                        limit: PageLimit::new(2).unwrap(),
+                    },
+                    causal: CausalBasis::Await(AwaitWatermarks::default()),
+                },
             )
-        };
-
-        let mut list_ok = 0usize;
-        let mut view_ok = 0usize;
-        for _ in 0..48 {
-            if list_ok < 4 {
-                let list_page1 = match runtime
-                    .engine()
-                    .list_notes(
-                        owner_a.clone(),
-                        ReadRequest::Open {
-                            query: NoteQuery {
-                                tag: None,
-                                folder: None,
-                                recursive: false,
-                                classes: BTreeSet::from([DocClass::UserDoc]),
-                                lifecycle: LifecycleMask::Active,
-                                filter: empty_filter(),
-                                sort: SortSpec::new(vec![SortKey {
-                                    column: SortColumn::UpdatedAt,
-                                    direction: Direction::Desc,
-                                }])
-                                .unwrap(),
-                                limit: PageLimit::new(2).unwrap(),
-                            },
-                            causal: CausalBasis::Await(AwaitWatermarks::default()),
-                        },
-                    )
-                    .await
-                {
-                    Ok(page) => page,
-                    Err(err) if is_transient_contention(&err) => {
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                        continue;
-                    }
-                    Err(err) => {
-                        panic!(
-                            "list_notes Open failed unexpectedly under concurrent writes: {err:?}"
-                        )
-                    }
-                };
-                let list_cursor = list_page1
-                    .children
-                    .next
-                    .expect("list_notes Open must return continuation cursor");
-                match tokio::time::timeout(
-                    Duration::from_secs(5),
-                    runtime.engine().list_notes(
-                        owner_a.clone(),
-                        ReadRequest::Continue {
-                            cursor: list_cursor,
-                        },
-                    ),
-                )
-                .await
-                .expect("list_notes Continue must not self-deadlock under concurrent writes")
-                {
-                    Ok(page) => {
-                        assert!(!page.children.items.is_empty());
-                        list_ok += 1;
-                    }
-                    Err(err) if is_transient_contention(&err) => {
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                    }
-                    Err(err) => {
-                        panic!(
-                            "list_notes Continue failed unexpectedly under concurrent writes: {err:?}"
-                        )
-                    }
-                }
-            }
-
-            if view_ok < 4 {
-                let view_page1 = match runtime
-                    .engine()
-                    .query_view(
-                        owner_a.clone(),
-                        ReadRequest::Open {
-                            query: ViewQuery {
-                                view: ViewRef {
-                                    note: race_view_note.note.clone(),
-                                    key: race_view_key.clone(),
-                                },
-                                filter: empty_filter(),
-                                sort: None,
-                                group_by: None,
-                                limit: PageLimit::new(2).unwrap(),
-                            },
-                            causal: CausalBasis::Await(AwaitWatermarks::default()),
-                        },
-                    )
-                    .await
-                {
-                    Ok(page) => page,
-                    Err(err) if is_transient_contention(&err) => {
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                        continue;
-                    }
-                    Err(err) => {
-                        panic!(
-                            "query_view Open failed unexpectedly under concurrent writes: {err:?}"
-                        )
-                    }
-                };
-                let view_cursor = view_page1
-                    .rows
-                    .next
-                    .expect("query_view Open must return continuation cursor");
-                match tokio::time::timeout(
-                    Duration::from_secs(5),
-                    runtime.engine().query_view(
-                        owner_a.clone(),
-                        ReadRequest::Continue {
-                            cursor: view_cursor,
-                        },
-                    ),
-                )
-                .await
-                .expect("query_view Continue must not self-deadlock under concurrent writes")
-                {
-                    Ok(page) => {
-                        assert!(!page.rows.items.is_empty());
-                        view_ok += 1;
-                    }
-                    Err(err) if is_transient_contention(&err) => {
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                    }
-                    Err(err) => {
-                        panic!(
-                            "query_view Continue failed unexpectedly under concurrent writes: {err:?}"
-                        )
-                    }
-                }
-            }
-
-            if list_ok >= 4 && view_ok >= 4 {
-                break;
-            }
-        }
-        assert!(
-            list_ok >= 4 && view_ok >= 4,
-            "Continue reads must succeed under concurrent writes (list_ok={list_ok}, view_ok={view_ok})"
-        );
-
-        writer_stop.store(true, std::sync::atomic::Ordering::Release);
-        tokio::time::timeout(Duration::from_secs(5), writer_handle)
             .await
-            .expect("concurrent writer must not deadlock behind Continue readers")
             .unwrap();
         assert!(
-            writer_commits.load(std::sync::atomic::Ordering::Acquire) > 0,
-            "concurrent writer must have committed notes during Continue reads"
+            list_page1.page.is_some(),
+            "folder cover note must be hydrated so AfterReadPayload fires deterministically"
+        );
+        let list_cursor = list_page1
+            .children
+            .next
+            .expect("list_notes Open must return continuation cursor");
+        let mut list_pause = runtime
+            .engine()
+            .pause_after_read_payload_for_test(&scope_a)
+            .unwrap();
+        let engine_for_list = runtime.engine();
+        let list_req = engine_for_list.list_notes(
+            owner_a.clone(),
+            ReadRequest::Continue {
+                cursor: list_cursor,
+            },
+        );
+        let (list_cont_res, ()) = tokio::join!(list_req, async {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                list_pause.reached_feed_boundary_for_test(),
+            )
+            .await
+            .expect("list_notes(Continue) must reach AfterReadPayload pause hook")
+            .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                store.create_note(
+                    owner_a.clone(),
+                    mutation(
+                        &owner_a,
+                        CreateNote {
+                            folder_page: false,
+                            note: NoteId::from_bytes([0xCB; 16]),
+                            parent: Some(cont_dir.clone()),
+                            slug: "deterministic-list-writer".into(),
+                            class: DocClass::UserDoc,
+                            carrier: "---\ntitle: Writer\n---\n\nbody\n".into(),
+                        },
+                    ),
+                ),
+            )
+            .await
+            .expect("canonical writer must NOT deadlock behind paused list_notes(Continue)")
+            .unwrap();
+            list_pause.resume_for_test().await.unwrap();
+        });
+        assert!(
+            matches!(
+                list_cont_res,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+            ),
+            "resumed list_notes(Continue) after concurrent write must fail CursorStale, got {list_cont_res:?}"
         );
 
-        // Also stress direct simultaneous overlap (`tokio::join!`) of a write and
-        // `list_notes(Continue)` / `query_view(Continue)` to guarantee zero RwLock self-deadlock.
+        // 2. `query_view(Continue)` -> hits `AfterReadPayload` in `view_page`.
         sync(&store, &runtime, &scope_a).await;
-        for j in 0u8..4 {
-            let lp1 = runtime
-                .engine()
-                .list_notes(
-                    owner_a.clone(),
-                    ReadRequest::Open {
-                        query: NoteQuery {
-                            tag: None,
-                            folder: None,
-                            recursive: false,
-                            classes: BTreeSet::from([DocClass::UserDoc]),
-                            lifecycle: LifecycleMask::Active,
-                            filter: empty_filter(),
-                            sort: SortSpec::new(vec![SortKey {
-                                column: SortColumn::UpdatedAt,
-                                direction: Direction::Desc,
-                            }])
-                            .unwrap(),
-                            limit: PageLimit::new(2).unwrap(),
+        let view_page1 = runtime
+            .engine()
+            .query_view(
+                owner_a.clone(),
+                ReadRequest::Open {
+                    query: ViewQuery {
+                        view: ViewRef {
+                            note: race_view_note.note.clone(),
+                            key: race_view_key.clone(),
                         },
-                        causal: CausalBasis::Await(AwaitWatermarks::default()),
+                        filter: empty_filter(),
+                        sort: None,
+                        group_by: None,
+                        limit: PageLimit::new(2).unwrap(),
                     },
-                )
-                .await
-                .unwrap();
-            let lc = lp1.children.next.unwrap();
-            let (w_res, r_res) = tokio::time::timeout(Duration::from_secs(5), async {
-                let engine = runtime.engine();
-                tokio::join!(
-                    store.create_note(
-                        owner_a.clone(),
-                        mutation(
-                            &owner_a,
-                            CreateNote {
-                                folder_page: false,
-                                note: NoteId::from_bytes([
-                                    0xCB, j, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
-                                ]),
-                                parent: None,
-                                slug: format!("join-list-writer-{j}"),
-                                class: DocClass::UserDoc,
-                                carrier: format!("---\ntitle: Join List {j}\n---\n\nbody\n"),
-                            },
-                        ),
-                    ),
-                    engine.list_notes(owner_a.clone(), ReadRequest::Continue { cursor: lc },),
-                )
-            })
+                    causal: CausalBasis::Await(AwaitWatermarks::default()),
+                },
+            )
             .await
-            .expect("simultaneous write + list_notes(Continue) must never deadlock");
-            w_res.unwrap();
-            if let Err(err) = r_res {
-                assert!(
-                    is_transient_contention(&err),
-                    "unexpected list_notes(Continue) error during join: {err:?}"
-                );
-            }
+            .unwrap();
+        let view_cursor = view_page1
+            .rows
+            .next
+            .expect("query_view Open must return continuation cursor");
+        let mut view_pause = runtime
+            .engine()
+            .pause_after_read_payload_for_test(&scope_a)
+            .unwrap();
+        let engine_for_view = runtime.engine();
+        let view_req = engine_for_view.query_view(
+            owner_a.clone(),
+            ReadRequest::Continue {
+                cursor: view_cursor,
+            },
+        );
+        let (view_cont_res, ()) = tokio::join!(view_req, async {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                view_pause.reached_feed_boundary_for_test(),
+            )
+            .await
+            .expect("query_view(Continue) must reach AfterReadPayload pause hook")
+            .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                store.create_note(
+                    owner_a.clone(),
+                    mutation(
+                        &owner_a,
+                        CreateNote {
+                            folder_page: false,
+                            note: NoteId::from_bytes([0xCC; 16]),
+                            parent: None,
+                            slug: "deterministic-view-writer".into(),
+                            class: DocClass::UserDoc,
+                            carrier: "---\ntitle: View Writer\n---\n\nbody\n".into(),
+                        },
+                    ),
+                ),
+            )
+            .await
+            .expect("canonical writer must NOT deadlock behind paused query_view(Continue)")
+            .unwrap();
+            view_pause.resume_for_test().await.unwrap();
+        });
+        assert!(
+            matches!(
+                view_cont_res,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+            ),
+            "resumed query_view(Continue) after concurrent write must fail CursorStale, got {view_cont_res:?}"
+        );
+    }
 
-            let vp1 = runtime
-                .engine()
-                .query_view(
-                    owner_a.clone(),
-                    ReadRequest::Open {
-                        query: ViewQuery {
-                            view: ViewRef {
-                                note: race_view_note.note.clone(),
-                                key: race_view_key.clone(),
-                            },
-                            filter: empty_filter(),
-                            sort: None,
-                            group_by: None,
-                            limit: PageLimit::new(2).unwrap(),
-                        },
-                        causal: CausalBasis::Await(AwaitWatermarks::default()),
-                    },
-                )
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn continue_reads_fail_closed_when_admissions_permanently_closed() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+
+    let principal = PrincipalId::from_bytes(rand16());
+    let make_space = |slug: &str| {
+        let store = store.clone();
+        let principal = principal.clone();
+        let slug = slug.to_owned();
+        async move {
+            let scope = HistoryScope {
+                space_id: SpaceId::from_bytes(rand16()),
+                incarnation: HistoryIncarnation::from_bytes(rand16()),
+            };
+            store
+                .create_space(CreateSpaceSpec {
+                    space_id: scope.space_id.clone(),
+                    incarnation: scope.incarnation,
+                    root_folder_id: FolderId::from_bytes(rand16()),
+                    slug,
+                    kind: SpaceKind::Personal,
+                    owner: principal.clone(),
+                    active_epoch: LeaseEpoch::new(1).unwrap(),
+                    initial_last_seq: SpaceSeq::ZERO,
+                    created_at: None,
+                })
                 .await
                 .unwrap();
-            let vc = vp1.rows.next.unwrap();
-            let (w_res, r_res) = tokio::time::timeout(Duration::from_secs(5), async {
-                let engine = runtime.engine();
-                tokio::join!(
-                    store.create_note(
-                        owner_a.clone(),
-                        mutation(
-                            &owner_a,
-                            CreateNote {
-                                folder_page: false,
-                                note: NoteId::from_bytes([
-                                    0xCC, j, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
-                                ]),
-                                parent: None,
-                                slug: format!("join-view-writer-{j}"),
-                                class: DocClass::UserDoc,
-                                carrier: format!("---\ntitle: Join View {j}\n---\n\nbody\n"),
-                            },
-                        ),
-                    ),
-                    engine.query_view(owner_a.clone(), ReadRequest::Continue { cursor: vc },),
-                )
-            })
-            .await
-            .expect("simultaneous write + query_view(Continue) must never deadlock");
-            w_res.unwrap();
-            if let Err(err) = r_res {
-                assert!(
-                    is_transient_contention(&err),
-                    "unexpected query_view(Continue) error during join: {err:?}"
-                );
-            }
+            let ctx = owner_ctx(&scope, &principal);
+            (scope, ctx)
         }
+    };
+
+    // 1. Space for `list_notes(Continue)` (with `folder_page: true` cover note)
+    let (scope_list, ctx_list) = make_space("close-list").await;
+    let (list_dir, _) = create_folder(&store, &ctx_list, None, "docs", false).await;
+    store
+        .create_note(
+            ctx_list.clone(),
+            mutation(
+                &ctx_list,
+                CreateNote {
+                    folder_page: true,
+                    note: NoteId::from_bytes(rand16()),
+                    parent: Some(list_dir.clone()),
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "---\ntitle: Cover\n---\n\ncover\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    for i in 0..3u8 {
+        create_note(
+            &store,
+            &ctx_list,
+            Some(list_dir.clone()),
+            &format!("list-item-{i}"),
+            DocClass::UserDoc,
+            format!("---\ntitle: List {i}\n---\n\nbody\n"),
+        )
+        .await;
+    }
+
+    // 2. Space for `query_view(Continue)`
+    let (scope_view, ctx_view) = make_space("close-view").await;
+    for i in 0..3u8 {
+        create_note(
+            &store,
+            &ctx_view,
+            None,
+            &format!("view-item-{i}"),
+            DocClass::UserDoc,
+            format!("---\ntitle: View {i}\n---\n\nbody\n"),
+        )
+        .await;
+    }
+    let view_key = ViewKey::from_bytes(rand16());
+    let view_note = create_note(
+        &store,
+        &ctx_view,
+        None,
+        "close-view-def",
+        DocClass::UserDoc,
+        format!("```nota\nid: {view_key}\ntype: table\nsource: {{scope: space}}\n```\n"),
+    )
+    .await;
+
+    // 3. Space for `chat_backlinks_page(after = Some)`
+    let (scope_bl, ctx_bl) = make_space("close-backlinks").await;
+    let target_note = create_note(
+        &store,
+        &ctx_bl,
+        None,
+        "bl-target",
+        DocClass::UserDoc,
+        "---\ntitle: Target\n---\n\nbody\n".into(),
+    )
+    .await;
+    let thread_id = ChatThreadId::from_bytes(rand16());
+    store
+        .create_chat(
+            ctx_bl.clone(),
+            mutation(
+                &ctx_bl,
+                CreateChat {
+                    thread: thread_id.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: principal.clone(),
+                    project_folder: None,
+                    title: "Backlink Thread".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let target_ref = NoteRef {
+        space_id: scope_bl.space_id.clone(),
+        note_id: target_note.note.clone(),
+    };
+    let mut parent = ThreadEntrySeq::ZERO;
+    for i in 0..3u8 {
+        parent = store
+            .append_chat(
+                ctx_bl.clone(),
+                mutation(
+                    &ctx_bl,
+                    AppendChat {
+                        tool_calls: Vec::new(),
+                        interruption: None,
+                        compacts_through: None,
+                        egress_delta: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        thread: thread_id.clone(),
+                        parent,
+                        kind: ChatEntryKind::Human,
+                        body: ChatInputBody::Text(format!("ref {i}")),
+                        referenced_notes: vec![target_ref.clone()],
+                        tainted: false,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value
+            .seq;
+    }
+
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root,
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    let engine = runtime.engine();
+    sync(&store, &runtime, &scope_list).await;
+    sync(&store, &runtime, &scope_view).await;
+    sync(&store, &runtime, &scope_bl).await;
+
+    // Open all 3 page-1 cursors before permanent close.
+    let list_cursor = engine
+        .list_notes(
+            ctx_list.clone(),
+            ReadRequest::Open {
+                query: NoteQuery {
+                    tag: None,
+                    folder: Some(list_dir),
+                    recursive: false,
+                    classes: BTreeSet::from([DocClass::UserDoc]),
+                    lifecycle: LifecycleMask::Active,
+                    filter: empty_filter(),
+                    sort: SortSpec::new(vec![SortKey {
+                        column: SortColumn::UpdatedAt,
+                        direction: Direction::Desc,
+                    }])
+                    .unwrap(),
+                    limit: PageLimit::new(1).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await
+        .unwrap()
+        .children
+        .next
+        .expect("list_notes Open must yield continuation cursor");
+    let view_cursor = engine
+        .query_view(
+            ctx_view.clone(),
+            ReadRequest::Open {
+                query: ViewQuery {
+                    view: ViewRef {
+                        note: view_note.note,
+                        key: view_key,
+                    },
+                    filter: empty_filter(),
+                    sort: None,
+                    group_by: None,
+                    limit: PageLimit::new(1).unwrap(),
+                },
+                causal: CausalBasis::Await(AwaitWatermarks::default()),
+            },
+        )
+        .await
+        .unwrap()
+        .rows
+        .next
+        .expect("query_view Open must yield continuation cursor");
+    let bl_cursor = LinkReadPort::chat_backlinks_page(
+        engine.as_ref(),
+        ctx_bl.clone(),
+        target_note.note.clone(),
+        CausalBasis::Await(AwaitWatermarks::default()),
+        None,
+        PageLimit::new(1).unwrap(),
+    )
+    .await
+    .unwrap()
+    .next
+    .expect("chat_backlinks_page Open must yield continuation cursor");
+
+    // Arm `AfterReadPayload` on all 3 Spaces so all 3 continuations pass pre-admission
+    // and pause right before final delivery admission.
+    let mut p_list = engine
+        .pause_after_read_payload_for_test(&scope_list)
+        .unwrap();
+    let mut p_view = engine
+        .pause_after_read_payload_for_test(&scope_view)
+        .unwrap();
+    let mut p_bl = engine.pause_after_read_payload_for_test(&scope_bl).unwrap();
+
+    let f_list = engine.list_notes(
+        ctx_list,
+        ReadRequest::Continue {
+            cursor: list_cursor,
+        },
+    );
+    let f_view = engine.query_view(
+        ctx_view,
+        ReadRequest::Continue {
+            cursor: view_cursor,
+        },
+    );
+    let f_bl = LinkReadPort::chat_backlinks_page(
+        engine.as_ref(),
+        ctx_bl,
+        target_note.note,
+        CausalBasis::Await(AwaitWatermarks::default()),
+        Some(bl_cursor),
+        PageLimit::new(1).unwrap(),
+    );
+
+    let (r_list, r_view, r_bl, ()) = tokio::join!(f_list, f_view, f_bl, async {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            p_list.reached_feed_boundary_for_test(),
+        )
+        .await
+        .expect("list_notes(Continue) must hit AfterReadPayload")
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            p_view.reached_feed_boundary_for_test(),
+        )
+        .await
+        .expect("query_view(Continue) must hit AfterReadPayload")
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            p_bl.reached_feed_boundary_for_test(),
+        )
+        .await
+        .expect("chat_backlinks_page(after=Some) must hit AfterReadPayload")
+        .unwrap();
+
+        engine.close_publication_permanently_for_test();
+
+        p_list.resume_for_test().await.unwrap();
+        p_view.resume_for_test().await.unwrap();
+        p_bl.resume_for_test().await.unwrap();
+    });
+
+    for (label, res) in [
+        ("list_notes(Continue)", r_list.map(|_| ())),
+        ("query_view(Continue)", r_view.map(|_| ())),
+        ("chat_backlinks_page(after=Some)", r_bl.map(|_| ())),
+    ] {
+        assert!(
+            matches!(
+                res,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::NotReady
+            ),
+            "{label} must fail closed with NotReady after permanent publication close, got {res:?}"
+        );
     }
 
     runtime.shutdown().await.unwrap();

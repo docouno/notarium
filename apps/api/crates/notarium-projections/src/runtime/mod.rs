@@ -541,6 +541,21 @@ impl Drop for ProjectorRuntime {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeliveryAdmission {
+    /// Serving generation must remain open and equal to this exact generation.
+    Generation(ProjectionGeneration),
+    /// Serving generation must remain open (any active serving generation).
+    Current,
+    /// Continuation of an already-opened read/cursor: generation rotation may
+    /// proceed, while permanent publication close / shutdown fails closed.
+    Continuation,
+}
+
+pub(crate) struct DeliveryGuard<'a> {
+    _publication: Option<tokio::sync::RwLockReadGuard<'a, ()>>,
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PublicationState {
@@ -1243,19 +1258,67 @@ impl ProjectionEngine {
         self.generation.load().store.generation()
     }
 
-    pub(crate) fn current_admission(
+    pub(crate) fn admit_delivery(
         &self,
-        generation: ProjectionGeneration,
-    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, PortError> {
-        let admission = self
-            .publication
-            .try_read()
-            .map_err(|_| DomainError::validation(ValidationReason::NotReady))?;
-        if !self.is_publication_serving() || self.generation.load().store.generation() != generation
-        {
-            return Err(DomainError::validation(ValidationReason::NotReady).into());
+        mode: DeliveryAdmission,
+    ) -> Result<DeliveryGuard<'_>, PortError> {
+        match mode {
+            DeliveryAdmission::Generation(generation) => {
+                let admission = self
+                    .publication
+                    .try_read()
+                    .map_err(|_| DomainError::validation(ValidationReason::NotReady))?;
+                if !self.is_publication_serving()
+                    || self.generation.load().store.generation() != generation
+                {
+                    return Err(DomainError::validation(ValidationReason::NotReady).into());
+                }
+                Ok(DeliveryGuard {
+                    _publication: Some(admission),
+                })
+            }
+            DeliveryAdmission::Current => {
+                let admission = self
+                    .publication
+                    .try_read()
+                    .map_err(|_| DomainError::validation(ValidationReason::NotReady))?;
+                if !self.is_publication_serving() {
+                    return Err(DomainError::validation(ValidationReason::NotReady).into());
+                }
+                Ok(DeliveryGuard {
+                    _publication: Some(admission),
+                })
+            }
+            DeliveryAdmission::Continuation => {
+                if self.admissions_permanently_closed() {
+                    return Err(DomainError::validation(ValidationReason::NotReady).into());
+                }
+                Ok(DeliveryGuard { _publication: None })
+            }
         }
-        Ok(admission)
+    }
+
+    /// Acquires the canonical live permit BEFORE validating publication
+    /// admission and (optionally) the active Space head, enforcing the
+    /// `LiveSpaceHandle -> publication` lock order across all async read paths.
+    pub(crate) async fn finalize_delivery(
+        &self,
+        live: &LiveSpaceHandle,
+        budget: &CallBudget,
+        mode: DeliveryAdmission,
+        expected_head: Option<SpaceSeq>,
+    ) -> Result<(notarium_canonical::LiveReadPermit, DeliveryGuard<'_>), PortError> {
+        let permit = live.read(budget).await?;
+        let guard = self.admit_delivery(mode)?;
+        if let Some(head) = expected_head {
+            if permit.space().lifecycle != notarium_core::auth::SpaceLifecycle::Active {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if permit.head() != head {
+                return Err(DomainError::validation(ValidationReason::CursorStale).into());
+            }
+        }
+        Ok((permit, guard))
     }
 
     pub fn event_bus(self: &Arc<Self>) -> SpaceEventBus {

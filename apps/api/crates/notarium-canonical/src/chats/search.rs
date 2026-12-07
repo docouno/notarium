@@ -1,7 +1,8 @@
 //! Search admission for active chat entries and bounded historical seed pages.
 
 use super::{
-    ThreadHeadRow, jump_to_ancestor_at_depth_tx, load_entry_depth_tx, load_thread_heads_batch_tx,
+    ThreadHeadRow, entry_effective_taint_mask, jump_to_ancestor_at_depth_tx, load_entry_depth_tx,
+    load_thread_heads_batch_tx,
 };
 use crate::{
     CanonicalStore,
@@ -315,6 +316,33 @@ impl CanonicalStore {
         stop_at: Option<ThreadEntrySeq>,
         limit: PageLimit,
     ) -> Result<SearchChatEntriesPage, PortError> {
+        self.read_searchable_chat_entries_page_until_with_cap(
+            authority,
+            budget,
+            scope,
+            thread,
+            cutoff,
+            before,
+            stop_at,
+            limit,
+            super::content::MAX_CHAT_READ_HYDRATE_BYTES,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_searchable_chat_entries_page_until_with_cap(
+        &self,
+        authority: &ServiceAuthority,
+        budget: &CallBudget,
+        scope: &HistoryScope,
+        thread: &ChatThreadId,
+        cutoff: SpaceSeq,
+        before: Option<ThreadEntrySeq>,
+        stop_at: Option<ThreadEntrySeq>,
+        limit: PageLimit,
+        max_hydrate_bytes: usize,
+    ) -> Result<SearchChatEntriesPage, PortError> {
         authority.require(ServicePurpose::Search)?;
         let deadline = CommandDeadline::start(budget, "read_search_chat_chain");
         let key = thread.clone();
@@ -402,9 +430,7 @@ impl CanonicalStore {
                 continue;
             }
             let entry_bytes = search_entry_raw_bytes(entry, &blob_reads)?;
-            if kept_searchable > 0
-                && hydrated_bytes.saturating_add(entry_bytes)
-                    > super::content::MAX_CHAT_READ_HYDRATE_BYTES
+            if kept_searchable > 0 && hydrated_bytes.saturating_add(entry_bytes) > max_hydrate_bytes
             {
                 next_before = Some(entry.seq()?);
                 cut_index = idx;
@@ -519,10 +545,7 @@ impl CanonicalStore {
             .rows
             .into_iter()
             .map(|(thread, entry)| {
-                let mut mask = thread.taint_mask();
-                if mask == 0 && entry.tainted() {
-                    mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
-                }
+                let mask = entry_effective_taint_mask(thread.taint_mask(), entry.tainted());
                 Ok(((thread.thread_id, entry.seq()?), mask))
             })
             .collect::<Result<_, PortError>>()?;
@@ -552,18 +575,26 @@ impl CanonicalStore {
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let mut boundary = ctx.auth().check_space_boundary(&record.space)?;
-        match self.hydrate_chat_candidates(ctx, candidates, limit).await {
+        let mut space_boundary = ctx.auth().check_space_boundary(&record.space)?;
+        let err_boundary = crate::runtime::taint::BoundaryTaint::new();
+        err_boundary.stage_bits(space_boundary.bits());
+        match self
+            .hydrate_chat_candidates(ctx, candidates, limit, Some(&err_boundary))
+            .await
+        {
             Ok(page) => {
                 if (!page.hits.is_empty() || page.truncated) && page.taint_mask != 0 {
-                    boundary.merge(notarium_core::auth::PendingTaint::from_bits(
+                    space_boundary.merge(notarium_core::auth::PendingTaint::from_bits(
                         page.taint_mask,
                     ));
                 }
-                boundary.commit(ctx.auth());
+                space_boundary.commit(ctx.auth());
                 Ok((page.hits, page.truncated))
             }
-            Err(err) => boundary.finish_boundary(ctx.auth(), Err(err)),
+            Err(err) => {
+                space_boundary.discard();
+                err_boundary.finish_err(ctx.auth(), err)
+            }
         }
     }
 
@@ -585,7 +616,9 @@ impl CanonicalStore {
         PortError,
     > {
         authority.require(ServicePurpose::Search)?;
-        let page = self.hydrate_chat_candidates(ctx, candidates, limit).await?;
+        let page = self
+            .hydrate_chat_candidates(ctx, candidates, limit, None)
+            .await?;
         Ok((page.hits, page.truncated, page.overflow_witness))
     }
 
@@ -594,6 +627,25 @@ impl CanonicalStore {
         ctx: &SpaceContext,
         candidates: &[(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
+        err_boundary: Option<&crate::runtime::taint::BoundaryTaint>,
+    ) -> Result<HydratedChatPage, PortError> {
+        self.hydrate_chat_candidates_with_cap(
+            ctx,
+            candidates,
+            limit,
+            err_boundary,
+            super::content::MAX_CHAT_READ_HYDRATE_BYTES,
+        )
+        .await
+    }
+
+    async fn hydrate_chat_candidates_with_cap(
+        &self,
+        ctx: &SpaceContext,
+        candidates: &[(ChatThreadId, ThreadEntrySeq)],
+        limit: PageLimit,
+        err_boundary: Option<&crate::runtime::taint::BoundaryTaint>,
+        max_hydrate_bytes: usize,
     ) -> Result<HydratedChatPage, PortError> {
         // One additional candidate witnesses truncation at the largest page limit.
         if candidates.len() > 201 {
@@ -615,8 +667,7 @@ impl CanonicalStore {
             }
             let entry_bytes = search_entry_raw_bytes(&row, &planned.blob_reads)?;
             if !kept_rows.is_empty()
-                && hydrated_bytes.saturating_add(entry_bytes)
-                    > super::content::MAX_CHAT_READ_HYDRATE_BYTES
+                && hydrated_bytes.saturating_add(entry_bytes) > max_hydrate_bytes
             {
                 capped = true;
                 overflow_from_cap.push((thread.thread_id, row.seq()?));
@@ -628,6 +679,14 @@ impl CanonicalStore {
         if !overflow_from_cap.is_empty() {
             overflow_from_cap.append(&mut planned.remaining);
             planned.remaining = overflow_from_cap;
+        }
+        if let Some(boundary) = err_boundary {
+            for (thread, row) in &kept_rows {
+                boundary.stage_bits(entry_effective_taint_mask(
+                    thread.taint_mask(),
+                    row.tainted(),
+                ));
+            }
         }
         let entries_to_fetch: Vec<&Entry> = kept_rows.iter().map(|(_, row)| row).collect();
         let fetched_blobs = self
@@ -663,10 +722,7 @@ impl CanonicalStore {
             let Some(text) = hydrated.remove(&(thread.thread_id.clone(), row.seq()?)) else {
                 continue;
             };
-            let mut mask = thread.taint_mask();
-            if mask == 0 && row.tainted() {
-                mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
-            }
+            let mask = entry_effective_taint_mask(thread.taint_mask(), row.tainted());
             taint_mask |= mask;
             hits.push(make_hit(
                 &thread.thread_id,
@@ -831,13 +887,6 @@ impl CanonicalStore {
                         key_candidates.push((head, row, reach));
                     }
                 }
-                let entry_taint_mask = |head: &ThreadHeadRow, row: &Entry| -> u32 {
-                    let mut mask = head.taint_mask();
-                    if mask == 0 && row.tainted() {
-                        mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
-                    }
-                    mask
-                };
                 let mut verified_overflow: Option<((ChatThreadId, ThreadEntrySeq), u32)> = None;
                 let mut remaining_jumps = Vec::new();
                 for candidate in &remaining {
@@ -852,7 +901,8 @@ impl CanonicalStore {
                         match reach {
                             ReachCheck::Verified => {
                                 let seq = row.seq()?;
-                                let mask = entry_taint_mask(&head, &row);
+                                let mask =
+                                    entry_effective_taint_mask(head.taint_mask(), row.tainted());
                                 verified_overflow = Some(((head.thread_id, seq), mask));
                                 break;
                             }
@@ -891,7 +941,7 @@ impl CanonicalStore {
                     for (head, row, tip, depth) in remaining_jumps {
                         let seq = row.seq()?;
                         if landed.get(&(head.thread_id.clone(), tip, depth)) == Some(&seq) {
-                            let mask = entry_taint_mask(&head, &row);
+                            let mask = entry_effective_taint_mask(head.taint_mask(), row.tainted());
                             overflow_witness = Some(((head.thread_id, seq), mask));
                             break;
                         }
@@ -1653,5 +1703,479 @@ async fn read_chain(
             .fetch_all(&mut **conn)
             .await
             .map_err(|error| pg_read_error("pg_search_chat_chain", error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
+    use notarium_core::{
+        auth::{
+            EngineAuthContext, PendingTaint, SpaceGrant, SpaceRole, TAINT_SECRET_CONTENT,
+            VerifiedHuman,
+        },
+        classes::DocClass,
+        epoch::DataRoot,
+        ids::{
+            CommandKey, FolderId, GrantId, HistoryIncarnation, InstallationId, LeaseEpoch,
+            PrincipalId, RequestId, SpaceId,
+        },
+        ports::{
+            AppendChat, Cancellation, ChatEntryKind, ChatPort, CreateChat, Mutation, Preconditions,
+        },
+        receipt::CommandIdentity,
+    };
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    static TEST_COUNTER: AtomicU8 = AtomicU8::new(1);
+
+    fn temp_root(tag: &str) -> DataRoot {
+        let dir = std::env::temp_dir().join(format!(
+            "notarium-chat-search-unit-{tag}-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        DataRoot::new(dir)
+    }
+
+    fn owner_ctx(scope: &HistoryScope, owner: &PrincipalId, seed: u8) -> SpaceContext {
+        let grant = SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        };
+        let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([seed; 16]),
+            BTreeMap::from([(scope.space_id.clone(), grant)]),
+            true,
+        ));
+        SpaceContext::new(
+            auth,
+            scope.clone(),
+            CallBudget {
+                request: RequestId::from_bytes([seed; 16]),
+                remaining: Duration::from_secs(10),
+                cancellation: Cancellation::default(),
+            },
+        )
+        .unwrap()
+    }
+
+    fn mut_req<T>(scope: &HistoryScope, actor: &PrincipalId, seed: u8, input: T) -> Mutation<T> {
+        Mutation {
+            identity: CommandIdentity {
+                scope: scope.clone(),
+                actor: actor.clone(),
+                key: CommandKey::from_bytes([seed; 16]),
+                hash: ContentDigest::from_bytes([seed; 32]),
+            },
+            preconditions: Preconditions::default(),
+            input,
+        }
+    }
+
+    async fn create_thread(
+        store: &CanonicalStore,
+        ctx: &SpaceContext,
+        owner: &PrincipalId,
+        thread: &ChatThreadId,
+        seed: u8,
+    ) {
+        store
+            .create_chat(
+                ctx.clone(),
+                mut_req(
+                    ctx.scope(),
+                    owner,
+                    seed,
+                    CreateChat {
+                        thread: thread.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner: owner.clone(),
+                        project_folder: None,
+                        title: format!("Thread {seed}"),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn append_text(
+        store: &CanonicalStore,
+        ctx: &SpaceContext,
+        owner: &PrincipalId,
+        thread: &ChatThreadId,
+        parent: ThreadEntrySeq,
+        text: String,
+        tainted: bool,
+        seed: u8,
+    ) -> ThreadEntrySeq {
+        store
+            .append_chat(
+                ctx.clone(),
+                mut_req(
+                    ctx.scope(),
+                    owner,
+                    seed,
+                    AppendChat {
+                        thread: thread.clone(),
+                        parent,
+                        kind: ChatEntryKind::Human,
+                        body: ChatInputBody::Text(text),
+                        referenced_notes: Vec::new(),
+                        tool_calls: Vec::new(),
+                        compacts_through: None,
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        tainted,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value
+            .seq
+    }
+
+    #[tokio::test]
+    async fn recheck_hydrated_chat_hits_preserves_rank_order_and_clean_overflow_witness() {
+        let root = temp_root("recheck-rank");
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([0x61; 16]),
+            root.clone(),
+        ))
+        .await
+        .unwrap();
+
+        let owner = PrincipalId::from_bytes([0x61; 16]);
+        let scope = store
+            .create_space(CreateSpaceSpec {
+                space_id: SpaceId::from_bytes([0x61; 16]),
+                incarnation: HistoryIncarnation::from_bytes([0x61; 16]),
+                root_folder_id: FolderId::from_bytes([0x61; 16]),
+                slug: "recheck-rank".into(),
+                kind: SpaceKind::Personal,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap()
+            .scope;
+        let ctx = owner_ctx(&scope, &owner, 0x61);
+
+        // 1. Clean thread with non-tip active ancestor `clean_non_tip` (NeedsJump when omitted from `verified_tips`)
+        let clean_thread = ChatThreadId::from_bytes([0x71; 16]);
+        create_thread(&store, &ctx, &owner, &clean_thread, 1).await;
+        let clean_non_tip = append_text(
+            &store,
+            &ctx,
+            &owner,
+            &clean_thread,
+            ThreadEntrySeq::ZERO,
+            "clean ancestor".into(),
+            false,
+            2,
+        )
+        .await;
+        let clean_tip = append_text(
+            &store,
+            &ctx,
+            &owner,
+            &clean_thread,
+            clean_non_tip,
+            "clean tip".into(),
+            false,
+            3,
+        )
+        .await;
+
+        // 2. Tainted thread (exact TAINT_SECRET_CONTENT) with both non-tip ancestor and tip
+        let tainted_thread = ChatThreadId::from_bytes([0x72; 16]);
+        create_thread(&store, &ctx, &owner, &tainted_thread, 4).await;
+        let secret_ctx = owner_ctx(&scope, &owner, 0x62);
+        PendingTaint::from_bits(TAINT_SECRET_CONTENT).commit(secret_ctx.auth());
+        let tainted_non_tip = append_text(
+            &store,
+            &secret_ctx,
+            &owner,
+            &tainted_thread,
+            ThreadEntrySeq::ZERO,
+            "tainted ancestor".into(),
+            false,
+            5,
+        )
+        .await;
+        let tainted_tip = append_text(
+            &store,
+            &secret_ctx,
+            &owner,
+            &tainted_thread,
+            tainted_non_tip,
+            "tainted tip".into(),
+            false,
+            6,
+        )
+        .await;
+
+        // 3. Thread with an unreachable sibling branch entry `detached_entry` (fails NeedsJump)
+        let detached_thread = ChatThreadId::from_bytes([0x73; 16]);
+        create_thread(&store, &ctx, &owner, &detached_thread, 7).await;
+        let detached_entry = append_text(
+            &store,
+            &ctx,
+            &owner,
+            &detached_thread,
+            ThreadEntrySeq::ZERO,
+            "stale sibling".into(),
+            false,
+            8,
+        )
+        .await;
+        let _active_sibling = append_text(
+            &store,
+            &ctx,
+            &owner,
+            &detached_thread,
+            ThreadEntrySeq::ZERO,
+            "active sibling tip".into(),
+            false,
+            9,
+        )
+        .await;
+
+        let deadline = CommandDeadline::start(&ctx.budget, "recheck_unit");
+
+        // Case A (rank-order inversion test): `[clean_non_tip (NeedsJump), tainted_tip (Verified)]`
+        // Passing empty `verified_tips` forces `clean_non_tip` through `NeedsJump` while `tainted_tip`
+        // takes `ReachCheck::Verified`. `clean_non_tip` MUST win with zero taint mask!
+        let (_, _, overflow_a) = store
+            .recheck_hydrated_chat_hits(
+                &ctx,
+                &deadline,
+                Vec::new(),
+                vec![
+                    (clean_thread.clone(), clean_non_tip),
+                    (tainted_thread.clone(), tainted_tip),
+                ],
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            overflow_a,
+            Some(((clean_thread.clone(), clean_non_tip), 0)),
+            "higher-ranked reachable clean NeedsJump must beat lower-ranked tainted Verified overflow"
+        );
+
+        // Case B (unreachable control): `[detached_entry (NeedsJump, unreachable), tainted_tip (Verified)]`
+        // Must fall back to `tainted_tip` with exact `TAINT_SECRET_CONTENT` mask.
+        let (_, _, overflow_b) = store
+            .recheck_hydrated_chat_hits(
+                &ctx,
+                &deadline,
+                Vec::new(),
+                vec![
+                    (detached_thread, detached_entry),
+                    (tainted_thread.clone(), tainted_tip),
+                ],
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            overflow_b,
+            Some(((tainted_thread.clone(), tainted_tip), TAINT_SECRET_CONTENT)),
+            "unreachable NeedsJump must fall back to verified tainted overflow with exact mask"
+        );
+
+        // Case C (clean Verified short-circuit): `[tainted_non_tip (NeedsJump), clean_tip (Verified)]`
+        // Clean verified overflow witness avoids unnecessary tainted-jump over-tainting.
+        let (_, _, overflow_c) = store
+            .recheck_hydrated_chat_hits(
+                &ctx,
+                &deadline,
+                Vec::new(),
+                vec![
+                    (tainted_thread, tainted_non_tip),
+                    (clean_thread.clone(), clean_tip),
+                ],
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            overflow_c,
+            Some(((clean_thread, clean_tip), 0)),
+            "clean Verified overflow must short-circuit tainted NeedsJump without leaking taint"
+        );
+
+        runtime.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(root.root());
+    }
+
+    #[tokio::test]
+    async fn search_chat_hydration_enforces_parameterized_byte_cap_for_inline_and_cas_blobs() {
+        let root = temp_root("byte-cap");
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([0x64; 16]),
+            root.clone(),
+        ))
+        .await
+        .unwrap();
+
+        let owner = PrincipalId::from_bytes([0x64; 16]);
+        let scope = store
+            .create_space(CreateSpaceSpec {
+                space_id: SpaceId::from_bytes([0x64; 16]),
+                incarnation: HistoryIncarnation::from_bytes([0x64; 16]),
+                root_folder_id: FolderId::from_bytes([0x64; 16]),
+                slug: "byte-cap".into(),
+                kind: SpaceKind::Personal,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap()
+            .scope;
+        let ctx = owner_ctx(&scope, &owner, 0x64);
+        let thread = ChatThreadId::from_bytes([0x74; 16]);
+        create_thread(&store, &ctx, &owner, &thread, 11).await;
+
+        // Entry 1: inline 200B; Entry 2: CAS blob (>32 KiB); Entry 3: inline 200B.
+        let e1 = append_text(
+            &store,
+            &ctx,
+            &owner,
+            &thread,
+            ThreadEntrySeq::ZERO,
+            "a".repeat(200),
+            false,
+            12,
+        )
+        .await;
+        let blob_len = (ChatInputBody::INLINE_MAX_BYTES as usize) + 4096;
+        let e2 = append_text(
+            &store,
+            &ctx,
+            &owner,
+            &thread,
+            e1,
+            "b".repeat(blob_len),
+            false,
+            13,
+        )
+        .await;
+        let e3 = append_text(
+            &store,
+            &ctx,
+            &owner,
+            &thread,
+            e2,
+            "c".repeat(200),
+            false,
+            14,
+        )
+        .await;
+        let cutoff = store.read_space(&scope.space_id).await.unwrap().last_seq;
+        let search_auth = ServiceAuthority::admit(ServicePurpose::Search);
+
+        // 1. Seed reader (`read_searchable_chat_entries_page_until_with_cap`):
+        // Walks backwards from tip `e3` (200B), then hits CAS blob `e2` (~36 KiB) > cap 1024B ->
+        // keeps `e3`, sets `next_before = Some(e2)`.
+        let page1 = store
+            .read_searchable_chat_entries_page_until_with_cap(
+                &search_auth,
+                &ctx.budget,
+                &scope,
+                &thread,
+                cutoff,
+                None,
+                None,
+                PageLimit::new(10).unwrap(),
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page1.entries.len(), 1);
+        assert_eq!(page1.entries[0].entry, e3);
+        assert_eq!(page1.next_before, Some(e2));
+
+        // Second page starts at oversized CAS blob `e2`: first entry is always admitted even when
+        // exceeding cap, while `e1` is deferred to `next_before = Some(e1)`.
+        let page2 = store
+            .read_searchable_chat_entries_page_until_with_cap(
+                &search_auth,
+                &ctx.budget,
+                &scope,
+                &thread,
+                cutoff,
+                page1.next_before,
+                None,
+                PageLimit::new(10).unwrap(),
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page2.entries.len(), 1);
+        assert_eq!(page2.entries[0].entry, e2);
+        assert_eq!(page2.entries[0].text.len(), blob_len);
+        assert_eq!(page2.next_before, Some(e1));
+
+        // 2. Candidate hydration (`hydrate_chat_candidates_with_cap`):
+        // With cap 1024B over `[e3 (200B), e2 (~36 KiB CAS blob), e1 (200B)]`,
+        // only `e3` fits, `e2` triggers truncation and becomes the overflow witness.
+        let hydrated = store
+            .hydrate_chat_candidates_with_cap(
+                &ctx,
+                &[
+                    (thread.clone(), e3),
+                    (thread.clone(), e2),
+                    (thread.clone(), e1),
+                ],
+                PageLimit::new(10).unwrap(),
+                None,
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hydrated.hits.len(), 1);
+        assert_eq!(hydrated.hits[0].entry, e3);
+        assert!(hydrated.truncated);
+        assert_eq!(hydrated.overflow_witness, Some((thread.clone(), e2)));
+
+        // Control: raising cap above `blob_len + 400` hydrates all 3 entries without truncation.
+        let full = store
+            .hydrate_chat_candidates_with_cap(
+                &ctx,
+                &[
+                    (thread.clone(), e3),
+                    (thread.clone(), e2),
+                    (thread.clone(), e1),
+                ],
+                PageLimit::new(10).unwrap(),
+                None,
+                blob_len + 1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(full.hits.len(), 3);
+        assert!(!full.truncated);
+        assert_eq!(full.overflow_witness, None);
+
+        runtime.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(root.root());
     }
 }

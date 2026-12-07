@@ -1356,6 +1356,7 @@ async fn supervised_queue_and_hydration_match_across_dialects() {
     submitted_input_replays_across_route_changes(&store).await;
     confirmed_source_fence(&store).await;
     secret_taint_proposal_and_cross_space_egress_cap(&store).await;
+    boundary_taint_and_taint_mask_invariants(&store).await;
     runtime.shutdown().await.unwrap();
 
     let fixtures = StorageTestFixtures::load_required();
@@ -1375,6 +1376,7 @@ async fn supervised_queue_and_hydration_match_across_dialects() {
     submitted_input_replays_across_route_changes(&store).await;
     confirmed_source_fence(&store).await;
     secret_taint_proposal_and_cross_space_egress_cap(&store).await;
+    boundary_taint_and_taint_mask_invariants(&store).await;
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }
@@ -2253,4 +2255,453 @@ async fn secret_taint_proposal_and_cross_space_egress_cap(store: &CanonicalStore
         )
         .await;
     assert_validation_err(&combined_err.map(|_| ()), ValidationReason::BudgetExceeded);
+}
+
+async fn boundary_taint_and_taint_mask_invariants(store: &CanonicalStore) {
+    use notarium_core::{
+        auth::{PendingTaint, TAINT_EXTERNAL_SPACE, TAINT_SECRET_CONTENT},
+        ports::{AccountContext, ProviderEgressCatalogPort, ProviderEgressRequest},
+    };
+
+    let owner = sample_principal_id(0xe1);
+    let primary_scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(0xe1),
+            incarnation: sample_incarnation(0xe1),
+            root_folder_id: sample_folder_id(0xe1),
+            slug: "boundary-taint-primary".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let foreign_scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(0xe2),
+            incarnation: sample_incarnation(0xe2),
+            root_folder_id: sample_folder_id(0xe2),
+            slug: "boundary-taint-foreign".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let owner_primary = owner_ctx(&primary_scope, owner.clone());
+
+    // 1. `acquire_egress` stages Space-boundary taint for ALL `disclosure_spaces`
+    // (including `extra_spaces`) before downstream error paths such as missing `project`.
+    let grant = SpaceGrant {
+        role: SpaceRole::Owner,
+        read_classes: DocClass::all(),
+        write_classes: DocClass::all(),
+        project_root: None,
+    };
+    let grants = BTreeMap::from([
+        (primary_scope.space_id.clone(), grant.clone()),
+        (foreign_scope.space_id.clone(), grant),
+    ]);
+    let human_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([0xe1; 16]),
+        grants.clone(),
+        true,
+    ));
+    let agent_auth = human_auth
+        .for_agent_run(
+            sample_run_id(0xe1),
+            primary_scope.space_id.clone(),
+            ChatAudience::Personal,
+            grants,
+        )
+        .unwrap();
+    let egress_err = store
+        .acquire_egress(
+            AccountContext::new(agent_auth.clone(), make_budget()),
+            ProviderEgressRequest {
+                origins: Vec::new(),
+                primary: primary_scope.clone(),
+                project: Some(FolderRef {
+                    space_id: primary_scope.space_id.clone(),
+                    folder_id: sample_folder_id(0xef),
+                }),
+                extra_spaces: BTreeSet::from([foreign_scope.space_id.clone()]),
+                project_folders: BTreeSet::new(),
+                approved_abilities: None,
+            },
+            Cancellation::default(),
+        )
+        .await;
+    assert!(
+        matches!(
+            egress_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "missing foreign project_folder must fail ResourceNotFound, got {:?}",
+        egress_err.map(|_| ())
+    );
+    assert!(
+        agent_auth.taint().has_external_read(),
+        "acquire_egress must commit external boundary taint on error when foreign Space is in disclosure set"
+    );
+
+    // 2. `ReplayPolicy::Chat`: `IdempotencyKeyReused` commits exact thread taint mask
+    // on tainted threads (`TAINT_SECRET_CONTENT` without fabricating `TAINT_EXTERNAL_SPACE`),
+    // while leaving clean threads at 0 taint.
+    let tainted_thread = sample_thread_id(0xe3);
+    let clean_thread = sample_thread_id(0xe4);
+    for (tid, title) in [
+        (&tainted_thread, "Secret tainted"),
+        (&clean_thread, "Clean thread"),
+    ] {
+        store
+            .create_chat(
+                owner_primary.clone(),
+                next_mutation(
+                    &primary_scope,
+                    &owner,
+                    CreateChat {
+                        thread: tid.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner: owner.clone(),
+                        project_folder: None,
+                        title: title.into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let secret_writer = owner_ctx(&primary_scope, owner.clone());
+    PendingTaint::from_bits(TAINT_SECRET_CONTENT).commit(secret_writer.auth());
+    let tainted_mut = next_mutation(
+        &primary_scope,
+        &owner,
+        AppendChat {
+            thread: tainted_thread.clone(),
+            parent: ThreadEntrySeq::ZERO,
+            kind: ChatEntryKind::Human,
+            body: ChatInputBody::Text("secret turn".into()),
+            referenced_notes: Vec::new(),
+            tool_calls: Vec::new(),
+            compacts_through: None,
+            egress_delta: None,
+            interruption: None,
+            proposed_diff: None,
+            proposed_effect: None,
+            tainted: false,
+        },
+    );
+    let tainted_id = tainted_mut.identity.clone();
+    store.append_chat(secret_writer, tainted_mut).await.unwrap();
+
+    let tainted_reuse_ctx = owner_ctx(&primary_scope, owner.clone());
+    let mut diff_tainted_id = tainted_id;
+    diff_tainted_id.hash = ContentDigest::from_bytes([0xfe; 32]);
+    let reused_tainted = store
+        .append_chat(
+            tainted_reuse_ctx.clone(),
+            Mutation {
+                identity: diff_tainted_id,
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: tainted_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("different payload".into()),
+                    referenced_notes: Vec::new(),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    tainted: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            reused_tainted,
+            Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+        ),
+        "expected IdempotencyKeyReused on tainted thread, got {reused_tainted:?}"
+    );
+    assert_eq!(
+        tainted_reuse_ctx.auth().taint().bits(),
+        TAINT_SECRET_CONTENT,
+        "IdempotencyKeyReused on a secret-tainted thread must commit exact TAINT_SECRET_CONTENT"
+    );
+
+    let clean_mut = next_mutation(
+        &primary_scope,
+        &owner,
+        AppendChat {
+            thread: clean_thread.clone(),
+            parent: ThreadEntrySeq::ZERO,
+            kind: ChatEntryKind::Human,
+            body: ChatInputBody::Text("clean turn".into()),
+            referenced_notes: Vec::new(),
+            tool_calls: Vec::new(),
+            compacts_through: None,
+            egress_delta: None,
+            interruption: None,
+            proposed_diff: None,
+            proposed_effect: None,
+            tainted: false,
+        },
+    );
+    let clean_id = clean_mut.identity.clone();
+    store
+        .append_chat(owner_primary.clone(), clean_mut)
+        .await
+        .unwrap();
+
+    let clean_reuse_ctx = owner_ctx(&primary_scope, owner.clone());
+    let mut diff_clean_id = clean_id;
+    diff_clean_id.hash = ContentDigest::from_bytes([0xfd; 32]);
+    let reused_clean = store
+        .append_chat(
+            clean_reuse_ctx.clone(),
+            Mutation {
+                identity: diff_clean_id,
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: clean_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("different clean payload".into()),
+                    referenced_notes: Vec::new(),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    tainted: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            reused_clean,
+            Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+        ),
+        "expected IdempotencyKeyReused on clean thread, got {reused_clean:?}"
+    );
+    assert_eq!(
+        clean_reuse_ctx.auth().taint().bits(),
+        0,
+        "IdempotencyKeyReused on a clean thread must leave caller untainted"
+    );
+
+    // 3. `ChangeRead::Seed` propagates exact `TAINT_SECRET_CONTENT` from live
+    // `chat_threads.ext_space_tainted_mask` WITHOUT fabricating `TAINT_EXTERNAL_SPACE`.
+    let seed_ctx = owner_ctx(&primary_scope, owner.clone());
+    let cutoff = store
+        .read_space(&primary_scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    let ChangeReadResult::Seed(seed) = store
+        .read_changes(
+            seed_ctx.clone(),
+            ChangeRead::Seed {
+                scope: primary_scope.clone(),
+                cutoff: Some(cutoff),
+                limit: PageLimit::new(200).unwrap(),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected seed");
+    };
+    assert!(
+        seed.threads.iter().any(|t| t.id == tainted_thread),
+        "seed must include secret-tainted thread"
+    );
+    assert_eq!(
+        seed_ctx.auth().taint().bits(),
+        TAINT_SECRET_CONTENT,
+        "ChangeRead::Seed must propagate exact TAINT_SECRET_CONTENT without TAINT_EXTERNAL_SPACE"
+    );
+    assert_eq!(
+        seed_ctx.auth().taint().bits() & TAINT_EXTERNAL_SPACE,
+        0,
+        "ChangeRead::Seed must not fabricate TAINT_EXTERNAL_SPACE for secret-only thread"
+    );
+
+    // 4. `queue::finish` (`recover_active_run` / `finish_run_if_queue_empty`):
+    //    - `InvalidAuthority` after thread admission (calling `recover_active_run`
+    //      against a live current-writer claim) commits exact `TAINT_SECRET_CONTENT`.
+    //    - `ClosingClaimRelease` on an Archived foreign Space for an unrelated run with no
+    //      cancelled inputs fails `ResourceNotFound` and preserves zero-taint discard.
+    let run_owner = sample_run_id(0xe5);
+    let _claimed_agent = claim_run(
+        store,
+        owner_ctx(&primary_scope, owner.clone()),
+        ChatAudience::Personal,
+        &tainted_thread,
+        &run_owner,
+        ThreadEntrySeq::new(1).unwrap(),
+    )
+    .await;
+    let recover_ctx = owner_ctx(&primary_scope, owner.clone());
+    let recover_err = store
+        .recover_active_run(
+            recover_ctx.clone(),
+            ChatRunRequest {
+                thread: tainted_thread,
+                expected_run: run_owner,
+            },
+        )
+        .await;
+    assert_validation_err(&recover_err, ValidationReason::InvalidAuthority);
+    assert_eq!(
+        recover_ctx.auth().taint().bits(),
+        TAINT_SECRET_CONTENT,
+        "post-admission InvalidAuthority on tainted thread must commit exact TAINT_SECRET_CONTENT"
+    );
+
+    let shared_closing_scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(0xe8),
+            incarnation: sample_incarnation(0xe8),
+            root_folder_id: sample_folder_id(0xe8),
+            slug: "boundary-taint-closing-shared".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let shared_closing_thread = sample_thread_id(0xe8);
+    let shared_owner_ctx = owner_ctx(&shared_closing_scope, owner.clone());
+    store
+        .create_chat(
+            shared_owner_ctx.clone(),
+            next_mutation(
+                &shared_closing_scope,
+                &owner,
+                CreateChat {
+                    thread: shared_closing_thread.clone(),
+                    kind: ChatThreadKind::SpaceGroup,
+                    owner: owner.clone(),
+                    project_folder: None,
+                    title: "Closing Shared Thread".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let shared_run = sample_run_id(0xe8);
+    let claimed_shared_agent = claim_run(
+        store,
+        shared_owner_ctx,
+        ChatAudience::Shared,
+        &shared_closing_thread,
+        &shared_run,
+        ThreadEntrySeq::ZERO,
+    )
+    .await;
+    store
+        .change_lifecycle(
+            make_budget(),
+            AccountCommandIdentity {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                key: CommandKey::from_bytes([0xe7; 16]),
+                hash: ContentDigest::from_bytes([0xe7; 32]),
+                expected: notarium_core::ids::ControlRevision::ZERO,
+            },
+            shared_closing_scope.clone(),
+            SpaceLifecycle::Archived,
+        )
+        .await
+        .unwrap();
+    let unrelated_run = sample_run_id(0xe6);
+    let cross_grants = BTreeMap::from([
+        (
+            primary_scope.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        ),
+        (
+            shared_closing_scope.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        ),
+    ]);
+    let unrelated_agent_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([0xe6; 16]),
+        cross_grants.clone(),
+        true,
+    ))
+    .for_agent_run(
+        unrelated_run.clone(),
+        primary_scope.space_id.clone(),
+        ChatAudience::Personal,
+        cross_grants,
+    )
+    .unwrap();
+    let unrelated_closing_ctx = SpaceContext::new(
+        unrelated_agent_auth,
+        shared_closing_scope.clone(),
+        make_budget(),
+    )
+    .unwrap();
+    let closing_miss = store
+        .finish_run_if_queue_empty(
+            unrelated_closing_ctx.clone(),
+            ChatRunRequest {
+                thread: shared_closing_thread.clone(),
+                expected_run: unrelated_run,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            closing_miss,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "unrelated run on Archived Space must fail ResourceNotFound, got {closing_miss:?}"
+    );
+    assert_eq!(
+        unrelated_closing_ctx.auth().taint().bits(),
+        0,
+        "ClosingClaimRelease miss on an Archived foreign Space must preserve zero-taint discard"
+    );
+    let closing_ok = store
+        .finish_run_if_queue_empty(
+            claimed_shared_agent,
+            ChatRunRequest {
+                thread: shared_closing_thread,
+                expected_run: shared_run,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(closing_ok.outcome, FinishChatRunOutcome::Cleared);
 }

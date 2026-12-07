@@ -411,6 +411,8 @@ pub struct ThreadRevisionMetadata {
     pub title: String,
     pub head_leaf_seq: ThreadEntrySeq,
     pub tainted: bool,
+    #[serde(default)]
+    pub taint_mask: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

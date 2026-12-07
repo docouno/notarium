@@ -754,6 +754,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("job_kind", Text, false),
             col("payload_msgpack", Bytes, true),
             col("payload_erased_by_purge", Int, false),
+            col("required_classes_mask", Int, false),
             col("state", Text, false),
             col("lease_owner", Text, true),
             col("lease_epoch", Int, false),
@@ -767,7 +768,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_seq", Int, false),
             col("updated_seq", Int, false),
         ],
-        indexes: &["idx_content_jobs_claim"],
+        indexes: &["idx_content_jobs_claim", "idx_content_jobs_created_seq"],
         history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {

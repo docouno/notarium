@@ -22,10 +22,10 @@ use notarium_core::{
     },
     receipt::{ChangeCursor, MutationEffect},
 };
-use tokio::sync::{RwLockReadGuard, broadcast, watch};
+use tokio::sync::{broadcast, watch};
 
 use super::{
-    ProjectionEngine, PublishedCut, SpaceSlot, apply,
+    DeliveryAdmission, DeliveryGuard, ProjectionEngine, PublishedCut, SpaceSlot, apply,
     board_events::{
         BoardAudience, BoardNotice, BoardNoticeData, BoardNoticePayload, MAX_BOARD_EVENT_ITEMS,
         ScrubbableBoardNotice,
@@ -277,7 +277,7 @@ impl EventBusPort for SpaceEventBus {
             let generation = {
                 let current_generation = engine.generation.load_full();
                 let generation = current_generation.store.generation();
-                let _pre = engine.current_admission(generation)?;
+                let _pre = engine.admit_delivery(DeliveryAdmission::Generation(generation))?;
                 let _slot = current_generation
                     .slot(&scope.space_id)
                     .ok_or_else(|| DomainError::validation(ValidationReason::NotReady))?;
@@ -291,7 +291,7 @@ impl EventBusPort for SpaceEventBus {
                 .live_visibility_fence()
                 .read_verified_for_projection(scope, &ctx.budget)
                 .await?;
-            let _admission = engine.current_admission(generation)?;
+            let _admission = engine.admit_delivery(DeliveryAdmission::Generation(generation))?;
             // Re-load the slot AFTER `read_verified_for_projection` so a Space
             // restore (`I1 -> I2`) in the same generation cannot attach the
             // already-cancelled `slot_I1.history_ended` to a live `(S, I2)` stream.
@@ -715,7 +715,8 @@ impl EventStream {
         let Some(permit) = rebind_permit(&cut, budget, activation, &mut progress).await? else {
             return Ok(None);
         };
-        let Ok(_admission) = engine.current_admission(generation) else {
+        let Ok(_admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation))
+        else {
             drop(permit);
             wait_event_publication(engine, generation).await?;
             return Ok(None);
@@ -940,7 +941,7 @@ struct EventDelivery<'engine> {
     floor: SpaceSeq,
     kind: SpaceEventKind,
     _permit: Option<LiveReadPermit>,
-    _admission: RwLockReadGuard<'engine, ()>,
+    _admission: DeliveryGuard<'engine>,
 }
 
 enum PendingEvent {
@@ -1224,7 +1225,7 @@ async fn space_delivery<'engine>(
             }
             event.kind.clone()
         };
-        let Ok(admission) = engine.current_admission(generation) else {
+        let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation)) else {
             continue;
         };
         // Only record cross-space branch taint once the full event is admitted.
@@ -1265,7 +1266,7 @@ async fn transport_refresh<'engine>(
     while wait_event_publication(engine, generation).await? {
         let permit = engine.live_handle(ctx.scope())?.read(&ctx.budget).await?;
         authorize_entry(ctx, &permit)?;
-        let Ok(admission) = engine.current_admission(generation) else {
+        let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation)) else {
             continue;
         };
         // A transport notification may lead projection. Refreshing at a newer
@@ -1314,7 +1315,7 @@ async fn direct_refresh<'engine>(
         if seq > permit.head() {
             return Ok(None);
         }
-        let Ok(admission) = engine.current_admission(generation) else {
+        let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation)) else {
             continue;
         };
         if ready_through.is_some_and(|through| {
@@ -1379,7 +1380,8 @@ async fn command_refresh<'engine>(
                     return Ok(None);
                 }
             }
-            let Ok(admission) = engine.current_admission(generation) else {
+            let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation))
+            else {
                 continue;
             };
             authorize_entry(ctx, &permit)?;
@@ -1561,7 +1563,9 @@ async fn board_delivery<'engine>(
                         Some((descriptor, budget)),
                     ),
                     (BoardAudience::Full, BoardNoticePayload::Published(delta)) => {
-                        let Ok(admission) = engine.current_admission(notice.generation) else {
+                        let Ok(admission) =
+                            engine.admit_delivery(DeliveryAdmission::Generation(notice.generation))
+                        else {
                             continue;
                         };
                         if !board_ranks_visible(ctx, &permit, &delta)? {
@@ -1578,7 +1582,9 @@ async fn board_delivery<'engine>(
                         }));
                     }
                     _ => {
-                        let Ok(admission) = engine.current_admission(notice.generation) else {
+                        let Ok(admission) =
+                            engine.admit_delivery(DeliveryAdmission::Generation(notice.generation))
+                        else {
                             continue;
                         };
                         authorize_entry(ctx, &permit)?;
@@ -1639,7 +1645,9 @@ async fn board_delivery<'engine>(
             let Some(audience) = board_audience_now(ctx, &permit, &data)? else {
                 return Ok(None);
             };
-            let Ok(admission) = engine.current_admission(notice.generation) else {
+            let Ok(admission) =
+                engine.admit_delivery(DeliveryAdmission::Generation(notice.generation))
+            else {
                 continue;
             };
             let kind = match (audience, delta) {
@@ -1724,7 +1732,8 @@ async fn board_delivery<'engine>(
         {
             return Ok(None);
         }
-        let Ok(admission) = engine.current_admission(notice.generation) else {
+        let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(notice.generation))
+        else {
             continue;
         };
         authorize_entry(ctx, &permit)?;

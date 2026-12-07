@@ -1635,8 +1635,13 @@ impl CanonicalStore {
                         }
 
                         let max_items = usize::from(limit.get());
+                        struct PendingSeedThread {
+                            thread: ChatThread,
+                            rev_explicit_mask: u32,
+                            rev_tainted: bool,
+                        }
                         let mut collected_notes: Vec<PendingSeedNote> = Vec::new();
-                        let mut collected_threads: Vec<ChatThread> = Vec::new();
+                        let mut collected_threads: Vec<PendingSeedThread> = Vec::new();
 
                         let (in_notes_phase, mut note_cursor_after, mut thread_cursor_after) =
                             match resume_after {
@@ -1851,6 +1856,7 @@ impl CanonicalStore {
                                         title,
                                         head_leaf_seq,
                                         tainted,
+                                        taint_mask: rev_explicit_mask,
                                     }) = rev_rec.metadata.payload
                                     else {
                                         return Err(internal_not_committed(
@@ -1858,6 +1864,7 @@ impl CanonicalStore {
                                             "non-thread metadata on thread revision",
                                         ));
                                     };
+                                    let rev_tainted = tainted || rev_explicit_mask != 0;
 
                                     if let Some(auth) = &auth_in
                                         && auth
@@ -1867,7 +1874,7 @@ impl CanonicalStore {
                                                 kind,
                                                 &owner_id,
                                                 project_folder_id.as_ref(),
-                                                tainted,
+                                                rev_tainted,
                                             )
                                             .is_err()
                                     {
@@ -1877,8 +1884,8 @@ impl CanonicalStore {
                                     if collected_threads.len() == remaining_slots {
                                         next_seed_pos = collected_threads
                                             .last()
-                                            .map(|thread| {
-                                                SeedPosition::ThreadsAfter(thread.id.clone())
+                                            .map(|item| {
+                                                SeedPosition::ThreadsAfter(item.thread.id.clone())
                                             })
                                             .or_else(|| {
                                                 collected_notes.last().map(|note| {
@@ -1887,23 +1894,23 @@ impl CanonicalStore {
                                             });
                                         break 'threads_scan;
                                     }
-                                    collected_threads.push(ChatThread {
-                                        id: thread_id,
-                                        space: scope_in.space_id.clone(),
-                                        kind,
-                                        owner: owner_id,
-                                        project_folder: project_folder_id,
-                                        title,
-                                        active_run: None,
-                                        head: head_leaf_seq,
-                                        revision: rev_rec.revision_id,
-                                        updated_seq: rev_rec.visibility_seq,
-                                        tainted,
-                                        taint_mask: if tainted {
-                                            notarium_core::auth::TAINT_EXTERNAL_SPACE
-                                        } else {
-                                            0
+                                    collected_threads.push(PendingSeedThread {
+                                        thread: ChatThread {
+                                            id: thread_id,
+                                            space: scope_in.space_id.clone(),
+                                            kind,
+                                            owner: owner_id,
+                                            project_folder: project_folder_id,
+                                            title,
+                                            active_run: None,
+                                            head: head_leaf_seq,
+                                            revision: rev_rec.revision_id,
+                                            updated_seq: rev_rec.visibility_seq,
+                                            tainted: rev_tainted,
+                                            taint_mask: rev_explicit_mask,
                                         },
+                                        rev_explicit_mask,
+                                        rev_tainted: tainted,
                                     });
                                 }
 
@@ -2028,32 +2035,66 @@ impl CanonicalStore {
                         }
                         note.document.bind_current(facts, lifecycle)?;
                     }
-                    if let Some(auth) = &space_auth {
-                        for thread in &thread_items {
-                            let mut mask = crate::chats::can_view_live_thread_tx(
-                                tx,
-                                &space.space,
-                                auth,
-                                &thread.id,
-                            )
-                            .await?;
-                            if thread.tainted && mask == 0 {
-                                mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
+                    let mut resolved_threads = Vec::with_capacity(thread_items.len());
+                    if !thread_items.is_empty() {
+                        let thread_ids: Vec<ChatThreadId> = thread_items
+                            .iter()
+                            .map(|item| item.thread.id.clone())
+                            .collect();
+                        let live_heads = crate::chats::load_thread_heads_batch_tx(
+                            tx,
+                            &cutoff.scope.space_id,
+                            &thread_ids,
+                        )
+                        .await?;
+                        for mut item in thread_items {
+                            if let Some(auth) = &space_auth {
+                                let live_head = live_heads
+                                    .get(&item.thread.id)
+                                    .ok_or(DomainError::ResourceNotFound)?;
+                                let live_mask = live_head.taint_mask();
+                                auth.can_view_chat_thread(
+                                    &space.space,
+                                    &live_head.thread_id,
+                                    live_head.kind,
+                                    &live_head.owner,
+                                    live_head.project_folder.as_ref(),
+                                    live_mask != 0,
+                                )?;
+                                let effective_mask = crate::chats::merge_thread_taint_mask(
+                                    live_mask,
+                                    item.rev_explicit_mask,
+                                    item.rev_tainted,
+                                );
+                                item.thread.taint_mask = effective_mask;
+                                item.thread.tainted = effective_mask != 0;
+                                extra_taint.merge(auth.check_chat_thread_read_mask(
+                                    &space.space,
+                                    &item.thread.id,
+                                    item.thread.kind,
+                                    &item.thread.owner,
+                                    item.thread.project_folder.as_ref(),
+                                    effective_mask,
+                                )?);
+                            } else {
+                                let live_mask = live_heads
+                                    .get(&item.thread.id)
+                                    .map_or(0, |head| head.taint_mask());
+                                let effective_mask = crate::chats::merge_thread_taint_mask(
+                                    live_mask,
+                                    item.rev_explicit_mask,
+                                    item.rev_tainted,
+                                );
+                                item.thread.taint_mask = effective_mask;
+                                item.thread.tainted = effective_mask != 0;
                             }
-                            extra_taint.merge(auth.check_chat_thread_read_mask(
-                                &space.space,
-                                &thread.id,
-                                thread.kind,
-                                &thread.owner,
-                                thread.project_folder.as_ref(),
-                                mask,
-                            )?);
+                            resolved_threads.push(item.thread);
                         }
                     }
                     Ok((
                         ChangeSeed {
                             notes: hydrated_notes,
-                            threads: thread_items,
+                            threads: resolved_threads,
                             cutoff: pinned_cutoff,
                             next: next_cursor,
                         },

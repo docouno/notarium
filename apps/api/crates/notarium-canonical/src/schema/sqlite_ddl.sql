@@ -791,6 +791,7 @@ CREATE TABLE IF NOT EXISTS content_jobs (
     job_kind TEXT NOT NULL CHECK (job_kind IN ('import', 'export', 'backup', 'restore', 'reindex', 'reembed')),
     payload_msgpack BLOB,
     payload_erased_by_purge INTEGER NOT NULL DEFAULT 0 CHECK (payload_erased_by_purge IN (0, 1)),
+    required_classes_mask INTEGER NOT NULL DEFAULT 0 CHECK (required_classes_mask >= 0 AND required_classes_mask <= 31),
     state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
     lease_owner TEXT,
     lease_epoch INTEGER NOT NULL CHECK (lease_epoch >= 0),
@@ -809,6 +810,9 @@ CREATE TABLE IF NOT EXISTS content_jobs (
 
 CREATE INDEX IF NOT EXISTS idx_content_jobs_claim
     ON content_jobs (space_id, state, lease_until_ms, job_id);
+
+CREATE INDEX IF NOT EXISTS idx_content_jobs_created_seq
+    ON content_jobs (space_id, created_seq DESC, job_id ASC);
 
 CREATE TABLE IF NOT EXISTS materialized_observations (
     space_id TEXT NOT NULL,
