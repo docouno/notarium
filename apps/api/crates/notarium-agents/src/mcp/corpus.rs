@@ -66,15 +66,6 @@ pub(super) async fn note_in_space_preflight(
     Ok(note)
 }
 
-pub(super) async fn locate_note(
-    call: &ToolCallContext<'_>,
-    id: &NoteId,
-) -> Result<(SpaceContext, CatalogNote), PortError> {
-    let (scope, note) = locate_note_preflight(call, id).await?;
-    scope.auth().check_read(&note.facts)?.commit(scope.auth());
-    Ok((scope, note))
-}
-
 pub(super) async fn locate_note_preflight(
     call: &ToolCallContext<'_>,
     id: &NoteId,

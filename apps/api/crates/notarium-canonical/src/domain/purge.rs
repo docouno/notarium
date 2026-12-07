@@ -400,6 +400,8 @@ async fn purge_note_inner(
         required_semantic_cut: None,
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
+                let live_space = load_space_record(tx, &scope.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
                 if is_note_purge_fenced_tx(tx, &scope.space_id, old_note.as_str()).await? {
                     return Err(DomainError::ResourceNotFound.into());
                 }
@@ -407,7 +409,6 @@ async fn purge_note_inner(
                 if old_head.lifecycle == Lifecycle::Purged {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let live_space = load_space_record(tx, &scope.space_id).await?;
                 let (old_facts, _) = build_resource_facts_tx(
                     tx,
                     &live_space.space,

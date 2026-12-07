@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use notarium_core::{
     DomainError,
-    auth::{EngineAuthContext, SpaceLifecycle},
+    auth::EngineAuthContext,
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
@@ -958,9 +958,7 @@ pub(super) async fn ensure(
                     executed_cl.store(true, std::sync::atomic::Ordering::SeqCst);
                     let live = load_space_record(tx, &scope.space_id).await?;
                     live.scope.check(&scope)?;
-                    if live.space.lifecycle != SpaceLifecycle::Active {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
+                    auth.authorize_space_write(&live.space)?;
                     let (mut folder, existing_count) = if let Some(step) = &confirmed {
                         confirmed_prefix_tx(tx, &live, &auth, step, &parts).await?
                     } else {
@@ -1118,9 +1116,7 @@ async fn authorize_existing_folder_ensure(
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
-                if space.space.lifecycle != SpaceLifecycle::Active {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
+                auth.authorize_space_write(&space.space)?;
                 let (folder, matched) =
                     existing_prefix_tx(tx, &space, &auth, base, &parts, None).await?;
                 if matched != parts.len() {
@@ -1296,9 +1292,7 @@ async fn confirmed_existing(
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
-                if space.space.lifecycle != SpaceLifecycle::Active {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
+                auth.authorize_space_write(&space.space)?;
                 crate::chats::verify_confirmed_chat_step_tx(
                     tx,
                     &auth,
@@ -1437,9 +1431,7 @@ pub(super) async fn resolve_destination_preflight_tx(
     auth: &EngineAuthContext,
     destination: &ResolvedNoteDestination,
 ) -> Result<FolderId, PortError> {
-    if space.space.lifecycle != SpaceLifecycle::Active {
-        auth.authorize_space_write(&space.space)?;
-    }
+    auth.authorize_space_write(&space.space)?;
     match destination {
         ResolvedNoteDestination::Existing(parent) => Ok(parent.clone()),
         ResolvedNoteDestination::EnsureSuffix { base, parts, .. } => {
@@ -1467,9 +1459,7 @@ pub(super) async fn plan_note_destination_tx(
             (parent.clone(), Vec::new(), None)
         }
         ResolvedNoteDestination::EnsureSuffix { base, parts, .. } => {
-            if space.space.lifecycle != SpaceLifecycle::Active {
-                auth.authorize_space_write(&space.space)?;
-            }
+            auth.authorize_space_write(&space.space)?;
             let (folder, existing_count, confirmation) = if let Some(step) = confirmed {
                 let (folder, count) = confirmed_prefix_tx(tx, space, auth, step, parts).await?;
                 (folder, count, Some(confirmation_marker(step)))

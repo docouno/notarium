@@ -4840,7 +4840,7 @@ async fn keeper_search_filters_unauthorized_chats_past_max_pages_and_skips_forei
         )
         .await
         .unwrap();
-    let foreign_last = foreign_appended.receipt.seq();
+    let _foreign_last = foreign_appended.receipt.seq();
 
     let mut primary_view = View::new(primary_scope.clone(), primary_root);
     primary_view.advance(primary_last);
@@ -4876,30 +4876,54 @@ async fn keeper_search_filters_unauthorized_chats_past_max_pages_and_skips_forei
     );
     assert_eq!(res.chat_hits[0].thread, allowed_log);
     assert_eq!(res.chat_hits[0].kind, ChatThreadKind::KeeperLog);
+
+    // A Keeper without a verified `keeper_log` (`keeper_log() == None`) hits
+    // `EligibleChatAccess::None` and skips chat paging cleanly without truncation.
+    let no_log_keeper_auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner.clone(),
+            owner_primary.auth().grant().clone(),
+            two_space_grants.clone(),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::ScheduledRun {
+            schedule: ScheduleId::from_bytes([0x9B; 16]),
+            run: AgentRunId::from_bytes([0x9B; 16]),
+            lease: epoch,
+        }),
+    )
+    .for_keeper(
+        AgentRunId::from_bytes([0x9B; 16]),
+        primary_scope.space_id.clone(),
+        None,
+        BTreeSet::new(),
+    )
+    .unwrap();
+    assert!(no_log_keeper_auth.keeper_log().is_none());
+    let no_log_keeper_ctx = notarium_core::ports::SpaceContext::new(
+        no_log_keeper_auth,
+        primary_scope.clone(),
+        owner_primary.budget.clone(),
+    )
+    .unwrap();
+    let mut no_log_req = query("keeperneedle");
+    no_log_req.include_chats = true;
+    no_log_req.top_k = PageLimit::new(4).unwrap();
+    no_log_req.causal =
+        CausalBasis::Await(AwaitWatermarks::at(primary_scope.clone(), primary_last));
+    let no_log_res = primary_engine
+        .search_for(no_log_keeper_ctx, no_log_req, None)
+        .await
+        .unwrap();
+    assert!(
+        no_log_res.chat_hits.is_empty() && !no_log_res.truncated,
+        "Keeper without verified keeper_log must skip chat paging cleanly (EligibleChatAccess::None), got {:?}",
+        no_log_res.chat_hits
+    );
     primary_engine.shutdown().await;
 
-    // Non-pinned foreign Space skips chat paging completely for Keeper callers
-    // (empty chat_hits, not truncated, zero unauthorized chat exposure).
-    let mut foreign_view = View::new(foreign_scope.clone(), foreign_root);
-    foreign_view.advance(foreign_last);
-    let foreign_proj = Arc::new(Projection {
-        store: store.clone(),
-        snapshot: RwLock::new(foreign_view),
-        live: RwLock::new(BTreeSet::new()),
-    });
-    let foreign_engine = SearchEngine::start(
-        SearchConfig::new(data.data_root(), VectorMode::Disabled),
-        SearchDependencies::new(store.clone(), foreign_proj),
-    );
-    foreign_engine.start_space(foreign_scope.clone()).unwrap();
-    acknowledged(&store, &data.data_root(), &foreign_scope, foreign_last).await;
-
-    let mut foreign_req = query("keeperneedle");
-    foreign_req.include_chats = true;
-    foreign_req.top_k = PageLimit::new(4).unwrap();
-    foreign_req.causal =
-        CausalBasis::Await(AwaitWatermarks::at(foreign_scope.clone(), foreign_last));
-    // Construct a fresh Keeper with read grant on foreign_scope pinned to primary_scope.
+    // `for_keeper` confines grants strictly to the pinned primary Space so
+    // building a `SpaceContext` for a foreign Space fails closed immediately.
     let foreign_keeper_auth = EngineAuthContext::for_human(
         VerifiedHuman::attest(
             owner.clone(),
@@ -4927,19 +4951,10 @@ async fn keeper_search_filters_unauthorized_chats_past_max_pages_and_skips_forei
         foreign_scope.clone(),
         owner_foreign.budget.clone(),
     );
-    // `for_keeper` already confines grants to the pinned primary Space, so
-    // non-pinned Space context admission fails closed or returns empty chats.
-    if let Ok(ctx) = foreign_keeper_ctx {
-        let foreign_res = foreign_engine
-            .search_for(ctx, foreign_req, None)
-            .await
-            .unwrap();
-        assert!(
-            foreign_res.chat_hits.is_empty() && !foreign_res.truncated,
-            "Keeper search on non-pinned Space must skip chat paging cleanly"
-        );
-    }
+    assert!(
+        foreign_keeper_ctx.is_err(),
+        "for_keeper must confine grants to the pinned primary Space, got {foreign_keeper_ctx:?}"
+    );
 
-    foreign_engine.shutdown().await;
     runtime.shutdown().await.unwrap();
 }

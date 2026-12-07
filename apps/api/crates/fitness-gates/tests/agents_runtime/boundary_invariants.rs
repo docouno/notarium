@@ -5185,6 +5185,10 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
             // Direct `create_note`, `link`, and `link_many` must roll back pre-commit
             // target `NoteEgressWitness`es when execution fails so stale witnesses
             // never leak into error egress or failed batch items.
+            // Use an unlocked folder so link 0 genuinely witnesses `emphasis_target`
+            // via `organize::resolve_target`, then link 1 fails `ResourceNotFound`
+            // after witnessing.
+            let missing_link_target = NoteId::from_bytes([0xFE; 16]);
             let (create_fail_err, create_fail_egress) = *local
                 .registry
                 .call_tool_with_egress_for_test(
@@ -5192,18 +5196,23 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                     "create_note",
                     json!({
                         "project": proj_handle,
-                        "path": "locked-sub",
                         "title": "Create Rollback Probe",
-                        "body": "fails on locked destination",
-                        "links": [{ "relation": "references", "to": emphasis_target }],
+                        "body": "fails on second missing link after witnessing first link target",
+                        "links": [
+                            { "relation": "references", "to": emphasis_target },
+                            { "relation": "references", "to": missing_link_target },
+                        ],
                     }),
                 )
                 .await
                 .err()
-                .expect("create_note into locked folder must fail");
+                .expect("create_note with missing second link must fail after witnessing first target");
             assert!(
-                matches!(create_fail_err, PortError::Domain(DomainError::SpaceReadOnly)),
-                "pg={pg}: expected SpaceReadOnly on create_note into locked folder, got {create_fail_err:?}"
+                matches!(
+                    create_fail_err,
+                    PortError::Domain(DomainError::ResourceNotFound)
+                ),
+                "pg={pg}: expected ResourceNotFound on create_note with missing second link, got {create_fail_err:?}"
             );
             assert!(
                 create_fail_egress.is_empty(),
@@ -5282,7 +5291,10 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
 
             // Oversized proposal envelope (`BudgetExceeded`) must roll back
             // exact `NoteEgressWitness`es recorded during planning.
-            let oversized_body = "x".repeat(262_000);
+            // Use 261_800 bytes so `preflight_input` (<= 261_888) passes,
+            // `plan_proposal` genuinely witnesses `emphasis_target`, and
+            // post-encode envelope framing trips `proposals.rs` `BudgetExceeded`.
+            let oversized_body = "x".repeat(261_800);
             let (prop_budget_err, prop_budget_egress) = *local
                 .registry
                 .call_personal_tool_with_egress_for_test(
@@ -6061,6 +6073,34 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                 }
             }
 
+            // (f4b) Comprehensive regression assertions for:
+            //  1. `render_batch` `Target::Stable` emitting target witness on direct `link_many`;
+            //  2. `Instance`-Space `DocClass::Skill` proposals (`edit_note`, `link`) hitting
+            //     `ABILITY_WRITE_FORBIDDEN` and emitting `space_metadata(Instance)` with zero taint;
+            //  3. `list_abilities` `limit` cap (`0`, `201` -> `InvalidLimit`), empty `scope: "instance"`
+            //     listing and explicit `get_ability("note:<inst>:<id>")` emitting `skill_spaces(Instance)`;
+            //  4. `AbilityErrorWitnesses` preserving `system_ability` and primary-Space `DocClass::Skill`
+            //     body `NoteEgressWitness` on `BudgetExceeded`;
+            //  5. `pack_attached_skills` `name_tokens` branch + budget-dropped `else` branch;
+            //  6. `LinkMany` proposal rollback: post-plan `BudgetExceeded` preserving rejected foreign
+            //     Space witnesses + transient error clean rollback;
+            //  7. `directory.rs` hidden `record_folder_origin` emitting `space_metadata` witness + taint.
+            Box::pin(exercise_ability_and_egress_regressions(
+                pg,
+                &fixture,
+                &local,
+                &personal,
+                actor.clone(),
+                consented_shared.history.space_id.clone(),
+                consented_shared.slug.clone(),
+                inst_space_id.clone(),
+                witness_auth.clone(),
+                src_id.clone(),
+                emphasis_target.clone(),
+                foreign_note_id.clone(),
+            ))
+            .await;
+
             // (f5) Live `AgentRunSupervisor::enqueue_input` active-run handoff
             //      isolates ambient caller taint on replay and merges only
             //      canonical `branch.thread.taint_mask`:
@@ -6800,4 +6840,1054 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
     }
 
     fixture.close().await;
+}
+
+struct HookedCatalog {
+    inner: Arc<dyn notarium_core::ports::ControlCatalogPort>,
+    hide_folder_space: Option<SpaceId>,
+    fail_system_skill_budget: bool,
+}
+impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
+    fn disclosure(
+        &self,
+        ctx: AccountContext,
+        source: notarium_core::ports::CatalogDisclosure,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::classes::CanonicalMetadataContent>
+    {
+        if let Some(ref hide_space) = self.hide_folder_space
+            && let notarium_core::ports::CatalogDisclosure::Folder(ref f) = source
+            && f.space_id == *hide_space
+        {
+            return Box::pin(async { Err(DomainError::ResourceNotFound.into()) });
+        }
+        self.inner.disclosure(ctx, source)
+    }
+    fn space(
+        &self,
+        budget: CallBudget,
+        space: SpaceId,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogSpace> {
+        self.inner.space(budget, space)
+    }
+    fn agent_run_has_head(
+        &self,
+        budget: CallBudget,
+        space: SpaceId,
+        run: AgentRunId,
+    ) -> notarium_core::ports::PortFuture<'_, bool> {
+        self.inner.agent_run_has_head(budget, space, run)
+    }
+    fn projects(
+        &self,
+        ctx: SpaceContext,
+        page: ControlPageRequest,
+    ) -> notarium_core::ports::PortFuture<'_, ControlPage<notarium_core::ports::ProjectInfo>> {
+        self.inner.projects(ctx, page)
+    }
+    fn project(
+        &self,
+        ctx: SpaceContext,
+        folder: notarium_core::model::FolderRef,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
+        self.inner.project(ctx, folder)
+    }
+    fn project_by_slug(
+        &self,
+        ctx: SpaceContext,
+        slug: String,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
+        self.inner.project_by_slug(ctx, slug)
+    }
+    fn list_space_abilities(
+        &self,
+        ctx: SpaceContext,
+        project: Option<FolderId>,
+    ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::AbilitySummary>> {
+        self.inner.list_space_abilities(ctx, project)
+    }
+    fn list_project_abilities(
+        &self,
+        ctx: SpaceContext,
+        projects: Vec<FolderId>,
+    ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::AbilitySummary>> {
+        self.inner.list_project_abilities(ctx, projects)
+    }
+    fn ability_summary(
+        &self,
+        ctx: AccountContext,
+        identity: notarium_core::ports::AbilityIdentity,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::AbilitySummary> {
+        if self.fail_system_skill_budget
+            && matches!(
+                &identity,
+                notarium_core::ports::AbilityIdentity::System { name }
+                    if name == "research-evidence"
+            )
+        {
+            return Box::pin(async {
+                Err(DomainError::validation(ValidationReason::BudgetExceeded).into())
+            });
+        }
+        self.inner.ability_summary(ctx, identity)
+    }
+    fn ability_summaries(
+        &self,
+        ctx: AccountContext,
+        identities: Vec<notarium_core::ports::AbilityIdentity>,
+    ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::AbilitySummary>> {
+        self.inner.ability_summaries(ctx, identities)
+    }
+    fn pin_schedule_abilities_checked(
+        &self,
+        ctx: AccountContext,
+        abilities: Vec<notarium_core::ports::AbilityRef>,
+        muted: BTreeSet<notarium_core::ports::AbilityIdentity>,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ScheduleAbilityPin> {
+        self.inner
+            .pin_schedule_abilities_checked(ctx, abilities, muted)
+    }
+    fn note(
+        &self,
+        ctx: AccountContext,
+        note: notarium_core::model::NoteRef,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogNote> {
+        self.inner.note(ctx, note)
+    }
+    fn visible_notes_batch(
+        &self,
+        ctx: AccountContext,
+        notes: Vec<notarium_core::model::NoteRef>,
+    ) -> notarium_core::ports::PortFuture<'_, BTreeSet<notarium_core::model::NoteRef>> {
+        self.inner.visible_notes_batch(ctx, notes)
+    }
+    fn locate_note(
+        &self,
+        ctx: AccountContext,
+        note: NoteId,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogNote> {
+        self.inner.locate_note(ctx, note)
+    }
+    fn folder(
+        &self,
+        ctx: AccountContext,
+        folder: notarium_core::model::FolderRef,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogFolder> {
+        self.inner.folder(ctx, folder)
+    }
+    fn visible_folders_batch(
+        &self,
+        ctx: AccountContext,
+        folders: Vec<notarium_core::model::FolderRef>,
+    ) -> notarium_core::ports::PortFuture<'_, BTreeSet<notarium_core::model::FolderRef>> {
+        self.inner.visible_folders_batch(ctx, folders)
+    }
+    fn authorize_folder_subtree_write(
+        &self,
+        ctx: SpaceContext,
+        folder: FolderId,
+        revision: RevisionId,
+    ) -> notarium_core::ports::PortFuture<'_, ()> {
+        self.inner
+            .authorize_folder_subtree_write(ctx, folder, revision)
+    }
+    fn ensure_space(
+        &self,
+        budget: CallBudget,
+        spec: notarium_core::ports::EnsureCatalogSpace,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogSpace> {
+        self.inner.ensure_space(budget, spec)
+    }
+    fn change_lifecycle(
+        &self,
+        budget: CallBudget,
+        identity: notarium_core::receipt::AccountCommandIdentity,
+        scope: notarium_core::model::HistoryScope,
+        lifecycle: notarium_core::auth::SpaceLifecycle,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogSpace> {
+        self.inner
+            .change_lifecycle(budget, identity, scope, lifecycle)
+    }
+    fn resolve_or_ensure_memory_target(
+        &self,
+        ctx: AccountContext,
+        target: notarium_core::ports::MemoryTarget,
+        category: String,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ResolvedMemoryTarget> {
+        self.inner
+            .resolve_or_ensure_memory_target(ctx, target, category)
+    }
+    fn inspect_memory_target(
+        &self,
+        ctx: AccountContext,
+        target: notarium_core::ports::MemoryTarget,
+        category: String,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::MemoryTargetSnapshot> {
+        self.inner.inspect_memory_target(ctx, target, category)
+    }
+}
+
+fn ability_probe_ctx(
+    local: &super::runtime_ability_cases::LoopbackProvider,
+    auth: EngineAuthContext,
+    tag: u8,
+) -> McpInvocationContext {
+    McpInvocationContext {
+        account: AccountContext::new(auth, budget()),
+        target: EgressTarget::InAppProvider {
+            provider: local.resource.id.clone(),
+            model: local.model.clone(),
+            primary_project: None,
+        },
+        request_key: CommandKey::from_bytes([0xD5, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+    }
+}
+
+fn ability_skill_run(
+    skill_human: &AccountContext,
+    personal: &SpaceContext,
+    tag: u8,
+) -> EngineAuthContext {
+    skill_human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xD5, 9, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            skill_human.auth().spaces().clone(),
+        )
+        .unwrap()
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn exercise_ability_and_egress_regressions(
+    pg: bool,
+    fixture: &RuntimeFixture,
+    local: &super::runtime_ability_cases::LoopbackProvider,
+    personal: &SpaceContext,
+    actor: PrincipalId,
+    consented_shared_space: SpaceId,
+    consented_shared_slug: String,
+    inst_space_id: SpaceId,
+    witness_auth: EngineAuthContext,
+    src_id: NoteId,
+    emphasis_target: NoteId,
+    foreign_note_id: NoteId,
+) {
+    let (skill_human, inst_rec, inst_prop_run_id, inst_prop_binding) =
+        Box::pin(exercise_ability_egress_step_1_to_3(
+            pg,
+            fixture,
+            local,
+            personal,
+            &actor,
+            &inst_space_id,
+            &witness_auth,
+            &src_id,
+            &emphasis_target,
+        ))
+        .await;
+    Box::pin(exercise_ability_egress_step_4(
+        pg,
+        fixture,
+        local,
+        personal,
+        &actor,
+        &skill_human,
+    ))
+    .await;
+    Box::pin(exercise_ability_egress_step_5(
+        pg,
+        fixture,
+        local,
+        personal,
+        &actor,
+        &skill_human,
+        &inst_rec,
+        &inst_space_id,
+    ))
+    .await;
+    Box::pin(exercise_ability_egress_step_6_to_7(
+        pg,
+        fixture,
+        local,
+        personal,
+        &skill_human,
+        &consented_shared_space,
+        &consented_shared_slug,
+        &src_id,
+        &foreign_note_id,
+        &inst_prop_run_id,
+        &inst_prop_binding,
+    ))
+    .await;
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn exercise_ability_egress_step_1_to_3(
+    pg: bool,
+    fixture: &RuntimeFixture,
+    local: &super::runtime_ability_cases::LoopbackProvider,
+    personal: &SpaceContext,
+    actor: &PrincipalId,
+    inst_space_id: &SpaceId,
+    witness_auth: &EngineAuthContext,
+    src_id: &NoteId,
+    emphasis_target: &NoteId,
+) -> (
+    AccountContext,
+    notarium_canonical::SpaceRecord,
+    AgentRunId,
+    notarium_agents::mcp::PersonalToolInvocation,
+) {
+    // 1. Direct `link_many` with `Target::Stable` emits both source and target witnesses.
+    let lm_stable = local
+        .registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, witness_auth.clone(), 104),
+            "link_many",
+            json!({
+                "links": [
+                    { "from": src_id, "relation": "references", "to": emphasis_target }
+                ]
+            }),
+        )
+        .await
+        .expect("direct link_many with Target::Stable must succeed");
+    assert_eq!(
+        lm_stable.structured_content["results"][0]["ok"],
+        json!(true)
+    );
+    assert!(
+        lm_stable
+            .egress
+            .notes
+            .iter()
+            .any(|w| &w.reference.note_id == src_id)
+            && lm_stable
+                .egress
+                .notes
+                .iter()
+                .any(|w| &w.reference.note_id == emphasis_target),
+        "pg={pg}: direct link_many Target::Stable must emit both source and target witnesses, got {:?}",
+        lm_stable.egress.notes
+    );
+
+    // Ensure `DocClass::Skill` consent on `personal` (already consented on `consented_shared`;
+    // `Instance` Space has no separate attachment and inherits primary `DocClass::Skill` consent).
+    let skill_human = fresh_human(fixture).await;
+    let skill_consent = ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+        classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    });
+    let existing_atts = local
+        .provider
+        .list_attachments(
+            skill_human.clone(),
+            local.resource.id.clone(),
+            ControlPageRequest::new(50, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items;
+    for (idx, att) in existing_atts
+        .into_iter()
+        .filter(|att| {
+            matches!(
+                &att.target,
+                ProviderAttachmentTarget::Space(s) if s == &personal.scope().space_id
+            ) || matches!(
+                &att.target,
+                ProviderAttachmentTarget::Personal { space, .. }
+                    if space == &personal.scope().space_id
+            )
+        })
+        .enumerate()
+    {
+        let updated = local
+            .provider
+            .request_attachment(
+                skill_human.clone(),
+                AccountMutation {
+                    identity: identity(fixture, &skill_human, 0xD1 + idx as u8).await,
+                    input: RequestProviderAttachment {
+                        id: att.id,
+                        expected: Some(att.revision),
+                        resource: local.resource.id.clone(),
+                        resource_consent_epoch: local.resource.consent_epoch,
+                        credential_consent_epoch: None,
+                        target: att.target,
+                        consent: skill_consent.clone(),
+                        expires_at_ms: None,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .value;
+        if updated.state != ProviderAttachmentState::Approved {
+            local
+                .provider
+                .approve_attachment(
+                    skill_human.clone(),
+                    AccountMutation {
+                        identity: identity(fixture, &skill_human, 0xD4 + idx as u8).await,
+                        input: ApproveProviderAttachment {
+                            id: updated.id,
+                            expected: updated.revision,
+                            resource_consent_epoch: updated.resource_consent_epoch,
+                            credential_consent_epoch: updated.credential_consent_epoch,
+                            consent: skill_consent.clone(),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let inst_rec = fixture.canonical.read_space(inst_space_id).await.unwrap();
+    let inst_skill_id = NoteId::from_bytes([0xD5, 9, 105, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                skill_human.auth().clone(),
+                inst_rec.scope.clone(),
+                budget(),
+            )
+            .unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: inst_rec.scope.clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xD5, 9, 105, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA1; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: inst_skill_id.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "inst-witness-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: skill\nname: inst-witness-skill\ndescription: Instance skill\n---\nInstance instructions.\n"
+                        .into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // 2. Proposals (`edit_note` and `link`) targeting an `Instance` Skill note must
+    //    fail `AbilityWriteForbidden` and emit `space_metadata(Instance)` with ZERO external taint.
+    //    Seed each personal run with `TAINT_SECRET_CONTENT` only (`is_tainted() == true` so
+    //    `call_personal_tool` enters `proposals::prepare`, while `has_external_read() == false`).
+    let inst_prop_thread =
+        ChatThreadId::from_bytes([0xD5, 9, 105, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8]);
+    let inst_prop_run_id =
+        AgentRunId::from_bytes([0xD5, 9, 105, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+    fixture
+        .canonical
+        .create_chat(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xD5, 9, 105, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA5; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: inst_prop_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: actor.clone(),
+                    project_folder: None,
+                    title: "Instance Proposal Probe".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let inst_prop_claim_auth = skill_human
+        .auth()
+        .for_agent_run(
+            inst_prop_run_id.clone(),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            skill_human.auth().spaces().clone(),
+        )
+        .unwrap();
+    fixture
+        .canonical
+        .claim_active_run(
+            SpaceContext::new(inst_prop_claim_auth, personal.scope().clone(), budget()).unwrap(),
+            notarium_core::ports::ClaimChatRun {
+                thread: inst_prop_thread.clone(),
+                run: inst_prop_run_id.clone(),
+                expected_leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    let inst_prop_binding = notarium_agents::mcp::PersonalToolInvocation {
+        source: personal.scope().clone(),
+        thread: inst_prop_thread,
+        leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+        owner: skill_human.clone(),
+    };
+    for (tag, tool, payload) in [
+        (
+            105u8,
+            "edit_note",
+            json!({
+                "ref": inst_skill_id,
+                "operation": "append",
+                "content": "\nextra",
+            }),
+        ),
+        (
+            106u8,
+            "link",
+            json!({
+                "from": inst_skill_id,
+                "relation": "references",
+                "toTitle": "Anything",
+            }),
+        ),
+    ] {
+        let inst_run = skill_human
+            .auth()
+            .for_agent_run(
+                inst_prop_run_id.clone(),
+                personal.scope().space_id.clone(),
+                ChatAudience::Personal,
+                skill_human.auth().spaces().clone(),
+            )
+            .unwrap();
+        inst_run
+            .taint()
+            .mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
+        let (err, egress) = *local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                ability_probe_ctx(local, inst_run.clone(), tag),
+                inst_prop_binding.clone(),
+                tool,
+                payload,
+            )
+            .await
+            .err()
+            .expect("proposal targeting Instance Skill note must fail");
+        assert!(
+            matches!(err, PortError::Domain(DomainError::AbilityWriteForbidden)),
+            "pg={pg}: {tool} proposal targeting Instance Skill must fail AbilityWriteForbidden, got {err:?}"
+        );
+        assert!(
+            egress.space_metadata.contains(inst_space_id),
+            "pg={pg}: {tool} proposal targeting Instance Skill must emit space_metadata(Instance), got {egress:?}"
+        );
+        assert!(
+            !inst_run.taint().has_external_read(),
+            "pg={pg}: Instance Space witness must not mark TAINT_EXTERNAL_SPACE"
+        );
+    }
+
+    // 3. `list_abilities` limit cap, empty `scope: "instance"`, and explicit `note:<inst>:<id>`.
+    for (tag, bad_limit) in [(107u8, 0u16), (108u8, 51u16)] {
+        let (lim_err, _) = *local
+            .registry
+            .call_tool_with_egress_for_test(
+                ability_probe_ctx(local, ability_skill_run(&skill_human, personal, tag), tag),
+                "list_abilities",
+                json!({ "limit": bad_limit }),
+            )
+            .await
+            .err()
+            .expect("out-of-range list_abilities limit must fail");
+        assert!(
+            matches!(
+                lim_err,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if matches!(
+                        diagnostic.reason,
+                        ValidationReason::InvalidQuery | ValidationReason::InvalidLimit
+                    )
+            ),
+            "pg={pg}: list_abilities limit={bad_limit} must fail validation, got {lim_err:?}"
+        );
+    }
+    let inst_list_auth = ability_skill_run(&skill_human, personal, 109);
+    let empty_inst_list = local
+        .registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, inst_list_auth.clone(), 109),
+            "list_abilities",
+            json!({ "scope": "instance", "q": "zzz-nonexistent-inst-filter" }),
+        )
+        .await
+        .expect("empty instance-scoped list_abilities must succeed");
+    assert_eq!(
+        empty_inst_list.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        empty_inst_list.egress.skill_spaces.contains(inst_space_id),
+        "pg={pg}: empty scope=instance list_abilities must emit skill_spaces(Instance), got {:?}",
+        empty_inst_list.egress
+    );
+    assert!(!inst_list_auth.taint().has_external_read());
+
+    let inst_get_auth = ability_skill_run(&skill_human, personal, 110);
+    let explicit_inst_ref = format!("note:{}:{}", inst_space_id, inst_skill_id);
+    let inst_get = local
+        .registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, inst_get_auth.clone(), 110),
+            "get_ability",
+            json!({ "ref": explicit_inst_ref }),
+        )
+        .await
+        .expect("explicit note:<inst>:<id> get_ability must succeed");
+    assert!(
+        inst_get.egress.skill_spaces.contains(inst_space_id),
+        "pg={pg}: explicit note:<inst>:<id> get_ability must emit skill_spaces(Instance), got {:?}",
+        inst_get.egress
+    );
+    assert!(!inst_get_auth.taint().has_external_read());
+
+    (skill_human, inst_rec, inst_prop_run_id, inst_prop_binding)
+}
+
+#[inline(never)]
+async fn exercise_ability_egress_step_4(
+    pg: bool,
+    fixture: &RuntimeFixture,
+    local: &super::runtime_ability_cases::LoopbackProvider,
+    personal: &SpaceContext,
+    actor: &PrincipalId,
+    skill_human: &AccountContext,
+) {
+    // 4. `AbilityErrorWitnesses`: `system_ability` and primary-Space `Skill` body witness
+    //    must survive post-read `BudgetExceeded` rollback.
+    let sys_budget_registry = ToolRegistry::new(
+        Arc::new(ControlPlane::new(local.provider.clone())),
+        Arc::new(HookedCatalog {
+            inner: Arc::new(SystemAbilityCatalog::new(Arc::new(
+                fixture.canonical.clone(),
+            ))),
+            hide_folder_space: None,
+            fail_system_skill_budget: true,
+        }),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let (sys_budget_err, sys_budget_egress) = *sys_budget_registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, ability_skill_run(skill_human, personal, 111), 111),
+            "use_role",
+            json!({ "role": "system:research", "budgetTokens": 400 }),
+        )
+        .await
+        .err()
+        .expect("use_role system:research must fail BudgetExceeded on attached skill lookup");
+    assert!(
+        matches!(
+            sys_budget_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: expected BudgetExceeded, got {sys_budget_err:?}"
+    );
+    assert!(
+        sys_budget_egress.system_ability,
+        "pg={pg}: System role BudgetExceeded must preserve system_ability witness, got {sys_budget_egress:?}"
+    );
+
+    let primary_skill_id =
+        NoteId::from_bytes([0xD5, 9, 112, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let primary_skill_long_body =
+        "Detailed instructions exceeding the minimum activation budget. ".repeat(20);
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                skill_human.auth().clone(),
+                personal.scope().clone(),
+                budget(),
+            )
+            .unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xD5, 9, 112, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA2; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: primary_skill_id.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "primary-budget-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: format!(
+                        "---\nkind: skill\nname: primary-budget-skill\ndescription: Primary skill\n---\n{primary_skill_long_body}\n"
+                    ),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (prim_skill_err, prim_skill_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, ability_skill_run(skill_human, personal, 112), 112),
+            "use_skill",
+            json!({ "skill": "primary-budget-skill", "budgetTokens": 100 }),
+        )
+        .await
+        .err()
+        .expect("use_skill exceeding budgetTokens=100 must fail BudgetExceeded");
+    assert!(
+        matches!(
+            prim_skill_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: expected BudgetExceeded, got {prim_skill_err:?}"
+    );
+    assert!(
+        prim_skill_egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == primary_skill_id),
+        "pg={pg}: primary Skill body BudgetExceeded must preserve primary NoteEgressWitness, got {prim_skill_egress:?}"
+    );
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn exercise_ability_egress_step_5(
+    pg: bool,
+    fixture: &RuntimeFixture,
+    local: &super::runtime_ability_cases::LoopbackProvider,
+    personal: &SpaceContext,
+    actor: &PrincipalId,
+    skill_human: &AccountContext,
+    inst_rec: &notarium_canonical::SpaceRecord,
+    inst_space_id: &SpaceId,
+) {
+    // 5. `pack_attached_skills`: both `name_tokens` branch (null description) and
+    //    budget-dropped `else` branch preserving non-primary `skill_spaces` + `system_ability`
+    //    (non-vacuously proven via a primary-Space role attaching an `Instance` skill + `System` skill,
+    //    plus a foreign-Space role attaching a foreign-Space skill for external taint).
+    let inst_pack_skill_id =
+        NoteId::from_bytes([0xD5, 9, 113, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let long_desc = "D".repeat(400);
+    let long_body = "B".repeat(1200);
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                skill_human.auth().clone(),
+                inst_rec.scope.clone(),
+                budget(),
+            )
+            .unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: inst_rec.scope.clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xD5, 9, 113, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA3; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: inst_pack_skill_id.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "inst-pack-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: format!(
+                        "---\nkind: skill\nname: inst-pack-skill\ndescription: {long_desc}\n---\n{long_body}\n"
+                    ),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let pack_role_id = NoteId::from_bytes([0xD5, 9, 114, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let pack_role_body = "Primary role guidance paragraph for bounded skill packing tests. "
+        .repeat(10)
+        .trim_end()
+        .to_owned();
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                skill_human.auth().clone(),
+                personal.scope().clone(),
+                budget(),
+            )
+            .unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xD5, 9, 114, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA4; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: pack_role_id.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "pack-budget-role".into(),
+                    class: DocClass::Skill,
+                    carrier: format!(
+                        "---\nkind: role\nname: pack-budget-role\ndescription: Pack\nskills:\n  - note:{}:{}\n  - system:research-evidence\n---\n{pack_role_body}\n",
+                        inst_space_id, inst_pack_skill_id
+                    ),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let role_exact_tokens =
+        notarium_core::document::estimate_conservative_tokens("pack-budget-role")
+            + notarium_core::document::estimate_conservative_tokens("Pack")
+            + notarium_core::document::estimate_conservative_tokens(pack_role_body.trim());
+    assert!(
+        role_exact_tokens >= 100,
+        "role_exact_tokens ({role_exact_tokens}) must satisfy schema minimum budgetTokens=100"
+    );
+    let skill_name_tokens =
+        notarium_core::document::estimate_conservative_tokens("inst-pack-skill");
+    // Tight budget fitting role + `name_tokens` of `inst-pack-skill` (not its 400-char description).
+    let name_only_auth = ability_skill_run(skill_human, personal, 114);
+    let name_only_res = local
+        .registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, name_only_auth.clone(), 114),
+            "use_role",
+            json!({
+                "role": "pack-budget-role",
+                "budgetTokens": role_exact_tokens + skill_name_tokens
+            }),
+        )
+        .await
+        .expect("use_role with name-only budget must succeed");
+    let omitted_arr = name_only_res.structured_content["omittedSkills"]
+        .as_array()
+        .expect("omittedSkills array");
+    assert!(
+        omitted_arr
+            .iter()
+            .any(|s| s["name"] == "inst-pack-skill" && s["description"].is_null()),
+        "pg={pg}: pack_attached_skills must exercise name_tokens branch with null description, got {omitted_arr:?}"
+    );
+    assert!(
+        name_only_res
+            .egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == inst_pack_skill_id),
+        "pg={pg}: name_tokens branch must preserve exact omitted skill NoteEgressWitness, got {:?}",
+        name_only_res.egress
+    );
+    assert!(!name_only_auth.taint().has_external_read());
+    // Ultra-tight budget fitting ONLY the primary-Space role itself so BOTH attached skills
+    // (`inst-pack-skill` and `system:research-evidence`) hit the budget-dropped `else` branch.
+    let drop_else_auth = ability_skill_run(skill_human, personal, 115);
+    let drop_else_res = local
+        .registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, drop_else_auth.clone(), 115),
+            "use_role",
+            json!({ "role": "pack-budget-role", "budgetTokens": role_exact_tokens }),
+        )
+        .await
+        .expect("use_role with role-only budget must succeed");
+    assert!(
+        drop_else_res.structured_content["skills"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+            && drop_else_res.structured_content["omittedSkills"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+        "pg={pg}: role-only budget must drop both attached skills via else branch, got {:?}",
+        drop_else_res.structured_content
+    );
+    assert!(
+        drop_else_res.egress.skill_spaces.contains(inst_space_id),
+        "pg={pg}: budget-dropped Instance skill must still emit skill_spaces(Instance) witness, got {:?}",
+        drop_else_res.egress
+    );
+    assert!(
+        drop_else_res.egress.system_ability,
+        "pg={pg}: budget-dropped system skill must still emit system_ability witness, got {:?}",
+        drop_else_res.egress
+    );
+    assert!(
+        !drop_else_auth.taint().has_external_read(),
+        "pg={pg}: budget-dropped Instance+System skills must not mark TAINT_EXTERNAL_SPACE"
+    );
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn exercise_ability_egress_step_6_to_7(
+    pg: bool,
+    fixture: &RuntimeFixture,
+    local: &super::runtime_ability_cases::LoopbackProvider,
+    personal: &SpaceContext,
+    skill_human: &AccountContext,
+    consented_shared_space: &SpaceId,
+    consented_shared_slug: &str,
+    src_id: &NoteId,
+    foreign_note_id: &NoteId,
+    inst_prop_run_id: &AgentRunId,
+    inst_prop_binding: &notarium_agents::mcp::PersonalToolInvocation,
+) {
+    // 6. `LinkMany` proposal post-plan `BudgetExceeded`: item 0 is a `Rejected` foreign
+    //    item (targeting missing note in `consented_shared` after locating `foreign_note_id`),
+    //    items 1..96 are `Ready` primary items whose large `toTitle` values push the
+    //    serialized proposal envelope past `261_888` (`BudgetExceeded`).
+    //    Post-plan rollback MUST preserve `space_metadata(consented_shared)` + external taint
+    //    while rolling back exact `NoteEgressWitness`es.
+    let long_title = "\u{4E2D}".repeat(950);
+    let mut huge_links = vec![json!({
+        "from": foreign_note_id,
+        "relation": "references",
+        "to": NoteId::from_bytes([0xFD; 16]),
+    })];
+    for i in 0..95 {
+        huge_links.push(json!({
+            "from": src_id,
+            "relation": "mentions",
+            "toTitle": format!("{long_title}-{i}"),
+        }));
+    }
+    let lm_budget_auth = skill_human
+        .auth()
+        .for_agent_run(
+            inst_prop_run_id.clone(),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            skill_human.auth().spaces().clone(),
+        )
+        .unwrap();
+    lm_budget_auth
+        .taint()
+        .mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
+    let (lm_budget_err, lm_budget_egress) = *local
+        .registry
+        .call_personal_tool_with_egress_for_test(
+            ability_probe_ctx(local, lm_budget_auth.clone(), 116),
+            inst_prop_binding.clone(),
+            "link_many",
+            json!({ "links": huge_links }),
+        )
+        .await
+        .err()
+        .expect("oversized link_many proposal must fail BudgetExceeded");
+    assert!(
+        matches!(
+            lm_budget_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: oversized link_many proposal must fail BudgetExceeded, got {lm_budget_err:?}"
+    );
+    assert!(
+        lm_budget_egress
+            .space_metadata
+            .contains(consented_shared_space)
+            && lm_budget_egress.notes.is_empty(),
+        "pg={pg}: link_many post-plan BudgetExceeded must preserve rejected foreign space_metadata and roll back exact notes, got {lm_budget_egress:?}"
+    );
+    assert!(
+        lm_budget_auth.taint().has_external_read(),
+        "pg={pg}: link_many post-plan BudgetExceeded with rejected foreign item must commit external taint"
+    );
+
+    // 7. `directory.rs:250` hidden `record_folder_origin` on first-page foreign project
+    //    must still emit `space_metadata` witness + external read taint.
+    let hide_dir_registry = ToolRegistry::new(
+        Arc::new(ControlPlane::new(local.provider.clone())),
+        Arc::new(HookedCatalog {
+            inner: Arc::new(SystemAbilityCatalog::new(Arc::new(
+                fixture.canonical.clone(),
+            ))),
+            hide_folder_space: Some(consented_shared_space.clone()),
+            fail_system_skill_budget: false,
+        }),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let dir_auth = ability_skill_run(skill_human, personal, 117);
+    let dir_res = hide_dir_registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, dir_auth.clone(), 117),
+            "list_notes",
+            json!({ "project": format!("{}/shared-ep-proj", consented_shared_slug) }),
+        )
+        .await
+        .expect(
+            "hidden record_folder_origin on first-page foreign project must return empty listing",
+        );
+    assert_eq!(
+        dir_res.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        dir_res
+            .egress
+            .space_metadata
+            .contains(consented_shared_space),
+        "pg={pg}: hidden record_folder_origin must emit space_metadata witness, got {:?}",
+        dir_res.egress
+    );
+    assert!(
+        dir_auth.taint().has_external_read(),
+        "pg={pg}: hidden record_folder_origin must commit external read taint"
+    );
 }

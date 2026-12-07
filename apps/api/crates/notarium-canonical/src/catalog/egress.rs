@@ -695,16 +695,42 @@ impl ProviderEgressCatalogPort for CanonicalStore {
 
 async fn load_egress_spaces_tx(
     tx: &mut BackendConn<'_>,
-    primary_space_id: &SpaceId,
+    primary: &HistoryScope,
     disclosure_space_ids: &BTreeSet<SpaceId>,
     ability_space_ids: &BTreeSet<SpaceId>,
     optional_shadow_instance: Option<&SpaceId>,
 ) -> Result<(DisclosureSpaces, AbilitySpaces), PortError> {
     let mut disclosure = BTreeMap::new();
     let mut abilities = BTreeMap::new();
+    let primary_space_id = &primary.space_id;
+    // Load and validate primary Space incarnation BEFORE checking lifecycle or
+    // loading secondary Spaces so stale incarnations never act as a zero-taint
+    // foreign Space lifecycle oracle.
+    let primary_record = load_space_record(tx, primary_space_id).await?;
+    primary_record.scope.check(primary)?;
+    if primary_record.space.lifecycle != SpaceLifecycle::Active {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let primary_in_disclosure = disclosure_space_ids.contains(primary_space_id);
+    let primary_in_abilities = ability_space_ids.contains(primary_space_id);
+    match (primary_in_disclosure, primary_in_abilities) {
+        (true, true) => {
+            abilities.insert(primary_space_id.clone(), primary_record.clone());
+            disclosure.insert(primary_space_id.clone(), primary_record);
+        }
+        (true, false) => {
+            disclosure.insert(primary_space_id.clone(), primary_record);
+        }
+        (false, true) => {
+            abilities.insert(primary_space_id.clone(), primary_record);
+        }
+        (false, false) => {}
+    }
+
     let all_ids: BTreeSet<&SpaceId> = disclosure_space_ids
         .iter()
         .chain(ability_space_ids.iter())
+        .filter(|id| *id != primary_space_id)
         .collect();
     for id in all_ids {
         let is_optional_shadow_inst = optional_shadow_instance == Some(id);
@@ -944,17 +970,12 @@ async fn snapshot(
 > {
     let (disclosure_spaces, ability_spaces) = load_egress_spaces_tx(
         tx,
-        &request.primary.space_id,
+        &request.primary,
         disclosure_space_ids,
         ability_space_ids,
         optional_shadow_instance,
     )
     .await?;
-    disclosure_spaces
-        .get(&request.primary.space_id)
-        .ok_or(DomainError::ResourceNotFound)?
-        .scope
-        .check(&request.primary)?;
     // Stage the cross-space boundary once for every active disclosure Space
     // (primary, origins, extra_spaces, project) before probing live entities.
     for record in disclosure_spaces.0.values() {

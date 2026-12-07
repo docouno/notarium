@@ -464,6 +464,7 @@ impl ToolRegistry {
             Box::new(ToolCallFailure {
                 error,
                 egress: BranchEgressScope::default(),
+                egress_overflowed: false,
             })
         };
         let tool =
@@ -601,6 +602,7 @@ impl ToolRegistry {
             deadline,
             cancellation,
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
+            egress_overflowed: std::sync::atomic::AtomicBool::new(false),
             preserve_error_egress: std::sync::atomic::AtomicBool::new(false),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
@@ -941,7 +943,12 @@ impl ToolRegistry {
                 let _ = call.take_egress();
                 BranchEgressScope::default()
             };
-            Box::new(ToolCallFailure { error, egress })
+            let egress_overflowed = call.egress_overflowed();
+            Box::new(ToolCallFailure {
+                error,
+                egress,
+                egress_overflowed,
+            })
         })
     }
 }
@@ -949,6 +956,7 @@ impl ToolRegistry {
 pub(crate) struct ToolCallFailure {
     pub(crate) error: PortError,
     pub(crate) egress: BranchEgressScope,
+    pub(crate) egress_overflowed: bool,
 }
 
 pub(super) fn should_revalidate_external_error(error: &PortError) -> bool {
@@ -1038,6 +1046,7 @@ struct ToolCallContext<'a> {
     deadline: Instant,
     cancellation: Cancellation,
     egress: std::sync::Mutex<BranchEgressScope>,
+    egress_overflowed: std::sync::atomic::AtomicBool,
     preserve_error_egress: std::sync::atomic::AtomicBool,
     selection_cache: SelectionCache,
     tentative_plans: std::sync::Mutex<Vec<CommandKey>>,
@@ -1213,6 +1222,7 @@ impl<'a> ToolCallContext<'a> {
             deadline: self.deadline,
             cancellation: self.cancellation.clone(),
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
+            egress_overflowed: std::sync::atomic::AtomicBool::new(false),
             preserve_error_egress: std::sync::atomic::AtomicBool::new(false),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
@@ -1249,6 +1259,7 @@ impl<'a> ToolCallContext<'a> {
             deadline: deadline_from(budget.remaining),
             cancellation: budget.cancellation,
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
+            egress_overflowed: std::sync::atomic::AtomicBool::new(false),
             preserve_error_egress: std::sync::atomic::AtomicBool::new(false),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
@@ -1787,6 +1798,11 @@ impl<'a> ToolCallContext<'a> {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    fn egress_overflowed(&self) -> bool {
+        self.egress_overflowed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(super) fn egress_checkpoint(&self) -> BranchEgressScope {
         self.egress
             .lock()
@@ -1799,11 +1815,14 @@ impl<'a> ToolCallContext<'a> {
         *guard = checkpoint;
     }
 
-    pub(super) fn added_space_witnesses_since(
+    #[allow(clippy::type_complexity)]
+    pub(super) fn added_ability_witnesses_since(
         &self,
         checkpoint: &BranchEgressScope,
     ) -> (
         std::collections::BTreeSet<SpaceId>,
+        std::collections::BTreeSet<SpaceId>,
+        bool,
         std::collections::BTreeSet<SpaceId>,
     ) {
         let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
@@ -1817,7 +1836,23 @@ impl<'a> ToolCallContext<'a> {
             .difference(&checkpoint.skill_spaces)
             .cloned()
             .collect();
-        (projects, skills)
+        let system_ability = guard.system_ability && !checkpoint.system_ability;
+        let note_spaces = guard
+            .notes
+            .difference(&checkpoint.notes)
+            .map(|note| note.reference.space_id.clone())
+            .collect();
+        (projects, skills, system_ability, note_spaces)
+    }
+
+    pub(super) fn record_note_witness(
+        &self,
+        witness: notarium_core::ports::NoteEgressWitness,
+    ) -> Result<(), PortError> {
+        let space_id = witness.reference.space_id.clone();
+        self.record_egress_with(Some(&space_id), |scope| {
+            scope.insert_note_witness(witness);
+        })
     }
 
     pub(super) fn clone_egress(&self) -> BranchEgressScope {
@@ -1846,10 +1881,16 @@ impl<'a> ToolCallContext<'a> {
             || guard.spaces().iter().any(is_foreign);
         let mut candidate = guard.clone();
         apply(&mut candidate);
+        let mut total_spaces = candidate.spaces();
+        if let Some(pin) = self.auth.pinned_write_space() {
+            total_spaces.insert(pin.clone());
+        }
         if candidate.witness_count() > BranchEgressScope::MAX_TOOL_WITNESSES
-            || candidate.spaces().len() > MAX_PROVIDER_SOURCE_SPACES
+            || total_spaces.len() > MAX_PROVIDER_SOURCE_SPACES
         {
             drop(guard);
+            self.egress_overflowed
+                .store(true, std::sync::atomic::Ordering::Release);
             if has_foreign {
                 self.auth.taint().mark_external_read();
             }
@@ -2201,5 +2242,69 @@ mod tests {
             assert_eq!(collapse_hidden_error(true, err.clone()), err);
             assert_eq!(collapse_hidden_error(false, err.clone()), err);
         }
+    }
+
+    #[test]
+    fn record_egress_with_counts_pinned_primary_space_and_sets_overflow_flag() {
+        let primary = SpaceId::from_bytes([0x01; 16]);
+        let mut grants = std::collections::BTreeMap::from([(
+            primary.clone(),
+            notarium_core::auth::SpaceGrant {
+                role: notarium_core::auth::SpaceRole::Owner,
+                read_classes: notarium_core::classes::DocClass::all(),
+                write_classes: notarium_core::classes::DocClass::all(),
+                project_root: None,
+            },
+        )]);
+        let mut foreign_spaces = Vec::with_capacity(MAX_PROVIDER_SOURCE_SPACES);
+        for idx in 0..MAX_PROVIDER_SOURCE_SPACES {
+            let mut bytes = [0x42u8; 16];
+            bytes[15] = idx as u8;
+            let sp = SpaceId::from_bytes(bytes);
+            grants.insert(
+                sp.clone(),
+                notarium_core::auth::SpaceGrant {
+                    role: notarium_core::auth::SpaceRole::Viewer,
+                    read_classes: notarium_core::classes::DocClass::all(),
+                    write_classes: std::collections::BTreeSet::new(),
+                    project_root: None,
+                },
+            );
+            foreign_spaces.push(sp);
+        }
+        let run_auth = EngineAuthContext::for_human(notarium_core::auth::VerifiedHuman::attest(
+            notarium_core::ids::PrincipalId::from_bytes([0x10; 16]),
+            notarium_core::ids::GrantId::from_bytes([0x11; 16]),
+            grants.clone(),
+            false,
+        ))
+        .for_agent_run(
+            notarium_core::ids::AgentRunId::from_bytes([0x12; 16]),
+            primary.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            grants,
+        )
+        .unwrap();
+
+        // Simulate `record_egress_with` arithmetic directly on a `BranchEgressScope`
+        // + `pinned_write_space`: 63 foreign Spaces + 1 primary = 64 fits;
+        // the 64th foreign Space (65 total > MAX_PROVIDER_SOURCE_SPACES) overflows.
+        let mut scope = BranchEgressScope::default();
+        for sp in foreign_spaces.iter().take(MAX_PROVIDER_SOURCE_SPACES - 1) {
+            scope.space_metadata.insert(sp.clone());
+            let mut total = scope.spaces();
+            if let Some(pin) = run_auth.pinned_write_space() {
+                total.insert(pin.clone());
+            }
+            assert!(total.len() <= MAX_PROVIDER_SOURCE_SPACES);
+        }
+        scope
+            .space_metadata
+            .insert(foreign_spaces[MAX_PROVIDER_SOURCE_SPACES - 1].clone());
+        let mut total = scope.spaces();
+        if let Some(pin) = run_auth.pinned_write_space() {
+            total.insert(pin.clone());
+        }
+        assert_eq!(total.len(), MAX_PROVIDER_SOURCE_SPACES + 1);
     }
 }

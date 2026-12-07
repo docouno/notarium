@@ -621,13 +621,10 @@ fn authorize_chat_write_on_space(auth: &EngineAuthContext, space: &Space) -> Res
     {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
-    if space.lifecycle != SpaceLifecycle::Active {
-        return Err(DomainError::ResourceNotFound.into());
-    }
+    auth.authorize_write_space_pin(space)?;
     if space.kind == SpaceKind::Instance {
         return Err(DomainError::AccessDenied.into());
     }
-    auth.authorize_write_space_pin(space)?;
     if auth.spaces()[&space.id].project_root.is_some()
         && auth.keeper_log().is_none()
         && !matches!(auth.kind(), PrincipalKind::AgentRun(_))
@@ -2683,6 +2680,11 @@ async fn compute_entry_egress_tx(
     }
 
     merged.merge_from(delta);
+    let mut total_spaces = merged.spaces();
+    total_spaces.insert(space_id.clone());
+    if total_spaces.len() > notarium_core::ports::MAX_PROVIDER_SOURCE_SPACES {
+        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+    }
     let preserve_exact_skills = matches!(auth.kind(), PrincipalKind::Keeper(_));
     let (collapse_notes, collapse_folders) =
         merged.plan_bucket_collapse_with_options(preserve_exact_skills);

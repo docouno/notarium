@@ -23,6 +23,12 @@ impl ControlService {
         let source = budget
             .run(
                 async {
+                    if matches!(
+                        Self::instance_space_state(rtx.inner_mut(), false).await?,
+                        InstanceSpaceState::Pending
+                    ) {
+                        return Err(invalid(ValidationReason::NotReady));
+                    }
                     let owner = user_read(rtx.inner_mut(), &observed.owner_id).await?;
                     let resolved = self
                         .schedule_source(

@@ -645,6 +645,7 @@ async fn authorize_create_placement(
             .with_read_conn(wal, Some(&ctx.budget), move |conn| {
                 let space = crate::sqlite_fast::load_space_record_rusqlite(conn, &scope.space_id)?;
                 space.scope.check(&scope)?;
+                auth.authorize_space_write(&space.space)?;
                 let (facts, _) = crate::sqlite_fast::build_resource_facts_rusqlite(
                     conn,
                     &space.space,
@@ -663,6 +664,7 @@ async fn authorize_create_placement(
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
+                auth.authorize_space_write(&space.space)?;
                 let (facts, _) = build_resource_facts_tx(
                     tx,
                     &space.space,
@@ -860,6 +862,7 @@ fn build_create_note_core_intent(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope_cl.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
                 let resolved = match input.target {
                     CreateTarget::Existing(parent) => {
                         super::folder_paths::ResolvedNoteDestination::Existing(
@@ -1236,6 +1239,7 @@ async fn authorize_create_at_placement(
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
+                auth.authorize_space_write(&space.space)?;
                 let nearest = super::folder_paths::resolve_destination_preflight_tx(
                     tx,
                     &space,
@@ -1463,6 +1467,7 @@ pub(crate) async fn edit_note_impl(
                                 pending_taint.discard();
                             }
 
+                            auth_p1.authorize_space_write(&srec.space)?;
                             if is_note_purge_fenced_tx(tx, &scope_p1.space_id, nid_p1.as_str())
                                 .await?
                             {
@@ -1863,6 +1868,7 @@ pub(crate) fn build_carrier_replacement_intent(
         required_semantic_cut: None,
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
+                auth.authorize_space_write(&item_ctx.space)?;
                 let head = load_note_head_row_tx(tx, &scope_cl.space_id, &note_id).await?;
                 let restarting = matches!(operation, CarrierReplacement::RestartMemory);
                 let expected_lifecycle = if restarting {
@@ -2318,6 +2324,7 @@ fn build_trash_or_restore_intent(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope_cl.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
                 let head = load_note_head_row_tx(tx, &scope_cl.space_id, &note_id).await?;
                 if head.lifecycle == Lifecycle::Purged {
                     return Err(DomainError::ResourceNotFound.into());
@@ -3069,6 +3076,7 @@ fn build_move_note_intent(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope_cl.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
                 let head = load_note_head_row_tx(tx, &scope_cl.space_id, &note_id).await?;
                 if head.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
@@ -4065,9 +4073,6 @@ pub(crate) async fn accept_batch_impl(
     space_rec.scope.check(ctx.scope())?;
 
     if request.items.is_empty() {
-        if space_rec.space.lifecycle != notarium_core::auth::SpaceLifecycle::Active {
-            return Err(DomainError::ResourceNotFound.into());
-        }
         ctx.auth().authorize_space_write(&space_rec.space)?;
         let grant = ctx
             .auth()
@@ -4572,6 +4577,7 @@ fn build_batch_edit_intent(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope_cl.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
                 let head = load_note_head_row_tx(tx, &scope_cl.space_id, &note_id).await?;
                 if head.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
@@ -5170,9 +5176,6 @@ pub(crate) async fn link_many_impl(
         .await??;
     space.scope.check(ctx.scope())?;
     if request.items.is_empty() {
-        if space.space.lifecycle != notarium_core::auth::SpaceLifecycle::Active {
-            return Err(DomainError::ResourceNotFound.into());
-        }
         ctx.auth().authorize_space_write(&space.space)?;
         let grant = ctx
             .auth()
@@ -5437,6 +5440,7 @@ fn build_link_item_intent(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope_cl.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
                 let head = load_note_head_row_tx(tx, &scope_cl.space_id, &source_id).await?;
                 if head.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
@@ -6324,6 +6328,7 @@ fn build_observation_intent(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope_cl.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
                 let head = load_note_head_row_tx(tx, &scope_cl.space_id, &obs_input.note).await?;
                 if head.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
@@ -7961,6 +7966,10 @@ pub(super) async fn get_note_metadata_batch_impl(
     ),
     PortError,
 > {
+    const MAX_CATALOG_BATCH: usize = 2048;
+    if requests.len() > MAX_CATALOG_BATCH {
+        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+    }
     if requests.is_empty() {
         return Ok((Vec::new(), notarium_core::auth::PendingTaint::CLEAN));
     }
@@ -8080,6 +8089,14 @@ pub(super) async fn get_note_metadata_batch_impl(
                     .await?;
 
                     let mut live_cache = FolderAncestryCache::default();
+                    let seeds: Vec<notarium_core::ids::FolderId> = heads
+                        .values()
+                        .filter(|head| head.lifecycle != Lifecycle::Purged)
+                        .map(|head| head.parent_folder_id.clone())
+                        .collect();
+                    live_cache
+                        .preload_batch_tx(tx, &scope.space_id, &seeds)
+                        .await?;
                     let mut historical_cache = super::common::HistoricalFolderCache::default();
                     let mut out = Vec::with_capacity(requests.len());
                     for req in requests {
@@ -9020,6 +9037,7 @@ async fn read_active_note_for_mutation(
             Box::pin(async move {
                 let srec = load_space_record(tx, &scope.space_id).await?;
                 srec.scope.check(&scope)?;
+                auth.authorize_space_write(&srec.space)?;
                 if is_note_purge_fenced_tx(tx, &scope.space_id, nid.as_str()).await? {
                     return Err(DomainError::ResourceNotFound.into());
                 }

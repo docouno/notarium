@@ -12,10 +12,11 @@ use notarium_core::{
     ids::{AgentRunId, FolderId, LeaseEpoch, NoteId, ViewKey},
     patch::CarrierEditOrigin,
     ports::{
-        BoardDelta, ChangeRead, ChangeReadResult, CreateNote, EditNote, EventBusPort, GroupCount,
-        GroupKey, MaintenanceContext, MoveBoardCard, MoveNote, NoteRevision, NoteWritePort,
-        PageLimit, RankExpectation, ServiceAuthority, ServicePurpose, SpaceContext, SpaceEvent,
-        SpaceEventKind, StructuralReadPort, ViewGraphPort, ViewQuery, ViewRef, ViewResult,
+        BoardDelta, ChangeRead, ChangeReadResult, ContentJobPort, CreateNote, EditNote,
+        EventBusPort, GroupCount, GroupKey, MaintenanceContext, MoveBoardCard, MoveNote,
+        NoteRevision, NoteWritePort, PageLimit, RankExpectation, ServiceAuthority, ServicePurpose,
+        SpaceContext, SpaceEvent, SpaceEventKind, StructuralReadPort, ViewGraphPort, ViewQuery,
+        ViewRef, ViewResult,
     },
     query::{FieldFilterAstV1, Predicate, ReadRequest},
     receipt::{AwaitWatermarks, CausalBasis, ChangeCursor},
@@ -1720,7 +1721,107 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         budget(),
     )
     .unwrap();
+    let skill_note = NoteId::from_bytes(random_bytes());
+    let skill_writer = SpaceContext::new(
+        notarium_core::auth::EngineAuthContext::for_human(
+            notarium_core::auth::VerifiedHuman::attest(
+                ab_owner.auth().principal().clone(),
+                ab_owner.auth().grant().clone(),
+                ab_owner.auth().spaces().clone(),
+                true,
+            )
+            .with_human_management(true),
+        ),
+        ab_scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    store
+        .create_note(
+            skill_writer,
+            mutation(
+                &ab_owner,
+                CreateNote {
+                    folder_page: false,
+                    note: skill_note.clone(),
+                    parent: None,
+                    slug: "job-mask-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: skill\nname: job-mask-skill\ndescription: Mask probe\n---\nBody\n"
+                        .into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let skill_export_job = store
+        .create_job(
+            ab_owner.clone(),
+            mutation(
+                &ab_owner,
+                notarium_core::ports::ContentJobKind::Export {
+                    notes: vec![skill_note],
+                    encrypted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let encrypted_job = store
+        .create_job(
+            ab_owner.clone(),
+            mutation(
+                &ab_owner,
+                notarium_core::ports::ContentJobKind::Export {
+                    notes: Vec::new(),
+                    encrypted: true,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let plain_job = store
+        .create_job(
+            ab_owner.clone(),
+            mutation(
+                &ab_owner,
+                notarium_core::ports::ContentJobKind::Export {
+                    notes: Vec::new(),
+                    encrypted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let skill_export_job_id = skill_export_job.id.clone();
+    let encrypted_job_id = encrypted_job.id.clone();
+    let plain_job_id = plain_job.id.clone();
     let job_seq = store.read_space(&ab_scope.space_id).await.unwrap().last_seq;
+    let human_no_skill_ctx = SpaceContext::new(
+        ab_owner
+            .auth()
+            .restrict_read_classes(
+                &ab_scope.space_id,
+                &BTreeSet::from([DocClass::UserDoc, DocClass::EncryptedNote]),
+            )
+            .unwrap(),
+        ab_scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    let mut human_no_skill_job_stream = bus
+        .subscribe(
+            human_no_skill_ctx,
+            ChangeCursor {
+                scope: ab_scope.clone(),
+                after: job_seq,
+            },
+        )
+        .await
+        .unwrap();
     let mut human_owner_job_stream = bus
         .subscribe(
             ab_owner.clone(),
@@ -1761,25 +1862,21 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         )
         .await
         .unwrap();
-    let encrypted_job_id = notarium_core::ids::JobId::from_bytes(random_bytes());
-    let plain_job_id = notarium_core::ids::JobId::from_bytes(random_bytes());
+    // Publish a purge-erased-shaped `Export { notes: [], encrypted: true }` carrying
+    // `skill_export_job_id` whose canonical row has `required_classes_mask` containing
+    // `DocClass::Skill`: a subscriber with `UserDoc | EncryptedNote` (no `Skill`)
+    // must NOT receive it because `space_delivery` checks canonical `get_job`.
+    let mut erased_skill_export = skill_export_job;
+    erased_skill_export.kind = notarium_core::ports::ContentJobKind::Export {
+        notes: Vec::new(),
+        encrypted: true,
+    };
     bus.publish(
         event_publication(),
         SpaceEvent {
             scope: ab_scope.clone(),
             seq: job_seq,
-            kind: SpaceEventKind::Job(notarium_core::ports::ContentJob {
-                id: encrypted_job_id.clone(),
-                kind: notarium_core::ports::ContentJobKind::Export {
-                    notes: Vec::new(),
-                    encrypted: true,
-                },
-                state: notarium_core::ports::JobState::Running,
-                completed_units: 0,
-                total_units: Some(1),
-                lease: notarium_core::ids::LeaseEpoch::new(1).unwrap(),
-                artifacts: Vec::new(),
-            }),
+            kind: SpaceEventKind::Job(erased_skill_export),
         },
     )
     .await
@@ -1789,18 +1886,17 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         SpaceEvent {
             scope: ab_scope.clone(),
             seq: job_seq,
-            kind: SpaceEventKind::Job(notarium_core::ports::ContentJob {
-                id: plain_job_id.clone(),
-                kind: notarium_core::ports::ContentJobKind::Export {
-                    notes: Vec::new(),
-                    encrypted: false,
-                },
-                state: notarium_core::ports::JobState::Running,
-                completed_units: 0,
-                total_units: Some(1),
-                lease: notarium_core::ids::LeaseEpoch::new(1).unwrap(),
-                artifacts: Vec::new(),
-            }),
+            kind: SpaceEventKind::Job(encrypted_job),
+        },
+    )
+    .await
+    .unwrap();
+    bus.publish(
+        event_publication(),
+        SpaceEvent {
+            scope: ab_scope.clone(),
+            seq: job_seq,
+            kind: SpaceEventKind::Job(plain_job),
         },
     )
     .await
@@ -1816,7 +1912,29 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     .await
     .unwrap();
 
-    // DirectHuman owner with EncryptedNote receives both encrypted and plain Export jobs.
+    // DirectHuman owner with full class access receives skill-masked, encrypted, and plain jobs.
+    let zero_owner = tokio::time::timeout(Duration::from_secs(2), human_owner_job_stream.next())
+        .await
+        .expect("DirectHuman owner must receive erased skill-export job promptly")
+        .expect("stream must not error")
+        .expect("stream must stay open");
+    assert!(
+        matches!(zero_owner.kind, SpaceEventKind::Job(ref job) if job.id == skill_export_job_id),
+        "DirectHuman owner must receive skill-export job first, got {zero_owner:?}"
+    );
+    // DirectHuman with `UserDoc | EncryptedNote` (no `Skill`) MUST skip the
+    // purge-erased `skill_export_job_id` and receive `encrypted_job_id` first!
+    let first_no_skill =
+        tokio::time::timeout(Duration::from_secs(2), human_no_skill_job_stream.next())
+            .await
+            .expect("DirectHuman without Skill must receive encrypted export job promptly")
+            .expect("stream must not error")
+            .expect("stream must stay open");
+    assert!(
+        matches!(first_no_skill.kind, SpaceEventKind::Job(ref job) if job.id == encrypted_job_id),
+        "DirectHuman lacking Skill must skip purge-erased Skill export job via canonical required_classes_mask, got {first_no_skill:?}"
+    );
+    drop(human_no_skill_job_stream);
     let first_owner = tokio::time::timeout(Duration::from_secs(2), human_owner_job_stream.next())
         .await
         .expect("DirectHuman owner must receive encrypted export job promptly")

@@ -1,5 +1,10 @@
 use super::*;
-use notarium_core::{auth::AuthenticatedCredential, ids::ScheduleId};
+use notarium_core::{
+    auth::{AuthenticatedCredential, SpaceLifecycle},
+    ids::{ScheduleId, SpaceId},
+    ports::{AcceptBatch, BranchEgressScope, EnsureFolderPath, LinkBatch, MoveFolder, MoveNote},
+    receipt::AccountCommandIdentity,
+};
 
 pub(super) async fn check(store: &CanonicalStore) {
     let owner = sample_principal_id(224);
@@ -484,13 +489,28 @@ yPC8DpksHoMx+2Y=\n\
         !multi_state_plan.contains("idx_content_jobs_created_seq"),
         "multi-state list_jobs must not fall back to full-space idx_content_jobs_created_seq scan, got:\n{multi_state_plan}"
     );
-    // Duplicate `states` entries must deduplicate cleanly without returning duplicate rows.
+    // Create a fresh `Queued` job so both `Queued` and `Running` arms return rows,
+    // and verify duplicate `states` entries deduplicate cleanly with zero duplicates.
+    let queued_job = store
+        .create_job(
+            admitted.clone(),
+            next_mutation(&scope, &owner, ContentJobKind::Reindex),
+        )
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(queued_job.state, JobState::Queued);
     let dedup_page = store
         .list_jobs(
             admitted.clone(),
             ReadRequest::Open {
                 query: JobQuery {
-                    states: vec![JobState::Queued, JobState::Queued, JobState::Running],
+                    states: vec![
+                        JobState::Queued,
+                        JobState::Queued,
+                        JobState::Running,
+                        JobState::Running,
+                    ],
                     limit: PageLimit::new(20).unwrap(),
                 },
                 causal: CausalBasis::Await(Default::default()),
@@ -503,6 +523,15 @@ yPC8DpksHoMx+2Y=\n\
         unique_ids.len(),
         dedup_page.items.len(),
         "duplicate JobQuery.states entries must not produce duplicate rows"
+    );
+    assert!(
+        dedup_page.items.iter().any(|j| j.state == JobState::Queued)
+            && dedup_page
+                .items
+                .iter()
+                .any(|j| j.state == JobState::Running),
+        "dedup query must observe live rows from both Queued and Running states, got {:?}",
+        dedup_page.items
     );
 
     let digest_plan = store
@@ -535,6 +564,12 @@ yPC8DpksHoMx+2Y=\n\
     assert!(
         !claim_plan.contains("idx_content_jobs_created_seq"),
         "claim_next_job plan must not scan full history via idx_content_jobs_created_seq, got:\n{claim_plan}"
+    );
+    let inner_sort_count =
+        claim_plan.matches("TEMP B-TREE").count() + claim_plan.matches("->  Sort").count();
+    assert!(
+        inner_sort_count <= 1,
+        "claim_next_job must not sort inside either UNION ALL arm (at most 1 outer merge sort), got:\n{claim_plan}"
     );
 
     let thread = sample_thread_id(226);
@@ -1403,4 +1438,504 @@ async fn keeper_log_visibility(store: &CanonicalStore, owner: &SpaceContext) {
         "acquire_egress with shadow_check_mutes must reject AccessDenied when instance_space lacks Skill grant, got {:?}",
         egress_shadow_err.err()
     );
+
+    // 1. `get_note_metadata_batch` enforces `MAX_CATALOG_BATCH` (2048) -> `InvalidLimit`.
+    let oversized_batch: Vec<GetNote> = (0..2049)
+        .map(|i| GetNote {
+            note: NoteId::from_bytes({
+                let mut b = [0u8; 16];
+                b[0..2].copy_from_slice(&(i as u16).to_be_bytes());
+                b
+            }),
+            revision: None,
+            causal: CausalBasis::Exact(ReceiptSet::default()),
+        })
+        .collect();
+    let batch_cap_err = store
+        .get_note_metadata_batch(admitted.clone(), oversized_batch)
+        .await;
+    assert_validation_err(&batch_cap_err, ValidationReason::InvalidLimit);
+
+    // 2. Canonical zero-taint foreign Space lifecycle/entity oracles:
+    //    Compare Active vs Archived foreign Shared Space for a pinned run whose
+    //    `write_space` is a different Space. Every probe must fail identically
+    //    across Active and Archived (and existing vs missing entity) with zero taint.
+    let probe_primary = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(235),
+            incarnation: sample_incarnation(235),
+            root_folder_id: sample_folder_id(235),
+            slug: "oracle-primary".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let probe_foreign = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(236),
+            incarnation: sample_incarnation(236),
+            root_folder_id: sample_folder_id(236),
+            slug: "oracle-foreign".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let probe_foreign_owner = owner_ctx(&probe_foreign, owner.clone());
+    let existing_note_id = sample_note_id(236);
+    let missing_note_id = sample_note_id(237);
+    let created_probe_note = store
+        .create_note(
+            probe_foreign_owner.clone(),
+            next_mutation(
+                &probe_foreign,
+                &owner,
+                CreateNote {
+                    folder_page: false,
+                    note: existing_note_id.clone(),
+                    parent: None,
+                    slug: "oracle-note".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Oracle note\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let probe_folder_id = sample_folder_id(237);
+    store
+        .create_folder(CreateFolderSpec {
+            scope: probe_foreign.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: probe_folder_id.clone(),
+            parent: None,
+            slug: "oracle-dir".into(),
+            display_name: "Oracle Dir".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let make_foreign_run_ctx = |scope_target: &HistoryScope| {
+        let grants = BTreeMap::from([
+            (
+                probe_primary.space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            ),
+            (
+                probe_foreign.space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            ),
+        ]);
+        let run_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([0xE9; 16]),
+            grants.clone(),
+            true,
+        ))
+        .for_agent_run(
+            sample_run_id(236),
+            probe_primary.space_id.clone(),
+            ChatAudience::Personal,
+            grants,
+        )
+        .unwrap();
+        SpaceContext::new(run_auth, scope_target.clone(), make_budget()).unwrap()
+    };
+    let check_oracles_at_state = |label: &'static str| {
+        let store = store.clone();
+        let probe_foreign = probe_foreign.clone();
+        let owner = owner.clone();
+        let existing_note_id = existing_note_id.clone();
+        let missing_note_id = missing_note_id.clone();
+        let probe_folder_id = probe_folder_id.clone();
+        let existing_rev = created_probe_note.value.revision.clone();
+        async move {
+            // (a) `read_changes(Log)` with `through < after` -> `InvalidRange`, zero taint.
+            let c = make_foreign_run_ctx(&probe_foreign);
+            let err = store
+                .read_changes(
+                    c.clone(),
+                    ChangeRead::Log {
+                        after: ChangeCursor {
+                            scope: probe_foreign.clone(),
+                            after: SpaceSeq::new(5).unwrap(),
+                        },
+                        through: SpaceSeq::new(2).unwrap(),
+                        limit: PageLimit::new(10).unwrap(),
+                    },
+                )
+                .await;
+            assert_validation_err(&err, ValidationReason::InvalidRange);
+            assert_eq!(
+                c.auth().taint().bits(),
+                0,
+                "{label}: read_changes InvalidRange must not taint"
+            );
+
+            // (b) `acquire_egress` with stale primary incarnation -> `HistoryIncarnationMismatch`, zero taint.
+            let c = make_foreign_run_ctx(&probe_foreign);
+            let stale_primary = HistoryScope {
+                space_id: probe_foreign.space_id.clone(),
+                incarnation: sample_incarnation(239),
+            };
+            let err = store
+                .acquire_egress(
+                    AccountContext::new(c.auth().clone(), make_budget()),
+                    ProviderEgressRequest {
+                        origins: Vec::new(),
+                        primary: stale_primary,
+                        project: None,
+                        extra_spaces: BTreeSet::new(),
+                        project_folders: BTreeSet::new(),
+                        approved_abilities: None,
+                    },
+                    Cancellation::default(),
+                )
+                .await;
+            assert_validation_err(
+                &err.map(|_| ()),
+                ValidationReason::HistoryIncarnationMismatch,
+            );
+            assert_eq!(
+                c.auth().taint().bits(),
+                0,
+                "{label}: acquire_egress stale incarnation must not taint"
+            );
+
+            // (c) `create_chat` -> `SpaceReadOnly`, zero taint.
+            let c = make_foreign_run_ctx(&probe_foreign);
+            let err = store
+                .create_chat(
+                    c.clone(),
+                    next_mutation(
+                        &probe_foreign,
+                        &owner,
+                        CreateChat {
+                            thread: sample_thread_id(236),
+                            kind: ChatThreadKind::SpaceGroup,
+                            owner: owner.clone(),
+                            title: "Probe".into(),
+                            project_folder: None,
+                        },
+                    ),
+                )
+                .await;
+            assert!(
+                matches!(err, Err(PortError::Domain(DomainError::SpaceReadOnly))),
+                "{label}: create_chat must fail SpaceReadOnly, got {err:?}"
+            );
+            assert_eq!(c.auth().taint().bits(), 0);
+
+            // (d) Direct writes across existing AND missing entities -> uniform `SpaceReadOnly`, zero taint.
+            for (tag, target_note) in [
+                ("existing", &existing_note_id),
+                ("missing", &missing_note_id),
+            ] {
+                let c = make_foreign_run_ctx(&probe_foreign);
+                let del_err = store
+                    .delete_note(
+                        c.clone(),
+                        next_mutation(
+                            &probe_foreign,
+                            &owner,
+                            DeleteNote {
+                                note: target_note.clone(),
+                                disposition: DeleteDisposition::Trash,
+                            },
+                        ),
+                    )
+                    .await;
+                assert!(
+                    matches!(del_err, Err(PortError::Domain(DomainError::SpaceReadOnly))),
+                    "{label}/{tag}: delete_note must fail SpaceReadOnly, got {del_err:?}"
+                );
+                assert_eq!(c.auth().taint().bits(), 0);
+
+                let c = make_foreign_run_ctx(&probe_foreign);
+                let mv_err = store
+                    .move_note(
+                        c.clone(),
+                        next_mutation(
+                            &probe_foreign,
+                            &owner,
+                            MoveNote {
+                                note: target_note.clone(),
+                                parent: None,
+                                slug: "renamed".into(),
+                            },
+                        ),
+                    )
+                    .await;
+                assert!(
+                    matches!(mv_err, Err(PortError::Domain(DomainError::SpaceReadOnly))),
+                    "{label}/{tag}: move_note must fail SpaceReadOnly, got {mv_err:?}"
+                );
+                assert_eq!(c.auth().taint().bits(), 0);
+            }
+            let c = make_foreign_run_ctx(&probe_foreign);
+            let create_err = store
+                .create_note(
+                    c.clone(),
+                    next_mutation(
+                        &probe_foreign,
+                        &owner,
+                        CreateNote {
+                            folder_page: false,
+                            note: sample_note_id(238),
+                            parent: Some(probe_folder_id.clone()),
+                            slug: "probe-new".into(),
+                            class: DocClass::UserDoc,
+                            carrier: "# New\n".into(),
+                        },
+                    ),
+                )
+                .await;
+            assert!(
+                matches!(
+                    create_err,
+                    Err(PortError::Domain(DomainError::SpaceReadOnly))
+                ),
+                "{label}: create_note must fail SpaceReadOnly, got {create_err:?}"
+            );
+            assert_eq!(c.auth().taint().bits(), 0);
+
+            let c = make_foreign_run_ctx(&probe_foreign);
+            let batch_err = store
+                .accept_batch(c.clone(), AcceptBatch { items: Vec::new() })
+                .await;
+            assert!(
+                matches!(
+                    batch_err,
+                    Err(PortError::Domain(DomainError::SpaceReadOnly))
+                ),
+                "{label}: empty accept_batch must fail SpaceReadOnly, got {batch_err:?}"
+            );
+            assert_eq!(c.auth().taint().bits(), 0);
+
+            let c = make_foreign_run_ctx(&probe_foreign);
+            let lm_err = store
+                .link_many(c.clone(), LinkBatch { items: Vec::new() })
+                .await;
+            assert!(
+                matches!(lm_err, Err(PortError::Domain(DomainError::SpaceReadOnly))),
+                "{label}: empty link_many must fail SpaceReadOnly, got {lm_err:?}"
+            );
+            assert_eq!(c.auth().taint().bits(), 0);
+
+            let c = make_foreign_run_ctx(&probe_foreign);
+            let ensure_err = store
+                .ensure_folder_path(
+                    c.clone(),
+                    next_mutation(
+                        &probe_foreign,
+                        &owner,
+                        EnsureFolderPath {
+                            base: None,
+                            path: "oracle-dir/child".into(),
+                        },
+                    ),
+                )
+                .await;
+            assert!(
+                matches!(
+                    ensure_err,
+                    Err(PortError::Domain(DomainError::SpaceReadOnly))
+                ),
+                "{label}: ensure_folder_path must fail SpaceReadOnly, got {ensure_err:?}"
+            );
+            assert_eq!(c.auth().taint().bits(), 0);
+
+            let c = make_foreign_run_ctx(&probe_foreign);
+            let mv_folder_err = store
+                .move_folder(
+                    c.clone(),
+                    next_mutation(
+                        &probe_foreign,
+                        &owner,
+                        MoveFolder {
+                            folder: probe_folder_id.clone(),
+                            new_parent: None,
+                        },
+                    ),
+                )
+                .await;
+            assert!(
+                matches!(
+                    mv_folder_err,
+                    Err(PortError::Domain(DomainError::SpaceReadOnly))
+                ),
+                "{label}: move_folder must fail SpaceReadOnly, got {mv_folder_err:?}"
+            );
+            assert_eq!(c.auth().taint().bits(), 0);
+
+            let _ = existing_rev;
+        }
+    };
+    check_oracles_at_state("active").await;
+    store
+        .change_lifecycle(
+            make_budget(),
+            AccountCommandIdentity {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                key: CommandKey::from_bytes([
+                    0xEC, 0x23, 0x60, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+                hash: ContentDigest::from_bytes([0xEC; 32]),
+                expected: notarium_core::ids::ControlRevision::ZERO,
+            },
+            probe_foreign.clone(),
+            SpaceLifecycle::Archived,
+        )
+        .await
+        .unwrap();
+    check_oracles_at_state("archived").await;
+
+    // 3. `append_chat` / `compute_entry_egress_tx` counts primary `space_id` alongside
+    //    `BranchEgressScope::spaces()` so 64 foreign Spaces + primary (65 > 64) fails
+    //    `InvalidLimit`, while 63 foreign Spaces + primary (64 <= 64) succeeds.
+    let cap_thread = sample_thread_id(238);
+    let primary_owner_ctx = owner_ctx(&probe_primary, owner.clone());
+    store
+        .create_chat(
+            primary_owner_ctx.clone(),
+            next_mutation(
+                &probe_primary,
+                &owner,
+                CreateChat {
+                    thread: cap_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner.clone(),
+                    title: "Egress Space Cap".into(),
+                    project_folder: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let mut cap_grants = BTreeMap::from([(
+        probe_primary.space_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        },
+    )]);
+    let mut foreign_64 = BTreeSet::new();
+    for idx in 0..64u8 {
+        let mut bytes = [0x91u8; 16];
+        bytes[15] = idx;
+        let sp = SpaceId::from_bytes(bytes);
+        foreign_64.insert(sp.clone());
+        cap_grants.insert(
+            sp,
+            SpaceGrant {
+                role: SpaceRole::Viewer,
+                read_classes: DocClass::all(),
+                write_classes: BTreeSet::new(),
+                project_root: None,
+            },
+        );
+    }
+    let cap_owner_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([0xEA; 16]),
+            cap_grants,
+            true,
+        )),
+        probe_primary.clone(),
+        make_budget(),
+    )
+    .unwrap();
+    let cap_run_ctx = claim_run(
+        store,
+        cap_owner_ctx,
+        ChatAudience::Personal,
+        &cap_thread,
+        &sample_run_id(238),
+        ThreadEntrySeq::ZERO,
+    )
+    .await;
+    let over_cap_delta = BranchEgressScope {
+        space_metadata: foreign_64.clone(),
+        ..BranchEgressScope::default()
+    };
+    let over_cap_err = store
+        .append_chat(
+            cap_run_ctx.clone(),
+            next_mutation(
+                &probe_primary,
+                &owner,
+                AppendChat {
+                    thread: cap_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("over cap".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(over_cap_delta),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: true,
+                },
+            ),
+        )
+        .await;
+    assert_validation_err(&over_cap_err, ValidationReason::InvalidLimit);
+
+    let foreign_63: BTreeSet<SpaceId> = foreign_64.into_iter().take(63).collect();
+    let exact_cap_delta = BranchEgressScope {
+        space_metadata: foreign_63,
+        ..BranchEgressScope::default()
+    };
+    store
+        .append_chat(
+            cap_run_ctx,
+            next_mutation(
+                &probe_primary,
+                &owner,
+                AppendChat {
+                    thread: cap_thread,
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("exact cap".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(exact_cap_delta),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: true,
+                },
+            ),
+        )
+        .await
+        .expect("63 foreign Spaces + 1 primary Space (64 total) must succeed");
 }

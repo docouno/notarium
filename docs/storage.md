@@ -511,10 +511,15 @@ recoverable.
   direct changes to advance the lineage. The storage executor owns admitted
   work and reconciles ambiguous room transitions under the Space lock.
   [Live collaboration](collab.md#carrier-and-durability)
-- **Job pagination and visibility.** `content_jobs` stores a 5-bit
+- **Job pagination, claiming, and visibility.** `content_jobs` stores a 5-bit
   `required_classes_mask` (including `EncryptedNote` whenever plaintext
-  `Export` touches an encrypted note) indexed by `idx_content_jobs_created_seq`
-  so `list_jobs` filters caller-readable jobs in a single keyset query with no
+  `Export` touches an encrypted note) backed by four indexes:
+  `idx_content_jobs_created_seq` for unfiltered `list_jobs`,
+  `idx_content_jobs_state_created_seq` for state-filtered `list_jobs` and
+  `job_progress_digest`, plus partial indexes `idx_content_jobs_queued` and
+  `idx_content_jobs_running_lease` so `claim_next_job` seeks queued and
+  lease-expired running jobs directly without full-table scans or inner sorts.
+  `list_jobs` filters caller-readable jobs in a single keyset query with no
   temp sort, `job_progress_digest` tracks active-job progress without full-table
   scans, and cursor continuations fail closed (`CursorStale`) if the cut
   advances, caller `read_classes` changes, or a heartbeat changes progress

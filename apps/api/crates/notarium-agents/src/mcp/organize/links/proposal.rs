@@ -147,7 +147,7 @@ pub(in crate::mcp) async fn plan_links(
     provider: &ToolCallContext<'_>,
     name: ToolName,
     args: Value,
-) -> Result<Vec<ProposalLink>, PortError> {
+) -> Result<(Vec<ProposalLink>, std::collections::BTreeSet<SpaceId>), PortError> {
     human(call)?;
     let links = match name {
         ToolName::Link => vec![decode(args)?],
@@ -158,25 +158,22 @@ pub(in crate::mcp) async fn plan_links(
         return Err(invalid(ValidationReason::InvalidLimit));
     }
     let plan_checkpoint = provider.egress_checkpoint();
-    let mut foreign_error_spaces = std::collections::BTreeSet::<notarium_core::ids::SpaceId>::new();
+    let mut observed_non_primary_spaces = std::collections::BTreeSet::<SpaceId>::new();
     let mut observed = BTreeMap::<Source, RevisionId>::new();
     let mut planned = Vec::with_capacity(links.len());
     for link in links {
         let item_checkpoint = provider.egress_checkpoint();
-        let mut item_non_primary_space: Option<notarium_core::ids::SpaceId> = None;
+        let mut item_non_primary_space: Option<SpaceId> = None;
         let attempted = async {
             let source = NoteId::parse(&link.source)?;
             super::validate_single_link(&source, &link.edge)?;
-            let (provider_scope, provider_note) = corpus::locate_note(provider, &source)
+            let (provider_scope, provider_note) = corpus::locate_note_preflight(provider, &source)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
-            if !provider
+            if provider
                 .auth
-                .is_instance_space(&provider_scope.scope().space_id)
-                && provider
-                    .auth
-                    .pinned_write_space()
-                    .is_some_and(|pin| pin != &provider_scope.scope().space_id)
+                .pinned_write_space()
+                .is_some_and(|pin| pin != &provider_scope.scope().space_id)
             {
                 item_non_primary_space = Some(provider_scope.scope().space_id.clone());
             }
@@ -219,42 +216,37 @@ pub(in crate::mcp) async fn plan_links(
         }
         .await;
         match attempted {
-            Ok(plan) => planned.push(ProposalLink::Ready(plan)),
+            Ok(plan) => {
+                if let Some(space_id) = item_non_primary_space {
+                    observed_non_primary_spaces.insert(space_id);
+                }
+                planned.push(ProposalLink::Ready(plan));
+            }
             Err(PortError::Domain(error))
                 if name == ToolName::LinkMany
                     && !matches!(
                         error,
                         DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                    ) =>
-            {
-                provider.rollback_egress(item_checkpoint);
-                if let Some(space_id) = item_non_primary_space
+                    )
                     && notarium_core::auth::PendingTaint::commits_on_error(&PortError::Domain(
                         error.clone(),
-                    ))
-                {
-                    foreign_error_spaces.insert(space_id.clone());
-                    if provider.is_in_app()
-                        && provider.auth.pinned_write_space() != Some(&space_id)
-                        && !matches!(
-                            provider.auth.kind(),
-                            notarium_core::auth::PrincipalKind::Keeper(_)
-                        )
-                    {
-                        if !provider.auth.is_instance_space(&space_id) {
-                            provider.auth.taint().mark_external_read();
+                    )) =>
+            {
+                provider.rollback_egress(item_checkpoint);
+                if let Some(space_id) = item_non_primary_space {
+                    observed_non_primary_spaces.insert(space_id.clone());
+                    if let Err(witness_err) = provider.witness_foreign_space_error(
+                        &space_id,
+                        super::super::super::ForeignSpaceWitnessKind::Metadata,
+                    ) {
+                        provider.rollback_egress(plan_checkpoint);
+                        for foreign_space in &observed_non_primary_spaces {
+                            provider.witness_foreign_space_error(
+                                foreign_space,
+                                super::super::super::ForeignSpaceWitnessKind::Metadata,
+                            )?;
                         }
-                        if let Err(witness_err) = provider.record_space_metadata_witness(&space_id)
-                        {
-                            provider.rollback_egress(plan_checkpoint);
-                            for foreign_space in &foreign_error_spaces {
-                                provider.witness_foreign_space_error(
-                                    foreign_space,
-                                    super::super::super::ForeignSpaceWitnessKind::Metadata,
-                                )?;
-                            }
-                            return Err(witness_err);
-                        }
+                        return Err(witness_err);
                     }
                 }
                 planned.push(ProposalLink::Rejected {
@@ -265,9 +257,9 @@ pub(in crate::mcp) async fn plan_links(
                 provider.rollback_egress(plan_checkpoint);
                 if notarium_core::auth::PendingTaint::commits_on_error(&error) {
                     if let Some(space_id) = item_non_primary_space {
-                        foreign_error_spaces.insert(space_id);
+                        observed_non_primary_spaces.insert(space_id);
                     }
-                    for space_id in &foreign_error_spaces {
+                    for space_id in &observed_non_primary_spaces {
                         provider.witness_foreign_space_error(
                             space_id,
                             super::super::super::ForeignSpaceWitnessKind::Metadata,
@@ -283,7 +275,7 @@ pub(in crate::mcp) async fn plan_links(
         .all(|item| matches!(item, ProposalLink::Rejected { .. }))
     {
         provider.rollback_egress(plan_checkpoint);
-        for space_id in &foreign_error_spaces {
+        for space_id in &observed_non_primary_spaces {
             provider.witness_foreign_space_error(
                 space_id,
                 super::super::super::ForeignSpaceWitnessKind::Metadata,
@@ -291,7 +283,7 @@ pub(in crate::mcp) async fn plan_links(
         }
         return Err(DomainError::ResourceNotFound.into());
     }
-    Ok(planned)
+    Ok((planned, observed_non_primary_spaces))
 }
 
 pub(super) async fn exact_link_revisions_batch(

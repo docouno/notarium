@@ -3310,7 +3310,12 @@ async fn execute_single_item_in_savepoint(
         };
     }
 
-    // 3. Purge fence check on all declared source note identities.
+    // 3. Space-level write authorization BEFORE purge-fence or entity probes so
+    //    foreign-pinned, read-only, tainted, or Archived-Space callers cannot
+    //    probe note existence or purge fences.
+    if let Some(idemp) = &intent.idempotency {
+        idemp.authorize_document_space_write(&space_rec.space)?;
+    }
     if are_any_notes_purge_fenced_tx(tx, &intent.scope.space_id, &intent.source_note_ids).await? {
         return Err(DomainError::ResourceNotFound.into());
     }

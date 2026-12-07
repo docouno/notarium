@@ -513,7 +513,7 @@ impl KeeperTurn<'_> {
             )
             .await;
         if let Err(failure) = &result
-            && unknown(&failure.error)
+            && (unknown(&failure.error) || failure.egress_overflowed)
         {
             return Err(failure.error.clone());
         }

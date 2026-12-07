@@ -2807,6 +2807,9 @@ impl EngineAuthContext {
 
     /// Admission shared by direct document mutations and whole-Space jobs.
     pub fn authorize_space_write(&self, space: &Space) -> DomainResult<()> {
+        if !self.spaces.contains_key(&space.id) {
+            return Err(DomainError::ResourceNotFound);
+        }
         if self.taint.is_tainted() {
             return Err(DomainError::CrossSpaceTainted);
         }

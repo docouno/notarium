@@ -712,7 +712,7 @@ impl AgentRunSupervisor {
                 .await
         };
         if let Err(failure) = &result
-            && queue::unknown_commit(&failure.error)
+            && (queue::unknown_commit(&failure.error) || failure.egress_overflowed)
         {
             return Err(failure.error.clone());
         }

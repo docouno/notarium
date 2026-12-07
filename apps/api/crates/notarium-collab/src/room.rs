@@ -799,8 +799,11 @@ impl Room {
                     reply,
                     deadline,
                 } => {
-                    let outcome = self.join(id, *ctx, role, outbound, deadline).await;
+                    let (outcome, fatal) = self.join(id, *ctx, role, outbound, deadline).await;
                     let _ = reply.send(outcome);
+                    if let Some(error) = fatal {
+                        return Err(error);
+                    }
                 }
                 RoomCommand::Frame { id, frame } => {
                     let mut batch = Vec::new();
@@ -854,12 +857,9 @@ impl Room {
                     request.context.budget.remaining =
                         deadline.saturating_duration_since(Instant::now());
                     let outcome = self.intercept_command(*request).await;
-                    let _ = reply.send(InterceptReply::Result(outcome.reply));
-                    if outcome.poison_room {
-                        return Err(operation_error(
-                            b"collab_command_unresolved",
-                            CommitEffect::Unknown,
-                        ));
+                    let _ = reply.send(outcome.reply);
+                    if let Some(error) = outcome.fatal {
+                        return Err(error);
                     }
                 }
                 RoomCommand::Revoked { close, reply } => {
@@ -879,10 +879,10 @@ impl Room {
                     } else {
                         self.checkpoint(&self.budget()).await
                     };
-                    let failed = result.is_err();
+                    let fatal = result.as_ref().err().cloned();
                     let _ = reply.send(result);
                     for waiter in waiters {
-                        let _ = waiter.send(if failed {
+                        let _ = waiter.send(if fatal.is_some() {
                             Err(operation_error(
                                 b"collab_revocation_checkpoint",
                                 CommitEffect::Unknown,
@@ -891,11 +891,8 @@ impl Room {
                             Ok(())
                         });
                     }
-                    if failed {
-                        return Err(operation_error(
-                            b"collab_revocation_checkpoint",
-                            CommitEffect::Unknown,
-                        ));
+                    if let Some(error) = fatal {
+                        return Err(error);
                     }
                     if close {
                         return Ok(());
@@ -907,10 +904,10 @@ impl Room {
                     }
                     let waiters = self.drain_on_close(commands, next_command.take());
                     let result = self.close(&budget).await;
-                    let failed = result.is_err();
+                    let fatal = result.as_ref().err().cloned();
                     let _ = reply.send(result);
                     for waiter in waiters {
-                        let _ = waiter.send(if failed {
+                        let _ = waiter.send(if fatal.is_some() {
                             Err(operation_error(
                                 b"collab_shutdown_close",
                                 CommitEffect::Unknown,
@@ -919,11 +916,8 @@ impl Room {
                             Ok(())
                         });
                     }
-                    if failed {
-                        return Err(operation_error(
-                            b"collab_shutdown_close",
-                            CommitEffect::Unknown,
-                        ));
+                    if let Some(error) = fatal {
+                        return Err(error);
                     }
                     return Ok(());
                 }
@@ -944,41 +938,39 @@ impl Room {
         role: PeerRole,
         outbound: PeerOutbound,
         deadline: Instant,
-    ) -> JoinOutcome {
+    ) -> (JoinOutcome, Option<PortError>) {
         if self.peers.len() >= MAX_PEERS {
-            return JoinOutcome::CapacityExceeded;
+            return (JoinOutcome::CapacityExceeded, None);
         }
         if outbound.guard.check().is_err() {
-            return JoinOutcome::Denied;
+            return (JoinOutcome::Denied, None);
         }
         ctx.budget.remaining = deadline.saturating_duration_since(Instant::now());
         let facts = match self.refresh_metadata(&ctx.budget).await {
             Ok(facts) => facts,
-            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                if matches!(
-                    diagnostic.reason,
-                    ValidationReason::InvalidState
-                        | ValidationReason::InvalidAuthority
-                        | ValidationReason::SourceMismatch
-                        | ValidationReason::HistoryIncarnationMismatch
-                ) =>
-            {
-                return JoinOutcome::RoomClosing;
+            Err(error) if mutations::is_fatal_room_metadata_error(&error) => {
+                let outcome = if matches!(error, PortError::Domain(DomainError::ResourceNotFound)) {
+                    JoinOutcome::Denied
+                } else {
+                    JoinOutcome::RoomClosing
+                };
+                return (outcome, Some(error));
             }
             Err(error) => {
-                return if crate::session::close_for_auth_error(&error) == SessionClose::UNAVAILABLE
-                {
-                    JoinOutcome::Unavailable
-                } else {
-                    JoinOutcome::Denied
-                };
+                let outcome =
+                    if crate::session::close_for_auth_error(&error) == SessionClose::UNAVAILABLE {
+                        JoinOutcome::Unavailable
+                    } else {
+                        JoinOutcome::Denied
+                    };
+                return (outcome, None);
             }
         };
         if outbound.guard.check().is_err() || !is_authorized(&ctx, role, &facts) {
-            return JoinOutcome::Denied;
+            return (JoinOutcome::Denied, None);
         }
         if Instant::now() >= deadline {
-            return JoinOutcome::Unavailable;
+            return (JoinOutcome::Unavailable, None);
         }
         let ready = LineageReady {
             history_incarnation: self.lease.scope.incarnation,
@@ -998,14 +990,14 @@ impl Room {
                 )
                 .is_err()
         {
-            return JoinOutcome::Denied;
+            return (JoinOutcome::Denied, None);
         }
         if let Some(presence) = self.presence.snapshot()
             && outbound
                 .send(encode_awareness(&presence), self.lease.authority(role))
                 .is_err()
         {
-            return JoinOutcome::Denied;
+            return (JoinOutcome::Denied, None);
         }
         self.peers.insert(
             id,
@@ -1017,7 +1009,7 @@ impl Room {
             },
         );
         self.empty_since = None;
-        JoinOutcome::Accepted
+        (JoinOutcome::Accepted, None)
     }
 
     fn recheck_peer_access(&self, facts: &notarium_core::auth::ResourceFacts) {
@@ -1627,5 +1619,36 @@ mod tests {
         handle.note_solo_committed(12);
         handle.last_self_seq.store(12, Ordering::Release);
         assert!(!handle.take_needs_revalidate());
+    }
+
+    #[test]
+    fn fatal_room_metadata_error_classifier_distinguishes_policy_from_retryable() {
+        assert!(mutations::is_fatal_room_metadata_error(&PortError::Domain(
+            DomainError::ResourceNotFound
+        )));
+        for reason in [
+            ValidationReason::InvalidAuthority,
+            ValidationReason::SourceMismatch,
+            ValidationReason::InvalidState,
+            ValidationReason::HistoryIncarnationMismatch,
+        ] {
+            assert!(
+                mutations::is_fatal_room_metadata_error(&PortError::Domain(
+                    DomainError::validation(reason)
+                )),
+                "expected {reason:?} to be fatal"
+            );
+        }
+        for non_fatal in [
+            PortError::Domain(DomainError::validation(ValidationReason::NotReady)),
+            PortError::Domain(DomainError::validation(ValidationReason::CursorStale)),
+            PortError::Domain(DomainError::AccessDenied),
+            operation_error(b"transient_test", CommitEffect::NotCommitted),
+        ] {
+            assert!(
+                !mutations::is_fatal_room_metadata_error(&non_fatal),
+                "expected {non_fatal:?} to be non-fatal"
+            );
+        }
     }
 }

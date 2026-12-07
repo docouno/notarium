@@ -95,6 +95,7 @@ pub(crate) async fn move_folder_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
                 let folder_row = load_folder_head_row(tx, &scope.space_id, &input.folder).await?;
                 if folder_row.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
@@ -435,6 +436,7 @@ pub(crate) async fn rename_folder_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
                 let folder_row = load_folder_head_row(tx, &scope.space_id, &input.folder).await?;
                 if folder_row.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
@@ -757,6 +759,7 @@ pub(crate) async fn rename_project_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
                 auth.can_view_folder(
                     &live_space.space,
                     &live_space.root_folder_id,
@@ -1526,6 +1529,7 @@ pub(crate) async fn set_folder_write_lock_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
                 let folder_row = load_folder_head_row(tx, &scope.space_id, &folder_cl).await?;
                 if folder_row.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());

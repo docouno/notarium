@@ -301,9 +301,14 @@ impl ControlService {
             .run(
                 async {
                     let owner = user_read(rtx.inner_mut(), auth.principal().as_str()).await?;
-                    let active_instance = Self::active_instance_space(rtx.inner_mut(), false)
-                        .await?
-                        .map(|(id, _, _)| id);
+                    let active_instance =
+                        match Self::instance_space_state(rtx.inner_mut(), false).await? {
+                            InstanceSpaceState::Active { space_id, .. } => Some(space_id),
+                            InstanceSpaceState::Pending => {
+                                return Err(invalid(ValidationReason::NotReady));
+                            }
+                            InstanceSpaceState::None => None,
+                        };
                     let mutes = list_ability_mutes_db(rtx.inner_mut(), auth.principal()).await?;
                     Ok::<_, PortError>((owner, active_instance, mutes))
                 },
@@ -589,9 +594,14 @@ impl ControlService {
                 async {
                     let owner =
                         user_read(rtx.inner_mut(), fresh_ctx.auth().principal().as_str()).await?;
-                    let active_instance = Self::active_instance_space(rtx.inner_mut(), false)
-                        .await?
-                        .map(|(id, _, _)| id);
+                    let active_instance =
+                        match Self::instance_space_state(rtx.inner_mut(), false).await? {
+                            InstanceSpaceState::Active { space_id, .. } => Some(space_id),
+                            InstanceSpaceState::Pending => {
+                                return Err(invalid(ValidationReason::NotReady));
+                            }
+                            InstanceSpaceState::None => None,
+                        };
                     if fresh_ctx.auth().instance_space() != auth.instance_space() {
                         return Err(DomainError::ControlRevisionConflict {
                             current: ControlRevision::new(owner.revision as u64)?,
@@ -872,14 +882,22 @@ impl ControlService {
             .open_revalidated_read(budget, &ctx.budget.request, ctx.auth())
             .await?;
         let prechecked_instance = auth.instance_space().cloned();
-        let mutes = budget
+        let read_state = budget
             .run(
-                list_ability_mutes_db(rtx.inner_mut(), auth.principal()),
+                async {
+                    if matches!(
+                        Self::instance_space_state(rtx.inner_mut(), false).await?,
+                        InstanceSpaceState::Pending
+                    ) {
+                        return Err(invalid(ValidationReason::NotReady));
+                    }
+                    list_ability_mutes_db(rtx.inner_mut(), auth.principal()).await
+                },
                 CommitEffect::NotCommitted,
             )
             .await;
         budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-        let mutes = mutes?;
+        let mutes = read_state?;
         let scope = ScheduleScope::from(definition);
         let keeper = scope.keeper(
             &auth,

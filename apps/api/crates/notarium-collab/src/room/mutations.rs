@@ -23,13 +23,13 @@ use crate::{
 };
 
 use super::{
-    Room,
+    InterceptReply, Room,
     persistence::{digest, invalid_state, revision_conflict},
 };
 
 pub(super) struct InterceptOutcome {
-    pub(super) reply: Result<InterceptionResult, PortError>,
-    pub(super) poison_room: bool,
+    pub(super) reply: InterceptReply,
+    pub(super) fatal: Option<PortError>,
 }
 
 impl Room {
@@ -37,30 +37,71 @@ impl Room {
         &mut self,
         request: InterceptedMutation,
     ) -> InterceptOutcome {
-        let mut poison_room = false;
-        let reply = match self.apply_command(request, &mut poison_room).await {
+        // Canonical callers compute identities from the persisted head. An
+        // unrelated metadata commit can have advanced that revision.
+        if let Err(error) = request.context.check_current(&self.lease.scope) {
+            return InterceptOutcome {
+                reply: InterceptReply::Result(Ok(InterceptionResult::Conflict(error))),
+                fatal: None,
+            };
+        }
+        let request_start = tokio::time::Instant::now();
+        let facts = match self.refresh_metadata(&request.context.budget).await {
+            Ok(facts) => facts,
+            Err(error) if is_fatal_room_metadata_error(&error) => {
+                let reply = if matches!(error, PortError::Domain(DomainError::ResourceNotFound)) {
+                    InterceptReply::Result(Ok(InterceptionResult::Conflict(
+                        DomainError::ResourceNotFound,
+                    )))
+                } else {
+                    InterceptReply::RoomClosingNotStarted(Box::new(request))
+                };
+                return InterceptOutcome {
+                    reply,
+                    fatal: Some(error),
+                };
+            }
+            Err(PortError::Domain(error)) => {
+                return InterceptOutcome {
+                    reply: InterceptReply::Result(Ok(InterceptionResult::Conflict(error))),
+                    fatal: None,
+                };
+            }
+            Err(error) => {
+                let fatal = unknown(&error).then(|| error.clone());
+                return InterceptOutcome {
+                    reply: InterceptReply::Result(Err(error)),
+                    fatal,
+                };
+            }
+        };
+        let mut fatal = None;
+        let reply = match self
+            .apply_command(request, facts, request_start, &mut fatal)
+            .await
+        {
             Ok(outcome) => Ok(InterceptionResult::Applied(Box::new(outcome))),
             Err(PortError::Domain(error)) => Ok(InterceptionResult::Conflict(error)),
             Err(error) => {
-                if unknown(&error) {
-                    poison_room = true;
+                if unknown(&error) && fatal.is_none() {
+                    fatal = Some(error.clone());
                 }
                 Err(error)
             }
         };
-        InterceptOutcome { reply, poison_room }
+        InterceptOutcome {
+            reply: InterceptReply::Result(reply),
+            fatal,
+        }
     }
 
     async fn apply_command(
         &mut self,
         mut request: InterceptedMutation,
-        poison_room: &mut bool,
+        facts: notarium_core::auth::ResourceFacts,
+        request_start: tokio::time::Instant,
+        fatal: &mut Option<PortError>,
     ) -> Result<InterceptedOutcome, PortError> {
-        // Canonical callers compute identities from the persisted head. An
-        // unrelated metadata commit can have advanced that revision.
-        request.context.check_current(&self.lease.scope)?;
-        let request_start = tokio::time::Instant::now();
-        let facts = self.refresh_metadata(&request.context.budget).await?;
         self.recheck_peer_access(&facts);
         request
             .context
@@ -150,7 +191,7 @@ impl Room {
                 &mut live_changed_cache,
             )?
         {
-            self.checkpoint_for_command(poison_room).await?;
+            self.checkpoint_for_command(fatal).await?;
             return Err(self.conflict().into());
         }
         let body_mismatch = body.is_some_and(|body| {
@@ -158,7 +199,7 @@ impl Room {
         });
         if body_mismatch || header_conflict(header, board_fields, &pending) {
             let before_rev = self.carrier.carrier_rev_id.clone();
-            self.checkpoint_for_command(poison_room).await?;
+            self.checkpoint_for_command(fatal).await?;
             live_changed_cache = None;
             // If checkpoint was a no-op (for example, a peer set and reverted
             // an override back to the base value), re-evaluate pending fields
@@ -185,7 +226,7 @@ impl Room {
                 &mut live_changed_cache,
             )?
         {
-            self.checkpoint_for_command(poison_room).await?;
+            self.checkpoint_for_command(fatal).await?;
             if request.preconditions.revision.is_some() || entity_revision.is_some() {
                 return Err(self.conflict().into());
             }
@@ -203,11 +244,12 @@ impl Room {
             Ok(value) => value,
             Err(error) => {
                 if self.reset_staging(&[]).is_err() {
-                    *poison_room = true;
-                    return Err(operation_error(
+                    let err = operation_error(
                         b"collab_command_reset_staging",
                         CommitEffect::NotCommitted,
-                    ));
+                    );
+                    *fatal = Some(err.clone());
+                    return Err(err);
                 }
                 return Err(error);
             }
@@ -249,16 +291,17 @@ impl Room {
         let (revision, seq, outcome) = match result {
             Ok(value) => value,
             Err(error) if unknown(&error) => {
-                *poison_room = true;
+                *fatal = Some(error.clone());
                 return Err(error);
             }
             Err(error) => {
                 if self.reset_staging(&[]).is_err() {
-                    *poison_room = true;
-                    return Err(operation_error(
+                    let reset_err = operation_error(
                         b"collab_command_reset_staging",
                         CommitEffect::NotCommitted,
-                    ));
+                    );
+                    *fatal = Some(reset_err.clone());
+                    return Err(reset_err);
                 }
                 return Err(error);
             }
@@ -276,11 +319,9 @@ impl Room {
                     .map_err(Into::into)
             });
         if installed.is_err() {
-            *poison_room = true;
-            return Err(operation_error(
-                b"collab_command_install",
-                CommitEffect::Unknown,
-            ));
+            let install_err = operation_error(b"collab_command_install", CommitEffect::Unknown);
+            *fatal = Some(install_err.clone());
+            return Err(install_err);
         }
         self.settled();
         if staged_update != [0, 0] {
@@ -289,12 +330,15 @@ impl Room {
         Ok(outcome)
     }
 
-    async fn checkpoint_for_command(&mut self, poison_room: &mut bool) -> Result<(), PortError> {
+    async fn checkpoint_for_command(
+        &mut self,
+        fatal: &mut Option<PortError>,
+    ) -> Result<(), PortError> {
         match self.checkpoint(&self.budget()).await {
             Ok(()) => Ok(()),
             Err(error) => {
                 if is_fatal_room_error(&error) {
-                    *poison_room = true;
+                    *fatal = Some(error.clone());
                     return Err(operation_error(
                         b"collab_command_checkpoint_fatal",
                         if unknown(&error) {
@@ -388,10 +432,7 @@ impl Room {
     }
 }
 
-fn is_fatal_room_error(error: &PortError) -> bool {
-    if unknown(error) {
-        return true;
-    }
+pub(super) fn is_fatal_room_metadata_error(error: &PortError) -> bool {
     matches!(
         error,
         PortError::Domain(
@@ -407,6 +448,10 @@ fn is_fatal_room_error(error: &PortError) -> bool {
                 }
         )
     )
+}
+
+fn is_fatal_room_error(error: &PortError) -> bool {
+    unknown(error) || is_fatal_room_metadata_error(error)
 }
 
 struct HeaderProjection {

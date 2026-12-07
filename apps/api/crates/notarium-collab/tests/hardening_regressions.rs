@@ -3005,3 +3005,264 @@ async fn collab_connect_rejects_in_app_provider_and_proposal_readonly() {
     drop(hub);
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn room_fatal_refresh_metadata_closes_room_with_policy_and_preserves_incarnation_skip() {
+    let mut cfg = CollabConfig::default();
+    cfg.idle_checkpoint = Duration::from_secs(60);
+    cfg.periodic_checkpoint = Duration::from_secs(60);
+    cfg.idle_unload = Duration::from_secs(60);
+    let root = TempDataRoot::new("fatal-refresh-metadata");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes([79; 16]),
+        root.data_root(),
+    ))
+    .await
+    .unwrap();
+    let shared_scope = HistoryScope {
+        space_id: SpaceId::from_bytes([0xC1; 16]),
+        incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([0xC1; 16]),
+    };
+    store
+        .create_space(notarium_canonical::CreateSpaceSpec {
+            space_id: shared_scope.space_id.clone(),
+            incarnation: shared_scope.incarnation,
+            root_folder_id: FolderId::from_bytes([0xC1; 16]),
+            slug: "fatal-refresh-shared".into(),
+            kind: notarium_core::auth::SpaceKind::Shared,
+            owner: test_owner(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: notarium_core::ids::SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let owner = owner_context(&shared_scope);
+    // Construct hub without `hub.register()` so background broadcast listeners do
+    // not race ahead of our deterministic `join` / `Revoked` fatal-error triggers.
+    let hub = CollabHub::new(store.clone(), cfg).unwrap();
+
+    // 1. Live room whose Space incarnation rotates while an editor is attached:
+    //    a subsequent join hits fatal `HistoryIncarnationMismatch` inside
+    //    `Room::join -> refresh_metadata`, must immediately exit the room
+    //    (closing the existing editor with `1008 POLICY`, no zombie room) and
+    //    skip `room.fence()`.
+    let note_a = create_note(&store, &owner, 221, "Incarnation join target.\n", None).await;
+    let (mut editor_a, _) = synced_client(&hub, &owner, &note_a.note, 3401).await;
+    assert_eq!(hub.active_room_count(), 1);
+    let latest_a = store.read_space(&shared_scope.space_id).await.unwrap();
+    let next_inc_1 = notarium_core::ids::HistoryIncarnation::from_bytes([0xC2; 16]);
+    store
+        .restore_cursors(
+            maintenance_ctx(ServicePurpose::Restore),
+            vec![notarium_core::receipt::ChangeCursor {
+                scope: HistoryScope {
+                    space_id: shared_scope.space_id.clone(),
+                    incarnation: next_inc_1,
+                },
+                after: latest_a.last_seq,
+            }],
+        )
+        .await
+        .unwrap();
+    let cancel_joiner = Cancellation::default();
+    let join_res = hub
+        .connect(
+            owner.clone(),
+            note_a.note.clone(),
+            test_auth(&cancel_joiner, None),
+        )
+        .await;
+    match join_res {
+        Ok(mut peer) => {
+            let code = close_code(&mut peer).await;
+            assert_eq!(
+                code, 1008,
+                "joiner on rotated incarnation must close with 1008 POLICY"
+            );
+        }
+        Err(PortError::Domain(_)) => {}
+        Err(other) => panic!("unexpected join error on rotated incarnation: {other:?}"),
+    }
+    assert_eq!(
+        close_code(&mut editor_a.peer).await,
+        1008,
+        "existing editor must receive 1008 POLICY when room exits on fatal refresh_metadata"
+    );
+    timeout(WAIT, async {
+        while hub.active_room_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("room must exit completely without becoming a zombie");
+
+    // 2. Live room whose Space incarnation rotates while an editor is attached,
+    //    and an intercepted `edit_note` hits fatal `HistoryIncarnationMismatch`
+    //    inside `Room::intercept_command -> refresh_metadata`: must return
+    //    `RoomClosingNotStarted` (causing closed-room fallback -> HistoryIncarnationMismatch)
+    //    AND immediately close the live room (`editor_c` gets `1008 POLICY`, no zombie).
+    let scope_2 = HistoryScope {
+        space_id: shared_scope.space_id.clone(),
+        incarnation: next_inc_1,
+    };
+    let owner_2 = owner_context(&scope_2);
+    let note_c = create_note(&store, &owner_2, 223, "Intercept target.\n", None).await;
+    let (mut editor_c, _) = synced_client(&hub, &owner_2, &note_c.note, 3404).await;
+    let latest_c = store.read_space(&scope_2.space_id).await.unwrap();
+    let next_inc_2 = notarium_core::ids::HistoryIncarnation::from_bytes([0xC3; 16]);
+    store
+        .restore_cursors(
+            maintenance_ctx(ServicePurpose::Restore),
+            vec![notarium_core::receipt::ChangeCursor {
+                scope: HistoryScope {
+                    space_id: scope_2.space_id.clone(),
+                    incarnation: next_inc_2,
+                },
+                after: latest_c.last_seq,
+            }],
+        )
+        .await
+        .unwrap();
+    let intercept_base = "Intercept target.\n";
+    let intercept_edit = edit(
+        &owner_2,
+        &note_c.note,
+        intercept_base,
+        CarrierEditOrigin::Body,
+        intercept_base.len(),
+        intercept_base.len(),
+        "x",
+    );
+    let intercepted_err = hub
+        .intercept(InterceptedMutation {
+            context: owner_2.clone(),
+            identity: intercept_edit.identity,
+            preconditions: Preconditions::default(),
+            payload: InterceptedPayload::EditNote {
+                note: note_c.note.clone(),
+                plan: intercept_edit.input.plan,
+                body: BodyPatchPlan {
+                    body_identity: notarium_canonical::CanonicalStore::derive_carrier_identities(
+                        &note_c.revision,
+                    )
+                    .0,
+                    base_body_hash: ContentDigest::from_bytes(
+                        *blake3::hash(intercept_base.as_bytes()).as_bytes(),
+                    ),
+                    edits: Vec::new(),
+                },
+                header: HeaderMutation::Preserve,
+            },
+        })
+        .await;
+    assert!(
+        matches!(
+            intercepted_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+        ),
+        "intercept on stale incarnation must fall back with HistoryIncarnationMismatch, got {intercepted_err:?}"
+    );
+    assert_eq!(
+        close_code(&mut editor_c.peer).await,
+        1008,
+        "existing editor must receive 1008 POLICY when intercept hits fatal refresh_metadata"
+    );
+    timeout(WAIT, async {
+        while hub.active_room_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("room must exit completely after fatal intercept refresh_metadata");
+
+    // 3. Live room whose Space incarnation rotates while dirty + viewer revocation
+    //    (`RoomCommand::Revoked { close: false }`): checkpoint hits fatal
+    //    `HistoryIncarnationMismatch`, must preserve the real domain error so
+    //    connected peers receive `1008 POLICY` (not synthetic `1013 UNAVAILABLE`).
+    let scope_3 = HistoryScope {
+        space_id: shared_scope.space_id.clone(),
+        incarnation: next_inc_2,
+    };
+    let owner_3 = owner_context(&scope_3);
+    let registry = Arc::new(MiniRevocationRegistry::default());
+    hub.subscribe_revocations(registry.as_ref());
+    let revocations: Arc<dyn SessionRevocationPort> = registry;
+    let note_b = create_note(&store, &owner_3, 222, "Incarnation room.\n", None).await;
+    let (mut editor_b, _) = synced_client(&hub, &owner_3, &note_b.note, 3402).await;
+    let viewer_id = PrincipalId::from_bytes([0xC2; 16]);
+    let viewer_sess = AuthSessionId::from_bytes([0xC3; 16]);
+    let viewer_ctx = session_role_context(
+        owner_3.scope(),
+        0xC2,
+        viewer_id.clone(),
+        SpaceRole::Viewer,
+        viewer_sess.clone(),
+    );
+    let viewer_cancel = Cancellation::default();
+    let viewer_lease = revocations
+        .register(
+            maintenance_ctx(ServicePurpose::Revocation),
+            vec![notarium_core::ports::VersionedSelector::terminal(
+                RevocationSelector::Session(viewer_sess.clone()),
+            )],
+            viewer_cancel.clone(),
+        )
+        .await
+        .unwrap();
+    let viewer_peer = hub
+        .connect(
+            viewer_ctx,
+            note_b.note.clone(),
+            CollabSessionAuth::new(viewer_lease, viewer_cancel, None),
+        )
+        .await
+        .unwrap();
+    let mut viewer_client = Client::new(viewer_peer, 3403);
+    viewer_client.ready(LineageHello::Fresh).await;
+    viewer_client.sync().await;
+    editor_b
+        .send_update(&editor_b.append("Dirty edit.\n"))
+        .await;
+    editor_b.ack().await;
+
+    let latest_rec = store.read_space(&scope_3.space_id).await.unwrap();
+    store
+        .restore_cursors(
+            maintenance_ctx(ServicePurpose::Restore),
+            vec![notarium_core::receipt::ChangeCursor {
+                scope: HistoryScope {
+                    space_id: scope_3.space_id.clone(),
+                    incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([0xC4; 16]),
+                },
+                after: latest_rec.last_seq,
+            }],
+        )
+        .await
+        .unwrap();
+    let _ = revocations
+        .revoke(
+            maintenance_ctx(ServicePurpose::Revocation),
+            RevocationSelector::Session(viewer_sess),
+            1,
+            RevocationReason::Logout,
+        )
+        .await;
+    assert_eq!(
+        close_code(&mut editor_b.peer).await,
+        1008,
+        "fatal HistoryIncarnationMismatch during Revoked checkpoint must close editor with 1008 POLICY (not 1013 UNAVAILABLE)"
+    );
+    timeout(WAIT, async {
+        while hub.active_room_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("room must unload cleanly after incarnation mismatch");
+
+    hub.shutdown(&budget()).await.unwrap();
+    drop((editor_a, editor_b, editor_c, viewer_client, hub));
+    runtime.shutdown().await.unwrap();
+}

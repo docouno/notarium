@@ -498,6 +498,22 @@ impl CommandIdentitySpec {
         Ok(notarium_core::auth::PendingTaint::from_bits(taint_bits))
     }
 
+    pub(crate) fn authorize_document_space_write(&self, space: &Space) -> Result<(), PortError> {
+        let Some(authority) = self.authority.as_deref() else {
+            return Ok(());
+        };
+        match &authority.policy {
+            ReplayPolicy::Documents(_) | ReplayPolicy::RollbackRun(_) | ReplayPolicy::Memory(_) => {
+                authority.auth.authorize_space_write(space)?;
+            }
+            ReplayPolicy::Schema(_) => {
+                authorize_schema_space(&authority.auth, space)?;
+            }
+            ReplayPolicy::Chat { .. } | ReplayPolicy::Job(..) => {}
+        }
+        Ok(())
+    }
+
     pub(crate) async fn authorize_replayed_placement(
         &self,
         tx: &mut BackendConn<'_>,

@@ -87,6 +87,7 @@ pub(crate) async fn authorized_slot(
     {
         return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
     }
+    auth.authorize_space_write(&rec.space)?;
     let parent = match &target.target {
         MemoryTarget::User { owner }
             if owner == auth.principal()

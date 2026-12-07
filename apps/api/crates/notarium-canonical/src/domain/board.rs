@@ -861,6 +861,7 @@ pub(crate) async fn move_board_card_impl(
                 Box::pin(async move {
                     let srec = load_space_record(tx, &ctx_read.scope().space_id).await?;
                     srec.scope.check(ctx_read.scope())?;
+                    ctx_read.auth().authorize_space_write(&srec.space)?;
                     if is_note_purge_fenced_tx(tx, &srec.scope.space_id, target_id.as_str()).await?
                     {
                         return Err(DomainError::ResourceNotFound.into());
@@ -1251,6 +1252,7 @@ impl CanonicalStore {
             execute: Box::new(move |tx, item_ctx| {
                 Box::pin(async move {
                     // Re-verify target note, view note, auth, and Space schema under writer lock.
+                    auth.authorize_space_write(&item_ctx.space)?;
                     let head = load_note_head_row_tx(tx, &scope_cl.space_id, &input.note).await?;
                     if head.lifecycle != Lifecycle::Active {
                         return Err(DomainError::ResourceNotFound.into());

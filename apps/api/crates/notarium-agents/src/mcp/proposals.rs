@@ -131,11 +131,10 @@ async fn admit_proposal_targets(
     let record_non_primary = |slot: &mut Option<(SpaceId, super::ForeignSpaceWitnessKind)>,
                               space_id: &SpaceId,
                               kind: super::ForeignSpaceWitnessKind| {
-        if !call.auth.is_instance_space(space_id)
-            && call
-                .auth
-                .pinned_write_space()
-                .is_some_and(|pin| pin != space_id)
+        if call
+            .auth
+            .pinned_write_space()
+            .is_some_and(|pin| pin != space_id)
         {
             *slot = Some((space_id.clone(), kind));
         }
@@ -374,9 +373,10 @@ pub(super) async fn prepare(
     let draft_res: Result<Draft, PortError> = async {
         let action = match call.tool {
             ToolName::Link | ToolName::LinkMany => {
-                Box::pin(organize::plan_links(&planning, call, call.tool, args))
-                    .await
-                    .map(ProposedAction::Links)?
+                let (links, observed_spaces) =
+                    Box::pin(organize::plan_links(&planning, call, call.tool, args)).await?;
+                extra_foreign_spaces.extend(observed_spaces);
+                ProposedAction::Links(links)
             }
             ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
                 Box::pin(plan_memory(&planning, call, call.tool, args))
@@ -389,9 +389,7 @@ pub(super) async fn prepare(
         };
         plan_completed = true;
         for space_id in proposal_target_spaces(&action) {
-            if call.auth.pinned_write_space() != Some(&space_id)
-                && !call.auth.is_instance_space(&space_id)
-            {
+            if call.auth.pinned_write_space() != Some(&space_id) {
                 extra_foreign_spaces.insert(space_id);
             }
         }

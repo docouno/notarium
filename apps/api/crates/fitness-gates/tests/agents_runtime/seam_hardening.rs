@@ -5233,30 +5233,34 @@ async fn archived_space_finish_run_isolation(
         )
         .await
         .unwrap();
-    for (label, ctx, thread, expected_run) in [
+    for (label, ctx, thread, expected_run, expect_read_only) in [
         (
             "bob_non_owner_personal",
             bob_agent_ctx,
             arch_thread.clone(),
             arch_run.clone(),
+            false,
         ),
         (
             "viewer_space_group",
             viewer_arch_group_ctx,
             arch_group_thread.clone(),
             arch_group_run.clone(),
+            true,
         ),
         (
             "ro_bearer_space_group",
             ro_arch_group_ctx,
             arch_group_thread.clone(),
             arch_group_run.clone(),
+            true,
         ),
         (
             "owner_wrong_expected_run",
             wrong_run_ctx,
             arch_thread.clone(),
             wrong_run,
+            false,
         ),
     ] {
         let denied_finish = fixture
@@ -5269,13 +5273,23 @@ async fn archived_space_finish_run_isolation(
                 },
             )
             .await;
-        assert!(
-            matches!(
-                denied_finish,
-                Err(PortError::Domain(DomainError::ResourceNotFound))
-            ),
-            "{label} finish_run_if_queue_empty on archived Space must return ResourceNotFound, got {denied_finish:?}"
-        );
+        if expect_read_only {
+            assert!(
+                matches!(
+                    denied_finish,
+                    Err(PortError::Domain(DomainError::SpaceReadOnly))
+                ),
+                "{label} finish_run_if_queue_empty on archived Space must fail uniformly with SpaceReadOnly before loading thread state, got {denied_finish:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    denied_finish,
+                    Err(PortError::Domain(DomainError::ResourceNotFound))
+                ),
+                "{label} finish_run_if_queue_empty on archived Space must return ResourceNotFound, got {denied_finish:?}"
+            );
+        }
     }
     let owner_finish = fixture
         .canonical

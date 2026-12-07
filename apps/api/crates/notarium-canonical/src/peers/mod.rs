@@ -1719,7 +1719,7 @@ const SQLITE_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM (
              SELECT job_id, created_seq FROM content_jobs
              WHERE space_id = ?1 AND state = 'running'
                AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?2
-             ORDER BY created_seq ASC, job_id ASC
+             ORDER BY lease_until_ms ASC, created_seq ASC, job_id ASC
              LIMIT 1
          )
      )
@@ -1735,7 +1735,7 @@ const PG_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM (
          (SELECT job_id, created_seq FROM content_jobs
           WHERE space_id = $1 AND state = 'running'
             AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2
-          ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
+          ORDER BY lease_until_ms ASC, created_seq ASC, job_id COLLATE \"C\" ASC
           LIMIT 1)
      ) AS claim_candidates
      ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
@@ -1755,9 +1755,10 @@ async fn job_progress_digest(
     }
     type ProgressRow = (String, i64, Option<i64>);
     // Omit SQL `ORDER BY job_id` so both SQLite and PostgreSQL seek
-    // `idx_content_jobs_claim (space_id, state, ...)` instead of scanning all
-    // historical jobs in `(space_id, job_id)` PK order, then sort in Rust using
-    // byte-wise `str::cmp` (identical to SQLite BINARY / PostgreSQL COLLATE "C").
+    // `idx_content_jobs_state_created_seq` / `idx_content_jobs_running_lease`
+    // instead of scanning all historical jobs in `(space_id, job_id)` PK order,
+    // then sort in Rust using byte-wise `str::cmp` (identical to SQLite BINARY /
+    // PostgreSQL COLLATE "C").
     let mut rows: Vec<ProgressRow> = match tx {
         BackendConn::Sqlite(conn) => {
             sqlx::query_as::<_, ProgressRow>(SQLITE_JOB_PROGRESS_DIGEST_SQL)

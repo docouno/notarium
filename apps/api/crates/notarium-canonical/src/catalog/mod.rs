@@ -771,6 +771,7 @@ impl ControlCatalogPort for CanonicalStore {
                 Box::pin(async move {
                     let space = load_space_record(tx, &ctx.scope().space_id).await?;
                     ctx.check_current(&space.scope)?;
+                    ctx.auth().authorize_space_write(&space.space)?;
                     let row = load_folder_head_row(tx, &space.space.id, &folder).await?;
                     if row.lifecycle != Lifecycle::Active {
                         return Err(DomainError::ResourceNotFound.into());

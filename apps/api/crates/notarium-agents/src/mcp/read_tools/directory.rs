@@ -247,6 +247,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                         if has_previous {
                             return Err(invalid(ValidationReason::CursorStale));
                         }
+                        call.record_space_metadata_witness(&scope.scope().space_id)?;
                         return Ok(empty(external));
                     }
                     Err(error) => return Err(error),

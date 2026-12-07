@@ -1018,13 +1018,13 @@ impl CanonicalStore {
                     let space_rec = load_space_record(tx, &after.scope.space_id).await?;
                     // History check BEFORE comparing any SpaceSeq!
                     space_rec.scope.check(&after.scope)?;
+                    if through < after.after {
+                        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+                    }
                     if space_auth_in.is_some()
                         && space_rec.space.lifecycle != notarium_core::auth::SpaceLifecycle::Active
                     {
                         return Err(DomainError::ResourceNotFound.into());
-                    }
-                    if through < after.after {
-                        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
                     }
                     let mut boundary = match &space_auth_in {
                         Some(auth) => auth.check_space_boundary(&space_rec.space)?,

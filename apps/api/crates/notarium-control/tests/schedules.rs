@@ -3920,15 +3920,165 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
         "pg={pg}: schedule_ability_candidate with Instance Space Skill read cleared must fail AccessDenied, got {cand_no_inst_classes_err:?}"
     );
 
-    // `claim_schedule` while singleton `instance_space` is `pending` (mid-provisioning)
-    // must fail retryably (`NotReady`) without burning the schedule slot, then
-    // succeed with `instance_space == Some(inst_id)` once activation finishes.
+    // Create an extra disposable schedule before flipping `instance_space` to
+    // `pending` so we can verify `delete_schedule` and `pause_only` `update_schedule`
+    // remain permitted while `schedule_ability_candidate`, `create_schedule`,
+    // non-`pause_only` `update_schedule`, and `claim_schedule` all fail retryably (`NotReady`).
+    let pending_del_sched_id = ScheduleId::from_bytes([0x91; 16]);
+    let mut pending_del_def = base_def.clone();
+    pending_del_def.title = "Pending Deletable Schedule".into();
+    let pending_del_created = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 150).await,
+                input: CreateSchedule {
+                    id: pending_del_sched_id.clone(),
+                    definition: pending_del_def,
+                    approved_skills: Vec::new(),
+                    next_slot: exp_slot,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+
+    // `claim_schedule`, `schedule_ability_candidate`, `create_schedule`, and
+    // non-`pause_only` `update_schedule` while singleton `instance_space` is `pending`
+    // (mid-provisioning) must fail retryably (`NotReady`) without burning the schedule
+    // slot, while `pause_only` `update_schedule` and `delete_schedule` succeed.
     let pending_inst_sql = if pg {
         "UPDATE v1_control.space_admission SET state = 'pending' WHERE space_id IN (SELECT space_id FROM v1_control.instance_space WHERE singleton = 1)"
     } else {
         "UPDATE space_admission SET state = 'pending' WHERE space_id IN (SELECT space_id FROM instance_space WHERE singleton = 1)"
     };
     fixture.observer.execute(pending_inst_sql).await;
+    let pending_cand_err = service
+        .schedule_ability_candidate(
+            ctx.clone(),
+            ScheduleAbilitySelection {
+                space: personal.space.id.clone(),
+                project: None,
+                role: role.identity.clone(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            pending_cand_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::NotReady
+        ),
+        "pg={pg}: schedule_ability_candidate during pending Instance Space must fail NotReady, got {pending_cand_err:?}"
+    );
+    let pending_create_err = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 151).await,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([0x92; 16]),
+                    definition: base_def.clone(),
+                    approved_skills: Vec::new(),
+                    next_slot: exp_slot,
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            pending_create_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::NotReady
+        ),
+        "pg={pg}: create_schedule during pending Instance Space must fail NotReady, got {pending_create_err:?}"
+    );
+    let mut pending_non_pause_def = toctou_created.definition.clone();
+    pending_non_pause_def.title = "Blocked While Pending".into();
+    let pending_update_err = service
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 152).await,
+                input: UpdateSchedule {
+                    schedule: toctou_sched_id.clone(),
+                    expected: toctou_created.revision,
+                    definition: pending_non_pause_def,
+                    approved_skills: None,
+                    next_slot: toctou_created.next_slot,
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            pending_update_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::NotReady
+        ),
+        "pg={pg}: non-pause_only update_schedule during pending Instance Space must fail NotReady, got {pending_update_err:?}"
+    );
+    // `pause_only` update (`paused: true`) and `delete_schedule` MUST remain permitted
+    // while `Pending`, whereas unpausing (`paused: false`) must fail `NotReady`.
+    let paused_pending = service
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 153).await,
+                input: UpdateSchedule {
+                    schedule: pending_del_sched_id.clone(),
+                    expected: pending_del_created.revision,
+                    definition: pending_del_created.definition.clone(),
+                    approved_skills: None,
+                    next_slot: pending_del_created.next_slot,
+                    paused: true,
+                },
+            },
+        )
+        .await
+        .expect("pause_only update_schedule must succeed while Instance Space is Pending")
+        .value;
+    let unpause_pending_err = service
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 154).await,
+                input: UpdateSchedule {
+                    schedule: pending_del_sched_id.clone(),
+                    expected: paused_pending.revision,
+                    definition: paused_pending.definition.clone(),
+                    approved_skills: None,
+                    next_slot: paused_pending.next_slot,
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            unpause_pending_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::NotReady
+        ),
+        "pg={pg}: unpause update_schedule during pending Instance Space must fail NotReady, got {unpause_pending_err:?}"
+    );
+    service
+        .delete_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 155).await,
+                input: DeleteSchedule {
+                    schedule: pending_del_sched_id,
+                    expected: paused_pending.revision,
+                },
+            },
+        )
+        .await
+        .expect("delete_schedule must succeed while Instance Space is Pending");
     let pending_claim_err = service
         .claim_schedule(
             scheduler(),

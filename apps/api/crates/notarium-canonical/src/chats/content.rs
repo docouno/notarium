@@ -210,6 +210,11 @@ pub(super) fn authorize_recorded_egress_delta(
         return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
     }
     delta.validate(BranchEgressScope::MAX_WITNESSES)?;
+    let mut total_spaces = delta.spaces();
+    total_spaces.insert(space.clone());
+    if total_spaces.len() > notarium_core::ports::MAX_PROVIDER_SOURCE_SPACES {
+        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+    }
     for note in &delta.notes {
         if auth.is_instance_space(&note.reference.space_id) && note.class != DocClass::Skill {
             return Err(DomainError::AccessDenied.into());

@@ -143,9 +143,7 @@ impl ControlService {
             let body_res = write_budget.run(async {
             let (owner,_) = self.scoped_manager(tx.inner_mut(),ctx.auth(),ctx.auth().principal()).await?;
             let auth = self.revalidate(tx.inner_mut(),ctx.auth()).await?;
-            let active_instance = Self::active_instance_space(tx.inner_mut(), true)
-                .await?
-                .map(|(id, _, _)| id);
+            let instance_state = Self::instance_space_state(tx.inner_mut(), true).await?;
             let current = AccountContext::new(auth,budget.context(ctx.budget.request.clone()));
             let locked_row = match &change {
                 Change::Create(input) => {
@@ -235,6 +233,15 @@ impl ControlService {
             let (id, committed_schedule, revoke) = match change {
                 Change::Create(input) => {
                     validate(&input.definition,Some(input.next_slot),self.config.schedule_limits)?;
+                    let active_instance = match &instance_state {
+                        InstanceSpaceState::Active { space_id, .. } => {
+                            Some(space_id.clone())
+                        }
+                        InstanceSpaceState::Pending => {
+                            return Err(invalid(ValidationReason::NotReady));
+                        }
+                        InstanceSpaceState::None => None,
+                    };
                     let scope = ScheduleScope::from(&input.definition);
                     scope.check_mint(
                         current.auth(),
@@ -334,6 +341,15 @@ impl ControlService {
                     let calendar_unchanged = input.definition.cron == previous.definition.cron
                         && input.definition.timezone == previous.definition.timezone;
                     if !pause_only(&input, &previous) {
+                        let active_instance = match &instance_state {
+                            InstanceSpaceState::Active { space_id, .. } => {
+                                Some(space_id.clone())
+                            }
+                            InstanceSpaceState::Pending => {
+                                return Err(invalid(ValidationReason::NotReady));
+                            }
+                            InstanceSpaceState::None => None,
+                        };
                         scope.check_mint(
                         current.auth(),
                         owner.personal_space_id.as_deref(),

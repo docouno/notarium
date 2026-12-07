@@ -2764,14 +2764,14 @@ async fn boundary_taint_and_taint_mask_invariants(store: &CanonicalStore) {
     assert!(
         matches!(
             closing_miss,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
         ),
-        "unrelated run on Archived Space must fail ResourceNotFound, got {closing_miss:?}"
+        "foreign-pinned run on Archived Space must fail SpaceReadOnly uniformly with Active Space, got {closing_miss:?}"
     );
     assert_eq!(
         unrelated_closing_ctx.auth().taint().bits(),
         0,
-        "ClosingClaimRelease miss on an Archived foreign Space must preserve zero-taint discard"
+        "foreign-pinned run miss on an Archived foreign Space must preserve zero-taint discard"
     );
     let closing_ok = store
         .finish_run_if_queue_empty(

@@ -269,8 +269,33 @@ pub(super) async fn finish(
                     if let Some(guard) = &effect {
                         guard.check()?;
                     }
-                    let closing = mode == FinishMode::ActiveOwner
-                        && space.space.lifecycle != SpaceLifecycle::Active;
+                    let closing = if mode == FinishMode::ActiveOwner {
+                        if ctx.auth().is_proposal_read() {
+                            return Err(DomainError::validation(
+                                ValidationReason::InvalidAuthority,
+                            )
+                            .into());
+                        }
+                        let grant = ctx
+                            .auth()
+                            .spaces()
+                            .get(&space.space.id)
+                            .ok_or(DomainError::ResourceNotFound)?;
+                        if grant.role == notarium_core::auth::SpaceRole::Viewer
+                            || ctx.auth().bearer_scope()
+                                == Some(notarium_core::ports::BearerScope::Read)
+                            || ctx.auth().is_search_indexing()
+                            || ctx.auth().pinned_write_space() != Some(&space.space.id)
+                        {
+                            return Err(DomainError::SpaceReadOnly.into());
+                        }
+                        if space.space.kind == SpaceKind::Instance {
+                            return Err(DomainError::AccessDenied.into());
+                        }
+                        space.space.lifecycle != SpaceLifecycle::Active
+                    } else {
+                        false
+                    };
                     if !closing {
                         authorize_chat_write_on_space(ctx.auth(), &space.space)?;
                     }

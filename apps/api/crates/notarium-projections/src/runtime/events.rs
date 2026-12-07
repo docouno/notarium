@@ -17,8 +17,9 @@ use notarium_core::{
     model::{HistoryScope, Lifecycle},
     ports::{
         BoardDelta, CallBudget, Cancellation, Change, ChangeKind, ChangeRead, ChangeReadResult,
-        CommandSeqRange, ContentJobKind, EntityId, EventBusPort, MaintenanceContext, PageLimit,
-        PortFuture, PortStream, ServicePurpose, SpaceContext, SpaceEvent, SpaceEventKind,
+        CommandSeqRange, ContentJobKind, ContentJobPort, EntityId, EventBusPort,
+        MaintenanceContext, PageLimit, PortFuture, PortStream, ServicePurpose, SpaceContext,
+        SpaceEvent, SpaceEventKind,
     },
     receipt::{ChangeCursor, MutationEffect},
 };
@@ -721,12 +722,13 @@ impl EventStream {
             wait_event_publication(engine, generation).await?;
             return Ok(None);
         };
-        authorize_entry(&self.ctx, &permit)?;
+        can_view_entry(&self.ctx, &permit)?;
         // Rebind can race with withdrawal of a failed mmap.
         // A live owner permit alone does not prove this cut can serve reads.
         if !still_admitted() {
             return Ok(None);
         }
+        authorize_entry(&self.ctx, &permit)?;
         let projected = cut.cut.projected_seq;
         // Restricted subscribers keep their previously delivered sequence so
         // generation rotation never discloses global write counts in hidden
@@ -1213,6 +1215,31 @@ async fn space_delivery<'engine>(
                 {
                     return Ok(None);
                 }
+                if !has_full_space_access(ctx) {
+                    let staged_ctx = ctx.with_staged_taint();
+                    drop(permit);
+                    let visible = match engine.canonical().get_job(staged_ctx, job.id.clone()).await
+                    {
+                        Ok(_) => true,
+                        Err(PortError::Domain(DomainError::ResourceNotFound)) => false,
+                        Err(err) => return Err(err),
+                    };
+                    if !visible {
+                        return Ok(None);
+                    }
+                    permit = live.read(&ctx.budget).await?;
+                    can_view_entry(ctx, &permit)?;
+                    if event.seq > permit.head() {
+                        return Ok(None);
+                    }
+                    if ctx
+                        .auth()
+                        .can_view_job_kind(permit.space(), &job.kind)
+                        .is_err()
+                    {
+                        return Ok(None);
+                    }
+                }
                 if let ContentJobKind::Export { notes, .. } = &job.kind {
                     for note in notes {
                         if !can_view_note(ctx, &permit, note)? {
@@ -1276,10 +1303,11 @@ async fn transport_refresh<'engine>(
 ) -> Result<Option<EventDelivery<'engine>>, PortError> {
     while wait_event_publication(engine, generation).await? {
         let permit = engine.live_handle(ctx.scope())?.read(&ctx.budget).await?;
-        authorize_entry(ctx, &permit)?;
+        can_view_entry(ctx, &permit)?;
         let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation)) else {
             continue;
         };
+        authorize_entry(ctx, &permit)?;
         // A transport notification may lead projection. Refreshing at a newer
         // canonical cursor would suppress the delivery when its cut catches up.
         let projected = admitted_seq(engine, ctx.scope()).unwrap_or(delivered);
@@ -1322,7 +1350,7 @@ async fn direct_refresh<'engine>(
             }
         }
         let permit = engine.live_handle(ctx.scope())?.read(&ctx.budget).await?;
-        authorize_entry(ctx, &permit)?;
+        can_view_entry(ctx, &permit)?;
         if seq > permit.head() {
             return Ok(None);
         }
@@ -1334,6 +1362,7 @@ async fn direct_refresh<'engine>(
         }) {
             continue;
         }
+        authorize_entry(ctx, &permit)?;
         return Ok(Some(EventDelivery {
             seq,
             floor: floor.max(seq),
@@ -1439,7 +1468,7 @@ async fn scan_command_changes(
     let ChangeReadResult::Log(page) = engine
         .canonical()
         .read_changes(
-            ctx.clone(),
+            ctx.with_staged_taint(),
             ChangeRead::Log {
                 after,
                 through: span.last_seq,
@@ -1814,5 +1843,168 @@ mod tests {
             assert_eq!(command.after, after);
             assert!(!command.page_in_flight);
         }
+    }
+
+    #[tokio::test]
+    async fn scan_command_changes_uses_staged_taint_without_mutating_caller() {
+        use notarium_canonical::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
+        use notarium_core::{
+            auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
+            epoch::DataRoot,
+            ids::{
+                AgentRunId, CommandKey, ContentDigest, FolderId, GrantId, HistoryIncarnation,
+                InstallationId, LeaseEpoch, NoteId, PrincipalId, ProjectionGeneration, RequestId,
+                SpaceId,
+            },
+            ports::{CreateNote, Mutation, NoteWritePort, Preconditions, ServiceAuthority},
+            receipt::CommandIdentity,
+        };
+        use std::{collections::BTreeMap, time::Duration};
+
+        let dir =
+            std::env::temp_dir().join(format!("notarium-scan-staged-taint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = DataRoot::new(&dir);
+        let budget = || CallBudget {
+            request: RequestId::from_bytes([0x60; 16]),
+            remaining: Duration::from_secs(10),
+            cancellation: Cancellation::default(),
+        };
+        let (canonical, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([0x61; 16]),
+            root.clone(),
+        ))
+        .await
+        .unwrap();
+        let owner = PrincipalId::from_bytes([0x62; 16]);
+        let primary_id = SpaceId::from_bytes([0x63; 16]);
+        let foreign_id = SpaceId::from_bytes([0x64; 16]);
+        let primary_scope = canonical
+            .create_space(CreateSpaceSpec {
+                space_id: primary_id.clone(),
+                incarnation: HistoryIncarnation::from_bytes([0x63; 16]),
+                root_folder_id: FolderId::from_bytes([0x63; 16]),
+                slug: "scan-primary".into(),
+                kind: SpaceKind::Personal,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap()
+            .scope;
+        let foreign_scope = canonical
+            .create_space(CreateSpaceSpec {
+                space_id: foreign_id.clone(),
+                incarnation: HistoryIncarnation::from_bytes([0x64; 16]),
+                root_folder_id: FolderId::from_bytes([0x64; 16]),
+                slug: "scan-foreign".into(),
+                kind: SpaceKind::Shared,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap()
+            .scope;
+        let grants = BTreeMap::from([
+            (
+                primary_scope.space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            ),
+            (
+                foreign_scope.space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            ),
+        ]);
+        let owner_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([0x65; 16]),
+            grants.clone(),
+            true,
+        ));
+        let created = canonical
+            .create_note(
+                SpaceContext::new(owner_auth.clone(), foreign_scope.clone(), budget()).unwrap(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: foreign_scope.clone(),
+                        actor: owner,
+                        key: CommandKey::from_bytes([0x68; 16]),
+                        hash: ContentDigest::from_bytes([0x69; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        folder_page: false,
+                        note: NoteId::from_bytes([0x66; 16]),
+                        parent: None,
+                        slug: "foreign-note".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Foreign\n".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let proj_runtime = crate::ProjectorRuntime::start_sqlite(
+            canonical.clone(),
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Projection),
+                budget: budget(),
+            },
+            root,
+            ProjectionGeneration::new(1).unwrap(),
+            crate::ProjectionConfig::default(),
+        )
+        .await
+        .unwrap();
+        let proj_engine = proj_runtime.engine();
+        // Pinned to `primary_scope`, scanning `foreign_scope`: `read_changes` on
+        // a foreign Space commits `TAINT_EXTERNAL_SPACE` to the passed context.
+        // Because `scan_command_changes` passes `ctx.with_staged_taint()`, the
+        // caller's live `BranchTaint` MUST remain clean (0) until delivery admission.
+        let foreign_run_auth = owner_auth
+            .for_agent_run(
+                AgentRunId::from_bytes([0x67; 16]),
+                primary_scope.space_id.clone(),
+                ChatAudience::Personal,
+                grants,
+            )
+            .unwrap();
+        let foreign_run_ctx =
+            SpaceContext::new(foreign_run_auth, foreign_scope.clone(), budget()).unwrap();
+        let seq = created.receipt.seq();
+        let mut cmd = PendingCommandRefresh {
+            range: CommandSeqRange::new(seq, seq).unwrap(),
+            after: SpaceSeq::ZERO,
+            proof: None,
+            page_limit: PageLimit::new(64).unwrap(),
+            page_in_flight: false,
+            direct: false,
+        };
+        scan_command_changes(&proj_engine, &foreign_run_ctx, &mut cmd)
+            .await
+            .unwrap();
+        assert_eq!(
+            foreign_run_ctx.auth().taint().bits(),
+            0,
+            "scan_command_changes must not mutate caller live taint before delivery admission"
+        );
+        assert!(cmd.proof.is_some());
+        proj_runtime.shutdown().await.unwrap();
+        runtime.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
