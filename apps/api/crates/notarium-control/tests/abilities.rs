@@ -2129,12 +2129,12 @@ async fn postgres_instance_space_and_ability_mutes() {
 
 #[tokio::test]
 async fn sqlite_narrow_auth_for_provider() {
-    narrow_auth_for_provider_enforces_single_tx_ceilings(false).await;
+    Box::pin(narrow_auth_for_provider_enforces_single_tx_ceilings(false)).await;
 }
 
 #[tokio::test]
 async fn postgres_narrow_auth_for_provider() {
-    narrow_auth_for_provider_enforces_single_tx_ceilings(true).await;
+    Box::pin(narrow_auth_for_provider_enforces_single_tx_ceilings(true)).await;
 }
 
 async fn episode_role_revalidation_inside_write_tx(pg: bool) {

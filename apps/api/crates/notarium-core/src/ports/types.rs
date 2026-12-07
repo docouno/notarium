@@ -1159,6 +1159,9 @@ pub struct AppendChat {
     pub proposed_diff: Option<String>,
     pub proposed_effect: Option<ConfirmedEffectKind>,
     pub referenced_notes: Vec<NoteRef>,
+    /// Explicitly sets `TAINT_EXTERNAL_SPACE` on this entry. Other taint bits
+    /// (such as `TAINT_SECRET_CONTENT`) flow authoritatively from
+    /// `ctx.auth().taint()`, referenced notes, egress collapse, and thread state.
     pub tainted: bool,
 }
 impl AppendChat {

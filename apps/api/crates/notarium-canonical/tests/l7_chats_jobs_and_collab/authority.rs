@@ -186,12 +186,47 @@ pub(super) async fn check(store: &CanonicalStore) {
     let cursor = page.next.unwrap();
     assert_eq!(cursor.last.entity_id, visible_new);
     let page = store
-        .list_jobs(restricted, ReadRequest::Continue { cursor })
+        .list_jobs(
+            restricted.clone(),
+            ReadRequest::Continue {
+                cursor: cursor.clone(),
+            },
+        )
         .await
         .unwrap();
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].id, visible_old);
     assert!(page.next.is_none());
+
+    // Phase-0 cursor validation must reject `cursor.version != 1` with `CursorScopeMismatch`
+    // and mismatched `cursor.scope.incarnation` with `HistoryIncarnationMismatch` cleanly
+    // with zero taint (before retained-read lookup).
+    let mut bad_ver_cursor = cursor.clone();
+    bad_ver_cursor.version = 2;
+    let bad_ver_err = store
+        .list_jobs(
+            restricted.clone(),
+            ReadRequest::Continue {
+                cursor: bad_ver_cursor,
+            },
+        )
+        .await;
+    assert_validation_err(&bad_ver_err, ValidationReason::CursorScopeMismatch);
+    assert!(
+        !restricted.auth().taint().is_tainted(),
+        "Phase-0 bad cursor.version in list_jobs must not commit taint"
+    );
+    let mut bad_scope_cursor = cursor;
+    bad_scope_cursor.scope.incarnation = sample_incarnation(229);
+    let bad_scope_err = store
+        .list_jobs(
+            restricted,
+            ReadRequest::Continue {
+                cursor: bad_scope_cursor,
+            },
+        )
+        .await;
+    assert_validation_err(&bad_scope_err, ValidationReason::HistoryIncarnationMismatch);
 
     let thread = sample_thread_id(226);
     store

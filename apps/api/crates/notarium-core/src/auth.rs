@@ -300,6 +300,27 @@ impl PendingTaint {
         }
     }
 
+    /// Returns `true` when `error` is a post-boundary `DomainError` that may
+    /// reflect live Space state (and therefore requires committing staged taint),
+    /// and `false` for transient operational, concurrency, or resync errors.
+    pub fn commits_on_error(error: &crate::error::PortError) -> bool {
+        matches!(
+            error,
+            crate::error::PortError::Domain(err)
+                if !matches!(
+                    err,
+                    DomainError::ValidationFailed {
+                        diagnostic: crate::error::Diagnostic {
+                            reason: ValidationReason::HistoryIncarnationMismatch
+                                | ValidationReason::NotReady
+                                | ValidationReason::GenerationMismatch,
+                            ..
+                        }
+                    }
+                )
+        )
+    }
+
     /// Commits Space-boundary taint on `Ok` or any post-boundary `DomainError`
     /// that depends on mutable Space state, discarding only on transient
     /// operational/concurrency/resync errors that do not disclose live state.
@@ -310,18 +331,7 @@ impl PendingTaint {
     ) -> Result<T, crate::error::PortError> {
         let should_commit = match &result {
             Ok(_) => true,
-            Err(crate::error::PortError::Domain(err)) => !matches!(
-                err,
-                DomainError::ValidationFailed {
-                    diagnostic: crate::error::Diagnostic {
-                        reason: ValidationReason::HistoryIncarnationMismatch
-                            | ValidationReason::NotReady
-                            | ValidationReason::GenerationMismatch,
-                        ..
-                    }
-                }
-            ),
-            Err(_) => false,
+            Err(error) => Self::commits_on_error(error),
         };
         if should_commit {
             self.commit(auth);

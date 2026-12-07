@@ -987,6 +987,85 @@ async fn exercise_shared_isolation_and_revoked_space(
         ),
         "ExpectedEpisodeProject::Unavailable must reject a live project with ScopeMismatch, got {unavail_err:?}"
     );
+
+    // `get_episode_by_name` pre-query guard: `InAppProvider` AgentRun, `Shared` AgentRun,
+    // and zero-space narrowed callers must uniformly receive `ResourceNotFound` even for
+    // an existing named episode (no `get_episode_by_name` name-existence oracle).
+    let in_app_personal_run = amb_ctx
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0x95; 16]),
+            amb_space_history.space_id.clone(),
+            ChatAudience::Personal,
+            amb_ctx.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0x95; 16]),
+                model: ModelProfileId::from_bytes([0x95; 16]),
+                primary_space: amb_space_history.space_id.clone(),
+                primary_project: None,
+                primary_classes: std::collections::BTreeSet::from([
+                    notarium_core::classes::DocClass::UserDoc,
+                ]),
+            },
+            std::collections::BTreeMap::from([(
+                amb_space_history.space_id.clone(),
+                notarium_core::auth::ProviderSpaceGrant {
+                    read_classes: std::collections::BTreeSet::from([
+                        notarium_core::classes::DocClass::UserDoc,
+                    ]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap()
+        .with_chat_episode(ep_a.id.clone());
+    not_found(
+        service
+            .get_episode_by_name(
+                AccountContext::new(in_app_personal_run, budget()),
+                "concurrent-name-proj-role".into(),
+            )
+            .await,
+    );
+    let shared_audience_run = amb_ctx
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0x96; 16]),
+            amb_space_history.space_id.clone(),
+            ChatAudience::Shared,
+            amb_ctx.auth().spaces().clone(),
+        )
+        .unwrap()
+        .with_chat_episode(ep_a.id.clone());
+    not_found(
+        service
+            .get_episode_by_name(
+                AccountContext::new(shared_audience_run, budget()),
+                "concurrent-name-proj-role".into(),
+            )
+            .await,
+    );
+    let zero_space_auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            amb_ctx.auth().principal().clone(),
+            amb_ctx.auth().grant().clone(),
+            std::collections::BTreeMap::new(),
+            false,
+        )
+        .with_credential(amb_ctx.auth().credential().cloned().unwrap()),
+    )
+    .mark_spaces_narrowed();
+    not_found(
+        service
+            .get_episode_by_name(
+                AccountContext::new(zero_space_auth, budget()),
+                "concurrent-name-proj-role".into(),
+            )
+            .await,
+    );
 }
 #[tokio::test]
 async fn sqlite_episode_state_and_authority() {

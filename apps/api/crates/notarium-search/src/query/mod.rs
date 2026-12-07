@@ -503,7 +503,7 @@ impl SearchEngine {
                 delivery,
             })
             .await?;
-        let (mut chat_hits, chat_truncated) = if let Some(state) =
+        let (mut chat_hits, chat_truncated, chat_overflow_witness) = if let Some(state) =
             state.filter(|_| recall.is_none() && request.include_chats && !browse)
         {
             if hits.is_empty() {
@@ -516,7 +516,7 @@ impl SearchEngine {
                 let mut chat_budget = clock.remaining()?;
                 let reserve = Duration::from_millis(25).min(chat_budget.remaining / 5);
                 if chat_budget.remaining <= reserve {
-                    (Vec::new(), true)
+                    (Vec::new(), true, None)
                 } else {
                     chat_budget.remaining -= reserve;
                     let chat_clock = Clock::new(&chat_budget)?;
@@ -533,13 +533,13 @@ impl SearchEngine {
                         .await
                     {
                         Ok(result) => result,
-                        Err(PortError::DeadlineExceeded(_)) => (Vec::new(), true),
+                        Err(PortError::DeadlineExceeded(_)) => (Vec::new(), true, None),
                         Err(error) => return Err(error),
                     }
                 }
             }
         } else {
-            (Vec::new(), false)
+            (Vec::new(), false, None)
         };
         let (hits, packing_truncated) = self
             .finish_hits(
@@ -549,6 +549,7 @@ impl SearchEngine {
                 top_k,
                 delivery,
                 &mut chat_hits,
+                chat_overflow_witness,
                 aligned.cut.canonical_seq,
             )
             .await?;

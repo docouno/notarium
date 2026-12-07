@@ -171,7 +171,8 @@ canonical effect kind recorded on the proposal row. Control revalidates
 the credential independently for read and write, so reading the tainted
 branch cannot taint the write context. Under `InAppProvider`, proposal
 preparation verifies live provider consent before reading target bodies or
-titles and marks external taint prior to planning. Canonical storage checks the exact
+titles and commits staged taint (and external taint when a foreign Space was
+targeted or observed) prior to planning. Canonical storage checks the exact
 proposal and its model turn before applying each step. The observed revision
 or absence guards the effect and a repeated confirmation returns its receipt.
 Applying a proposal requires no provider call. Revocation covers the

@@ -424,7 +424,22 @@ impl ProviderService {
         runtime
             .run(
                 async {
-                    if job.scope.is_none() {
+                    if let Some(scope) = &job.scope {
+                        let grant = auth
+                            .spaces()
+                            .get(&scope.space_id)
+                            .ok_or(DomainError::AccessDenied)?;
+                        if let Some(project) = job.project()
+                            && project.space_id != scope.space_id
+                        {
+                            return Err(invalid(ValidationReason::ScopeMismatch));
+                        }
+                        if grant.project_root.as_ref().is_some_and(|root| {
+                            job.project().map(|project| &project.folder_id) != Some(root)
+                        }) {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                    } else {
                         auth.authorize_human_management()?;
                         super::super::authority::require_unpinned_human(&auth)?;
                         let owner = rows!(
@@ -456,34 +471,19 @@ impl ProviderService {
         runtime
             .run(tx.rollback(), CommitEffect::NotCommitted)
             .await?;
-        let primary =
-            if let Some(scope) = &job.scope {
-                let grant = auth
-                    .spaces()
-                    .get(&scope.space_id)
-                    .ok_or(DomainError::AccessDenied)?;
-                if let Some(project) = job.project()
-                    && project.space_id != scope.space_id
-                {
-                    return Err(invalid(ValidationReason::ScopeMismatch));
-                }
-                if grant.project_root.as_ref().is_some_and(|root| {
-                    job.project().map(|project| &project.folder_id) != Some(root)
-                }) {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                let ctx = SpaceContext::new(auth.clone(), scope.clone(), runtime.context())?;
-                Some(
-                    runtime
-                        .run(
-                            self.selection_catalog(&ctx, job.project()),
-                            CommitEffect::NotCommitted,
-                        )
-                        .await?,
-                )
-            } else {
-                None
-            };
+        let primary = if let Some(scope) = &job.scope {
+            let ctx = SpaceContext::new(auth.clone(), scope.clone(), runtime.context())?;
+            Some(
+                runtime
+                    .run(
+                        self.selection_catalog(&ctx, job.project()),
+                        CommitEffect::NotCommitted,
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
         let parts = job.parts();
         let (current, verified_spaces) = if primary.is_some() {
             if parts.len() > MAX_PROVIDER_ORIGINS {

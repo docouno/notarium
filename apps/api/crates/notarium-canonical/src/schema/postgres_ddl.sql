@@ -733,6 +733,7 @@ CREATE TABLE IF NOT EXISTS chat_pending_inputs (
     status TEXT NOT NULL CHECK (status IN ('pending', 'consumed', 'cancelled')),
     enqueued_seq BIGINT NOT NULL CHECK (enqueued_seq >= 1),
     consumed_entry_seq BIGINT,
+    cancelled_by_run_id TEXT,
     PRIMARY KEY (space_id, thread_id, input_id),
     CONSTRAINT chat_pending_inputs_body_check CHECK (
         (inline_text IS NOT NULL AND octet_length(inline_text) <= 32768 AND payload_blake3 IS NULL)
@@ -751,6 +752,10 @@ CREATE INDEX IF NOT EXISTS idx_chat_pending_inputs_active
 CREATE INDEX IF NOT EXISTS idx_chat_pending_inputs_consumed
     ON chat_pending_inputs (space_id, thread_id, consumed_entry_seq)
     WHERE status = 'consumed';
+
+CREATE INDEX IF NOT EXISTS idx_chat_pending_inputs_cancelled_by_run
+    ON chat_pending_inputs (space_id, thread_id, cancelled_by_run_id, ordinal)
+    WHERE cancelled_by_run_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS collab_sessions (
     space_id TEXT NOT NULL,

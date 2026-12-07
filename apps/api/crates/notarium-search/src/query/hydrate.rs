@@ -13,7 +13,7 @@ use crate::{
 use notarium_core::{
     classes::{ClassEgressFence, ClassifiedDocument, ContentPart, SearchContent, SearchPart},
     error::PortError,
-    ids::{NoteId, SpaceSeq},
+    ids::{ChatThreadId, NoteId, SpaceSeq, ThreadEntrySeq},
     model::SnapshotCut,
     ports::{
         ChatSearchHit, NoteCard, SearchHit, SearchQuery, SearchRecipient, SpaceContext,
@@ -449,19 +449,25 @@ impl SearchEngine {
         top_k: usize,
         delivery: QueryDelivery<'_>,
         chats: &mut Vec<ChatSearchHit>,
+        chat_overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
         mut visibility_head: SpaceSeq,
     ) -> Result<(Vec<SearchHit>, bool), PortError> {
-        if hits.is_empty() && chats.is_empty() {
+        if hits.is_empty() && chats.is_empty() && chat_overflow_witness.is_none() {
             return Ok((Vec::new(), false));
         }
         let ids: Vec<_> = hits
             .iter()
             .map(|hit| hit.card.document.provenance().reference().note_id.clone())
             .collect();
-        let keys: Vec<_> = chats
+        let mut keys: Vec<_> = chats
             .iter()
             .map(|chat| (chat.thread.clone(), chat.entry))
             .collect();
+        if let Some(witness) = &chat_overflow_witness
+            && !keys.contains(witness)
+        {
+            keys.push(witness.clone());
+        }
         let mut check_ctx = ctx.clone();
         let canonical = &self.services.deps.canonical;
         let (flags, chat_admission) = loop {
@@ -515,13 +521,21 @@ impl SearchEngine {
                 false
             }
         });
-        if !chats.is_empty() {
+        let mut witness_truncated = false;
+        if let Some(witness) = &chat_overflow_witness
+            && let Some(&witness_mask) = chat_admission.entries.get(witness)
+        {
+            taint_mask |= witness_mask;
+            witness_truncated = true;
+        }
+        if !chats.is_empty() || witness_truncated {
             ctx.auth()
                 .mark_chat_read_taint_mask(&chat_admission.space, taint_mask);
         }
-        Ok((visible, truncated))
+        Ok((visible, truncated || witness_truncated))
     }
 
+    #[allow(clippy::type_complexity)]
     pub(super) async fn search_chats(
         &self,
         ctx: &SpaceContext,
@@ -530,7 +544,14 @@ impl SearchEngine {
         snapshot: Arc<dyn StructuralSnapshot>,
         state: Arc<Published>,
         eligible: Arc<Eligible>,
-    ) -> Result<(Vec<ChatSearchHit>, bool), PortError> {
+    ) -> Result<
+        (
+            Vec<ChatSearchHit>,
+            bool,
+            Option<(ChatThreadId, ThreadEntrySeq)>,
+        ),
+        PortError,
+    > {
         let limit = usize::from(request.top_k.get());
         let mut page_size = (limit * 2).clamp(16, 200);
         let mut selected = Vec::with_capacity(limit + 1);
@@ -614,10 +635,10 @@ impl SearchEngine {
             page_size = 200;
         }
         if selected.is_empty() {
-            return Ok((Vec::new(), page_capped));
+            return Ok((Vec::new(), page_capped, None));
         }
         context.budget = clock.remaining()?;
-        let (rows, truncated) = self
+        let (rows, _truncated, overflow_witness) = self
             .services
             .deps
             .carriers
@@ -638,7 +659,7 @@ impl SearchEngine {
                 })
             })
             .collect();
-        Ok((hits, truncated || page_capped))
+        Ok((hits, page_capped, overflow_witness))
     }
 }
 

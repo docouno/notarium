@@ -472,6 +472,51 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
     else {
         panic!("oldest input should be eligible for the handoff")
     };
+    // Queue 18 inputs under `initial` and dismiss them (`cancelled_by_run_id = NULL`),
+    // plus one live input `inherited_cancelled` that remains queued across the
+    // `initial -> successor` handoff so `in_flight_run_id == initial` while
+    // `cancelled_by_run_id == successor` when `successor` later cancels it.
+    for i in 0..18u8 {
+        let mut raw = [0xb0u8; 16];
+        raw[15] = i;
+        let dismissed = SubmitUserChatInput {
+            identity: next_mutation(&scope, &bob, ()).identity,
+            id: PendingInputId::from_bytes(raw),
+            thread: thread.clone(),
+            expected_leaf: entry.seq,
+            body: format!("Dismissed input {i}"),
+            mentions_agent: true,
+        };
+        assert!(matches!(
+            store
+                .submit_user_chat_input(owner_ctx(&scope, bob.clone()), dismissed.clone())
+                .await
+                .unwrap(),
+            SubmitUserChatOutcome::Queued(_)
+        ));
+        assert!(
+            store
+                .dismiss_chat_input(
+                    owner_ctx(&scope, alice.clone()),
+                    DismissPending {
+                        thread: thread.clone(),
+                        input: dismissed.id,
+                    }
+                )
+                .await
+                .unwrap()
+        );
+    }
+    let inherited_cancelled = new_input(&bob, 0xb1, entry.seq);
+    let inherited_cancelled_id = inherited_cancelled.id.clone();
+    assert!(matches!(
+        store
+            .submit_user_chat_input(owner_ctx(&scope, bob.clone()), inherited_cancelled)
+            .await
+            .unwrap(),
+        SubmitUserChatOutcome::Queued(_)
+    ));
+
     let human = owner_ctx(&scope, bob.clone());
     let narrowed = human
         .auth()
@@ -552,7 +597,7 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
         .unwrap();
     let closing_finish = store
         .finish_run_if_queue_empty(
-            runner,
+            runner.clone(),
             ChatRunRequest {
                 thread: thread.clone(),
                 expected_run: successor.clone(),
@@ -562,8 +607,18 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
         .unwrap();
     assert_eq!(closing_finish.outcome, FinishChatRunOutcome::Cleared);
     assert!(
-        closing_finish.cancelled_inputs.contains(&abandoned_id),
-        "closing finish_run_if_queue_empty must report cancelled pending inputs for RevocationHub cleanup"
+        closing_finish.cancelled_inputs.contains(&abandoned_id)
+            && closing_finish
+                .cancelled_inputs
+                .contains(&inherited_cancelled_id),
+        "closing finish_run_if_queue_empty must report both successor-queued and inherited cancelled inputs, got {:?}",
+        closing_finish.cancelled_inputs
+    );
+    assert_eq!(
+        closing_finish.cancelled_inputs.len(),
+        2,
+        "dismissed inputs must NOT appear in cancelled_inputs, got {:?}",
+        closing_finish.cancelled_inputs
     );
     store
         .change_lifecycle(
@@ -574,6 +629,21 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
         )
         .await
         .unwrap();
+    let active_retry_cleared = store
+        .finish_run_if_queue_empty(
+            runner.clone(),
+            ChatRunRequest {
+                thread: thread.clone(),
+                expected_run: successor.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(active_retry_cleared.outcome, FinishChatRunOutcome::Cleared);
+    assert_eq!(
+        active_retry_cleared.cancelled_inputs,
+        closing_finish.cancelled_inputs
+    );
     // Simulate a `CommitEffect::Unknown` retry of `reclaim_local_abandoned_run`
     // after `active_run_id` already cleared, AND again after a new run claimed the
     // thread (`Changed`): both must return the previously cancelled `input_id`s.
@@ -591,9 +661,9 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
         .await
         .unwrap();
     assert_eq!(retry_cleared.outcome, FinishChatRunOutcome::Cleared);
-    assert!(
-        retry_cleared.cancelled_inputs.contains(&abandoned_id),
-        "retry after Cleared must still return cancelled_inputs for expected_run"
+    assert_eq!(
+        retry_cleared.cancelled_inputs, closing_finish.cancelled_inputs,
+        "retry after Cleared must return exact cancelled_by_run_id inputs (including inherited, excluding dismissed)"
     );
     let next_run = AgentRunId::from_bytes([0xde; 16]);
     let alice_ctx = owner_ctx(&scope, alice.clone());
@@ -626,6 +696,21 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
             .unwrap(),
         ClaimChatRunOutcome::Claimed
     );
+    let active_retry_changed = store
+        .finish_run_if_queue_empty(
+            runner,
+            ChatRunRequest {
+                thread: thread.clone(),
+                expected_run: successor.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(active_retry_changed.outcome, FinishChatRunOutcome::Changed);
+    assert_eq!(
+        active_retry_changed.cancelled_inputs,
+        closing_finish.cancelled_inputs
+    );
     let retry_changed = store
         .reclaim_local_abandoned_run(
             notarium_core::ports::ServiceAuthority::admit(
@@ -640,9 +725,9 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
         .await
         .unwrap();
     assert_eq!(retry_changed.outcome, FinishChatRunOutcome::Changed);
-    assert!(
-        retry_changed.cancelled_inputs.contains(&abandoned_id),
-        "retry after Changed must still return cancelled_inputs for expected_run"
+    assert_eq!(
+        retry_changed.cancelled_inputs, closing_finish.cancelled_inputs,
+        "retry after Changed must return exact cancelled_by_run_id inputs"
     );
     assert_eq!(
         store
@@ -1216,6 +1301,7 @@ async fn supervised_queue_and_hydration_match_across_dialects() {
     clean_leaf_retains_audit_taint(&store).await;
     submitted_input_replays_across_route_changes(&store).await;
     confirmed_source_fence(&store).await;
+    secret_taint_proposal_and_cross_space_egress_cap(&store).await;
     runtime.shutdown().await.unwrap();
 
     let fixtures = StorageTestFixtures::load_required();
@@ -1234,6 +1320,7 @@ async fn supervised_queue_and_hydration_match_across_dialects() {
     clean_leaf_retains_audit_taint(&store).await;
     submitted_input_replays_across_route_changes(&store).await;
     confirmed_source_fence(&store).await;
+    secret_taint_proposal_and_cross_space_egress_cap(&store).await;
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }
@@ -1492,4 +1579,449 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
             .await
             .is_err()
     );
+}
+
+async fn secret_taint_proposal_and_cross_space_egress_cap(store: &CanonicalStore) {
+    use notarium_core::ports::{
+        AccountContext, Cancellation, ConfirmedEffectKind, ProviderEgressCatalogPort,
+        ProviderEgressRequest,
+    };
+
+    // 1. Secret-only `ProposedDiff` does NOT fabricate `TAINT_EXTERNAL_SPACE`,
+    //    while explicit `AppendChat { tainted: true }` on an already secret-tainted
+    //    thread DOES set `TAINT_EXTERNAL_SPACE` (bit 0).
+    let (scope, owner, thread) =
+        setup(store, 0xf1, SpaceKind::Personal, ChatThreadKind::Personal).await;
+    let human = owner_ctx(&scope, owner.clone());
+    let run = sample_run_id(0xf1);
+    let agent = claim_run(
+        store,
+        human.clone(),
+        ChatAudience::Personal,
+        &thread,
+        &run,
+        ThreadEntrySeq::ZERO,
+    )
+    .await;
+    let call_id = CommandKey::from_bytes([0xf1; 16]);
+    let model = store
+        .append_chat(
+            agent.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text(String::new()),
+                    tool_calls: vec![ProviderToolCall {
+                        id: ProviderToolCallId::new(call_id.as_str().to_owned()).unwrap(),
+                        name: "create_note".into(),
+                        arguments: BTreeMap::new(),
+                    }],
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+
+    // Untainted caller with `tainted: false` cannot persist a `ProposedDiff`.
+    let untainted_prop = store
+        .append_chat(
+            agent.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: model.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: call_id.clone(),
+                    },
+                    body: ChatInputBody::Text("Need approval".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: Some("untainted proposal".into()),
+                    proposed_effect: Some(ConfirmedEffectKind::CreateNote),
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await;
+    assert_validation_err(&untainted_prop, ValidationReason::InvalidState);
+
+    // Commit secret-only taint onto `agent` and append `ProposedDiff` with `tainted: false`.
+    notarium_core::auth::PendingTaint::from_bits(notarium_core::auth::TAINT_SECRET_CONTENT)
+        .commit(agent.auth());
+    assert!(agent.auth().taint().bits() & notarium_core::auth::TAINT_SECRET_CONTENT != 0);
+    assert!(!agent.auth().taint().has_external_read());
+    let secret_tool = store
+        .append_chat(
+            agent.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: model.seq,
+                    kind: ChatEntryKind::Tool { call_id },
+                    body: ChatInputBody::Text("Secret-only confirmation".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: Some("secret-only proposal".into()),
+                    proposed_effect: Some(ConfirmedEffectKind::CreateNote),
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .expect("secret-tainted Personal run must persist ProposedDiff with tainted=false")
+        .value;
+    assert!(secret_tool.tainted);
+
+    // Reading the thread into a fresh context must observe ONLY `TAINT_SECRET_CONTENT` (not bit 0).
+    let fresh_reader_1 = owner_ctx(&scope, owner.clone());
+    let read_1 = store
+        .read_chat(
+            fresh_reader_1.clone(),
+            ChatRead {
+                thread: thread.clone(),
+                leaf: secret_tool.seq,
+                before: None,
+                after: None,
+                max_entries: PageLimit::new(4).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(read_1.thread.tainted);
+    assert!(
+        fresh_reader_1.auth().taint().bits() & notarium_core::auth::TAINT_SECRET_CONTENT != 0,
+        "secret-only proposal thread must carry TAINT_SECRET_CONTENT"
+    );
+    assert!(
+        !fresh_reader_1.auth().taint().has_external_read(),
+        "secret-only proposal must NOT fabricate TAINT_EXTERNAL_SPACE"
+    );
+
+    // Explicit `AppendChat { tainted: true }` on that secret-tainted thread MUST set bit 0.
+    let ext_entry = store
+        .append_chat(
+            agent,
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: secret_tool.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("Explicit external read".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: true,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let fresh_reader_2 = owner_ctx(&scope, owner.clone());
+    store
+        .read_chat(
+            fresh_reader_2.clone(),
+            ChatRead {
+                thread: thread.clone(),
+                leaf: ext_entry.seq,
+                before: None,
+                after: None,
+                max_entries: PageLimit::new(4).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        fresh_reader_2.auth().taint().bits() & notarium_core::auth::TAINT_SECRET_CONTENT != 0
+            && fresh_reader_2.auth().taint().has_external_read(),
+        "explicit AppendChat.tainted=true on a secret-tainted thread must set TAINT_EXTERNAL_SPACE alongside TAINT_SECRET_CONTENT"
+    );
+
+    // 2. Cross-Space shared 8 MiB `acquire_egress` anchor cap:
+    //    Two Spaces each contribute ~4.4 MiB of distinct anchors (each Space alone passes),
+    //    and combining both in one `acquire_egress` call exceeds 8 MiB -> `BudgetExceeded`.
+    let (scope_a, owner_eg, _unused_thread_a) =
+        setup(store, 0xf2, SpaceKind::Personal, ChatThreadKind::Personal).await;
+    let scope_b = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(0xf3),
+            incarnation: sample_incarnation(0xf3),
+            root_folder_id: sample_folder_id(0xf3),
+            slug: "egress-cap-b".into(),
+            kind: SpaceKind::Shared,
+            owner: owner_eg.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+
+    // Seed 20 distinct threads per Space, each with a valid `space_metadata` egress
+    // anchor, then pad each anchor with 240 KiB of valid trailing JSON whitespace so
+    // each Space totals ~4.8 MiB (< 8 MiB, fast JSON parse) while combining both Spaces
+    // totals ~9.6 MiB (> 8 MiB `MAX_AGGREGATE_EGRESS_ANCHOR_BYTES` -> `BudgetExceeded`).
+    let mut delta_a = BranchEgressScope::default();
+    delta_a.space_metadata.insert(scope_a.space_id.clone());
+    let mut delta_b = BranchEgressScope::default();
+    delta_b.space_metadata.insert(scope_b.space_id.clone());
+    let entries_per_space = 20u16;
+    let mut origins_a = Vec::new();
+    let mut origins_b = Vec::new();
+    for i in 0..entries_per_space {
+        let mut ta_bytes = [0xf2u8; 16];
+        ta_bytes[14..16].copy_from_slice(&i.to_be_bytes());
+        let thread_a = ChatThreadId::from_bytes(ta_bytes);
+        let run_a = AgentRunId::from_bytes(ta_bytes);
+        store
+            .create_chat(
+                owner_ctx(&scope_a, owner_eg.clone()),
+                next_mutation(
+                    &scope_a,
+                    &owner_eg,
+                    CreateChat {
+                        thread: thread_a.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner: owner_eg.clone(),
+                        project_folder: None,
+                        title: format!("Egress Cap A {i}"),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let agent_a = claim_run(
+            store,
+            owner_ctx(&scope_a, owner_eg.clone()),
+            ChatAudience::Personal,
+            &thread_a,
+            &run_a,
+            ThreadEntrySeq::ZERO,
+        )
+        .await;
+        let ea = store
+            .append_chat(
+                agent_a.clone(),
+                next_mutation(
+                    &scope_a,
+                    &owner_eg,
+                    AppendChat {
+                        thread: thread_a.clone(),
+                        parent: ThreadEntrySeq::ZERO,
+                        kind: ChatEntryKind::Model,
+                        body: ChatInputBody::Text(format!("anchor a {i}")),
+                        tool_calls: Vec::new(),
+                        compacts_through: None,
+                        egress_delta: Some(delta_a.clone()),
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        referenced_notes: Vec::new(),
+                        tainted: false,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+        let ca = store
+            .read_chat_contents(
+                agent_a,
+                ChatContentRead {
+                    thread: thread_a,
+                    leaf: ea.seq,
+                    entries: vec![ea.seq],
+                },
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .content;
+        origins_a.push(ca.origin());
+
+        let mut tb_bytes = [0xf3u8; 16];
+        tb_bytes[14..16].copy_from_slice(&i.to_be_bytes());
+        let thread_b = ChatThreadId::from_bytes(tb_bytes);
+        let run_b = AgentRunId::from_bytes(tb_bytes);
+        store
+            .create_chat(
+                owner_ctx(&scope_b, owner_eg.clone()),
+                next_mutation(
+                    &scope_b,
+                    &owner_eg,
+                    CreateChat {
+                        thread: thread_b.clone(),
+                        kind: ChatThreadKind::SpaceGroup,
+                        owner: owner_eg.clone(),
+                        project_folder: None,
+                        title: format!("Egress Cap B {i}"),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let agent_b = claim_run(
+            store,
+            owner_ctx(&scope_b, owner_eg.clone()),
+            ChatAudience::Shared,
+            &thread_b,
+            &run_b,
+            ThreadEntrySeq::ZERO,
+        )
+        .await;
+        let eb = store
+            .append_chat(
+                agent_b.clone(),
+                next_mutation(
+                    &scope_b,
+                    &owner_eg,
+                    AppendChat {
+                        thread: thread_b.clone(),
+                        parent: ThreadEntrySeq::ZERO,
+                        kind: ChatEntryKind::Model,
+                        body: ChatInputBody::Text(format!("anchor b {i}")),
+                        tool_calls: Vec::new(),
+                        compacts_through: None,
+                        egress_delta: Some(delta_b.clone()),
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        referenced_notes: Vec::new(),
+                        tainted: false,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+        let cb = store
+            .read_chat_contents(
+                agent_b,
+                ChatContentRead {
+                    thread: thread_b,
+                    leaf: eb.seq,
+                    entries: vec![eb.seq],
+                },
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .content;
+        origins_b.push(cb.origin());
+    }
+    let json_pad = " ".repeat(240_000);
+    for space_id in [&scope_a.space_id, &scope_b.space_id] {
+        let updated = store
+            .execute_diagnostic_write_sql_for_test(&format!(
+                "UPDATE chat_entries SET branch_egress_json = branch_egress_json || '{json_pad}' WHERE space_id = '{}' AND branch_egress_json IS NOT NULL",
+                space_id.as_str()
+            ))
+            .await
+            .unwrap();
+        assert_eq!(updated, u64::from(entries_per_space));
+    }
+
+    let grant = SpaceGrant {
+        role: SpaceRole::Owner,
+        read_classes: DocClass::all(),
+        write_classes: DocClass::all(),
+        project_root: None,
+    };
+    let both_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner_eg,
+        GrantId::from_bytes([0xf4; 16]),
+        BTreeMap::from([
+            (scope_a.space_id.clone(), grant.clone()),
+            (scope_b.space_id.clone(), grant),
+        ]),
+        true,
+    ));
+    let account = || {
+        let mut budget = make_budget();
+        budget.remaining = Duration::from_secs(15);
+        AccountContext::new(both_auth.clone(), budget)
+    };
+
+    let mut lease_a = store
+        .acquire_egress(
+            account(),
+            ProviderEgressRequest {
+                origins: origins_a.clone(),
+                primary: scope_a.clone(),
+                project: None,
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::new(),
+                approved_abilities: None,
+            },
+            Cancellation::default(),
+        )
+        .await
+        .expect("single-Space ~4.4 MiB anchors must succeed");
+    lease_a.close().await.unwrap();
+
+    let mut lease_b = store
+        .acquire_egress(
+            account(),
+            ProviderEgressRequest {
+                origins: origins_b.clone(),
+                primary: scope_b.clone(),
+                project: None,
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::new(),
+                approved_abilities: None,
+            },
+            Cancellation::default(),
+        )
+        .await
+        .expect("second single-Space ~4.4 MiB anchors must succeed");
+    lease_b.close().await.unwrap();
+
+    let mut combined = origins_a;
+    combined.extend(origins_b);
+    let combined_err = store
+        .acquire_egress(
+            account(),
+            ProviderEgressRequest {
+                origins: combined,
+                primary: scope_a,
+                project: None,
+                extra_spaces: BTreeSet::from([scope_b.space_id]),
+                project_folders: BTreeSet::new(),
+                approved_abilities: None,
+            },
+            Cancellation::default(),
+        )
+        .await;
+    assert_validation_err(&combined_err.map(|_| ()), ValidationReason::BudgetExceeded);
 }

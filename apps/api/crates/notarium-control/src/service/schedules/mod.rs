@@ -289,38 +289,42 @@ impl ControlService {
         if auth.keeper_log().is_none() {
             return Err(denied());
         }
-        let observed = self
-            .observe_schedule(budget, schedule)
-            .await
-            .map_err(|err| match err {
-                PortError::Domain(DomainError::ResourceNotFound) => denied(),
-                other => other,
-            })?;
-        if observed.owner_id != auth.principal().as_str() {
-            return Err(denied());
-        }
-        let info = schedule_info(&observed)?;
-        let scope = ScheduleScope::from(&info.definition);
-        let schedule_project = scope.project.map(|p| &p.folder_id);
-        if scope.space != space
-            || schedule_project.is_some_and(|p| grant.project_root.as_ref() != Some(p))
-        {
-            return Err(denied());
-        }
-        let expected_log =
-            schedule_log_id(schedule, auth.principal().as_str(), space, schedule_project);
-        if auth.keeper_log() != Some(&expected_log) {
-            return Err(denied());
-        }
         budget
             .run(
                 async {
-                    // Load live run row, schedule owner source, and ability mutes in one
-                    // short Control read tx, then close it BEFORE probing Canonical so
-                    // schedule approval integrity is evaluated against the schedule's real
-                    // Space/Project/Instance catalog (never blinded by InAppProvider narrowing).
+                    // Load live schedule, run row, schedule owner source, space admission,
+                    // and ability mutes in one consistent Control read tx, then close it
+                    // BEFORE probing Canonical so revoked/stale/muted Keepers fail closed
+                    // with `AuthenticationFailed` without disclosing Canonical state.
                     let mut rtx = self.store.read(budget.clone()).await?;
                     let loaded = async {
+                        let observed = schedule_read(rtx.inner_mut(), schedule)
+                            .await
+                            .map_err(|err| match err {
+                                PortError::Domain(DomainError::ResourceNotFound) => denied(),
+                                other => other,
+                            })?;
+                        if observed.owner_id != auth.principal().as_str()
+                            || observed.deleted_at.is_some()
+                            || observed.paused_reason.is_some()
+                        {
+                            return Err(denied());
+                        }
+                        let info = schedule_info(&observed)?;
+                        let scope = ScheduleScope::from(&info.definition);
+                        let schedule_project = scope.project.map(|p| &p.folder_id);
+                        if scope.space != space || grant.project_root.as_ref() != schedule_project {
+                            return Err(denied());
+                        }
+                        let expected_log = schedule_log_id(
+                            schedule,
+                            auth.principal().as_str(),
+                            space,
+                            schedule_project,
+                        );
+                        if auth.keeper_log() != Some(&expected_log) {
+                            return Err(denied());
+                        }
                         let row = rows!(
                             rtx.inner_mut(),
                             AgentScheduleRunsRow,
@@ -334,6 +338,8 @@ impl ControlService {
                         if row.config_revision != observed.config_revision
                             || row.lease_epoch as u64 != lease.get()
                             || row.keeper_log_id.as_deref() != Some(expected_log.as_str())
+                            || row.keeper_project_folder_id.as_deref()
+                                != schedule_project.map(FolderId::as_str)
                             || row.expires_at <= self.clock.now_ms()?
                             || !matches!(row.status.as_str(), "claimed" | "running")
                         {
@@ -352,7 +358,7 @@ impl ControlService {
                             return Err(denied());
                         }
                         let credential = auth.credential().cloned().ok_or_else(denied)?;
-                        let (source, _) = self
+                        let (source, admission) = self
                             .schedule_source(
                                 rtx.inner_mut(),
                                 &owner,
@@ -363,14 +369,42 @@ impl ControlService {
                             )
                             .await?
                             .ok_or_else(denied)?;
+                        if row.admission_epoch != admission.admission_epoch {
+                            return Err(denied());
+                        }
                         let mutes =
                             list_ability_mutes_db(rtx.inner_mut(), auth.principal()).await?;
-                        Ok::<_, PortError>((skills, source, mutes))
+                        if mutes.contains(&info.definition.approved_role.identity)
+                            || skills
+                                .iter()
+                                .any(|skill| mutes.contains(&skill.identity))
+                        {
+                            return Err(denied());
+                        }
+                        let expected_history: HistoryScope = parse(&row.history_scope)?;
+                        Ok::<_, PortError>((
+                            observed.config_revision,
+                            info,
+                            expected_log,
+                            expected_history,
+                            skills,
+                            source,
+                            mutes,
+                        ))
                     }
                     .await;
                     let finish = rtx.finish().await;
-                    let (skills, source, mutes) = loaded?;
+                    let (
+                        config_revision,
+                        info,
+                        expected_log,
+                        expected_history,
+                        skills,
+                        source,
+                        mutes,
+                    ) = loaded?;
                     finish?;
+                    let scope = ScheduleScope::from(&info.definition);
                     let probe_auth = scope
                         .keeper(
                             &source,
@@ -379,9 +413,10 @@ impl ControlService {
                             system_names(&info.definition.approved_role, &skills),
                         )?
                         .with_verified_keeper_log(expected_log)?
-                        .with_schedule_version(observed.config_revision as u64);
+                        .with_schedule_version(config_revision as u64);
                     let ctx = AccountContext::new(probe_auth.clone(), budget.context(request.clone()));
                     let history = self.schedule_history(&ctx, scope).await?;
+                    history.check(&expected_history)?;
                     let (summaries, has_slug_links) = self
                         .probe_schedule_approval(
                             &ctx,
@@ -394,8 +429,8 @@ impl ControlService {
                     Ok(Some(PrecheckedKeeper {
                         space: space.clone(),
                         history,
-                        project: schedule_project.cloned(),
-                        config_revision: observed.config_revision,
+                        project: scope.project.map(|project| project.folder_id.clone()),
+                        config_revision,
                         budget: ctx.budget,
                         probe_auth,
                         summaries,

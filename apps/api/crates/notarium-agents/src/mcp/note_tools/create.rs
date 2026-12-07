@@ -147,7 +147,16 @@ async fn placement(
             )
             .await?;
             if let Some(pre) = &precheck {
-                if pre.folder_page && tail.is_empty() && anchor.cover_note.is_some() {
+                if pre.folder_page
+                    && tail.is_empty()
+                    && let Some(cover_id) = &anchor.cover_note
+                {
+                    Box::pin(corpus::record_note_origin_by_id(
+                        call,
+                        &read_scope,
+                        cover_id,
+                    ))
+                    .await?;
                     return Err(DomainError::PathConflict {
                         target: PathTarget {
                             space_id: project.scope.space_id.clone(),

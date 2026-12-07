@@ -1142,7 +1142,9 @@ impl AgentRunSupervisor {
                 (tail_ctx, branch.thread.head)
             }
         };
+        let tail_taint = ctx.auth().taint().clone();
         let tail = self.thread_at(ctx, &run.thread, head).await?;
+        run.auth.taint().merge(&tail_taint);
         if tail
             .thread
             .active_run
@@ -1839,7 +1841,10 @@ impl AgentRunSupervisor {
             };
             let result = match result {
                 Ok(reclaimed) => {
-                    if reclaimed.outcome == FinishChatRunOutcome::Cleared {
+                    if matches!(
+                        reclaimed.outcome,
+                        FinishChatRunOutcome::Cleared | FinishChatRunOutcome::Changed
+                    ) {
                         for input in reclaimed.cancelled_inputs {
                             self.inner
                                 .revocations

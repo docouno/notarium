@@ -618,7 +618,14 @@ impl SearchCarrierReadPort for ControlledCarriers {
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
-    ) -> PortFuture<'a, (Vec<HydratedChatHit>, bool)> {
+    ) -> PortFuture<
+        'a,
+        (
+            Vec<HydratedChatHit>,
+            bool,
+            Option<(ChatThreadId, ThreadEntrySeq)>,
+        ),
+    > {
         Box::pin(async move {
             if self.hold_chat.swap(false, Ordering::SeqCst) {
                 self.chat_held.notify_one();

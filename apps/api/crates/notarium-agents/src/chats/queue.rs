@@ -37,8 +37,9 @@ impl Drop for PendingSlotGuard<'_> {
 
 pub(super) struct ConsumeAttempt {
     item: QueuedChatInput,
-    key: PendingCredentialKey,
+    pub(super) key: PendingCredentialKey,
     command: Mutation<ConsumePending>,
+    pub(super) consumed: bool,
 }
 
 impl AgentRunSupervisor {
@@ -312,6 +313,7 @@ impl AgentRunSupervisor {
             };
             if sender_live()? {
                 let handoff_result: Result<(), PortError> = async {
+                    let submitted_taint = ctx.auth().taint().clone();
                     let active = self.active(&scope, &thread);
                     let branch = if active.is_none() && may_start {
                         ctx.budget = refresh_budget(&ctx.budget, deadline).map_err(after_append)?;
@@ -324,6 +326,7 @@ impl AgentRunSupervisor {
                         None
                     };
                     if let Some(active) = active {
+                        active.auth.taint().merge(&submitted_taint);
                         active
                             .stream
                             .committed(
@@ -438,7 +441,10 @@ impl AgentRunSupervisor {
                         },
                     )
                     .await?;
-                if finished.outcome == FinishChatRunOutcome::Cleared {
+                if matches!(
+                    finished.outcome,
+                    FinishChatRunOutcome::Cleared | FinishChatRunOutcome::Changed
+                ) {
                     for input in finished.cancelled_inputs {
                         self.inner
                             .revocations
@@ -492,7 +498,12 @@ impl AgentRunSupervisor {
                     thread: run.thread.clone(),
                     input: item.id.clone(),
                 };
-                *unsettled = Some(ConsumeAttempt { item, key, command });
+                *unsettled = Some(ConsumeAttempt {
+                    item,
+                    key,
+                    command,
+                    consumed: false,
+                });
             }
 
             // An admitted consume can commit before the caller receives its reply.
@@ -590,6 +601,9 @@ impl AgentRunSupervisor {
                     intervening_human,
                 } => {
                     let mentions_agent = attempt.item.mentions_agent;
+                    let attempt_key = attempt.key.clone();
+                    unsettled.as_mut().expect("an input was selected").consumed = true;
+                    run.auth.taint().merge(reader.taint());
                     run.stream.committed(
                         &entry,
                         None,
@@ -621,7 +635,7 @@ impl AgentRunSupervisor {
                                         branch.thread,
                                         Some(run),
                                         run_error.cloned(),
-                                        Some((&attempt.key, &sender)),
+                                        Some((&attempt_key, &sender)),
                                         follow_deadline,
                                     )
                                     .await
@@ -631,12 +645,12 @@ impl AgentRunSupervisor {
                                         | LaunchOutcome::Draining(_)
                                         | LaunchOutcome::Cleared(_),
                                     ) => {
-                                        self.inner.revocations.finish_pending(&attempt.key);
+                                        self.inner.revocations.finish_pending(&attempt_key);
                                         *unsettled = None;
                                         return Ok(DrainOutcome::Settled);
                                     }
                                     Ok(LaunchOutcome::DrainingWithPredecessor(_)) => {
-                                        self.inner.revocations.finish_pending(&attempt.key);
+                                        self.inner.revocations.finish_pending(&attempt_key);
                                         *unsettled = None;
                                         return Ok(DrainOutcome::HandedOffUncertain);
                                     }
@@ -662,7 +676,7 @@ impl AgentRunSupervisor {
                             Err(_) => (),
                         }
                     }
-                    self.inner.revocations.finish_pending(&attempt.key);
+                    self.inner.revocations.finish_pending(&attempt_key);
                 }
             }
             *unsettled = None;

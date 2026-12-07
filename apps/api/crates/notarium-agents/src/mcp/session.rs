@@ -149,18 +149,89 @@ pub(super) async fn selected_project_for_hint(
     Ok(target)
 }
 
+pub(super) async fn witness_unavailable_episode_project(
+    call: &ToolCallContext<'_>,
+    episode: &AgentEpisode,
+    require_skill_consent: bool,
+) -> Result<(), PortError> {
+    let Some(space_id) = episode.unavailable_project_space.as_ref() else {
+        return Ok(());
+    };
+    if !call.is_in_app()
+        || call.auth.is_instance_space(space_id)
+        || call
+            .auth
+            .pinned_write_space()
+            .is_none_or(|pin| pin == space_id)
+    {
+        return Ok(());
+    }
+    let Ok(scope) = space(call, space_id).await else {
+        return Ok(());
+    };
+    let selection = match call.provider_selection(&scope).await {
+        Ok(Some(sel)) => sel,
+        Ok(None) => return Ok(()),
+        Err(err) if corpus::hidden(&err) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if require_skill_consent
+        && (!selection
+            .policy
+            .allowed_classes
+            .contains(&notarium_core::classes::DocClass::Skill)
+            || call.auth.spaces().get(space_id).is_none_or(|grant| {
+                !grant
+                    .read_classes
+                    .contains(&notarium_core::classes::DocClass::Skill)
+            }))
+    {
+        return Ok(());
+    }
+    call.commit_external_read();
+    if selection.project_only.is_none()
+        && call
+            .auth
+            .spaces()
+            .get(space_id)
+            .is_some_and(|grant| grant.project_root.is_none())
+    {
+        let _ = corpus::record_space_origin(call, &scope).await;
+        let _ = call.record_space_projects_witness(space_id);
+        if require_skill_consent {
+            let _ = call.record_skill_space_witness(space_id);
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn selected_project_for_episode(
     call: &ToolCallContext<'_>,
     project: Option<&str>,
     episode: Option<&AgentEpisode>,
 ) -> Result<Option<FolderRef>, PortError> {
     if project.is_none()
-        && episode.is_some_and(|value| {
-            value
-                .diagnostics
-                .contains(&EpisodeDiagnostic::ProjectUnavailable)
-        })
+        && let Some(value) = episode
+        && value
+            .diagnostics
+            .contains(&EpisodeDiagnostic::ProjectUnavailable)
     {
+        let require_skill_consent = matches!(
+            call.tool,
+            ToolName::ListAbilities
+                | ToolName::GetAbility
+                | ToolName::UseRole
+                | ToolName::UseSkill
+                | ToolName::CreateAbility
+                | ToolName::EditAbility
+                | ToolName::DeleteAbility
+        );
+        Box::pin(witness_unavailable_episode_project(
+            call,
+            value,
+            require_skill_consent,
+        ))
+        .await?;
         return Err(DomainError::ResourceNotFound.into());
     }
     selected_project_for_hint(
@@ -339,7 +410,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     let collected: Result<(), PortError> = async {
         match call.target.clone() {
             EgressTarget::ExternalMcp => {
-                for card in visible_projects(call, &spaces).await? {
+                for card in visible_projects(call).await? {
                     let Some(space) = spaces.get(&card.folder.space_id) else {
                         continue;
                     };

@@ -453,7 +453,7 @@ impl CanonicalStore {
         candidates: &[(ChatThreadId, ThreadEntrySeq)],
     ) -> Result<SearchDeliveryAdmission, PortError> {
         authority.require(ServicePurpose::Search)?;
-        if candidates.len() > 200 {
+        if candidates.len() > 201 {
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
         }
         if candidates.is_empty() {
@@ -514,7 +514,7 @@ impl CanonicalStore {
         let mut boundary = ctx.auth().check_space_boundary(&record.space)?;
         match self.hydrate_chat_candidates(ctx, candidates, limit).await {
             Ok(page) => {
-                if !page.hits.is_empty() && page.taint_mask != 0 {
+                if (!page.hits.is_empty() || page.truncated) && page.taint_mask != 0 {
                     boundary.merge(notarium_core::auth::PendingTaint::from_bits(
                         page.taint_mask,
                     ));
@@ -527,17 +527,25 @@ impl CanonicalStore {
     }
 
     /// Prepare authorized snippets for the search service. Disclosure and its
-    /// branch taint are committed only when the service delivers its final page.
+    /// branch taint (including any lookahead truncation witness) are committed
+    /// only when the service delivers its final page.
     pub async fn prepare_search_chat_hits(
         &self,
         authority: &ServiceAuthority,
         ctx: &SpaceContext,
         candidates: &[(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
-    ) -> Result<(Vec<HydratedChatHit>, bool), PortError> {
+    ) -> Result<
+        (
+            Vec<HydratedChatHit>,
+            bool,
+            Option<(ChatThreadId, ThreadEntrySeq)>,
+        ),
+        PortError,
+    > {
         authority.require(ServicePurpose::Search)?;
         let page = self.hydrate_chat_candidates(ctx, candidates, limit).await?;
-        Ok((page.hits, page.truncated))
+        Ok((page.hits, page.truncated, page.overflow_witness))
     }
 
     async fn hydrate_chat_candidates(
@@ -567,7 +575,7 @@ impl CanonicalStore {
                 hydrated.insert(key, text);
             }
         }
-        let (_space, current, truncated) = self
+        let (_space, current, overflow_witness) = self
             .recheck_hydrated_chat_hits(
                 ctx,
                 &deadline,
@@ -582,12 +590,11 @@ impl CanonicalStore {
             let Some(text) = hydrated.remove(&(thread.thread_id.clone(), row.seq()?)) else {
                 continue;
             };
-            if thread.tainted_mask != 0 {
-                taint_mask |= u32::try_from(thread.tainted_mask)
-                    .unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE);
-            } else if row.tainted() {
-                taint_mask |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
+            let mut mask = thread.taint_mask();
+            if mask == 0 && row.tainted() {
+                mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
             }
+            taint_mask |= mask;
             hits.push(make_hit(
                 &thread.thread_id,
                 thread.kind,
@@ -597,9 +604,15 @@ impl CanonicalStore {
                 text,
             )?);
         }
+        let truncated = overflow_witness.is_some();
+        let witness_key = overflow_witness.map(|(key, mask)| {
+            taint_mask |= mask;
+            key
+        });
         Ok(HydratedChatPage {
             hits,
             truncated,
+            overflow_witness: witness_key,
             taint_mask,
         })
     }
@@ -699,7 +712,14 @@ impl CanonicalStore {
         keys: Vec<(ChatThreadId, ThreadEntrySeq)>,
         remaining: Vec<(ChatThreadId, ThreadEntrySeq)>,
         verified_tips: BTreeMap<(ChatThreadId, ThreadEntrySeq), ThreadEntrySeq>,
-    ) -> Result<(Space, Vec<(ThreadHeadRow, Entry)>, bool), PortError> {
+    ) -> Result<
+        (
+            Space,
+            Vec<(ThreadHeadRow, Entry)>,
+            Option<((ChatThreadId, ThreadEntrySeq), u32)>,
+        ),
+        PortError,
+    > {
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
         self.with_read_tx_budget(Some(&tx_budget(&ctx.budget, deadline)?), |tx| {
@@ -731,7 +751,14 @@ impl CanonicalStore {
                         key_candidates.push((head, row, reach));
                     }
                 }
-                let mut truncated_verified = false;
+                let entry_taint_mask = |head: &ThreadHeadRow, row: &Entry| -> u32 {
+                    let mut mask = head.taint_mask();
+                    if mask == 0 && row.tainted() {
+                        mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
+                    }
+                    mask
+                };
+                let mut verified_overflow: Option<((ChatThreadId, ThreadEntrySeq), u32)> = None;
                 let mut remaining_jumps = Vec::new();
                 for candidate in &remaining {
                     if let Some((head, row, reach)) = prefilter_chat_candidate(
@@ -744,7 +771,9 @@ impl CanonicalStore {
                     )? {
                         match reach {
                             ReachCheck::Verified => {
-                                truncated_verified = true;
+                                let seq = row.seq()?;
+                                let mask = entry_taint_mask(&head, &row);
+                                verified_overflow = Some(((head.thread_id, seq), mask));
                                 break;
                             }
                             ReachCheck::NeedsJump { tip, depth } => {
@@ -753,7 +782,7 @@ impl CanonicalStore {
                         }
                     }
                 }
-                if !truncated_verified {
+                if verified_overflow.is_none() {
                     for (head, _, tip, depth) in &remaining_jumps {
                         jump_set.insert((head.thread_id.clone(), *tip, *depth));
                     }
@@ -774,17 +803,18 @@ impl CanonicalStore {
                         current.push((head, row));
                     }
                 }
-                let mut truncated = truncated_verified;
-                if !truncated {
+                let mut overflow_witness = verified_overflow;
+                if overflow_witness.is_none() {
                     for (head, row, tip, depth) in remaining_jumps {
                         let seq = row.seq()?;
-                        if landed.get(&(head.thread_id, tip, depth)) == Some(&seq) {
-                            truncated = true;
+                        if landed.get(&(head.thread_id.clone(), tip, depth)) == Some(&seq) {
+                            let mask = entry_taint_mask(&head, &row);
+                            overflow_witness = Some(((head.thread_id, seq), mask));
                             break;
                         }
                     }
                 }
-                Ok((space, current, truncated))
+                Ok((space, current, overflow_witness))
             })
         })
         .await
@@ -831,6 +861,7 @@ impl CanonicalStore {
 struct HydratedChatPage {
     hits: Vec<HydratedChatHit>,
     truncated: bool,
+    overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
     taint_mask: u32,
 }
 
@@ -1023,6 +1054,8 @@ pub(crate) async fn jump_to_ancestors_at_depth_batch_tx(
     if requests.is_empty() {
         return Ok(out);
     }
+    let unique: BTreeSet<&(ChatThreadId, ThreadEntrySeq, u32)> = requests.iter().collect();
+    let requests: Vec<(ChatThreadId, ThreadEntrySeq, u32)> = unique.into_iter().cloned().collect();
     let rows: Vec<(String, i64, i64, i64)> = match tx {
         BackendConn::Sqlite(conn) => {
             let mut acc = Vec::with_capacity(requests.len());

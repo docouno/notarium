@@ -52,6 +52,7 @@ pub(super) struct PreparedProposal {
 
 pub(super) fn prepare(
     input: &mut AppendChat,
+    caller_tainted: bool,
 ) -> Result<(BodyFormat, Option<PreparedProposal>), PortError> {
     if input.compacts_through.is_some() != (input.kind == ChatEntryKind::Compaction) {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
@@ -80,7 +81,7 @@ pub(super) fn prepare(
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
         };
         if !matches!(input.kind, ChatEntryKind::Tool { .. })
-            || !input.tainted
+            || !(input.tainted || caller_tainted)
             || envelope.is_empty()
             || envelope.len() > MAX_TURN_BYTES
             || envelope.contains('\0')
@@ -316,6 +317,7 @@ pub(super) async fn load_egress_scopes_for_rows_tx(
     space_id: &SpaceId,
     thread_id: &ChatThreadId,
     rows: &[PayloadRow],
+    total_bytes: &mut usize,
 ) -> Result<HashMap<i64, Arc<BranchEgressScope>>, PortError> {
     let mut distinct_anchors = BTreeSet::new();
     for row in rows {
@@ -325,7 +327,7 @@ pub(super) async fn load_egress_scopes_for_rows_tx(
             distinct_anchors.insert(anchor);
         }
     }
-    load_egress_anchors_by_seq_tx(tx, space_id, thread_id, &distinct_anchors).await
+    load_egress_anchors_by_seq_tx(tx, space_id, thread_id, &distinct_anchors, total_bytes).await
 }
 
 const MAX_AGGREGATE_EGRESS_ANCHOR_BYTES: usize = 8 * 1024 * 1024;
@@ -335,13 +337,13 @@ async fn load_egress_anchors_by_seq_tx(
     space_id: &SpaceId,
     thread_id: &ChatThreadId,
     anchors: &BTreeSet<i64>,
+    total_bytes: &mut usize,
 ) -> Result<HashMap<i64, Arc<BranchEgressScope>>, PortError> {
     if anchors.is_empty() {
         return Ok(HashMap::new());
     }
     let all: Vec<i64> = anchors.iter().copied().collect();
     let mut decoded = HashMap::with_capacity(anchors.len());
-    let mut total_bytes = 0usize;
     for chunk in all.chunks(32) {
         let part: Vec<(i64, Option<String>)> = match tx {
             BackendConn::Sqlite(conn) => {
@@ -374,14 +376,99 @@ async fn load_egress_anchors_by_seq_tx(
             .await
             .map_err(|error| crate::runtime::pg_read_error("pg_egress_anchors_batch", error))?,
         };
-        for (seq, raw) in part {
+        for (_, raw) in &part {
             if let Some(json) = raw.as_deref() {
-                total_bytes = total_bytes.saturating_add(json.len());
-                if total_bytes > MAX_AGGREGATE_EGRESS_ANCHOR_BYTES {
+                *total_bytes = total_bytes.saturating_add(json.len());
+                if *total_bytes > MAX_AGGREGATE_EGRESS_ANCHOR_BYTES {
                     return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
                 }
             }
+        }
+        for (seq, raw) in part {
             decoded.insert(seq, Arc::new(decode_egress_scope(raw.as_deref())?));
+        }
+    }
+    Ok(decoded)
+}
+
+async fn load_egress_anchors_for_space_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    anchors: &BTreeSet<(ChatThreadId, i64)>,
+    total_bytes: &mut usize,
+) -> Result<HashMap<(ChatThreadId, i64), Arc<BranchEgressScope>>, PortError> {
+    if anchors.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let all: Vec<(ChatThreadId, i64)> = anchors.iter().cloned().collect();
+    let mut decoded = HashMap::with_capacity(all.len());
+    for chunk in all.chunks(32) {
+        let part: Vec<(String, i64, Option<String>)> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "WITH pairs(thread_id, entry_seq) AS (VALUES ",
+                );
+                let mut sep = qb.separated(", ");
+                for (thread, seq) in chunk {
+                    sep.push("(");
+                    sep.push_bind_unseparated(thread.as_str());
+                    sep.push_unseparated(", ");
+                    sep.push_bind_unseparated(*seq);
+                    sep.push_unseparated(")");
+                }
+                qb.push(
+                    ") SELECT e.thread_id, e.entry_seq, e.branch_egress_json
+                     FROM pairs p
+                     JOIN chat_entries e
+                       ON e.space_id = ",
+                );
+                qb.push_bind(space_id.as_str());
+                qb.push(" AND e.thread_id = p.thread_id AND e.entry_seq = p.entry_seq");
+                qb.build_query_as::<(String, i64, Option<String>)>()
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(|error| {
+                        internal_not_committed(
+                            "sqlite_space_egress_anchors_batch",
+                            error.to_string(),
+                        )
+                    })?
+            }
+            BackendConn::Postgres(conn) => {
+                let threads: Vec<&str> = chunk.iter().map(|(t, _)| t.as_str()).collect();
+                let seqs: Vec<i64> = chunk.iter().map(|(_, s)| *s).collect();
+                sqlx::query_as(
+                    "SELECT e.thread_id, e.entry_seq, e.branch_egress_json
+                     FROM UNNEST($2::TEXT[], $3::BIGINT[]) AS p(thread_id, entry_seq)
+                     JOIN chat_entries e
+                       ON e.space_id = $1 AND e.thread_id = p.thread_id AND e.entry_seq = p.entry_seq",
+                )
+                .bind(space_id.as_str())
+                .bind(&threads)
+                .bind(&seqs)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|error| {
+                    crate::runtime::pg_read_error("pg_space_egress_anchors_batch", error)
+                })?
+            }
+        };
+        for (_, _, raw) in &part {
+            if let Some(json) = raw.as_deref() {
+                *total_bytes = total_bytes.saturating_add(json.len());
+                if *total_bytes > MAX_AGGREGATE_EGRESS_ANCHOR_BYTES {
+                    return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+                }
+            }
+        }
+        for (thread_raw, seq, raw) in part {
+            let thread_id = ChatThreadId::parse(&thread_raw).map_err(|_| {
+                internal_not_committed("corrupt_anchor_thread_id", "invalid ChatThreadId")
+            })?;
+            decoded.insert(
+                (thread_id, seq),
+                Arc::new(decode_egress_scope(raw.as_deref())?),
+            );
         }
     }
     Ok(decoded)
@@ -427,81 +514,220 @@ pub(crate) struct DerivedChatEntryMeta {
     pub branch_depth: i32,
 }
 
-/// Batch-load current chat entries for a single `(space, thread)` inside
-/// `acquire_egress`: reads the thread head once, fetches all requested entries
-/// in one query, and decodes each distinct `egress_anchor_seq` once into a
-/// shared `Arc<BranchEgressScope>`.
-pub(crate) async fn load_current_chats_for_egress_batch_tx(
+/// Space-batched loader for current chat entries inside `acquire_egress`:
+/// batch-loads thread heads (chunks of 200), processes entry payloads in chunks
+/// of 200 (dropping `inline_text` immediately after hashing digests), and decodes
+/// distinct `(thread_id, egress_anchor_seq)` anchors in chunks of 32 under one
+/// shared cross-Space `aggregate_anchor_bytes` budget.
+pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
     space: &SpaceRecord,
-    thread_id: &ChatThreadId,
-    entries: &[ThreadEntrySeq],
+    entries_by_thread: &std::collections::BTreeMap<ChatThreadId, Vec<ThreadEntrySeq>>,
     taint: &mut notarium_core::auth::TaintScope<'_>,
+    aggregate_anchor_bytes: &mut usize,
 ) -> Result<
-    HashMap<ThreadEntrySeq, (ProviderCurrentContent, Option<DerivedChatEntryMeta>)>,
+    HashMap<(ChatThreadId, ThreadEntrySeq), (ProviderCurrentContent, Option<DerivedChatEntryMeta>)>,
     PortError,
 > {
-    if entries.is_empty() {
+    if entries_by_thread.is_empty() {
         return Ok(HashMap::new());
     }
-    let thread = load_thread_head_tx(tx, &space.scope.space_id, thread_id).await?;
-    auth.can_view_chat_thread(
-        &space.space,
-        thread_id,
-        thread.kind,
-        &thread.owner,
-        thread.project_folder.as_ref(),
-        false,
-    )?;
-    let distinct: BTreeSet<i64> = entries.iter().map(|seq| seq.get() as i64).collect();
-    let rows = load_payloads_batch(tx, &space.scope.space_id, thread_id, &distinct).await?;
-    let anchors =
-        load_egress_scopes_for_rows_tx(tx, &space.scope.space_id, thread_id, &rows).await?;
-    let empty_scope = Arc::new(BranchEgressScope::default());
-    let mut out = HashMap::with_capacity(rows.len());
-    for row in rows {
-        if row.is_redacted() {
+    let thread_ids: Vec<ChatThreadId> = entries_by_thread.keys().cloned().collect();
+    let heads = load_thread_heads_batch_tx(tx, &space.scope.space_id, &thread_ids).await?;
+    for thread_id in &thread_ids {
+        let Some(thread) = heads.get(thread_id) else {
             return Err(DomainError::ResourceNotFound.into());
-        }
-        let mut entry_taint_mask = thread.taint_mask();
-        if row.ext_space_tainted != 0 && entry_taint_mask == 0 {
-            entry_taint_mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
-        }
-        taint.stage(auth.check_chat_thread_read_mask(
+        };
+        auth.can_view_chat_thread(
             &space.space,
             thread_id,
             thread.kind,
             &thread.owner,
             thread.project_folder.as_ref(),
-            entry_taint_mask,
-        )?);
-        let seq = row.seq()?;
-        let egress_scope = row.resolve_egress_scope(&anchors, &empty_scope)?;
-        let derived = (row.kind != "human").then(|| DerivedChatEntryMeta {
-            space_id: space.space.id.clone(),
-            thread_id: thread.thread_id.clone(),
-            entry_seq: seq,
-            created_space_seq: row.created_space_seq,
-            branch_depth: row.branch_depth,
-        });
+            false,
+        )?;
+    }
+    let mut distinct_pairs = BTreeSet::new();
+    for (thread_id, seqs) in entries_by_thread {
+        for seq in seqs {
+            distinct_pairs.insert((thread_id.clone(), seq.get() as i64));
+        }
+    }
+    let pair_vec: Vec<(ChatThreadId, i64)> = distinct_pairs.into_iter().collect();
+    struct PreparedChatRow {
+        thread_id: ChatThreadId,
+        seq: ThreadEntrySeq,
+        is_human: bool,
+        anchor_seq: Option<i64>,
+        digest: ContentDigest,
+        entry_taint_mask: u32,
+        group_author: Option<PrincipalId>,
+        derived: Option<DerivedChatEntryMeta>,
+    }
+    let mut prepared = Vec::with_capacity(pair_vec.len());
+    let mut distinct_anchors: BTreeSet<(ChatThreadId, i64)> = BTreeSet::new();
+    for chunk in pair_vec.chunks(200) {
+        let rows = load_space_payloads_chunk_tx(tx, &space.scope.space_id, chunk).await?;
+        for (thread_id, row) in rows {
+            if row.is_redacted() {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let thread = heads.get(&thread_id).ok_or(DomainError::ResourceNotFound)?;
+            let mut entry_taint_mask = thread.taint_mask();
+            if row.ext_space_tainted != 0 && entry_taint_mask == 0 {
+                entry_taint_mask = notarium_core::auth::TAINT_EXTERNAL_SPACE;
+            }
+            taint.stage(auth.check_chat_thread_read_mask(
+                &space.space,
+                &thread_id,
+                thread.kind,
+                &thread.owner,
+                thread.project_folder.as_ref(),
+                entry_taint_mask,
+            )?);
+            let seq = row.seq()?;
+            let is_human = row.kind == "human";
+            if !is_human && let Some(anchor) = row.egress_anchor_seq {
+                distinct_anchors.insert((thread_id.clone(), anchor));
+            }
+            let derived = (!is_human).then(|| DerivedChatEntryMeta {
+                space_id: space.space.id.clone(),
+                thread_id: thread_id.clone(),
+                entry_seq: seq,
+                created_space_seq: row.created_space_seq,
+                branch_depth: row.branch_depth,
+            });
+            prepared.push(PreparedChatRow {
+                thread_id: thread_id.clone(),
+                seq,
+                is_human,
+                anchor_seq: row.egress_anchor_seq,
+                digest: row.digest()?,
+                entry_taint_mask,
+                group_author: row.group_author(auth, thread)?,
+                derived,
+            });
+        }
+    }
+    let anchors = load_egress_anchors_for_space_tx(
+        tx,
+        &space.scope.space_id,
+        &distinct_anchors,
+        aggregate_anchor_bytes,
+    )
+    .await?;
+    let empty_scope = Arc::new(BranchEgressScope::default());
+    let mut out = HashMap::with_capacity(prepared.len());
+    for item in prepared {
+        let thread = heads
+            .get(&item.thread_id)
+            .ok_or(DomainError::ResourceNotFound)?;
+        let egress_scope = if item.is_human {
+            None
+        } else {
+            match item.anchor_seq {
+                None => Some(Arc::clone(&empty_scope)),
+                Some(anchor) => anchors
+                    .get(&(item.thread_id.clone(), anchor))
+                    .map(Arc::clone)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        internal_not_committed(
+                            "missing_branch_egress_anchor",
+                            format!("missing branch_egress_json for anchor {anchor}"),
+                        )
+                    })?,
+            }
+        };
         let current = ProviderCurrentContent::Chat {
             space: space.space.clone(),
-            thread: thread.thread_id.clone(),
-            entry: seq,
-            digest: row.digest()?,
+            thread: item.thread_id.clone(),
+            entry: item.seq,
+            digest: item.digest,
             project: thread.project_folder.clone(),
             lifecycle: Lifecycle::Active,
-            taint_mask: entry_taint_mask,
-            group_author: row.group_author(auth, &thread)?,
+            taint_mask: item.entry_taint_mask,
+            group_author: item.group_author,
             egress_scope,
         };
-        out.insert(seq, (current, derived));
+        out.insert((item.thread_id, item.seq), (current, item.derived));
     }
-    for seq in entries {
-        if !out.contains_key(seq) {
-            return Err(DomainError::ResourceNotFound.into());
+    for (thread_id, seqs) in entries_by_thread {
+        for seq in seqs {
+            if !out.contains_key(&(thread_id.clone(), *seq)) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
         }
+    }
+    Ok(out)
+}
+
+async fn load_space_payloads_chunk_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceId,
+    chunk: &[(ChatThreadId, i64)],
+) -> Result<Vec<(ChatThreadId, PayloadRow)>, PortError> {
+    #[derive(sqlx::FromRow)]
+    struct ThreadPayloadRow {
+        thread_id: String,
+        #[sqlx(flatten)]
+        payload: PayloadRow,
+    }
+    let rows: Vec<ThreadPayloadRow> = match tx {
+        BackendConn::Sqlite(conn) => {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "WITH pairs(thread_id, entry_seq) AS (VALUES ",
+            );
+            let mut sep = qb.separated(", ");
+            for (thread, seq) in chunk {
+                sep.push("(");
+                sep.push_bind_unseparated(thread.as_str());
+                sep.push_unseparated(", ");
+                sep.push_bind_unseparated(*seq);
+                sep.push_unseparated(")");
+            }
+            qb.push(format!(
+                ") SELECT e.thread_id, {COLUMNS}
+                 FROM pairs p
+                 JOIN chat_entries e
+                   ON e.space_id = "
+            ));
+            qb.push_bind(space.as_str());
+            qb.push(" AND e.thread_id = p.thread_id AND e.entry_seq = p.entry_seq");
+            qb.build_query_as::<ThreadPayloadRow>()
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|error| {
+                    internal_not_committed("sqlite_space_chat_payloads_batch", error.to_string())
+                })?
+        }
+        BackendConn::Postgres(conn) => {
+            let threads: Vec<&str> = chunk.iter().map(|(t, _)| t.as_str()).collect();
+            let seqs: Vec<i64> = chunk.iter().map(|(_, s)| *s).collect();
+            let query = format!(
+                "SELECT e.thread_id, {COLUMNS}
+                 FROM UNNEST($2::TEXT[], $3::BIGINT[]) AS p(thread_id, entry_seq)
+                 JOIN chat_entries e
+                   ON e.space_id = $1 AND e.thread_id = p.thread_id AND e.entry_seq = p.entry_seq"
+            );
+            sqlx::query_as(sqlx::AssertSqlSafe(query))
+                .bind(space.as_str())
+                .bind(&threads)
+                .bind(&seqs)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|error| {
+                    crate::runtime::pg_read_error("pg_space_chat_payloads_batch", error)
+                })?
+        }
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let thread_id = ChatThreadId::parse(&row.thread_id).map_err(|_| {
+            internal_not_committed("corrupt_payload_thread_id", "invalid ChatThreadId")
+        })?;
+        out.push((thread_id, row.payload));
     }
     Ok(out)
 }
@@ -641,11 +867,13 @@ pub(super) async fn read_chat_contents(
                             notarium_core::auth::TAINT_EXTERNAL_SPACE,
                         )?);
                     }
+                    let mut anchor_bytes = 0usize;
                     let egress_scopes = load_egress_scopes_for_rows_tx(
                         tx,
                         &scope.space_id,
                         &request.thread,
                         &payloads,
+                        &mut anchor_bytes,
                     )
                     .await?;
                     let digests = collect_payload_digests(&payloads)?;
@@ -1315,11 +1543,9 @@ pub(super) async fn read_chat_proposal(
                     if thread.kind != ChatThreadKind::Personal {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    let taint_mask = if thread.tainted_mask != 0 {
-                        u32::try_from(thread.tainted_mask)
-                            .unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
-                    } else {
-                        notarium_core::auth::TAINT_EXTERNAL_SPACE
+                    let taint_mask = match thread.taint_mask() {
+                        0 => notarium_core::auth::TAINT_EXTERNAL_SPACE,
+                        mask => mask,
                     };
                     boundary.merge(writer_auth.check_chat_thread_read_mask(
                         &space.space,
@@ -1358,11 +1584,13 @@ pub(super) async fn read_chat_proposal(
                     if let Some(anchor) = tool.egress_anchor_seq {
                         anchor_seqs.insert(anchor);
                     }
+                    let mut anchor_bytes = 0usize;
                     let anchors = load_egress_anchors_by_seq_tx(
                         tx,
                         &scope.space_id,
                         &request.thread,
                         &anchor_seqs,
+                        &mut anchor_bytes,
                     )
                     .await?;
                     Ok((space, thread, proposal, tool, model, anchors))
@@ -1584,58 +1812,6 @@ async fn load_payload(
     }
     .map_err(|error| crate::runtime::pg_read_error("chat_body_header", error))?
     .ok_or_else(|| DomainError::ResourceNotFound.into())
-}
-
-async fn load_payloads_batch(
-    tx: &mut BackendConn<'_>,
-    space: &SpaceId,
-    thread: &ChatThreadId,
-    seqs: &BTreeSet<i64>,
-) -> Result<Vec<PayloadRow>, PortError> {
-    if seqs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let all: Vec<i64> = seqs.iter().copied().collect();
-    match tx {
-        BackendConn::Sqlite(conn) => {
-            let mut acc = Vec::with_capacity(all.len());
-            for chunk in all.chunks(200) {
-                let encoded = serde_json::to_string(chunk).map_err(|error| {
-                    internal_not_committed("encode_chat_payload_seqs", error.to_string())
-                })?;
-                let query = format!(
-                    "SELECT {COLUMNS} FROM chat_entries e
-                     WHERE e.space_id = $1 AND e.thread_id = $2
-                       AND e.entry_seq IN (SELECT value FROM json_each($3))"
-                );
-                let part: Vec<PayloadRow> = sqlx::query_as(sqlx::AssertSqlSafe(query))
-                    .bind(space.as_str())
-                    .bind(thread.as_str())
-                    .bind(encoded)
-                    .fetch_all(&mut **conn)
-                    .await
-                    .map_err(|error| {
-                        internal_not_committed("sqlite_chat_payloads_batch", error.to_string())
-                    })?;
-                acc.extend(part);
-            }
-            Ok(acc)
-        }
-        BackendConn::Postgres(conn) => {
-            let query = format!(
-                "SELECT {COLUMNS} FROM chat_entries e
-                 WHERE e.space_id = $1 AND e.thread_id = $2
-                   AND e.entry_seq = ANY($3::BIGINT[])"
-            );
-            sqlx::query_as(sqlx::AssertSqlSafe(query))
-                .bind(space.as_str())
-                .bind(thread.as_str())
-                .bind(&all)
-                .fetch_all(&mut **conn)
-                .await
-                .map_err(|error| crate::runtime::pg_read_error("pg_chat_payloads_batch", error))
-        }
-    }
 }
 
 async fn load_branch_payloads(

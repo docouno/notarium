@@ -103,6 +103,11 @@ impl AgentRunSupervisor {
                             | ClaimSettlement::Abandoned
                             | ClaimSettlement::Uncertain
                             | ClaimSettlement::Pending) => {
+                                if let Some(attempt) = unsettled.take()
+                                    && attempt.consumed
+                                {
+                                    self.inner.revocations.finish_pending(&attempt.key);
+                                }
                                 let restore_if_live = |prev: &ActiveRun| {
                                     matches!(settlement, ClaimSettlement::Changed)
                                         || prev.owner.check().is_ok()
@@ -138,6 +143,11 @@ impl AgentRunSupervisor {
                                 return;
                             }
                             ClaimSettlement::Cleared => {
+                                if let Some(attempt) = unsettled.take()
+                                    && attempt.consumed
+                                {
+                                    self.inner.revocations.finish_pending(&attempt.key);
+                                }
                                 if let Some((prev, prev_err)) = fallback_predecessor.take() {
                                     self.finish_and_remove_run(&prev, prev_err);
                                 }
@@ -151,6 +161,11 @@ impl AgentRunSupervisor {
                         }
                     }
                     Ok(DrainOutcome::Changed) => {
+                        if let Some(attempt) = unsettled.take()
+                            && attempt.consumed
+                        {
+                            self.inner.revocations.finish_pending(&attempt.key);
+                        }
                         if let Some((prev, prev_err)) = fallback_predecessor.take() {
                             // Storage confirmed `run` does not hold `active_run_id`,
                             // so an uncertain handoff may have left `prev` active in
@@ -183,6 +198,11 @@ impl AgentRunSupervisor {
                         return;
                     }
                     Ok(DrainOutcome::HandedOffUncertain) => {
+                        if let Some(attempt) = unsettled.take()
+                            && attempt.consumed
+                        {
+                            self.inner.revocations.finish_pending(&attempt.key);
+                        }
                         if let Some((prev, prev_err)) = fallback_predecessor.take() {
                             self.finish_and_remove_run(&prev, prev_err);
                         }
@@ -190,6 +210,11 @@ impl AgentRunSupervisor {
                         return;
                     }
                     Ok(DrainOutcome::Settled) => {
+                        if let Some(attempt) = unsettled.take()
+                            && attempt.consumed
+                        {
+                            self.inner.revocations.finish_pending(&attempt.key);
+                        }
                         if let Some((prev, prev_err)) = fallback_predecessor.take() {
                             self.finish_and_remove_run(&prev, prev_err);
                         }

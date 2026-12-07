@@ -703,11 +703,13 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("status", Text, false),
             col("enqueued_seq", Int, false),
             col("consumed_entry_seq", Int, true),
+            col("cancelled_by_run_id", Text, true),
         ],
         indexes: &[
             "uq_chat_pending_inputs_ordinal",
             "idx_chat_pending_inputs_active",
             "idx_chat_pending_inputs_consumed",
+            "idx_chat_pending_inputs_cancelled_by_run",
         ],
         history_incarnation: HistoryIncarnationPolicy::None,
     },

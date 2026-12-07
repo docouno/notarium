@@ -333,10 +333,7 @@ async fn submit_tx(
             in_flight_run: run.clone(),
             mentions_agent: request.mentions_agent,
         };
-        let persisted_taint_bits = u32::try_from(head.tainted_mask)
-            .unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
-            | auth.taint().bits()
-            | leaf_taint.bits();
+        let persisted_taint_bits = head.taint_mask() | auth.taint().bits() | leaf_taint.bits();
         let artifacts =
             enqueue_chat_tx(tx, item_ctx, input, &head, persisted_taint_bits, staged).await?;
         item_ctx.record_delivery_taint(auth.clone(), leaf_taint);

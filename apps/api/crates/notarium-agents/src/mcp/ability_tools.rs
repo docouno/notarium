@@ -974,6 +974,10 @@ async fn list_with_project(
                     .diagnostics
                     .contains(&EpisodeDiagnostic::ProjectUnavailable)
                 {
+                    Box::pin(session::witness_unavailable_episode_project(
+                        call, &loaded, true,
+                    ))
+                    .await?;
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 if let Some(hint) = loaded.project_hint.as_ref() {
@@ -1667,7 +1671,7 @@ async fn witness_ambiguous_abilities(
     }
     const MAX_EXACT_AMBIGUITY_WITNESSES: usize = 64;
     if candidates.len() > MAX_EXACT_AMBIGUITY_WITNESSES {
-        let mut distinct_spaces: BTreeSet<SpaceId> = BTreeSet::new();
+        let mut by_space: BTreeMap<SpaceId, Vec<&AbilitySummary>> = BTreeMap::new();
         let mut first_system: Option<&AbilitySummary> = None;
         for candidate in candidates {
             match &candidate.reference.identity {
@@ -1677,7 +1681,10 @@ async fn witness_ambiguous_abilities(
                     }
                 }
                 AbilityIdentity::Note { note } => {
-                    distinct_spaces.insert(note.space_id.clone());
+                    by_space
+                        .entry(note.space_id.clone())
+                        .or_default()
+                        .push(candidate);
                 }
             }
         }
@@ -1686,24 +1693,46 @@ async fn witness_ambiguous_abilities(
         {
             return Ok(false);
         }
-        for space_id in distinct_spaces {
+        for (space_id, space_candidates) in by_space {
             let Some(scope) = cached_space_ctx(call, &space_id, space_cache).await? else {
                 return Ok(false);
             };
-            let selection = match call.provider_selection(&scope).await {
-                Ok(sel) => sel,
+            let sel = match call.provider_selection(&scope).await {
+                Ok(Some(sel)) => sel,
+                Ok(None) => return Ok(false),
                 Err(err) if corpus::hidden(&err) => return Ok(false),
                 Err(err) => return Err(err),
             };
-            if let Some(sel) = selection
-                && !sel.policy.allowed_classes.contains(&DocClass::Skill)
-            {
+            if !sel.policy.allowed_classes.contains(&DocClass::Skill) {
                 return Ok(false);
             }
-            if is_foreign_non_instance(call, &space_id) {
-                call.commit_external_read();
+            let can_witness_skill_space = call.auth.is_instance_space(&space_id)
+                || (!matches!(
+                    call.auth.kind(),
+                    notarium_core::auth::PrincipalKind::Keeper(_)
+                ) && sel.project_only.is_none()
+                    && call
+                        .auth
+                        .spaces()
+                        .get(&space_id)
+                        .is_some_and(|grant| grant.project_root.is_none()));
+            if can_witness_skill_space {
+                if is_foreign_non_instance(call, &space_id) {
+                    call.commit_external_read();
+                }
+                call.record_skill_space_witness(&space_id)?;
+            } else {
+                for candidate in space_candidates
+                    .into_iter()
+                    .take(MAX_EXACT_AMBIGUITY_WITNESSES)
+                {
+                    if !Box::pin(record_omitted_skill_metadata(call, candidate, space_cache))
+                        .await?
+                    {
+                        return Ok(false);
+                    }
+                }
             }
-            call.record_skill_space_witness(&space_id)?;
         }
         return Ok(true);
     }

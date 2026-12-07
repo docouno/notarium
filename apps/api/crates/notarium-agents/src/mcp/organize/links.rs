@@ -340,10 +340,10 @@ async fn plan_link_located(
     let source = note.reference.note_id.clone();
     validate_single_link(&source, edge)?;
     corpus::admit_note_write(call, &scope, &note).await?;
-    super::super::note_tools::authorize_note_write(&scope, &note.facts)?;
     if provider.is_none() {
         corpus::record_note_origin_by_id(call, &scope, &source).await?;
     }
+    super::super::note_tools::authorize_note_write(&scope, &note.facts)?;
     let target = resolve(
         call,
         provider,

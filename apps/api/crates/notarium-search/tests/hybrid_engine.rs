@@ -2147,13 +2147,16 @@ async fn tainted_chat_below_limit(
     });
     let engine = SearchEngine::start(
         SearchConfig::new(root.clone(), VectorMode::Disabled),
-        SearchDependencies::new(store.clone(), projection),
+        SearchDependencies::new(store.clone(), projection.clone()),
     );
     engine.start_space(scope.clone()).unwrap();
     acknowledged(&store, &root, &scope, lower.receipt.seq()).await;
     let mut request = query("filterterm");
     request.include_chats = true;
     request.top_k = PageLimit::new(1).unwrap();
+    // When the tainted chat entry is the sole lookahead witness setting
+    // `result.truncated == true`, `SearchResult.truncated` discloses its match
+    // and MUST commit branch taint.
     let viewer = context(&scope, &owner);
     let result = engine
         .search(viewer.clone(), request.clone())
@@ -2164,16 +2167,67 @@ async fn tainted_chat_below_limit(
         (&thread, highest.value.seq)
     );
     assert!(result.truncated);
-    assert!(!viewer.auth().taint().is_tainted());
-    request.top_k = PageLimit::new(2).unwrap();
-    let result = engine.search(viewer.clone(), request).await.unwrap();
+    assert!(
+        viewer.auth().taint().is_tainted(),
+        "tainted chat lookahead witness setting result.truncated must commit taint"
+    );
+    // Paired control: delivering the tainted hit directly also commits taint.
+    let viewer_full = context(&scope, &owner);
+    let mut full_request = request.clone();
+    full_request.top_k = PageLimit::new(2).unwrap();
+    let result = engine
+        .search(viewer_full.clone(), full_request)
+        .await
+        .unwrap();
     assert!(
         result
             .chat_hits
             .iter()
             .any(|hit| hit.thread == tainted_thread && hit.entry == lower.value.seq)
     );
-    assert!(viewer.auth().taint().is_tainted());
+    assert!(viewer_full.auth().taint().is_tainted());
+    // Paired clean-overflow control: add a second clean hit that outranks the
+    // tainted hit so at `top_k = 1` the clean entry is the truncation witness
+    // and `viewer_clean` stays untainted.
+    let second_clean_ctx = context(&scope, &owner);
+    let second_clean = store
+        .append_chat(
+            second_clean_ctx.clone(),
+            mutation(
+                &second_clean_ctx,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: highest.value.seq,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("filterterm filterterm clean second".into()),
+                    tool_calls: vec![],
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: vec![],
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    projection
+        .snapshot
+        .write()
+        .unwrap()
+        .advance(second_clean.receipt.seq());
+    acknowledged(&store, &root, &scope, second_clean.receipt.seq()).await;
+    let viewer_clean = context(&scope, &owner);
+    let clean_res = engine.search(viewer_clean.clone(), request).await.unwrap();
+    assert_eq!(clean_res.chat_hits.len(), 1);
+    assert_eq!(clean_res.chat_hits[0].thread, thread);
+    assert!(clean_res.truncated);
+    assert!(
+        !viewer_clean.auth().taint().is_tainted(),
+        "clean lookahead witness behind top_k=1 must keep caller untainted"
+    );
     engine.shutdown().await;
 }
 

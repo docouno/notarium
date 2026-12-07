@@ -102,9 +102,11 @@ pub struct ProjectionFixtures {
     before_chat_read: Mutex<Option<MutationPause>>,
     submit_unknown_then_not_committed: Mutex<u8>,
     lose_claim_acks: Mutex<usize>,
-    pub fail_claim_unknown_without_commit_once: Mutex<bool>,
+    pub fail_claim_unknown_without_commit: Mutex<usize>,
     lose_finish_acks: Mutex<usize>,
     pub fail_finish_once: Mutex<bool>,
+    pub fail_finish_other_run_sleep_deadline: Mutex<Option<AgentRunId>>,
+    pub observed_finish_outcomes: Mutex<Vec<(AgentRunId, FinishChatRunOutcome)>>,
     pub list_pending_faults: Mutex<std::collections::VecDeque<Option<PortError>>>,
     pub dismiss_calls: std::sync::atomic::AtomicUsize,
 }
@@ -709,7 +711,7 @@ canonical_port!(ChatPort;
         Box::pin(async move {
             let cancellation = ctx.budget.cancellation.clone();
             MutationPause::enter(&self.1.before_chat_claim, cancellation.clone()).await;
-            if std::mem::take(&mut *self.1.fail_claim_unknown_without_commit_once.lock().unwrap()) {
+            if lose_ack(&self.1.fail_claim_unknown_without_commit) {
                 return Err(lost_chat_ack());
             }
             let claim = ChatPort::claim_active_run(&self.0, ctx, request).await?;
@@ -722,12 +724,31 @@ canonical_port!(ChatPort;
     }
     fn finish_run_if_queue_empty(&self, ctx: SpaceContext, request: ChatRunRequest) -> PortFuture<'_, notarium_core::ports::ReclaimChatRunOutcome> {
         Box::pin(async move {
+            let should_sleep_other = {
+                let mut slot = self.1.fail_finish_other_run_sleep_deadline.lock().unwrap();
+                if slot.as_ref().is_some_and(|pred| pred != &request.expected_run) {
+                    *slot = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_sleep_other {
+                tokio::time::sleep(ctx.budget.remaining).await;
+                return Err(lost_chat_ack());
+            }
             if std::mem::take(&mut *self.1.fail_finish_once.lock().unwrap()) {
                 return Err(PortError::Internal(OperationalFailure::new(
                     ContentDigest::from_bytes([191; 32]), CommitEffect::NotCommitted, RetryAdvice::Never, false,
                 ).unwrap()));
             }
+            let expected_run = request.expected_run.clone();
             let finished = ChatPort::finish_run_if_queue_empty(&self.0, ctx, request).await?;
+            self.1
+                .observed_finish_outcomes
+                .lock()
+                .unwrap()
+                .push((expected_run, finished.outcome));
             if finished.outcome == FinishChatRunOutcome::Cleared {
                 if let Some(pause) = self
                     .1

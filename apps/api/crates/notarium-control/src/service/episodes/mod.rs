@@ -347,11 +347,13 @@ impl ControlService {
             return Err(DomainError::ResourceNotFound.into());
         }
         let mut diagnostics = Vec::new();
+        let mut unavailable_project_space = None;
         let project_hint = match stored_project_ref(&row)? {
             Some(reference) => match self.catalog_project(ctx, &reference).await {
                 Ok(_) => Some(reference),
                 Err(error) if hidden(&error) => {
                     diagnostics.push(EpisodeDiagnostic::ProjectUnavailable);
+                    unavailable_project_space = Some(reference.space_id);
                     None
                 }
                 Err(error) => return Err(error),
@@ -380,6 +382,7 @@ impl ControlService {
                 name: row.name,
                 active_role: None,
                 project_hint,
+                unavailable_project_space,
                 updated_at_ms: row.updated_at,
                 diagnostics,
             },
@@ -470,7 +473,15 @@ impl ControlService {
         let loaded = budget
             .run(
                 async {
-                    if matches!(current.auth().kind(), PrincipalKind::Keeper(_)) {
+                    let auth = current.auth();
+                    if matches!(auth.kind(), PrincipalKind::Keeper(_))
+                        || (matches!(auth.kind(), PrincipalKind::AgentRun(_))
+                            && (auth.in_app_provider().is_some()
+                                || auth.chat_audience() == Some(ChatAudience::Shared)))
+                        || !auth.spaces().iter().any(|(id, grant)| {
+                            !auth.is_instance_space(id) && !grant.read_classes.is_empty()
+                        })
+                    {
                         return Err(DomainError::ResourceNotFound.into());
                     }
                     let owner =

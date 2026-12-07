@@ -44,15 +44,16 @@ use std::{
 };
 
 pub(crate) use content::{
-    DerivedChatEntryMeta, load_current_chats_for_egress_batch_tx, verify_confirmed_chat_step_tx,
+    DerivedChatEntryMeta, load_current_chats_for_egress_space_batch_tx,
+    verify_confirmed_chat_step_tx,
 };
 use notarium_core::{
     DomainError,
     auth::{EngineAuthContext, PrincipalKind, Space, SpaceKind, SpaceLifecycle},
     error::{PortError, ValidationReason},
     ids::{
-        AgentRunId, ChatThreadId, CommandKey, ContentDigest, FolderId, LeaseEpoch, PendingInputId,
-        PrincipalId, RevisionId, SpaceId, SpaceSeq, ThreadEntrySeq,
+        AgentRunId, ChatThreadId, CommandKey, ContentDigest, FolderId, LeaseEpoch, NoteId,
+        PendingInputId, PrincipalId, RevisionId, SpaceId, SpaceSeq, ThreadEntrySeq,
     },
     model::{HistoryScope, Lifecycle, NoteRef},
     ports::{
@@ -86,13 +87,11 @@ use crate::{
     domain::{
         common::{
             CommandDeadline, FolderAncestryCache, derive_command_identity_spec,
-            extract_agent_run_from_auth, load_note_head_row_tx, validate_mutation_identity,
+            extract_agent_run_from_auth, validate_mutation_identity,
         },
         notes::{read_space_and_receipt_staged, try_replay_completed_receipt_staged},
     },
-    runtime::{
-        insert_revision_row, is_note_purge_fenced_tx, load_folder_head_row, load_space_record,
-    },
+    runtime::{insert_revision_row, load_folder_head_row, load_space_record},
     sql_exec::BackendConn,
     writer::{BatchEventDraft, ItemCommitArtifacts, ItemExecCtx, PreparedWriteIntent},
 };
@@ -663,11 +662,7 @@ pub(crate) async fn can_view_live_thread_tx(
     thread: &ChatThreadId,
 ) -> Result<u32, PortError> {
     let head = load_thread_head_tx(tx, &space.id, thread).await?;
-    let mask = if head.tainted_mask != 0 {
-        u32::try_from(head.tainted_mask).unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
-    } else {
-        0
-    };
+    let mask = head.taint_mask();
     auth.can_view_chat_thread(
         space,
         thread,
@@ -712,11 +707,7 @@ pub(super) fn admit_thread(
     th: &ThreadHeadRow,
     mode: ThreadAccessMode<'_>,
 ) -> Result<notarium_core::auth::PendingTaint, PortError> {
-    let tainted_bits = if th.tainted_mask != 0 {
-        u32::try_from(th.tainted_mask).unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
-    } else {
-        0
-    };
+    let tainted_bits = th.taint_mask();
     let tainted = tainted_bits != 0;
 
     if let ThreadAccessMode::ClosingClaimRelease {
@@ -1970,7 +1961,7 @@ async fn append_chat_impl(
     {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
-    let (format, proposal) = content::prepare(&mut request.input)?;
+    let (format, proposal) = content::prepare(&mut request.input, ctx.auth().taint().is_tainted())?;
     let delta_json = request
         .input
         .egress_delta
@@ -2071,7 +2062,7 @@ async fn append_chat_impl(
         if matches!(replayed.value.kind, StoredChatEntryKindV1::Compaction) {
             let limit = notarium_core::ports::PageLimit::new(1)?;
             let staged_ctx = ctx.with_staged_taint();
-            let branch = deadline
+            let branch = match deadline
                 .prepare(&ctx.budget, || {
                     store.read_chat(
                         staged_ctx.clone(),
@@ -2084,7 +2075,21 @@ async fn append_chat_impl(
                         },
                     )
                 })
-                .await?;
+                .await
+            {
+                Ok(branch) => branch,
+                Err(err) => {
+                    let mut merged = replay_taint;
+                    merged.merge(notarium_core::auth::PendingTaint::from_bits(
+                        staged_ctx.auth().taint().bits(),
+                    ));
+                    if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
+                        merged.discard();
+                        return Err(deadline_err);
+                    }
+                    return merged.finish_boundary(ctx.auth(), Err(err));
+                }
+            };
             ctx.commit_staged_taint(&staged_ctx);
             if !branch.entries.first().is_some_and(|entry| {
                 entry.seq == replayed.value.seq && entry.kind == ChatEntryKind::Compaction
@@ -2356,8 +2361,15 @@ async fn validate_compaction_cut_tx(
     }
 
     // Strict forward progress over any live compaction already on this branch.
+    // Fast-scan at most 8 pages of live compactions with cached depth ancestors,
+    // then fall back to walking the active branch directly if sibling forks
+    // contain many unrelated compactions.
+    const MAX_FAST_CANDIDATE_PAGES: usize = 8;
     let mut cursor_max = parent.get() as i64;
-    loop {
+    let mut depth_ancestors: BTreeMap<u32, Option<i64>> = BTreeMap::new();
+    depth_ancestors.insert(parent_depth, Some(parent.get() as i64));
+    let mut fast_exhausted = false;
+    for _ in 0..MAX_FAST_CANDIDATE_PAGES {
         let candidates: Vec<(i64, i32, Option<i64>)> = match tx {
             BackendConn::Sqlite(conn) => sqlx::query_as(
                 "SELECT entry_seq, CAST(branch_depth AS INTEGER), compacts_through
@@ -2392,20 +2404,32 @@ async fn validate_compaction_cut_tx(
         };
         let page_len = candidates.len();
         let mut last_seq = cursor_max;
-        let jump_reqs: Vec<(ChatThreadId, ThreadEntrySeq, u32)> = candidates
-            .iter()
-            .filter_map(|(cand_seq, cand_depth, _)| {
-                if *cand_depth >= 0
-                    && (*cand_depth as u32) <= parent_depth
-                    && *cand_seq != parent.get() as i64
-                {
-                    Some((thread_id.clone(), parent, *cand_depth as u32))
-                } else {
-                    None
+        let mut needed_depths: BTreeSet<u32> = BTreeSet::new();
+        for (cand_seq, cand_depth, _) in &candidates {
+            if *cand_depth >= 0
+                && (*cand_depth as u32) <= parent_depth
+                && *cand_seq != parent.get() as i64
+            {
+                let d = *cand_depth as u32;
+                if !depth_ancestors.contains_key(&d) {
+                    needed_depths.insert(d);
                 }
-            })
-            .collect();
-        let jumped = search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &jump_reqs).await?;
+            }
+        }
+        if !needed_depths.is_empty() {
+            let jump_reqs: Vec<(ChatThreadId, ThreadEntrySeq, u32)> = needed_depths
+                .iter()
+                .map(|&d| (thread_id.clone(), parent, d))
+                .collect();
+            let jumped =
+                search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &jump_reqs).await?;
+            for d in needed_depths {
+                let landed = jumped
+                    .get(&(thread_id.clone(), parent, d))
+                    .map(|seq| seq.get() as i64);
+                depth_ancestors.insert(d, landed);
+            }
+        }
         for (cand_seq, cand_depth, prev_through) in candidates {
             last_seq = cand_seq;
             if cand_depth < 0 || cand_depth as u32 > parent_depth {
@@ -2414,10 +2438,7 @@ async fn validate_compaction_cut_tx(
             let is_ancestor = if cand_seq == parent.get() as i64 {
                 true
             } else {
-                jumped
-                    .get(&(thread_id.clone(), parent, cand_depth as u32))
-                    .map(|seq| seq.get() as i64)
-                    == Some(cand_seq)
+                depth_ancestors.get(&(cand_depth as u32)).copied().flatten() == Some(cand_seq)
             };
             if is_ancestor {
                 if !prev_through.is_some_and(|prev| prev < through.get() as i64) {
@@ -2427,9 +2448,67 @@ async fn validate_compaction_cut_tx(
             }
         }
         if page_len < 64 || last_seq <= 1 {
-            break;
+            return Ok(());
         }
         cursor_max = last_seq - 1;
+        fast_exhausted = true;
+    }
+    if fast_exhausted {
+        let prev_through: Option<Option<i64>> = match tx {
+            BackendConn::Sqlite(conn) => sqlx::query_scalar(
+                "WITH RECURSIVE walk(entry_seq, parent_seq, kind, checkpoint_stale, compacts_through, hops) AS (
+                     SELECT entry_seq, parent_seq, kind, checkpoint_stale, compacts_through, 0
+                     FROM chat_entries
+                     WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3
+                     UNION ALL
+                     SELECT e.entry_seq, e.parent_seq, e.kind, e.checkpoint_stale, e.compacts_through, w.hops + 1
+                     FROM walk w
+                     JOIN chat_entries e
+                       ON e.space_id = ?1 AND e.thread_id = ?2 AND e.entry_seq = w.parent_seq
+                     WHERE w.parent_seq IS NOT NULL
+                       AND NOT (w.kind = 'compaction' AND w.checkpoint_stale = 0)
+                       AND w.hops < 100000
+                 )
+                 SELECT compacts_through FROM walk
+                 WHERE kind = 'compaction' AND checkpoint_stale = 0
+                 LIMIT 1",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(parent.get() as i64)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_prev_compaction_walk", err.to_string()))?,
+            BackendConn::Postgres(conn) => sqlx::query_scalar(
+                "WITH RECURSIVE walk(entry_seq, parent_seq, kind, checkpoint_stale, compacts_through, hops) AS (
+                     SELECT entry_seq, parent_seq, kind, checkpoint_stale, compacts_through, 0::BIGINT
+                     FROM chat_entries
+                     WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3
+                     UNION ALL
+                     SELECT e.entry_seq, e.parent_seq, e.kind, e.checkpoint_stale, e.compacts_through, w.hops + 1
+                     FROM walk w
+                     JOIN chat_entries e
+                       ON e.space_id = $1 AND e.thread_id = $2 AND e.entry_seq = w.parent_seq
+                     WHERE w.parent_seq IS NOT NULL
+                       AND NOT (w.kind = 'compaction' AND w.checkpoint_stale = 0)
+                       AND w.hops < 100000
+                 )
+                 SELECT compacts_through FROM walk
+                 WHERE kind = 'compaction' AND checkpoint_stale = 0
+                 LIMIT 1",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(parent.get() as i64)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_prev_compaction_walk", err))?,
+        };
+        if let Some(prev) = prev_through
+            && !prev.is_some_and(|p| p < through.get() as i64)
+        {
+            return Err(mismatch());
+        }
     }
     Ok(())
 }
@@ -2680,77 +2759,110 @@ async fn append_chat_tx(
     }
     let mut folder_cache = FolderAncestryCache::default();
     let mut owner_notes = Vec::new();
+    let mut refs_by_space: BTreeMap<SpaceId, Vec<NoteId>> = BTreeMap::new();
+    for nref in &input.referenced_notes {
+        refs_by_space
+            .entry(nref.space_id.clone())
+            .or_default()
+            .push(nref.note_id.clone());
+    }
+    struct LoadedRefSpace {
+        space: Space,
+        fenced: BTreeSet<NoteId>,
+        heads: BTreeMap<NoteId, crate::domain::common::NoteHeadRow>,
+    }
+    let mut loaded_ref_spaces: BTreeMap<SpaceId, LoadedRefSpace> = BTreeMap::new();
 
     for nref in &input.referenced_notes {
-        if nref.space_id == scope.space_id {
-            if is_note_purge_fenced_tx(tx, &scope.space_id, nref.note_id.as_str()).await? {
-                ref_taint.into_pending().discard();
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let nhead = load_note_head_row_tx(tx, &scope.space_id, &nref.note_id).await?;
-            if nhead.lifecycle == Lifecycle::Purged {
-                ref_taint.into_pending().discard();
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let (facts, _) = folder_cache
-                .build_resource_facts_tx(
-                    tx,
-                    &live_space.space,
-                    &nhead.parent_folder_id,
-                    nhead.doc_class,
-                    Some(nhead.note_id.clone()),
-                    false,
-                )
-                .await?;
-            ref_taint.stage(auth.check_read(&facts)?);
-            owner_notes.push(nref.note_id.clone());
-        } else {
-            if auth
-                .spaces()
+        if !loaded_ref_spaces.contains_key(&nref.space_id) {
+            let target_space_obj = if nref.space_id == scope.space_id {
+                live_space.space.clone()
+            } else {
+                if auth
+                    .spaces()
+                    .get(&nref.space_id)
+                    .is_none_or(|g| g.read_classes.is_empty())
+                {
+                    ref_taint.into_pending().discard();
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                let target_space = crate::runtime::load_space_record(tx, &nref.space_id).await?;
+                if target_space.space.lifecycle != SpaceLifecycle::Active {
+                    ref_taint.into_pending().discard();
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                if shared_or_group && target_space.space.kind != SpaceKind::Instance {
+                    // Reject non-Instance foreign references on Shared/SpaceGroup
+                    // threads before probing foreign note rows.
+                    ref_taint.into_pending().discard();
+                    return Err(DomainError::CrossSpaceTainted.into());
+                }
+                let mut ref_boundary = auth.check_space_boundary(&target_space.space)?;
+                if target_space.space.kind != SpaceKind::Instance {
+                    ref_boundary.merge(notarium_core::auth::PendingTaint::external());
+                    effective_tainted = true;
+                }
+                boundary_taint_bits
+                    .fetch_or(ref_boundary.bits(), std::sync::atomic::Ordering::Release);
+                ref_taint.stage(ref_boundary);
+                target_space.space
+            };
+            let mut note_ids = refs_by_space
                 .get(&nref.space_id)
-                .is_none_or(|g| g.read_classes.is_empty())
-            {
-                ref_taint.into_pending().discard();
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let target_space = crate::runtime::load_space_record(tx, &nref.space_id).await?;
-            if target_space.space.lifecycle != SpaceLifecycle::Active {
-                ref_taint.into_pending().discard();
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            if shared_or_group && target_space.space.kind != SpaceKind::Instance {
-                // Reject non-Instance foreign references on Shared/SpaceGroup
-                // threads before probing foreign note rows.
-                ref_taint.into_pending().discard();
-                return Err(DomainError::CrossSpaceTainted.into());
-            }
-            let mut ref_boundary = auth.check_space_boundary(&target_space.space)?;
-            if target_space.space.kind != SpaceKind::Instance {
-                ref_boundary.merge(notarium_core::auth::PendingTaint::external());
-                effective_tainted = true;
-            }
-            boundary_taint_bits.fetch_or(ref_boundary.bits(), std::sync::atomic::Ordering::Release);
-            ref_taint.stage(ref_boundary);
-            if is_note_purge_fenced_tx(tx, &nref.space_id, nref.note_id.as_str()).await? {
-                ref_taint.into_pending().discard();
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let nhead = load_note_head_row_tx(tx, &nref.space_id, &nref.note_id).await?;
-            if nhead.lifecycle == Lifecycle::Purged {
-                ref_taint.into_pending().discard();
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let (facts, _) = folder_cache
-                .build_resource_facts_tx(
-                    tx,
-                    &target_space.space,
-                    &nhead.parent_folder_id,
-                    nhead.doc_class,
-                    Some(nhead.note_id.clone()),
-                    false,
-                )
+                .cloned()
+                .unwrap_or_default();
+            note_ids.sort();
+            note_ids.dedup();
+            let fenced = crate::domain::common::load_purge_fenced_notes_batch_tx(
+                tx,
+                &nref.space_id,
+                &note_ids,
+            )
+            .await?;
+            let heads =
+                crate::domain::common::load_note_heads_batch_tx(tx, &nref.space_id, &note_ids)
+                    .await?;
+            let seeds: Vec<FolderId> = heads.values().map(|h| h.parent_folder_id.clone()).collect();
+            folder_cache
+                .preload_batch_tx(tx, &nref.space_id, &seeds)
                 .await?;
-            ref_taint.stage(auth.check_read(&facts)?);
+            loaded_ref_spaces.insert(
+                nref.space_id.clone(),
+                LoadedRefSpace {
+                    space: target_space_obj,
+                    fenced,
+                    heads,
+                },
+            );
+        }
+        let loaded = loaded_ref_spaces
+            .get(&nref.space_id)
+            .expect("space preloaded above");
+        if loaded.fenced.contains(&nref.note_id) {
+            ref_taint.into_pending().discard();
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let Some(nhead) = loaded.heads.get(&nref.note_id) else {
+            ref_taint.into_pending().discard();
+            return Err(DomainError::ResourceNotFound.into());
+        };
+        if nhead.lifecycle == Lifecycle::Purged {
+            ref_taint.into_pending().discard();
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let (facts, _) = folder_cache
+            .build_resource_facts_tx(
+                tx,
+                &loaded.space,
+                &nhead.parent_folder_id,
+                nhead.doc_class,
+                Some(nhead.note_id.clone()),
+                false,
+            )
+            .await?;
+        ref_taint.stage(auth.check_read(&facts)?);
+        if nref.space_id == scope.space_id {
+            owner_notes.push(nref.note_id.clone());
         }
     }
     let pending_ref_taint = ref_taint.into_pending();
@@ -2824,7 +2936,7 @@ async fn append_chat_tx(
     boundary_taint_bits.fetch_or(collapse_bits, std::sync::atomic::Ordering::Release);
     let mut new_taint_bits: u32 =
         th.taint_mask() | auth.taint().bits() | pending_ref_bits | collapse_bits;
-    if (input.tainted || skip.parent_tainted) && new_taint_bits == 0 {
+    if input.tainted || (skip.parent_tainted && new_taint_bits == 0) {
         new_taint_bits |= notarium_core::auth::TAINT_EXTERNAL_SPACE;
     }
     let delivery_taint = notarium_core::auth::PendingTaint::from_bits(new_taint_bits);

@@ -1190,7 +1190,7 @@ impl ProviderService {
             .await?;
         let narrowed = budget
             .run(
-                async {
+                Box::pin(async {
                     if !matches!(
                         auth.kind(),
                         PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
@@ -1337,6 +1337,9 @@ impl ProviderService {
                             _ => {}
                         }
                     }
+                    let primary_attached = personal_by_space.contains_key(&request.primary_space)
+                        || space_by_space.contains_key(&request.primary_space)
+                        || primary_project_classes.is_some();
                     let shared_audience = auth.chat_audience() == Some(ChatAudience::Shared);
                     let mut consented_spaces: BTreeMap<SpaceId, ProviderSpaceGrant> =
                         BTreeMap::new();
@@ -1402,7 +1405,13 @@ impl ProviderService {
                     }
                     let primary_consent =
                         consented_spaces.get(&request.primary_space).ok_or_else(|| {
-                            DomainError::validation(ValidationReason::ProviderConsentRequired)
+                            if resource.owner_id == owner.user_id || primary_attached {
+                                PortError::from(DomainError::validation(
+                                    ValidationReason::ProviderConsentRequired,
+                                ))
+                            } else {
+                                unavailable()
+                            }
                         })?;
                     let primary_classes: BTreeSet<DocClass> = primary_consent
                         .read_classes
@@ -1432,7 +1441,7 @@ impl ProviderService {
                     };
                     auth.for_in_app_provider(scope, consented_spaces)
                         .map_err(PortError::from)
-                },
+                }),
                 CommitEffect::NotCommitted,
             )
             .await;

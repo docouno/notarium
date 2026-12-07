@@ -1613,7 +1613,7 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
     //    fail `job.encode(&snapshot)` if evaluated before `validate_dispatch` MUST
     //    all return uniform `Provider(Unavailable)`.
     let owner = setup.ctx.auth().principal().clone();
-    let unconsented = setup
+    let unconsented_commit = setup
         .provider
         .control
         .create_space(
@@ -1628,8 +1628,9 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
             },
         )
         .await
-        .unwrap()
-        .value;
+        .unwrap();
+    setup.revision = unconsented_commit.revision;
+    let unconsented = unconsented_commit.value;
     let refreshed_auth = setup
         .provider
         .control
@@ -1701,7 +1702,21 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
         .await
         .expect_err("unauthorized resource with wrong runtime_epochs must fail Unavailable");
     // Model-spec-dependent failures inside `job.encode(&snapshot)` (wrong model kind
-    // or exceeding `model.max_output_tokens`) must NOT leak before `validate_dispatch`.
+    // or exceeding `model.max_output_tokens`) AND `embed` targeting a real Completion
+    // model on an unauthorized Space must NOT leak before `validate_dispatch`.
+    let err_embed_completion_model = setup
+        .provider
+        .embed(
+            unconsented_space.clone(),
+            make_embed(
+                0xD6,
+                setup.selection.provider.clone(),
+                setup.selection.model.clone(),
+                None,
+            ),
+        )
+        .await
+        .expect_err("unauthorized embed targeting Completion model must fail Unavailable");
     let mut wrong_kind_completion = setup.completion(0xD3);
     wrong_kind_completion.selection.model = ModelProfileId::from_bytes([4; 16]);
     let err_wrong_kind = complete(
@@ -1723,6 +1738,7 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
     for (label, err) in [
         ("missing", err_missing),
         ("wrong_epochs", err_wrong_epochs),
+        ("embed_completion_model", err_embed_completion_model),
         ("wrong_kind", err_wrong_kind),
         ("over_cap", err_over_cap),
     ] {
@@ -1738,10 +1754,149 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
         );
     }
 
-    // 2. Scope/grant/project_root checks MUST run BEFORE `self.snapshot(...)`
-    //    (even when targeting a nonexistent `(resource, model)`):
-    //    (a) Stale auth whose Space membership was removed -> AccessDenied
+    // 1b. Cross-tenant `narrow_auth_for_provider`: a non-owner user whose primary
+    //     Space is NOT attached to `setup.selection.provider` must receive
+    //     `Provider(Unavailable)` (NOT `ProviderConsentRequired`).
+    let outsider = setup
+        .provider
+        .control
+        .create_account(
+            setup.ctx.clone(),
+            AccountMutation {
+                identity: command(&owner, &owner, 91, setup.revision),
+                input: NewAccount {
+                    username: "narrow-outsider".into(),
+                    email: None,
+                    display_name: "Narrow Outsider".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let outsider_invite = setup
+        .provider
+        .control
+        .issue_one_time(
+            setup.ctx.clone(),
+            IssueOneTime {
+                account: outsider.id.clone(),
+                purpose: OneTimePurpose::Invite,
+                expected: outsider.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let outsider_session = setup
+        .provider
+        .control
+        .consume_one_time(
+            budget(),
+            ConsumeOneTime {
+                token: outsider_invite.value.token,
+                purpose: OneTimePurpose::Invite,
+                password: SecretString::new("outsider password".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let outsider_human = setup
+        .provider
+        .control
+        .resolve(evidence(
+            AuthEvidenceKind::Session,
+            outsider_session.token.expose(),
+        ))
+        .await
+        .unwrap();
+    let outsider_personal = outsider.personal_space.clone().unwrap();
+    let outsider_run = outsider_human
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE5; 16]),
+            outsider_personal.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            outsider_human.spaces().clone(),
+        )
+        .unwrap();
+    let outsider_narrow_err = setup
+        .provider
+        .narrow_auth_for_provider(
+            AccountContext::new(outsider_run, budget()),
+            NarrowProviderAuth {
+                resource: setup.selection.provider.clone(),
+                model: setup.selection.model.clone(),
+                primary_space: outsider_personal,
+                primary_project: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            outsider_narrow_err,
+            Err(PortError::Domain(DomainError::Provider {
+                error: ProviderErrorCode::Unavailable,
+            }))
+        ),
+        "pg={pg}: cross-tenant unattached narrow_auth_for_provider must fail Provider(Unavailable), got {outsider_narrow_err:?}"
+    );
+    // Paired control: the provider owner on their unconsented Space preserves
+    // `ProviderConsentRequired` (still actionable by the owner).
+    let owner_unconsented_run = refreshed_auth
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE6; 16]),
+            unconsented.history.space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            refreshed_auth.spaces().clone(),
+        )
+        .unwrap();
+    let owner_unconsented_narrow = setup
+        .provider
+        .narrow_auth_for_provider(
+            AccountContext::new(owner_unconsented_run, budget()),
+            NarrowProviderAuth {
+                resource: setup.selection.provider.clone(),
+                model: setup.selection.model.clone(),
+                primary_space: unconsented.history.space_id.clone(),
+                primary_project: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            owner_unconsented_narrow,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::ProviderConsentRequired
+        ),
+        "pg={pg}: owner narrow_auth_for_provider on unattached Space must preserve ProviderConsentRequired, got {owner_unconsented_narrow:?}"
+    );
+
+    // 2. Scope/grant/project_root checks MUST run BEFORE `accounting::existing_read`
+    //    and `self.snapshot(...)` — even when replaying an ALREADY-SETTLED `intent` key!
+    //    Seed a completed call record on `setup.space` (`intent = 0xD7`) first so any
+    //    replay hitting `accounting::existing_read` early would return
+    //    `ProviderCallAlreadyStarted` / `IdempotencyKeyReused`.
+    let settled_intent = CommandKey::from_bytes([0xD7; 16]);
+    let _ = setup
+        .provider
+        .embed(
+            setup.space.clone(),
+            EmbeddingRequest::query(
+                settled_intent.clone(),
+                ModelProfileId::from_bytes([4; 16]),
+                setup.selection.provider.clone(),
+                EmbeddingQueryInput {
+                    text: "seed existing_read".into(),
+                    tokens: 2,
+                    classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_scope: None,
+                    folder: None,
+                },
+            ),
+        )
+        .await;
+    //    (a) Stale auth whose Space membership was removed -> AccessDenied (even with settled intent!)
     let mut missing_res_req = setup.completion(0xD4);
+    missing_res_req.intent = settled_intent.clone();
     missing_res_req.selection.provider = missing_resource.clone();
     missing_res_req.selection.policy.provider = missing_resource.clone();
     missing_res_req.selection.model = missing_model.clone();
@@ -1769,10 +1924,10 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
             err_no_space,
             Err(PortError::Domain(DomainError::AccessDenied))
         ),
-        "pg={pg}: stale SpaceContext after membership removal must fail AccessDenied before snapshot, got {err_no_space:?}"
+        "pg={pg}: stale SpaceContext after membership removal must fail AccessDenied before existing_read/snapshot, got {err_no_space:?}"
     );
 
-    //    (b) project.space_id != scope.space_id -> ScopeMismatch
+    //    (b) project.space_id != scope.space_id -> ScopeMismatch (even with settled intent!)
     let mut wrong_space_proj = missing_res_req.clone();
     wrong_space_proj.selection.project = Some(FolderRef {
         space_id: unconsented.history.space_id.clone(),
@@ -1785,10 +1940,10 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
             Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                 if diagnostic.reason == ValidationReason::ScopeMismatch
         ),
-        "pg={pg}: foreign project.space_id must fail ScopeMismatch before snapshot, got {err_scope_mismatch:?}"
+        "pg={pg}: foreign project.space_id must fail ScopeMismatch before existing_read/snapshot, got {err_scope_mismatch:?}"
     );
 
-    //    (c) grant.project_root = Some(..) with request project = None -> ResourceNotFound
+    //    (c) grant.project_root = Some(..) with request project = None -> ResourceNotFound (even with settled intent!)
     let mut pinned_spaces = refreshed_auth.spaces().clone();
     pinned_spaces
         .get_mut(&setup.space.scope().space_id)
@@ -1813,7 +1968,7 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
             err_project_none,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
-        "pg={pg}: project_root=Some with project=None must fail ResourceNotFound before snapshot, got {err_project_none:?}"
+        "pg={pg}: project_root=Some with project=None must fail ResourceNotFound before existing_read/snapshot, got {err_project_none:?}"
     );
 
     setup.close().await;

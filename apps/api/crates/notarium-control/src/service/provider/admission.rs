@@ -285,14 +285,7 @@ impl ProviderService {
         if auth.is_proposal_read() {
             return Err(DomainError::AccessDenied.into());
         }
-        if auth.in_app_provider().is_some()
-            && (primary.is_none()
-                || embedding_inputs.is_empty()
-                || snapshot
-                    .model
-                    .as_ref()
-                    .is_some_and(|model| model.kind == ProviderModelKind::Completion))
-        {
+        if auth.in_app_provider().is_some() && (primary.is_none() || embedding_inputs.is_empty()) {
             return Err(DomainError::AccessDenied.into());
         }
         let indexing_project = match (auth.kind(), auth.credential()) {
@@ -438,6 +431,14 @@ impl ProviderService {
             )
             .await?;
             policies.insert(space.id.clone(), admitted);
+        }
+        if auth.in_app_provider().is_some()
+            && snapshot
+                .model
+                .as_ref()
+                .is_some_and(|model| model.kind == ProviderModelKind::Completion)
+        {
+            return Err(DomainError::AccessDenied.into());
         }
         let mut cached_query_disclosure: Option<RunQuerySourceDisclosure> = None;
         for input in embedding_inputs {

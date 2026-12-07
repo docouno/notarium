@@ -84,7 +84,12 @@ async fn observe_note_with_class(
         corpus::locate_note_preflight(call, note).await?
     };
     corpus::admit_note_write(call, &scope, &catalog).await?;
-    authorize_note_write(&scope, &catalog.facts)?;
+    if let Err(err) = authorize_note_write(&scope, &catalog.facts) {
+        if call.is_in_app() && !matches!(err, PortError::Domain(DomainError::ResourceNotFound)) {
+            Box::pin(corpus::record_note_origin_by_id(call, &scope, note)).await?;
+        }
+        return Err(err);
+    }
     let current = metadata_snapshot(
         call,
         &scope,

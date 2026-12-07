@@ -486,12 +486,7 @@ async fn oldest_prefix(
                         )?;
                         require_leaf_exists_tx(tx, &scope.space_id, &request.thread, request.leaf)
                             .await?;
-                        let thread_taint_mask = if th.tainted_mask != 0 {
-                            u32::try_from(th.tainted_mask)
-                                .unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
-                        } else {
-                            0
-                        };
+                        let thread_taint_mask = th.taint_mask();
                         let thread_tainted = thread_taint_mask != 0;
                         taint.stage(auth.check_chat_thread_read_mask(
                             &space.space,
@@ -841,11 +836,13 @@ async fn oldest_prefix(
                             &mut entries,
                         )
                         .await?;
+                        let mut anchor_bytes = 0usize;
                         let egress_scopes = content::load_egress_scopes_for_rows_tx(
                             tx,
                             &scope.space_id,
                             &request.thread,
                             &payloads,
+                            &mut anchor_bytes,
                         )
                         .await?;
                         let digests = content::collect_payload_digests(&payloads)?;

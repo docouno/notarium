@@ -177,7 +177,7 @@ pub(super) async fn admit_project_boundary(
     Ok(scope)
 }
 
-async fn admit_user_boundary(
+pub(super) async fn admit_user_boundary(
     call: &ToolCallContext<'_>,
     has_version_token: bool,
 ) -> Result<(), PortError> {

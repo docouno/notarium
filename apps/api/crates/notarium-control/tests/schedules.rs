@@ -3466,6 +3466,175 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
         "pg={pg}: create_schedule with unavailable project must fail ResourceNotFound (not InvalidState), got {create_missing_proj:?}"
     );
 
+    // `precheck_keeper_catalog` closed-read ordering:
+    // When the approved role's revision has drifted in Canonical (which would cause
+    // `probe_schedule_approval` to return `RoleModifiedReconsent`), revoked/muted/stale
+    // Keepers MUST fail closed BEFORE probing Canonical:
+    //  1. Muted approved role -> `AuthenticationFailed` (NOT `RoleModifiedReconsent`)
+    //  2. Stale `history.incarnation` -> `HistoryIncarnationMismatch` (NOT `RoleModifiedReconsent`)
+    //  3. Paused schedule (`paused_reason IS NOT NULL`) -> `AuthenticationFailed` (NOT `RoleModifiedReconsent`)
+    //  4. Paired live control (unmuted, unpaused, matching history, drifted role rev) -> `RoleModifiedReconsent`.
+    let precheck_sched_id = ScheduleId::from_bytes([0x7C; 16]);
+    let mut precheck_def = base_def.clone();
+    precheck_def.title = "Precheck Ordering".into();
+    let precheck_created = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 253).await,
+                input: CreateSchedule {
+                    id: precheck_sched_id.clone(),
+                    definition: precheck_def.clone(),
+                    approved_skills: Vec::new(),
+                    next_slot: exp_slot,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let (claimed_sched, keeper_ctx) = match service
+        .claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: precheck_sched_id.clone(),
+                slot: exp_slot,
+                current_role: role.clone(),
+                expected: precheck_created.revision,
+            },
+        )
+        .await
+        .unwrap()
+    {
+        ScheduleClaim::Claimed {
+            schedule, context, ..
+        } => (schedule, context),
+        other => panic!("pg={pg}: expected Claimed for precheck ordering test, got {other:?}"),
+    };
+    let keeper_acct = AccountContext::new(keeper_ctx.auth().clone(), budget());
+    // Drift the approved role's revision in the catalog so `probe_schedule_approval`
+    // would return `RoleModifiedReconsent` if reached.
+    let orig_role_rev = {
+        let mut entries = fixture.catalog.ability_entries.lock().unwrap();
+        let entry = entries
+            .iter_mut()
+            .find(|a| a.reference.identity == role.identity)
+            .expect("approved role must exist in catalog");
+        let old = entry.reference.revision.clone();
+        entry.reference.revision = RevisionId::from_bytes([0xFE; 16]);
+        old
+    };
+    // Paired live control: active, unmuted, matching history -> RoleModifiedReconsent.
+    let live_drift = service.whoami(keeper_acct.clone()).await;
+    assert!(
+        matches!(
+            live_drift,
+            Err(PortError::Domain(DomainError::RoleModifiedReconsent { .. }))
+        ),
+        "pg={pg}: live Keeper with drifted role revision must fail RoleModifiedReconsent, got {live_drift:?}"
+    );
+    // 1. Mute the approved role -> must fail AuthenticationFailed BEFORE Canonical probe.
+    service
+        .set_ability_mute(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 254).await,
+                input: SetAbilityMute {
+                    ability: role.identity.clone(),
+                    muted: true,
+                    expected_revision: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let muted_err = service.whoami(keeper_acct.clone()).await;
+    assert!(
+        matches!(
+            muted_err,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "pg={pg}: muted Keeper must fail AuthenticationFailed (not RoleModifiedReconsent), got {muted_err:?}"
+    );
+    service
+        .set_ability_mute(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 255).await,
+                input: SetAbilityMute {
+                    ability: role.identity.clone(),
+                    muted: false,
+                    expected_revision: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    // 2. Rotate Space incarnation -> must fail HistoryIncarnationMismatch BEFORE probe_schedule_approval.
+    let orig_history = {
+        let mut entries = fixture.catalog.entries.lock().unwrap();
+        let entry = entries.get_mut(&personal.space.id).unwrap();
+        let old = entry.2.history.clone();
+        entry.2.history.incarnation = HistoryIncarnation::from_bytes([0xFD; 16]);
+        old
+    };
+    let hist_err = service.whoami(keeper_acct.clone()).await;
+    assert!(
+        matches!(
+            hist_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+        ),
+        "pg={pg}: Keeper with rotated history incarnation must fail HistoryIncarnationMismatch (not RoleModifiedReconsent), got {hist_err:?}"
+    );
+    fixture
+        .catalog
+        .entries
+        .lock()
+        .unwrap()
+        .get_mut(&personal.space.id)
+        .unwrap()
+        .2
+        .history = orig_history;
+    // 3. Pause the schedule -> must fail AuthenticationFailed BEFORE Canonical probe.
+    service
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 240).await,
+                input: UpdateSchedule {
+                    schedule: precheck_sched_id,
+                    expected: claimed_sched.revision,
+                    definition: precheck_def,
+                    approved_skills: None,
+                    next_slot: claimed_sched.next_slot,
+                    paused: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let paused_err = service.whoami(keeper_acct).await;
+    assert!(
+        matches!(
+            paused_err,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "pg={pg}: paused Keeper must fail AuthenticationFailed (not RoleModifiedReconsent), got {paused_err:?}"
+    );
+    // Restore original role revision cleanly before shutdown.
+    if let Some(entry) = fixture
+        .catalog
+        .ability_entries
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|a| a.reference.identity == role.identity)
+    {
+        entry.reference.revision = orig_role_rev;
+    }
+
     drop(service);
     fixture.close().await;
 }

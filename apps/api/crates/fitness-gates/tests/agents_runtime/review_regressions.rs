@@ -22436,7 +22436,8 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     //     the Space's `HistoryIncarnation` fails `HistoryIncarnationMismatch`,
     //     and (b) unmuting a purged muted ability on an archived Space (while
     //     retaining Control grant + mute row) fails closed `ResourceNotFound`.
-    let created_ab1 = fixture
+    Box::pin(async {
+        let created_ab1 = fixture
         .registry
         .call_tool(
             McpInvocationContext {
@@ -22639,14 +22640,16 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             json!({ "ref": ab2_ref, "muted": false }),
         )
         .await;
-    assert!(
-        matches!(
-            archived_unmute,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ),
-        "pg={pg}: MissingUnmute on archived Space must fail closed ResourceNotFound at NoteSpaceAnchor, got {:?}",
-        archived_unmute.err()
-    );
+        assert!(
+            matches!(
+                archived_unmute,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: MissingUnmute on archived Space must fail closed ResourceNotFound at NoteSpaceAnchor, got {:?}",
+            archived_unmute.err()
+        );
+    })
+    .await;
 
     search.shutdown().await;
     proj_harness.shutdown().await;

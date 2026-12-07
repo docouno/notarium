@@ -414,27 +414,25 @@ impl CanonicalStore {
                         .map_err(|e| pg_read_error("egress_begin", e))?;
                     if !spaces.is_empty() {
                         let space_ids: Vec<&str> = spaces.iter().map(SpaceId::as_str).collect();
-                        let found: usize = if hold_for_share {
-                            let locked: Vec<String> = sqlx::query_scalar(
+                        if hold_for_share {
+                            let _locked: Vec<String> = sqlx::query_scalar(
                                 "SELECT space_id FROM spaces WHERE space_id = ANY($1) ORDER BY space_id FOR SHARE",
                             )
                             .bind(&space_ids)
                             .fetch_all(&mut **guarded.as_mut())
                             .await
                             .map_err(|e| pg_read_error("egress_lock_spaces", e))?;
-                            locked.len()
                         } else {
-                            let count: i64 = sqlx::query_scalar(
+                            // Anchor the REPEATABLE READ snapshot on Postgres without
+                            // rejecting optional shadow-check spaces; `load_egress_spaces_tx`
+                            // immediately validates every required Space inside this tx.
+                            let _count: i64 = sqlx::query_scalar(
                                 "SELECT COUNT(*) FROM spaces WHERE space_id = ANY($1)",
                             )
                             .bind(&space_ids)
                             .fetch_one(&mut **guarded.as_mut())
                             .await
                             .map_err(|e| pg_read_error("egress_check_spaces", e))?;
-                            usize::try_from(count).unwrap_or(0)
-                        };
-                        if !hold_for_share && found != space_ids.len() {
-                            return Err(DomainError::ResourceNotFound.into());
                         }
                     }
                     (
@@ -1011,11 +1009,11 @@ async fn verify_disclosure_origins_tx(
         }
     }
 
-    // Pre-batch chat origins by (space_id, thread_id) and note origins by space_id
-    // so acquire_egress runs O(spaces + threads) SQL queries instead of O(origins).
-    let mut chats_by_thread: BTreeMap<
-        (SpaceId, notarium_core::ids::ChatThreadId),
-        Vec<notarium_core::ids::ThreadEntrySeq>,
+    // Pre-batch chat origins and note origins by space_id so acquire_egress runs
+    // O(spaces) batched SQL queries instead of O(origins) or O(threads) queries.
+    let mut chats_by_space: BTreeMap<
+        SpaceId,
+        BTreeMap<notarium_core::ids::ChatThreadId, Vec<notarium_core::ids::ThreadEntrySeq>>,
     > = BTreeMap::new();
     let mut notes_by_space: BTreeMap<SpaceId, (Vec<NoteId>, Vec<RevisionId>)> = BTreeMap::new();
     let mut origin_folders_by_space: BTreeMap<SpaceId, Vec<FolderId>> = BTreeMap::new();
@@ -1028,8 +1026,10 @@ async fn verify_disclosure_origins_tx(
                 entry,
                 ..
             } => {
-                chats_by_thread
-                    .entry((space.clone(), thread.clone()))
+                chats_by_space
+                    .entry(space.clone())
+                    .or_default()
+                    .entry(thread.clone())
                     .or_default()
                     .push(*entry);
             }
@@ -1059,6 +1059,7 @@ async fn verify_disclosure_origins_tx(
     }
 
     let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
+    let mut aggregate_anchor_bytes = 0usize;
     let mut preloaded_chats: BTreeMap<
         (
             SpaceId,
@@ -1067,21 +1068,21 @@ async fn verify_disclosure_origins_tx(
         ),
         (ProviderCurrentContent, Option<DerivedChatEntryMeta>),
     > = BTreeMap::new();
-    for ((space_id, thread_id), entries) in chats_by_thread {
+    for (space_id, entries_by_thread) in chats_by_space {
         let record = disclosure_spaces
             .get(&space_id)
             .ok_or(DomainError::ResourceNotFound)?;
-        let batch = crate::chats::load_current_chats_for_egress_batch_tx(
+        let batch = crate::chats::load_current_chats_for_egress_space_batch_tx(
             tx,
             ctx.auth(),
             record,
-            &thread_id,
-            &entries,
+            &entries_by_thread,
             &mut taint,
+            &mut aggregate_anchor_bytes,
         )
         .await?;
-        for (seq, pair) in batch {
-            preloaded_chats.insert((space_id.clone(), thread_id.clone(), seq), pair);
+        for ((thread_id, seq), pair) in batch {
+            preloaded_chats.insert((space_id.clone(), thread_id, seq), pair);
         }
     }
 

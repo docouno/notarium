@@ -306,82 +306,175 @@ impl CommandIdentitySpec {
                 if !hash_matches {
                     return Ok(taint);
                 }
+                let mut reads_by_space: std::collections::BTreeMap<
+                    notarium_core::ids::SpaceId,
+                    Vec<NoteId>,
+                > = std::collections::BTreeMap::new();
                 for note in reads {
-                    if note.space_id == srec.space.id {
-                        match authorize_resource(
+                    reads_by_space
+                        .entry(note.space_id.clone())
+                        .or_default()
+                        .push(note.note_id.clone());
+                }
+                struct LoadedReplaySpace {
+                    space: notarium_core::auth::Space,
+                    fenced: std::collections::BTreeSet<NoteId>,
+                    heads: std::collections::BTreeMap<NoteId, crate::domain::common::NoteHeadRow>,
+                }
+                let mut loaded_spaces: std::collections::BTreeMap<
+                    notarium_core::ids::SpaceId,
+                    LoadedReplaySpace,
+                > = std::collections::BTreeMap::new();
+                let mut folder_cache = crate::domain::common::FolderAncestryCache::default();
+                for note in reads {
+                    if !loaded_spaces.contains_key(&note.space_id) {
+                        let space = if note.space_id == srec.space.id {
+                            srec.space.clone()
+                        } else {
+                            if auth
+                                .spaces()
+                                .get(&note.space_id)
+                                .is_none_or(|g| g.read_classes.is_empty())
+                            {
+                                taint.discard();
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            let target_space =
+                                match crate::runtime::load_space_record(tx, &note.space_id).await {
+                                    Ok(space) => space,
+                                    Err(err) => {
+                                        taint.discard();
+                                        return Err(err);
+                                    }
+                                };
+                            if target_space.space.lifecycle
+                                != notarium_core::auth::SpaceLifecycle::Active
+                            {
+                                taint.discard();
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            if shared_or_group
+                                && target_space.space.kind
+                                    != notarium_core::auth::SpaceKind::Instance
+                            {
+                                taint.discard();
+                                return Err(DomainError::CrossSpaceTainted.into());
+                            }
+                            let mut ref_boundary =
+                                match auth.check_space_boundary(&target_space.space) {
+                                    Ok(boundary) => boundary,
+                                    Err(err) => {
+                                        taint.discard();
+                                        return Err(err.into());
+                                    }
+                                };
+                            if target_space.space.kind != notarium_core::auth::SpaceKind::Instance {
+                                ref_boundary.merge(notarium_core::auth::PendingTaint::external());
+                            }
+                            if let Some(bits) = boundary_taint_bits {
+                                bits.fetch_or(
+                                    ref_boundary.bits(),
+                                    std::sync::atomic::Ordering::Release,
+                                );
+                            }
+                            taint.merge(ref_boundary);
+                            target_space.space
+                        };
+                        let mut note_ids = reads_by_space
+                            .get(&note.space_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        note_ids.sort();
+                        note_ids.dedup();
+                        let fenced = match crate::domain::common::load_purge_fenced_notes_batch_tx(
                             tx,
-                            &srec,
-                            auth,
-                            &ReplayResource::Read(note.note_id.clone()),
+                            &note.space_id,
+                            &note_ids,
                         )
                         .await
                         {
-                            Ok(read_taint) => taint.merge(read_taint),
+                            Ok(fenced) => fenced,
                             Err(err) => {
                                 taint.discard();
                                 return Err(err);
-                            }
-                        }
-                    } else {
-                        if auth
-                            .spaces()
-                            .get(&note.space_id)
-                            .is_none_or(|g| g.read_classes.is_empty())
-                        {
-                            taint.discard();
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        let target_space =
-                            match crate::runtime::load_space_record(tx, &note.space_id).await {
-                                Ok(space) => space,
-                                Err(err) => {
-                                    taint.discard();
-                                    return Err(err);
-                                }
-                            };
-                        if target_space.space.lifecycle
-                            != notarium_core::auth::SpaceLifecycle::Active
-                        {
-                            taint.discard();
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        if shared_or_group
-                            && target_space.space.kind != notarium_core::auth::SpaceKind::Instance
-                        {
-                            taint.discard();
-                            return Err(DomainError::CrossSpaceTainted.into());
-                        }
-                        let mut ref_boundary = match auth.check_space_boundary(&target_space.space)
-                        {
-                            Ok(boundary) => boundary,
-                            Err(err) => {
-                                taint.discard();
-                                return Err(err.into());
                             }
                         };
-                        if target_space.space.kind != notarium_core::auth::SpaceKind::Instance {
-                            ref_boundary.merge(notarium_core::auth::PendingTaint::external());
-                        }
-                        if let Some(bits) = boundary_taint_bits {
-                            bits.fetch_or(
-                                ref_boundary.bits(),
-                                std::sync::atomic::Ordering::Release,
-                            );
-                        }
-                        taint.merge(ref_boundary);
-                        match authorize_resource(
+                        let heads = match crate::domain::common::load_note_heads_batch_tx(
                             tx,
-                            &target_space,
-                            auth,
-                            &ReplayResource::Read(note.note_id.clone()),
+                            &note.space_id,
+                            &note_ids,
                         )
                         .await
                         {
-                            Ok(read_taint) => taint.merge(read_taint),
+                            Ok(heads) => heads,
                             Err(err) => {
                                 taint.discard();
                                 return Err(err);
                             }
+                        };
+                        let seeds: Vec<FolderId> =
+                            heads.values().map(|h| h.parent_folder_id.clone()).collect();
+                        if let Err(err) = folder_cache
+                            .preload_batch_tx(tx, &note.space_id, &seeds)
+                            .await
+                        {
+                            taint.discard();
+                            return Err(err);
+                        }
+                        loaded_spaces.insert(
+                            note.space_id.clone(),
+                            LoadedReplaySpace {
+                                space,
+                                fenced,
+                                heads,
+                            },
+                        );
+                    }
+                    let loaded = loaded_spaces
+                        .get(&note.space_id)
+                        .expect("replay space preloaded above");
+                    if loaded.fenced.contains(&note.note_id) {
+                        taint.discard();
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let Some(head) = loaded.heads.get(&note.note_id) else {
+                        taint.discard();
+                        return Err(DomainError::ResourceNotFound.into());
+                    };
+                    let (facts, ancestry) = match folder_cache
+                        .build_resource_facts_tx(
+                            tx,
+                            &loaded.space,
+                            &head.parent_folder_id,
+                            head.doc_class,
+                            Some(head.note_id.clone()),
+                            false,
+                        )
+                        .await
+                    {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            taint.discard();
+                            return Err(err);
+                        }
+                    };
+                    if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
+                        taint.discard();
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    match authorize_head(
+                        auth,
+                        &ReplayResource::Read(note.note_id.clone()),
+                        &facts,
+                        crate::domain::common::combine_lifecycle(
+                            head.lifecycle,
+                            ancestry.folder_lifecycle,
+                        ),
+                    ) {
+                        Ok(read_taint) => taint.merge(read_taint),
+                        Err(err) => {
+                            taint.discard();
+                            return Err(err);
                         }
                     }
                 }

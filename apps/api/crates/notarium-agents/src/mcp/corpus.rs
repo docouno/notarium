@@ -968,6 +968,7 @@ pub(super) async fn authorize_nearest_folder_write(
         class,
     )
     .await?;
+    record_folder_origin(call, read_scope, &anchor.reference).await?;
     let _ = authorize_folder_direct_write(
         call,
         write_scope,

@@ -5,10 +5,7 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::SpaceId,
     model::FolderRef,
-    ports::{
-        AccessibleSpace, CatalogSpace, ControlPageRequest, ProjectInfo, ProviderErrorCode,
-        SpaceContext,
-    },
+    ports::{AccessibleSpace, CatalogSpace, ControlPageRequest, ProjectInfo, SpaceContext},
 };
 use notarium_syntax::unicode::lookup_key;
 use std::collections::BTreeMap;
@@ -64,7 +61,6 @@ pub(in super::super) async fn readable_spaces(
 
 pub(super) async fn visible_projects(
     call: &ToolCallContext<'_>,
-    _spaces: &BTreeMap<SpaceId, AccessibleSpace>,
 ) -> Result<Vec<ProjectInfo>, PortError> {
     let mut projects = Vec::new();
     let mut next = None;
@@ -138,9 +134,6 @@ pub(in super::super) async fn admit_in_app_address(
     let selection = match call.provider_selection(scope).await {
         Ok(Some(selection)) => selection,
         Ok(None) => return Ok(()),
-        Err(PortError::Domain(DomainError::Provider {
-            error: ProviderErrorCode::Unavailable,
-        })) => return Err(DomainError::ResourceNotFound.into()),
         Err(error) if super::super::corpus::hidden(&error) => {
             return Err(DomainError::ResourceNotFound.into());
         }
@@ -259,7 +252,7 @@ pub(in super::super) async fn resolve_project(
     {
         Ok(project) => project,
         Err(err) => {
-            if foreign_in_app {
+            if foreign_in_app && notarium_core::auth::PendingTaint::commits_on_error(&err) {
                 call.commit_external_read();
                 let _ = super::super::corpus::record_space_origin(call, &scope).await;
                 let _ = call.record_space_projects_witness(&scope.scope().space_id);
@@ -300,7 +293,7 @@ pub(in super::super) async fn project_for_folder(
     {
         Ok(item) => item,
         Err(err) => {
-            if foreign_in_app {
+            if foreign_in_app && notarium_core::auth::PendingTaint::commits_on_error(&err) {
                 call.commit_external_read();
                 let _ = super::super::corpus::record_space_origin(call, &scope).await;
                 let _ = call.record_space_projects_witness(&scope.scope().space_id);

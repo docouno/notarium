@@ -168,13 +168,21 @@ pub trait SearchCarrierReadPort: Send + Sync {
     ) -> PortFuture<'a, Vec<(ChatThreadId, ThreadEntrySeq)>>;
 
     /// Prepare authorized candidate text without marking the caller's branch taint.
+    #[allow(clippy::type_complexity)]
     fn prepare_search_chat_hits<'a>(
         &'a self,
         authority: &'a ServiceAuthority,
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
-    ) -> PortFuture<'a, (Vec<HydratedChatHit>, bool)>;
+    ) -> PortFuture<
+        'a,
+        (
+            Vec<HydratedChatHit>,
+            bool,
+            Option<(ChatThreadId, ThreadEntrySeq)>,
+        ),
+    >;
 }
 
 impl SearchCarrierReadPort for CanonicalStore {
@@ -256,13 +264,21 @@ impl SearchCarrierReadPort for CanonicalStore {
         Box::pin(CanonicalStore::visible_chat_hit_keys(self, ctx, candidates))
     }
 
+    #[allow(clippy::type_complexity)]
     fn prepare_search_chat_hits<'a>(
         &'a self,
         authority: &'a ServiceAuthority,
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
-    ) -> PortFuture<'a, (Vec<HydratedChatHit>, bool)> {
+    ) -> PortFuture<
+        'a,
+        (
+            Vec<HydratedChatHit>,
+            bool,
+            Option<(ChatThreadId, ThreadEntrySeq)>,
+        ),
+    > {
         Box::pin(CanonicalStore::prepare_search_chat_hits(
             self, authority, ctx, candidates, limit,
         ))

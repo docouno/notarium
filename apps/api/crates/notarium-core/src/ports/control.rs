@@ -263,6 +263,9 @@ pub struct AgentEpisode {
     pub name: Option<String>,
     pub active_role: Option<AbilityRef>,
     pub project_hint: Option<FolderRef>,
+    /// Admitted Space ID of a stored `project_hint` that resolved as
+    /// `EpisodeDiagnostic::ProjectUnavailable` (never serialized to clients).
+    pub unavailable_project_space: Option<SpaceId>,
     pub updated_at_ms: i64,
     pub diagnostics: Vec<EpisodeDiagnostic>,
 }

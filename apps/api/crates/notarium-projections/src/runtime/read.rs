@@ -1194,7 +1194,7 @@ impl ProjectionEngine {
                     result => return finish_staged_boundary(&ctx, &staged, result),
                 }
             }
-            Err(stale())
+            unreachable!("retry loop always returns on attempt 2")
         })
         .await
     }
@@ -2075,7 +2075,6 @@ impl ViewGraphPort for ProjectionEngine {
                                 if result.rows.next.is_some() {
                                     self.reads.insert(state)?;
                                 }
-                                ctx.commit_staged_taint(&staged);
                                 Ok(result)
                             }
                             .await;
@@ -2084,7 +2083,7 @@ impl ViewGraphPort for ProjectionEngine {
                                 result => return finish_staged_boundary(&ctx, &staged, result),
                             }
                         }
-                        Err(stale())
+                        unreachable!("retry loop always returns on attempt 2")
                     }
                     ReadRequest::Continue { cursor } => {
                         let pre_permit = self
@@ -2101,33 +2100,19 @@ impl ViewGraphPort for ProjectionEngine {
                             )
                             .into());
                         }
+                        let Some(permit) = pre_permit else {
+                            return Err(DomainError::validation(ValidationReason::NotReady).into());
+                        };
                         let staged = ctx.with_staged_taint();
                         let res: Result<ViewResult, PortError> = async {
-                            let mut boundary_staged = false;
-                            if let Some(permit) = pre_permit {
-                                staged
-                                    .auth()
-                                    .check_space_boundary(permit.space())?
-                                    .commit(staged.auth());
-                                boundary_staged = true;
-                            }
+                            staged
+                                .auth()
+                                .check_space_boundary(permit.space())?
+                                .commit(staged.auth());
                             let state = self.reads.get(&cursor, &staged)?;
                             let RetainedQuery::View(query) = &state.query else {
                                 return Err(stale());
                             };
-                            if !boundary_staged {
-                                let live = state.cut.live.try_read()?;
-                                can_view_space_entry(
-                                    &live,
-                                    &staged,
-                                    &state.cut.root_folder_id,
-                                    true,
-                                )?;
-                                staged
-                                    .auth()
-                                    .check_space_boundary(live.space())?
-                                    .commit(staged.auth());
-                            }
                             let result = self
                                 .view_page(&staged, &state, query, Some(&cursor))
                                 .await?;
@@ -2190,7 +2175,6 @@ impl ProjectionEngine {
                                 if result.children.next.is_some() {
                                     self.reads.insert(state)?;
                                 }
-                                ctx.commit_staged_taint(&staged);
                                 Ok(result)
                             }
                             .await;
@@ -2199,7 +2183,7 @@ impl ProjectionEngine {
                                 result => return finish_staged_boundary(&ctx, &staged, result),
                             }
                         }
-                        Err(stale())
+                        unreachable!("retry loop always returns on attempt 2")
                     }
                     ReadRequest::Continue { cursor } => {
                         let pre_permit = self
@@ -2216,33 +2200,19 @@ impl ProjectionEngine {
                             )
                             .into());
                         }
+                        let Some(permit) = pre_permit else {
+                            return Err(DomainError::validation(ValidationReason::NotReady).into());
+                        };
                         let staged = ctx.with_staged_taint();
                         let res: Result<FolderPage, PortError> = async {
-                            let mut boundary_staged = false;
-                            if let Some(permit) = pre_permit {
-                                staged
-                                    .auth()
-                                    .check_space_boundary(permit.space())?
-                                    .commit(staged.auth());
-                                boundary_staged = true;
-                            }
+                            staged
+                                .auth()
+                                .check_space_boundary(permit.space())?
+                                .commit(staged.auth());
                             let state = self.reads.get(&cursor, &staged)?;
                             let RetainedQuery::Notes(query) = &state.query else {
                                 return Err(stale());
                             };
-                            if !boundary_staged {
-                                let live = state.cut.live.try_read()?;
-                                can_view_space_entry(
-                                    &live,
-                                    &staged,
-                                    &state.cut.root_folder_id,
-                                    false,
-                                )?;
-                                staged
-                                    .auth()
-                                    .check_space_boundary(live.space())?
-                                    .commit(staged.auth());
-                            }
                             let result = self
                                 .notes_page(&staged, &state, query, Some(&cursor))
                                 .await?;

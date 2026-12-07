@@ -1425,6 +1425,18 @@ async fn list_jobs_impl(
                 let srec = load_space_record(tx, &scope_in.space_id).await?;
                 srec.scope.check(&scope_in)?;
                 let mut page_taint = check_job_read_on_space(&auth, &srec.space)?;
+                if let ReadRequest::Continue { cursor } = &request {
+                    if let Err(err) = srec.scope.check(&cursor.scope) {
+                        page_taint.discard();
+                        return Err(err.into());
+                    }
+                    if cursor.version != 1 {
+                        page_taint.discard();
+                        return Err(
+                            DomainError::validation(ValidationReason::CursorScopeMismatch).into(),
+                        );
+                    }
+                }
                 let inner = async {
                     let (effective_read_id, base_cut, fingerprint, states, limit, after_key_opt) =
                         match request {
@@ -1462,13 +1474,6 @@ async fn list_jobs_impl(
                                 )
                             }
                             ReadRequest::Continue { cursor } => {
-                                srec.scope.check(&cursor.scope)?;
-                                if cursor.version != 1 {
-                                    return Err(DomainError::validation(
-                                        ValidationReason::CursorScopeMismatch,
-                                    )
-                                    .into());
-                                }
                                 let Some(retained) = job_reads.get(&cursor.effective_read) else {
                                     return Err(DomainError::validation(
                                         ValidationReason::CursorStale,

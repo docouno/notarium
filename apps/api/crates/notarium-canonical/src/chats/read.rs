@@ -89,11 +89,7 @@ fn authorize_chat_thread_header(
     space: &Space,
     thread: ThreadHeadRow,
 ) -> Result<(ChatThread, notarium_core::auth::PendingTaint), PortError> {
-    let taint_mask = if thread.tainted_mask != 0 {
-        u32::try_from(thread.tainted_mask).unwrap_or(notarium_core::auth::TAINT_EXTERNAL_SPACE)
-    } else {
-        0
-    };
+    let taint_mask = thread.taint_mask();
     let taint = auth.check_chat_thread_read_mask(
         space,
         &thread.thread_id,

@@ -4827,10 +4827,11 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
         "chat_backlinks_page target-Space InvalidCutoff must commit taint"
     );
 
-    // 4c2. Cross-Space `StructuralReadPort::hydrate` with a cut predating a hard-purge
-    //      erasure fence MUST fail `CursorStale` WITH cross-Space taint committed, and
-    //      `ReadRequest::Continue` with invalid `cursor.version` fails in Phase 0 (zero taint)
-    //      while post-boundary `CursorScopeMismatch` (wrong authority on a live cursor) taints.
+    // 4c2. `ReadRequest::Continue` with invalid `cursor.version` fails in Phase 0 (zero taint),
+    //      while post-boundary `CursorScopeMismatch` (wrong authority on a live cursor) and
+    //      unknown `effective_read` (`CursorStale`) on a foreign Space commit cross-Space taint;
+    //      and `StructuralReadPort::hydrate` with a future `projected_seq` fails `InvalidCutoff`
+    //      WITH cross-Space taint.
     {
         let mut cursor_open_page = runtime
             .engine()
@@ -4888,7 +4889,7 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
                 .list_notes(
                     diff_ctx,
                     ReadRequest::Continue {
-                        cursor: valid_cursor,
+                        cursor: valid_cursor.clone(),
                     },
                 )
                 .await;
@@ -4904,6 +4905,140 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
             assert!(
                 diff_grant_auth.taint().is_tainted(),
                 "post-boundary CursorScopeMismatch on live foreign cursor must commit taint"
+            );
+
+            // Unknown effective_read on an active foreign Space probes retained-read state
+            // and MUST fail CursorStale WITH cross-Space taint committed.
+            let mut missing_cursor = valid_cursor.clone();
+            missing_cursor.effective_read = EffectiveReadId::from_bytes(rand16());
+            let (auth_miss, ctx_miss) = make_cross_agent();
+            let miss_err = runtime
+                .engine()
+                .list_notes(
+                    ctx_miss,
+                    ReadRequest::Continue {
+                        cursor: missing_cursor.clone(),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    miss_err,
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+                ),
+                "unknown effective_read on active foreign Space must fail CursorStale, got {:?}",
+                miss_err.err()
+            );
+            assert!(
+                auth_miss.taint().is_tainted(),
+                "post-boundary CursorStale on active foreign Space must commit taint"
+            );
+
+            let (auth_vmiss, ctx_vmiss) = make_cross_agent();
+            let vmiss_err = runtime
+                .engine()
+                .query_view(
+                    ctx_vmiss,
+                    ReadRequest::Continue {
+                        cursor: missing_cursor,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    vmiss_err,
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+                ),
+                "query_view(Continue) unknown effective_read on active foreign Space must fail CursorStale, got {:?}",
+                vmiss_err.err()
+            );
+            assert!(
+                auth_vmiss.taint().is_tainted(),
+                "query_view(Continue) post-boundary CursorStale on active foreign Space must commit taint"
+            );
+
+            // Registration gap (`pre_permit == None` on an unregistered granted Space) must
+            // fail closed with `NotReady` and ZERO taint on both `list_notes(Continue)` and
+            // `query_view(Continue)` instead of probing retained reads without a live permit.
+            let unregistered_scope = HistoryScope {
+                space_id: SpaceId::from_bytes(rand16()),
+                incarnation: HistoryIncarnation::from_bytes(rand16()),
+            };
+            let make_unregistered_agent = || {
+                let principal = owner_a.auth().principal().clone();
+                let grant = SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                };
+                let grants = BTreeMap::from([
+                    (scope_a.space_id.clone(), grant.clone()),
+                    (unregistered_scope.space_id.clone(), grant),
+                ]);
+                let human = EngineAuthContext::for_human(VerifiedHuman::attest(
+                    principal,
+                    GrantId::from_bytes(rand16()),
+                    grants.clone(),
+                    true,
+                ));
+                let auth = human
+                    .for_agent_run(
+                        AgentRunId::from_bytes(rand16()),
+                        scope_a.space_id.clone(),
+                        ChatAudience::Personal,
+                        grants,
+                    )
+                    .unwrap();
+                let ctx =
+                    SpaceContext::new(auth.clone(), unregistered_scope.clone(), budget()).unwrap();
+                (auth, ctx)
+            };
+            let mut gap_cursor = valid_cursor;
+            gap_cursor.scope = unregistered_scope.clone();
+            let (auth_ln_gap, ctx_ln_gap) = make_unregistered_agent();
+            let ln_gap_err = runtime
+                .engine()
+                .list_notes(
+                    ctx_ln_gap,
+                    ReadRequest::Continue {
+                        cursor: gap_cursor.clone(),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    ln_gap_err,
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == notarium_core::error::ValidationReason::NotReady
+                ),
+                "list_notes(Continue) during registration gap must fail closed NotReady, got {:?}",
+                ln_gap_err.err()
+            );
+            assert!(
+                !auth_ln_gap.taint().is_tainted(),
+                "list_notes(Continue) registration-gap NotReady must leave BranchTaint untainted"
+            );
+
+            let (auth_qv_gap, ctx_qv_gap) = make_unregistered_agent();
+            let qv_gap_err = runtime
+                .engine()
+                .query_view(ctx_qv_gap, ReadRequest::Continue { cursor: gap_cursor })
+                .await;
+            assert!(
+                matches!(
+                    qv_gap_err,
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == notarium_core::error::ValidationReason::NotReady
+                ),
+                "query_view(Continue) during registration gap must fail closed NotReady, got {:?}",
+                qv_gap_err.err()
+            );
+            assert!(
+                !auth_qv_gap.taint().is_tainted(),
+                "query_view(Continue) registration-gap NotReady must leave BranchTaint untainted"
             );
         }
 
@@ -4921,12 +5056,17 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
             .hydrate(ctx_hyd, future_cut, vec![absent_note.clone()])
             .await;
         assert!(
-            hyd_err.is_err(),
-            "hydrate with future cut must fail closed, got {hyd_err:?}"
+            matches!(
+                hyd_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::InvalidCutoff
+            ),
+            "hydrate with future cut must fail InvalidCutoff, got {:?}",
+            hyd_err.err()
         );
         assert!(
             auth_hyd.taint().is_tainted(),
-            "cross-Space StructuralReadPort::hydrate failure after Space entry must commit taint"
+            "cross-Space StructuralReadPort::hydrate InvalidCutoff must commit taint"
         );
     }
 
@@ -5422,6 +5562,139 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
         auth_pc_neg.taint().is_tainted(),
         "project_note_counts non-zero cutoff + ResourceNotFound on foreign Space must commit BranchTaint"
     );
+
+    // 11. Cross-Space `StructuralReadPort::hydrate` with a cut predating a hard-purge
+    //     erasure fence MUST fail `CursorStale` WITH cross-Space taint committed, while
+    //     the paired primary-Space control fails `CursorStale` WITHOUT taint.
+    {
+        let purge_note_b = NoteId::from_bytes(rand16());
+        store
+            .create_note(
+                owner_b.clone(),
+                mutation(
+                    &owner_b,
+                    CreateNote {
+                        folder_page: false,
+                        note: purge_note_b.clone(),
+                        parent: None,
+                        slug: "erasure-fence-target-b".to_owned(),
+                        class: DocClass::UserDoc,
+                        carrier: "---\ntitle: Erasure Target B\n---\n\nbody\n".to_owned(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        sync(&store, &runtime, &scope_b).await;
+        let pre_purge_snap_b = runtime
+            .engine()
+            .acquire_snapshot(
+                owner_b.clone(),
+                CausalBasis::Await(AwaitWatermarks::default()),
+            )
+            .await
+            .unwrap();
+        let pre_purge_cut_b = pre_purge_snap_b.cut().clone();
+        drop(pre_purge_snap_b);
+        store
+            .delete_note(
+                owner_b.clone(),
+                mutation(
+                    &owner_b,
+                    DeleteNote {
+                        note: purge_note_b,
+                        disposition: DeleteDisposition::Purge,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        sync(&store, &runtime, &scope_b).await;
+
+        let (auth_purge_b, ctx_purge_b) = make_cross_agent();
+        let purge_b_err = runtime
+            .engine()
+            .hydrate(ctx_purge_b, pre_purge_cut_b, vec![absent_note.clone()])
+            .await;
+        assert!(
+            matches!(
+                purge_b_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+            ),
+            "hydrate on foreign Space with pre-purge cut must fail CursorStale, got {:?}",
+            purge_b_err.err()
+        );
+        assert!(
+            auth_purge_b.taint().is_tainted(),
+            "foreign-Space hydrate pre-purge CursorStale must commit cross-Space taint"
+        );
+
+        // Paired primary-Space control: same pre-purge CursorStale on caller's own primary
+        // Space must leave BranchTaint untainted.
+        let purge_note_a = NoteId::from_bytes(rand16());
+        store
+            .create_note(
+                owner_a.clone(),
+                mutation(
+                    &owner_a,
+                    CreateNote {
+                        folder_page: false,
+                        note: purge_note_a.clone(),
+                        parent: None,
+                        slug: "erasure-fence-target-a".to_owned(),
+                        class: DocClass::UserDoc,
+                        carrier: "---\ntitle: Erasure Target A\n---\n\nbody\n".to_owned(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        sync(&store, &runtime, &scope_a).await;
+        let pre_purge_snap_a = runtime
+            .engine()
+            .acquire_snapshot(
+                owner_a.clone(),
+                CausalBasis::Await(AwaitWatermarks::default()),
+            )
+            .await
+            .unwrap();
+        let pre_purge_cut_a = pre_purge_snap_a.cut().clone();
+        drop(pre_purge_snap_a);
+        store
+            .delete_note(
+                owner_a.clone(),
+                mutation(
+                    &owner_a,
+                    DeleteNote {
+                        note: purge_note_a,
+                        disposition: DeleteDisposition::Purge,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        sync(&store, &runtime, &scope_a).await;
+
+        let (auth_purge_a, ctx_purge_a) = make_three_space_agent_on_a();
+        let purge_a_err = runtime
+            .engine()
+            .hydrate(ctx_purge_a, pre_purge_cut_a, vec![absent_note])
+            .await;
+        assert!(
+            matches!(
+                purge_a_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+            ),
+            "hydrate on primary Space with pre-purge cut must fail CursorStale, got {:?}",
+            purge_a_err.err()
+        );
+        assert!(
+            !auth_purge_a.taint().is_tainted(),
+            "primary-Space hydrate pre-purge CursorStale must leave BranchTaint untainted"
+        );
+    }
 
     runtime.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();

@@ -162,10 +162,12 @@ async fn admit_proposal_targets(
             note_tools::authorize_note_write(&owner_scope, &owner_note.facts)?;
             note_tools::preflight_proposal(call, planning, call.tool, args)
                 .await
-                .inspect_err(|_| {
-                    call.commit_staged_taint();
-                    if *touched_foreign {
-                        call.commit_external_read();
+                .inspect_err(|err| {
+                    if notarium_core::auth::PendingTaint::commits_on_error(err) {
+                        call.commit_staged_taint();
+                        if *touched_foreign {
+                            call.commit_external_read();
+                        }
                     }
                 })
         }
@@ -222,7 +224,7 @@ async fn admit_proposal_targets(
             }
             .await;
             if let Err(err) = post_resolve {
-                if is_foreign {
+                if is_foreign && notarium_core::auth::PendingTaint::commits_on_error(&err) {
                     commit_foreign_project_miss(call, &precheck_scope).await;
                 }
                 return Err(err);
@@ -254,18 +256,11 @@ async fn admit_proposal_targets(
         ToolName::LinkMany => organize::validate_link_proposal_input(call.tool, args),
         ToolName::RememberAboutUser => {
             let parsed = MemoryArgs::parse(args.clone())?;
-            let pin = call
-                .auth
-                .pinned_write_space()
-                .ok_or(DomainError::ResourceNotFound)?;
-            if call
-                .auth
-                .spaces()
-                .get(pin)
-                .is_none_or(|grant| grant.project_root.is_some())
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
+            Box::pin(super::memory::admit_user_boundary(
+                call,
+                parsed.has_version_token(),
+            ))
+            .await?;
             let target = parsed
                 .resolve_target(call, ToolName::RememberAboutUser)
                 .await?;
@@ -273,8 +268,7 @@ async fn admit_proposal_targets(
                 .registry
                 .control
                 .inspect_memory_target(planning.account(), target, parsed.category().to_owned())
-                .await
-                .map_err(|err| call.collapse_hidden(err))?;
+                .await?;
             if is_foreign_space(&snapshot.scope.space_id) {
                 *touched_foreign = true;
             }
@@ -350,7 +344,7 @@ async fn admit_proposal_targets(
             }
             .await;
             if let Err(err) = post_resolve {
-                if is_foreign {
+                if is_foreign && notarium_core::auth::PendingTaint::commits_on_error(&err) {
                     commit_foreign_project_miss(call, &precheck_scope).await;
                 }
                 return Err(err);
@@ -392,8 +386,9 @@ pub(super) async fn prepare(
     ))
     .await
     {
-        if matches!(error, PortError::Domain(DomainError::ResourceNotFound))
-            && !call.auth.taint().is_tainted()
+        if !notarium_core::auth::PendingTaint::commits_on_error(&error)
+            || (matches!(error, PortError::Domain(DomainError::ResourceNotFound))
+                && !call.auth.taint().is_tainted())
         {
             call.rollback_egress(checkpoint);
         } else {

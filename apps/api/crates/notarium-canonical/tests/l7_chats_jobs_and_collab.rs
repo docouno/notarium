@@ -1680,7 +1680,56 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
     assert_eq!(clean_hits.len(), 1);
     assert_eq!(clean_hits[0].text, "untainted search entry");
     assert!(clean_truncated);
-    assert!(!clean_reader.auth().taint().is_tainted());
+    assert!(
+        clean_reader.auth().taint().is_tainted(),
+        "tainted lookahead witness setting clean_truncated=true must commit taint"
+    );
+    // Paired clean-overflow control: a second clean hit ahead of the tainted entry
+    // acts as the truncation witness at limit=1, keeping the caller untainted.
+    let second_clean_entry = store
+        .append_chat(
+            owner_ctx(&scope, owner.clone()),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    thread: clean_thread.clone(),
+                    parent: clean_entry.seq,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("second untainted search entry".into()),
+                    referenced_notes: vec![],
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let untainted_reader = owner_ctx(&scope, owner.clone());
+    let (untainted_hits, untainted_truncated) = store
+        .hydrate_live_visible_chat_hits(
+            &untainted_reader,
+            &[
+                (clean_thread.clone(), clean_entry.seq),
+                (clean_thread.clone(), second_clean_entry.seq),
+                (thread.clone(), inline_entry.seq),
+            ],
+            PageLimit::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(untainted_hits.len(), 1);
+    assert!(untainted_truncated);
+    assert!(
+        !untainted_reader.auth().taint().is_tainted(),
+        "clean lookahead witness at limit=1 must leave caller untainted"
+    );
     // `plan_searchable_chat_delta` fast-path: append-only returns `AppendOnly { stop_at }`
     // and `read_searchable_chat_entries_page_until` stops cleanly at `stop_at`.
     let before_append_cut = store.read_space(&scope.space_id).await.unwrap().last_seq;
