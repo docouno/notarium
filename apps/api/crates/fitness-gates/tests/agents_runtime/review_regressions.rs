@@ -1946,9 +1946,9 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
     assert!(
         shadowed_explicit_list
             .egress
-            .space_metadata
+            .skill_spaces
             .contains(&space_b.history.space_id),
-        "pg={pg}: foreign-Space shadowing must witness space_b in BranchEgressScope"
+        "pg={pg}: foreign-Space shadowing must witness space_b in BranchEgressScope.skill_spaces"
     );
     // Negative control: querying an unshadowed Instance ability without explicit `space`
     // must return it and leave a fresh AgentRun untainted.

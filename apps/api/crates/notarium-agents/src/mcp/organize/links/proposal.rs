@@ -160,16 +160,22 @@ pub(in crate::mcp) async fn plan_links(
     let mut observed = BTreeMap::<Source, RevisionId>::new();
     let mut planned = Vec::with_capacity(links.len());
     for link in links {
+        let item_checkpoint = provider.egress_checkpoint();
+        let mut item_non_primary_space: Option<notarium_core::ids::SpaceId> = None;
         let attempted = async {
             let source = NoteId::parse(&link.source)?;
             super::validate_single_link(&source, &link.edge)?;
             let (provider_scope, provider_note) = corpus::locate_note(provider, &source)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
+            if provider
+                .auth
+                .pinned_write_space()
+                .is_some_and(|pin| pin != &provider_scope.scope().space_id)
+            {
+                item_non_primary_space = Some(provider_scope.scope().space_id.clone());
+            }
             corpus::admit_provider_note_read(provider, &provider_scope, &provider_note)
-                .await
-                .map_err(|err| provider.collapse_hidden(err))?;
-            corpus::record_note_origin_by_id(provider, &provider_scope, &source)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
             let scope = call.space(provider_scope.scope().clone())?;
@@ -216,11 +222,33 @@ pub(in crate::mcp) async fn plan_links(
                         DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
                     ) =>
             {
+                provider.rollback_egress(item_checkpoint);
+                if let Some(ref space_id) = item_non_primary_space
+                    && notarium_core::auth::PendingTaint::commits_on_error(&PortError::Domain(
+                        error.clone(),
+                    ))
+                {
+                    provider.witness_foreign_space_error(
+                        space_id,
+                        super::super::super::ForeignSpaceWitnessKind::Metadata,
+                    )?;
+                }
                 planned.push(ProposalLink::Rejected {
                     error: error.code().to_owned(),
                 });
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                provider.rollback_egress(item_checkpoint);
+                if let Some(ref space_id) = item_non_primary_space
+                    && notarium_core::auth::PendingTaint::commits_on_error(&error)
+                {
+                    provider.witness_foreign_space_error(
+                        space_id,
+                        super::super::super::ForeignSpaceWitnessKind::Metadata,
+                    )?;
+                }
+                return Err(error);
+            }
         }
     }
     if planned

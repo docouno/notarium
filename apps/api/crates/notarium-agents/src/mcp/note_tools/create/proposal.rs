@@ -188,9 +188,6 @@ pub(in crate::mcp::note_tools) async fn prepare(
     )
     .await
     .map_err(|err| provider.collapse_hidden(err))?;
-    corpus::record_folder_origin(provider, &provider_scope, &project.reference)
-        .await
-        .map_err(|err| provider.collapse_hidden(err))?;
     let place = project_placement(owner, project, false).await?;
     let mut draft_plans = Vec::with_capacity(drafts.len());
     for (index, draft) in drafts.into_iter().enumerate() {
@@ -213,9 +210,6 @@ pub(in crate::mcp::note_tools) async fn prepare(
             )
             .await
             .map_err(|err| provider.collapse_hidden(err))?;
-            corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
-                .await
-                .map_err(|err| provider.collapse_hidden(err))?;
             let _ = corpus::authorize_folder_direct_write(
                 owner,
                 &place.write_scope,
@@ -231,6 +225,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
     }
     let mut steps = Vec::with_capacity(draft_plans.len());
     for plan in draft_plans {
+        let item_checkpoint = provider.egress_checkpoint();
         let proposed = async {
             let (draft, destination) = plan?;
             // Approval governs these exact create bytes. A title reference
@@ -257,11 +252,15 @@ pub(in crate::mcp::note_tools) async fn prepare(
                             | notarium_core::DomainError::RateLimited { .. }
                     ) =>
             {
+                provider.rollback_egress(item_checkpoint);
                 CreateStep::Invalid {
                     code: error.code().to_owned(),
                 }
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                provider.rollback_egress(item_checkpoint);
+                return Err(error);
+            }
         });
     }
     if !steps
@@ -269,6 +268,19 @@ pub(in crate::mcp::note_tools) async fn prepare(
         .any(|step| matches!(step, CreateStep::Ready(_)))
     {
         return Err(invalid(ValidationReason::InvalidQuery));
+    }
+    corpus::record_folder_origin(provider, &provider_scope, &place.project.reference)
+        .await
+        .map_err(|err| provider.collapse_hidden(err))?;
+    let mut witnessed_anchors = std::collections::BTreeSet::new();
+    for step in &steps {
+        if let CreateStep::Ready(draft) = step
+            && witnessed_anchors.insert(draft.destination.anchor.clone())
+        {
+            corpus::record_folder_origin(provider, &provider_scope, &draft.destination.anchor)
+                .await
+                .map_err(|err| provider.collapse_hidden(err))?;
+        }
     }
     Ok(ProposedCreates {
         project: place.project,

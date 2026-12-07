@@ -505,20 +505,16 @@ async fn admit_and_witness_foreign_ability_target(
         Err(err) if corpus::hidden(&err) => return Err(DomainError::ResourceNotFound.into()),
         Err(err) => return Err(err),
     }
-    call.commit_external_read();
-    let origin = if let Some(proj) = project.filter(|p| &p.space_id == space_id) {
-        corpus::record_folder_origin(call, &scope, proj).await
-    } else {
-        corpus::record_space_origin(call, &scope).await
-    };
-    if let Err(err) = origin {
+    call.witness_foreign_space_error(space_id, super::ForeignSpaceWitnessKind::Skill)?;
+    if let Some(proj) = project.filter(|p| &p.space_id == space_id)
+        && let Err(err) = corpus::record_folder_origin(call, &scope, proj).await
+    {
         return Err(if corpus::hidden(&err) {
             DomainError::ResourceNotFound.into()
         } else {
             err
         });
     }
-    call.record_skill_space_witness(space_id)?;
     Ok(scope)
 }
 
@@ -1670,77 +1666,72 @@ async fn witness_ambiguous_abilities(
     if !call.is_in_app() {
         return Ok(true);
     }
-    const MAX_EXACT_AMBIGUITY_WITNESSES: usize = 64;
-    if candidates.len() > MAX_EXACT_AMBIGUITY_WITNESSES {
-        let mut by_space: BTreeMap<SpaceId, Vec<&AbilitySummary>> = BTreeMap::new();
-        let mut first_system: Option<&AbilitySummary> = None;
-        for candidate in candidates {
-            match &candidate.reference.identity {
-                AbilityIdentity::System { .. } => {
-                    if first_system.is_none() {
-                        first_system = Some(candidate);
-                    }
-                }
-                AbilityIdentity::Note { note } => {
-                    by_space
-                        .entry(note.space_id.clone())
-                        .or_default()
-                        .push(candidate);
+    let mut by_space: BTreeMap<SpaceId, Vec<&AbilitySummary>> = BTreeMap::new();
+    let mut first_system: Option<&AbilitySummary> = None;
+    for candidate in candidates {
+        match &candidate.reference.identity {
+            AbilityIdentity::System { .. } => {
+                if first_system.is_none() {
+                    first_system = Some(candidate);
                 }
             }
+            AbilityIdentity::Note { note } => {
+                by_space
+                    .entry(note.space_id.clone())
+                    .or_default()
+                    .push(candidate);
+            }
         }
-        if let Some(sys) = first_system
-            && !record_omitted_skill_metadata(call, sys, space_cache).await?
-        {
+    }
+    let mut verified_spaces = Vec::with_capacity(by_space.len());
+    for (space_id, space_candidates) in by_space {
+        let Some(scope) = cached_space_ctx(call, &space_id, space_cache).await? else {
+            return Ok(false);
+        };
+        let sel = match call.provider_selection(&scope).await {
+            Ok(Some(sel)) => sel,
+            Ok(None) => return Ok(false),
+            Err(err) if corpus::hidden(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if !sel.policy.allowed_classes.contains(&DocClass::Skill) {
             return Ok(false);
         }
-        for (space_id, space_candidates) in by_space {
-            let Some(scope) = cached_space_ctx(call, &space_id, space_cache).await? else {
+        for candidate in space_candidates {
+            let Some(meta) = &candidate.metadata else {
                 return Ok(false);
             };
-            let sel = match call.provider_selection(&scope).await {
-                Ok(Some(sel)) => sel,
-                Ok(None) => return Ok(false),
-                Err(err) if corpus::hidden(&err) => return Ok(false),
-                Err(err) => return Err(err),
-            };
-            if !sel.policy.allowed_classes.contains(&DocClass::Skill) {
+            if sel
+                .project_only
+                .as_ref()
+                .is_some_and(|project| !meta.in_project(project))
+            {
                 return Ok(false);
             }
-            let can_witness_skill_space = !matches!(
-                call.auth.kind(),
-                notarium_core::auth::PrincipalKind::Keeper(_)
-            ) && (call.auth.is_instance_space(&space_id)
-                || (sel.project_only.is_none()
-                    && call
-                        .auth
-                        .spaces()
-                        .get(&space_id)
-                        .is_some_and(|grant| grant.project_root.is_none())));
-            if can_witness_skill_space {
-                if is_foreign_non_instance(call, &space_id) {
-                    call.commit_external_read();
-                }
-                call.record_skill_space_witness(&space_id)?;
-            } else {
-                for candidate in space_candidates
-                    .into_iter()
-                    .take(MAX_EXACT_AMBIGUITY_WITNESSES)
-                {
-                    if !Box::pin(record_omitted_skill_metadata(call, candidate, space_cache))
-                        .await?
-                    {
+            match notarium_core::classes::ClassEgressFence::provider_note_metadata(
+                meta,
+                scope.auth(),
+                &sel.policy,
+            ) {
+                Ok(_) => {}
+                Err(err) => {
+                    let err: PortError = err.into();
+                    if corpus::hidden(&err) {
                         return Ok(false);
                     }
+                    return Err(err);
                 }
             }
         }
-        return Ok(true);
+        verified_spaces.push(space_id);
     }
-    for candidate in candidates {
-        if !record_omitted_skill_metadata(call, candidate, space_cache).await? {
-            return Ok(false);
-        }
+    if let Some(sys) = first_system
+        && !record_omitted_skill_metadata(call, sys, space_cache).await?
+    {
+        return Ok(false);
+    }
+    for space_id in verified_spaces {
+        call.witness_foreign_space_error(&space_id, super::ForeignSpaceWitnessKind::Skill)?;
     }
     Ok(true)
 }

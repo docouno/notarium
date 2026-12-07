@@ -147,16 +147,7 @@ async fn placement(
             )
             .await?;
             if let Some(pre) = &precheck {
-                if pre.folder_page
-                    && tail.is_empty()
-                    && let Some(cover_id) = &anchor.cover_note
-                {
-                    Box::pin(corpus::record_note_origin_by_id(
-                        call,
-                        &read_scope,
-                        cover_id,
-                    ))
-                    .await?;
+                if pre.folder_page && tail.is_empty() && anchor.cover_note.is_some() {
                     return Err(DomainError::PathConflict {
                         target: PathTarget {
                             space_id: project.scope.space_id.clone(),
@@ -262,9 +253,6 @@ async fn project_placement(
         DocClass::UserDoc,
     )
     .await?;
-    if !is_trashed_replay {
-        corpus::record_folder_origin(call, &read_scope, &project.reference).await?;
-    }
     let facts = ResourceFacts {
         space,
         class: DocClass::UserDoc,
@@ -1162,6 +1150,7 @@ pub(super) async fn create_many(
     let mut created = Vec::with_capacity(input.notes.len());
     // Commit independently before treating any generated ID as a valid target.
     for (index, raw) in input.notes.into_iter().enumerate() {
+        let item_checkpoint = call.egress_checkpoint();
         match create_draft(call, &placement, index as u16, raw).await {
             Ok(item) => {
                 titles
@@ -1170,17 +1159,20 @@ pub(super) async fn create_many(
                     .insert(item.prepared.note.clone());
                 created.push(Ok(item));
             }
-            Err(error) => match batch_operational_error(LABEL, error, call.has_committed()) {
-                PortError::Domain(domain)
-                    if !matches!(
-                        domain,
-                        DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                    ) =>
-                {
-                    created.push(Err(domain));
+            Err(error) => {
+                call.rollback_egress(item_checkpoint);
+                match batch_operational_error(LABEL, error, call.has_committed()) {
+                    PortError::Domain(domain)
+                        if !matches!(
+                            domain,
+                            DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
+                        ) =>
+                    {
+                        created.push(Err(domain));
+                    }
+                    operational => return Err(operational),
                 }
-                operational => return Err(operational),
-            },
+            }
         }
     }
     let mut results = Vec::with_capacity(created.len());
@@ -1192,21 +1184,25 @@ pub(super) async fn create_many(
                 continue;
             }
         };
+        let link_checkpoint = call.egress_checkpoint();
         let (committed, link_error) =
             match resolve_batch_links(call, &placement, &draft, &titles).await {
                 Ok(Some(committed)) => (committed, None),
                 Ok(None) => (draft.committed, None),
-                Err(error) => match batch_operational_error(LABEL, error, true) {
-                    PortError::Domain(domain)
-                        if !matches!(
-                            domain,
-                            DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                        ) =>
-                    {
-                        (draft.committed, Some(domain.code()))
+                Err(error) => {
+                    call.rollback_egress(link_checkpoint);
+                    match batch_operational_error(LABEL, error, true) {
+                        PortError::Domain(domain)
+                            if !matches!(
+                                domain,
+                                DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
+                            ) =>
+                        {
+                            (draft.committed, Some(domain.code()))
+                        }
+                        operational => return Err(operational),
                     }
-                    operational => return Err(operational),
-                },
+                }
             };
         let mut value = result(call, &placement, &draft.prepared, committed, draft.parent).await?;
         if let Some(error) = link_error {

@@ -1388,9 +1388,6 @@ pub(in crate::mcp) async fn preflight_proposal(
     )
     .await
     .map_err(|err| provider.collapse_hidden(err))?;
-    corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
-        .await
-        .map_err(|err| provider.collapse_hidden(err))?;
     super::authorize_proposal_note_class(note.facts.class)?;
     let _ = corpus::authorize_folder_direct_write(
         owner,
@@ -1458,9 +1455,6 @@ async fn observe_note_for_proposal(
         corpus::admit_note_metadata_write(provider, &provider_scope, &before.metadata)
             .await
             .map_err(|err| provider.collapse_hidden(err))?;
-        corpus::record_note_origin_by_id(provider, &provider_scope, note)
-            .await
-            .map_err(|err| provider.collapse_hidden(err))?;
         let revision = before.metadata.revision().clone();
         (revision, None, Some(before))
     };
@@ -1483,6 +1477,11 @@ async fn observe_note_for_proposal(
             lineage: None,
         }
         .into());
+    }
+    if !read_document {
+        corpus::record_note_origin_by_id(provider, &provider_scope, note)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
     }
     let route = NoteRoute {
         scope: scope.scope().clone(),
@@ -1567,9 +1566,6 @@ pub(in crate::mcp) async fn plan_proposal(
             )
             .await
             .map_err(|err| provider.collapse_hidden(err))?;
-            corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
-                .await
-                .map_err(|err| provider.collapse_hidden(err))?;
             super::authorize_proposal_note_class(class)?;
             let _ = corpus::authorize_folder_direct_write(
                 owner,
@@ -1579,6 +1575,9 @@ pub(in crate::mcp) async fn plan_proposal(
                 class,
             )
             .await?;
+            corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
+                .await
+                .map_err(|err| provider.collapse_hidden(err))?;
             PreparedNoteAction::Move {
                 route,
                 destination,

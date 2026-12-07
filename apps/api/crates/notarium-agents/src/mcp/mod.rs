@@ -412,6 +412,19 @@ impl ToolRegistry {
             .map_err(|failure| failure.error)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn call_personal_tool_with_egress_for_test(
+        &self,
+        ctx: McpInvocationContext,
+        binding: PersonalToolInvocation,
+        name: &str,
+        args: Value,
+    ) -> Result<McpToolResult, Box<(PortError, BranchEgressScope)>> {
+        Box::pin(self.call(ctx, name, args, Some(binding)))
+            .await
+            .map_err(|failure| Box::new((failure.error, failure.egress)))
+    }
+
     pub(crate) async fn call_personal_tool_for_runtime(
         &self,
         ctx: McpInvocationContext,
@@ -589,6 +602,7 @@ impl ToolRegistry {
             deadline,
             cancellation,
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
+            preserve_error_egress: std::sync::atomic::AtomicBool::new(false),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             pending_retrieval: std::sync::Mutex::new(None),
@@ -877,6 +891,7 @@ impl ToolRegistry {
                 // failed: preserve staged cross-Space taint and keep `call.egress`
                 // intact for the returned `ToolCallFailure`.
                 caller_taint.merge(call.auth.taint());
+                call.preserve_egress_on_transient_error();
                 result = Err(error);
             }
 
@@ -917,10 +932,15 @@ impl ToolRegistry {
             let _ = call.take_egress();
         }
         result.map_err(|error| {
-            Box::new(ToolCallFailure {
-                error,
-                egress: call.take_egress(),
-            })
+            let egress = if !notarium_core::auth::PendingTaint::commits_on_error(&error)
+                && !call.preserves_error_egress()
+            {
+                let _ = call.take_egress();
+                BranchEgressScope::default()
+            } else {
+                call.take_egress()
+            };
+            Box::new(ToolCallFailure { error, egress })
         })
     }
 }
@@ -998,6 +1018,12 @@ pub(super) struct NarrowedSpace {
     pub project_only: Option<FolderRef>,
 }
 
+pub(super) enum ForeignSpaceWitnessKind {
+    Metadata,
+    Projects,
+    Skill,
+}
+
 struct ToolCallContext<'a> {
     registry: &'a ToolRegistry,
     auth: EngineAuthContext,
@@ -1011,6 +1037,7 @@ struct ToolCallContext<'a> {
     deadline: Instant,
     cancellation: Cancellation,
     egress: std::sync::Mutex<BranchEgressScope>,
+    preserve_error_egress: std::sync::atomic::AtomicBool,
     selection_cache: SelectionCache,
     tentative_plans: std::sync::Mutex<Vec<CommandKey>>,
     pending_retrieval: std::sync::Mutex<Option<notarium_core::ports::AgentRetrieval>>,
@@ -1201,6 +1228,7 @@ impl<'a> ToolCallContext<'a> {
             deadline: self.deadline,
             cancellation: self.cancellation.clone(),
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
+            preserve_error_egress: std::sync::atomic::AtomicBool::new(false),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             pending_retrieval: std::sync::Mutex::new(None),
@@ -1238,6 +1266,7 @@ impl<'a> ToolCallContext<'a> {
             deadline: deadline_from(budget.remaining),
             cancellation: budget.cancellation,
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
+            preserve_error_egress: std::sync::atomic::AtomicBool::new(false),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             pending_retrieval: std::sync::Mutex::new(None),
@@ -1765,14 +1794,24 @@ impl<'a> ToolCallContext<'a> {
         std::mem::take(&mut *guard)
     }
 
-    fn egress_checkpoint(&self) -> BranchEgressScope {
+    pub(super) fn preserve_egress_on_transient_error(&self) {
+        self.preserve_error_egress
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn preserves_error_egress(&self) -> bool {
+        self.preserve_error_egress
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn egress_checkpoint(&self) -> BranchEgressScope {
         self.egress
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .clone()
     }
 
-    fn rollback_egress(&self, checkpoint: BranchEgressScope) {
+    pub(super) fn rollback_egress(&self, checkpoint: BranchEgressScope) {
         let mut guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
         *guard = checkpoint;
     }
@@ -1836,6 +1875,15 @@ impl<'a> ToolCallContext<'a> {
         })
     }
 
+    pub(super) fn record_space_metadata_witness(
+        &self,
+        space_id: &SpaceId,
+    ) -> Result<(), PortError> {
+        self.record_egress_with(Some(space_id), |scope| {
+            scope.space_metadata.insert(space_id.clone());
+        })
+    }
+
     pub(super) fn record_space_projects_witness(
         &self,
         space_id: &SpaceId,
@@ -1845,10 +1893,35 @@ impl<'a> ToolCallContext<'a> {
         })
     }
 
-    fn record_skill_space_witness(&self, space_id: &SpaceId) -> Result<(), PortError> {
+    pub(super) fn record_skill_space_witness(&self, space_id: &SpaceId) -> Result<(), PortError> {
         self.record_egress_with(Some(space_id), |scope| {
             scope.skill_spaces.insert(space_id.clone());
         })
+    }
+
+    /// Unified Space-level error witness for consented foreign Spaces under
+    /// `InAppProvider`. Never emits Space-wide witnesses on the primary Space
+    /// or on `Keeper` principals.
+    pub(super) fn witness_foreign_space_error(
+        &self,
+        space_id: &SpaceId,
+        kind: ForeignSpaceWitnessKind,
+    ) -> Result<(), PortError> {
+        if !self.is_in_app()
+            || self.auth.pinned_write_space() == Some(space_id)
+            || matches!(self.auth.kind(), PrincipalKind::Keeper(_))
+        {
+            return Ok(());
+        }
+        if !self.auth.is_instance_space(space_id) {
+            self.commit_external_read();
+        }
+        self.preserve_egress_on_transient_error();
+        match kind {
+            ForeignSpaceWitnessKind::Metadata => self.record_space_metadata_witness(space_id),
+            ForeignSpaceWitnessKind::Projects => self.record_space_projects_witness(space_id),
+            ForeignSpaceWitnessKind::Skill => self.record_skill_space_witness(space_id),
+        }
     }
 
     fn record_system_ability(&self, _ability: &str) -> Result<(), PortError> {

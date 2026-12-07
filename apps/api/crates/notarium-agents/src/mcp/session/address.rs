@@ -253,23 +253,10 @@ pub(in super::super) async fn resolve_project(
         Ok(project) => project,
         Err(err) => {
             if foreign_in_app && notarium_core::auth::PendingTaint::commits_on_error(&err) {
-                call.commit_external_read();
-                let project_root = scope
-                    .auth()
-                    .spaces()
-                    .get(&scope.scope().space_id)
-                    .and_then(|grant| grant.project_root.clone());
-                if let Some(root) = project_root {
-                    let folder_ref = FolderRef {
-                        space_id: scope.scope().space_id.clone(),
-                        folder_id: root,
-                    };
-                    let _ =
-                        super::super::corpus::record_folder_origin(call, &scope, &folder_ref).await;
-                } else {
-                    let _ = super::super::corpus::record_space_origin(call, &scope).await;
-                    let _ = call.record_space_projects_witness(&scope.scope().space_id);
-                }
+                call.witness_foreign_space_error(
+                    &scope.scope().space_id,
+                    super::super::ForeignSpaceWitnessKind::Projects,
+                )?;
             }
             return Err(err);
         }
@@ -308,23 +295,10 @@ pub(in super::super) async fn project_for_folder(
         Ok(item) => item,
         Err(err) => {
             if foreign_in_app && notarium_core::auth::PendingTaint::commits_on_error(&err) {
-                call.commit_external_read();
-                let project_root = scope
-                    .auth()
-                    .spaces()
-                    .get(&scope.scope().space_id)
-                    .and_then(|grant| grant.project_root.clone());
-                if let Some(root) = project_root {
-                    let folder_ref = FolderRef {
-                        space_id: scope.scope().space_id.clone(),
-                        folder_id: root,
-                    };
-                    let _ =
-                        super::super::corpus::record_folder_origin(call, &scope, &folder_ref).await;
-                } else {
-                    let _ = super::super::corpus::record_space_origin(call, &scope).await;
-                    let _ = call.record_space_projects_witness(&scope.scope().space_id);
-                }
+                call.witness_foreign_space_error(
+                    &scope.scope().space_id,
+                    super::super::ForeignSpaceWitnessKind::Projects,
+                )?;
             }
             return Err(err);
         }

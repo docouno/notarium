@@ -37,7 +37,8 @@ approvals require explicit review before a provider call.
 
 Read-only queries and fast-path credential resolution (`ControlStore::read()`)
 use inline read-only transactions (`BEGIN DEFERRED` on SQLite read pool,
-`BEGIN TRANSACTION READ ONLY` on PostgreSQL) without acquiring the backup writer
+`BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` on PostgreSQL)
+without acquiring the backup writer
 fence or row locks, and `ControlCatalogPort` calls run outside all `ControlStore`
 read and write transactions. Admitted mutations (`ControlStore::write()`) wait in
 a bounded 64-entry queue for an active writer slot (one serialized local writer on

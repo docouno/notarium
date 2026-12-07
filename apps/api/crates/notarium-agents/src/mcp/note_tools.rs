@@ -84,12 +84,7 @@ async fn observe_note_with_class(
         corpus::locate_note_preflight(call, note).await?
     };
     corpus::admit_note_write(call, &scope, &catalog).await?;
-    if let Err(err) = authorize_note_write(&scope, &catalog.facts) {
-        if call.is_in_app() && !matches!(err, PortError::Domain(DomainError::ResourceNotFound)) {
-            Box::pin(corpus::record_note_origin_by_id(call, &scope, note)).await?;
-        }
-        return Err(err);
-    }
+    authorize_note_write(&scope, &catalog.facts)?;
     let current = metadata_snapshot(
         call,
         &scope,
@@ -101,11 +96,6 @@ async fn observe_note_with_class(
     if current.metadata.lifecycle() != Lifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if matches!(call.target, EgressTarget::InAppProvider { .. })
-        && call.tool != ToolName::DeleteNote
-    {
-        corpus::note_metadata(call, &scope, &current.metadata).await?;
-    }
     let revision = current.metadata.revision().clone();
     if expected.is_some_and(|expected| expected != &revision) {
         return Err(DomainError::RevisionConflict {
@@ -113,6 +103,11 @@ async fn observe_note_with_class(
             lineage: None,
         }
         .into());
+    }
+    if matches!(call.target, EgressTarget::InAppProvider { .. })
+        && call.tool != ToolName::DeleteNote
+    {
+        corpus::note_metadata(call, &scope, &current.metadata).await?;
     }
     Ok((
         NoteRoute {
@@ -417,12 +412,7 @@ async fn route_inner(
         match corpus::note_in_space(call, &scope, &route.note).await {
             Ok(catalog) => {
                 corpus::admit_note_write(call, &scope, &catalog).await?;
-                if let Err(err) = authorize_note_write(&scope, &catalog.facts) {
-                    if !matches!(err, PortError::Domain(DomainError::ResourceNotFound)) {
-                        corpus::record_note_origin_by_id(call, &scope, &route.note).await?;
-                    }
-                    return Err(err);
-                }
+                authorize_note_write(&scope, &catalog.facts)?;
             }
             Err(PortError::Domain(DomainError::ResourceNotFound)) if replayed => {
                 let observed = metadata_snapshot(
@@ -582,8 +572,8 @@ fn preconditions(route: &NoteRoute) -> Preconditions {
 async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Value, PortError> {
     let route = route_for_delete(call, &input.note).await?;
     let scope = call.space(route.scope.clone())?;
-    if matches!(call.target, EgressTarget::InAppProvider { .. })
-        && let Ok(observed) = metadata_snapshot(
+    let parent_id = if matches!(call.target, EgressTarget::InAppProvider { .. }) {
+        metadata_snapshot(
             call,
             &scope,
             &route.note,
@@ -591,18 +581,11 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
             CausalBasis::Await(Default::default()),
         )
         .await
-        && let Some(parent_id) = observed.parent
-    {
-        let parent_ref = FolderRef {
-            space_id: scope.scope().space_id.clone(),
-            folder_id: parent_id,
-        };
-        if let Err(error) = corpus::record_folder_origin(call, &scope, &parent_ref).await
-            && !corpus::hidden(&error)
-        {
-            return Err(error);
-        }
-    }
+        .ok()
+        .and_then(|observed| observed.parent)
+    } else {
+        None
+    };
     let command = Mutation {
         identity: call.command_identity(&route.scope, "trash_note", 0),
         preconditions: preconditions(&route),
@@ -617,6 +600,17 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
         .delete_note(call.corpus_writer(scope.clone()).await?, command)
         .await?;
     call.mark_committed();
+    if let Some(parent_id) = parent_id {
+        let parent_ref = FolderRef {
+            space_id: scope.scope().space_id.clone(),
+            folder_id: parent_id,
+        };
+        if let Err(error) = corpus::record_folder_origin(call, &scope, &parent_ref).await
+            && !corpus::hidden(&error)
+        {
+            return Err(post_commit_error("notarium.mcp.note-receipt.v1", error));
+        }
+    }
     receipt_result(call, scope, &route.note, committed, "trashed").await
 }
 
@@ -693,8 +687,7 @@ async fn admit_destination_anchor(
         &anchor.ancestor_folders,
         class,
     )
-    .await?;
-    corpus::record_folder_origin(call, scope, &anchor.reference).await
+    .await
 }
 
 fn normalized_prefix_digest(segments: &[&str]) -> notarium_core::ids::ContentDigest {

@@ -340,9 +340,6 @@ async fn plan_link_located(
     let source = note.reference.note_id.clone();
     validate_single_link(&source, edge)?;
     corpus::admit_note_write(call, &scope, &note).await?;
-    if provider.is_none() {
-        corpus::record_note_origin_by_id(call, &scope, &source).await?;
-    }
     super::super::note_tools::authorize_note_write(&scope, &note.facts)?;
     let target = resolve(
         call,
@@ -371,9 +368,6 @@ async fn plan_link_located(
                 .space(scope.scope().clone())
                 .map_err(|err| provider.collapse_hidden(err))?;
             corpus::admit_note_metadata_write(provider, &provider_scope, &snap.metadata)
-                .await
-                .map_err(|err| provider.collapse_hidden(err))?;
-            corpus::record_note_origin_by_id(provider, &provider_scope, &source)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
         }
@@ -413,6 +407,16 @@ async fn plan_link_located(
             }
         }
         Target::Stable { .. } => (),
+    }
+    if let Some(provider) = provider
+        && source_snapshot.is_some()
+    {
+        let provider_scope = provider
+            .space(scope.scope().clone())
+            .map_err(|err| provider.collapse_hidden(err))?;
+        corpus::record_note_origin_by_id(provider, &provider_scope, &source)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
     }
     Ok(LinkPlan {
         scope: scope.scope().clone(),
@@ -478,14 +482,7 @@ async fn authorize(
     let source_class = match corpus::note_in_space_preflight(call, scope, &plan.source).await {
         Ok(source) => {
             corpus::admit_note_write(call, scope, &source).await?;
-            if let Err(err) = super::super::note_tools::authorize_note_write(scope, &source.facts) {
-                if call.is_in_app()
-                    && !matches!(err, PortError::Domain(DomainError::ResourceNotFound))
-                {
-                    corpus::record_note_origin_by_id(call, scope, &plan.source).await?;
-                }
-                return Err(err);
-            }
+            super::super::note_tools::authorize_note_write(scope, &source.facts)?;
             source.facts.class
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_trashed_replay => {
@@ -862,6 +859,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         let label = format!("link-route-{ordinal}");
         let observe_rev = source_counts.get(&input.source).copied().unwrap_or(0) == 1
             && input.edge.to_title.is_some();
+        let item_checkpoint = call.egress_checkpoint();
         let planned = async {
             let (journaled, replayed): (JournaledLinkPlan, bool) = call
                 .journal_plan(&label, || async {
@@ -887,10 +885,12 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
                 ) =>
             {
+                call.rollback_egress(item_checkpoint);
                 call.abort_tentative_key(call.command_key(&label, 0)).await;
                 results[index] = Some(json!({"index": index, "ok": false, "error": error.code()}));
             }
             Err(error) => {
+                call.rollback_egress(item_checkpoint);
                 return Err(error);
             }
         }

@@ -230,606 +230,421 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             }
         };
     }
-    if let Some(previous) = &previous
-        && let Err(error) = scope.scope().check(&previous.scope)
-    {
-        if foreign_space && targeted_project {
-            call.commit_external_read();
+    let err_checkpoint = call.egress_checkpoint();
+    let has_previous = previous.is_some();
+    let outcome: Result<Value, PortError> = async {
+        if let Some(previous) = &previous {
+            scope.scope().check(&previous.scope)?;
         }
-        return Err(error.into());
-    }
-    if foreign_space && targeted_project {
-        // Targeting a consented foreign project (explicitly or via episode
-        // project_hint) observes that Space even when the resulting listing is empty.
-        call.auth.taint().mark_external_read();
-        if !external && let Some(project) = &target.project {
-            match corpus::record_folder_origin(call, &scope, project).await {
-                Ok(()) => {}
-                Err(error) if corpus::hidden(&error) => {
-                    if previous.is_some() {
-                        call.commit_external_read();
+        if foreign_space && targeted_project {
+            // Targeting a consented foreign project (explicitly or via episode
+            // project_hint) observes that Space even when the resulting listing is empty.
+            call.auth.taint().mark_external_read();
+            if !external && let Some(project) = &target.project {
+                match corpus::record_folder_origin(call, &scope, project).await {
+                    Ok(()) => {}
+                    Err(error) if corpus::hidden(&error) => {
+                        if has_previous {
+                            return Err(invalid(ValidationReason::CursorStale));
+                        }
+                        return Ok(empty(external));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let folder =
+            match directory(call, &target, &scope, &alias_base_scope, &cleaned_path).await? {
+                Some(folder) => folder,
+                None => {
+                    if has_previous {
                         return Err(invalid(ValidationReason::CursorStale));
+                    }
+                    if foreign_space && args.path.is_some() {
+                        call.auth.taint().mark_external_read();
+                        call.record_space_metadata_witness(&scope.scope().space_id)?;
                     }
                     return Ok(empty(external));
                 }
-                Err(error) => {
-                    call.commit_external_read();
-                    return Err(error);
-                }
-            }
-        }
-    }
-    let has_previous = previous.is_some();
-    let folder = match directory(call, &target, &scope, &alias_base_scope, &cleaned_path).await {
-        Ok(Some(folder)) => folder,
-        Ok(None) => {
-            if foreign_space && (args.path.is_some() || (targeted_project && has_previous)) {
-                call.commit_external_read();
-            }
-            if has_previous {
-                return Err(invalid(ValidationReason::CursorStale));
-            }
-            return Ok(empty(external));
-        }
-        Err(error) => {
-            commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-            return Err(error);
-        }
-    };
-    if let Err(error) = corpus::admit_folder_boundary(
-        call,
-        &scope,
-        &folder.reference,
-        &folder.ancestor_folders,
-        None,
-    )
-    .await
-    {
-        if corpus::hidden(&error) {
-            if has_previous {
-                if foreign_space && targeted_project {
-                    call.commit_external_read();
-                }
-                return Err(invalid(ValidationReason::CursorStale));
-            }
-            return Ok(empty(external));
-        }
-        commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-        return Err(error);
-    }
-    if foreign_space && (!args.fields.is_empty() || args.path.is_some()) {
-        call.commit_external_read();
-    }
-    let auth = scope.auth();
-    let grant = auth
-        .spaces()
-        .get(&folder.reference.space_id)
-        .ok_or(DomainError::ResourceNotFound)?;
-    let receiver = match &call.target {
-        EgressTarget::ExternalMcp => None,
-        EgressTarget::InAppProvider {
-            provider,
-            model,
-            primary_project,
-        } => Some((provider, model, primary_project)),
-    };
-    let audience_tag = match auth.chat_audience() {
-        None => 0u8,
-        Some(ChatAudience::Personal) => 1u8,
-        Some(ChatAudience::Shared) => 2u8,
-    };
-    let encoded = serde_json::to_vec(&(
-        auth.principal(),
-        command_actor(auth),
-        auth.bearer_scope(),
-        audience_tag,
-        receiver,
-        grant.role,
-        &grant.read_classes,
-        &grant.write_classes,
-        &grant.project_root,
-        &target.project,
-        &folder.reference,
-        &filter_key,
-        &tag,
-        limit.get(),
-    ))
-    .map_err(|_| invalid(ValidationReason::InvalidState))?;
-    let fingerprint = ContentDigest::from_bytes(*blake3::hash(&encoded).as_bytes());
-    if let Some(previous) = &previous
-        && (previous.folder != folder.reference || previous.fingerprint != fingerprint)
-    {
-        if foreign_space && targeted_project {
-            call.commit_external_read();
-        }
-        return Err(invalid(ValidationReason::CursorScopeMismatch));
-    }
-    let folder_info = match corpus::folder_metadata(call, &scope, &folder).await {
-        Ok(info) => info,
-        Err(error) if corpus::hidden(&error) => {
-            if args.cursor.is_some() {
-                if foreign_space && targeted_project {
-                    call.commit_external_read();
-                }
-                return Err(invalid(ValidationReason::CursorStale));
-            }
-            return Ok(empty(external));
-        }
-        Err(error) => {
-            commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-            return Err(error);
-        }
-    };
-
-    let request = if let Some(previous) = &previous {
-        previous
-            .notes
-            .clone()
-            .map(|cursor| ReadRequest::Continue { cursor })
-    } else {
-        let filter = if args.fields.is_empty() || (!external && !allow_user_doc) {
-            args.fields.compile(&BTreeMap::new())?
-        } else {
-            let schema = call
-                .registry
-                .engine
-                .space_schema(call.refresh_space(&scope)?)
-                .await?;
-            args.fields.compile(&schema)?
-        };
-        Some(ReadRequest::Open {
-            query: NoteQuery {
-                folder: Some(folder.reference.folder_id.clone()),
-                recursive: false,
-                classes: [DocClass::UserDoc].into(),
-                lifecycle: LifecycleMask::Active,
-                filter,
-                tag: tag.clone(),
-                sort: SortSpec::default(),
-                limit,
-            },
-            causal: target.causal(),
-        })
-    };
-    let mut items = Vec::new();
-    let mut next_notes = None;
-    let mut incomplete = false;
-    let mut total = if external {
-        previous.as_ref().and_then(|cursor| cursor.total)
-    } else {
-        None
-    };
-    if allow_user_doc && let Some(request) = request {
-        let refreshed_scope = match call.refresh_space(&scope) {
-            Ok(s) => s,
-            Err(error) => {
-                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-                return Err(error);
-            }
-        };
-        let page = match call
-            .registry
-            .engine
-            .list_notes(refreshed_scope, request)
-            .await
+            };
+        if let Err(error) = corpus::admit_folder_boundary(
+            call,
+            &scope,
+            &folder.reference,
+            &folder.ancestor_folders,
+            None,
+        )
+        .await
         {
-            Ok(page) => page,
-            Err(error) => {
-                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-                return Err(error);
-            }
-        };
-        if let Err(error) = scope.scope().check(&page.children.scope) {
-            let error: PortError = error.into();
-            commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-            return Err(error);
-        }
-        if page.folder != folder.reference || page.children.items.len() > usize::from(limit.get()) {
-            let error = invalid(ValidationReason::InvalidState);
-            commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-            return Err(error);
-        }
-        if external {
-            total = Some(page.total);
-        }
-        incomplete = page.children.incomplete;
-        next_notes = page.children.next;
-        for card in page.children.items {
-            let metadata = card.document.provenance();
-            if metadata.class() != DocClass::UserDoc
-                || folder.cover_note.as_ref() == Some(&metadata.reference().note_id)
-            {
-                continue;
-            }
-            match corpus::note_metadata(call, &scope, metadata).await {
-                Ok(()) => items.push(json!({
-                    "noteId": metadata.reference().note_id,
-                    "versionToken": metadata.revision(),
-                    "title": card.title,
-                    "path": card.path,
-                    "tags": card.tags,
-                    "viewType": card.view_type,
-                })),
-                Err(error) if corpus::hidden(&error) => (),
-                Err(error) => {
-                    commit_post_target_err(
-                        call,
-                        foreign_space,
-                        targeted_project,
-                        has_previous,
-                        &error,
-                    );
-                    return Err(error);
+            if corpus::hidden(&error) {
+                if has_previous {
+                    return Err(invalid(ValidationReason::CursorStale));
                 }
+                if foreign_space && args.path.is_some() {
+                    call.auth.taint().mark_external_read();
+                    call.record_space_metadata_witness(&scope.scope().space_id)?;
+                }
+                return Ok(empty(external));
             }
+            return Err(error);
         }
-        if !external && let Some(mut peek_cursor) = next_notes.clone() {
-            const MAX_OVERFLOW_PEEK_PAGES: usize = 16;
-            let mut admitted_next = None;
-            let mut reached_end = false;
-            for _ in 0..MAX_OVERFLOW_PEEK_PAGES {
-                let refreshed_scope = match call.refresh_space(&scope) {
-                    Ok(s) => s,
-                    Err(error) => {
-                        commit_post_target_err(
-                            call,
-                            foreign_space,
-                            targeted_project,
-                            has_previous,
-                            &error,
-                        );
-                        return Err(error);
-                    }
-                };
-                let peek = match call
+        if foreign_space && (!args.fields.is_empty() || args.path.is_some()) {
+            call.auth.taint().mark_external_read();
+        }
+        let auth = scope.auth();
+        let grant = auth
+            .spaces()
+            .get(&folder.reference.space_id)
+            .ok_or(DomainError::ResourceNotFound)?;
+        let receiver = match &call.target {
+            EgressTarget::ExternalMcp => None,
+            EgressTarget::InAppProvider {
+                provider,
+                model,
+                primary_project,
+            } => Some((provider, model, primary_project)),
+        };
+        let audience_tag = match auth.chat_audience() {
+            None => 0u8,
+            Some(ChatAudience::Personal) => 1u8,
+            Some(ChatAudience::Shared) => 2u8,
+        };
+        let encoded = serde_json::to_vec(&(
+            auth.principal(),
+            command_actor(auth),
+            auth.bearer_scope(),
+            audience_tag,
+            receiver,
+            grant.role,
+            &grant.read_classes,
+            &grant.write_classes,
+            &grant.project_root,
+            &target.project,
+            &folder.reference,
+            &filter_key,
+            &tag,
+            limit.get(),
+        ))
+        .map_err(|_| invalid(ValidationReason::InvalidState))?;
+        let fingerprint = ContentDigest::from_bytes(*blake3::hash(&encoded).as_bytes());
+        if let Some(previous) = &previous
+            && (previous.folder != folder.reference || previous.fingerprint != fingerprint)
+        {
+            return Err(invalid(ValidationReason::CursorScopeMismatch));
+        }
+        let folder_info = match corpus::folder_metadata(call, &scope, &folder).await {
+            Ok(info) => info,
+            Err(error) if corpus::hidden(&error) => {
+                if args.cursor.is_some() {
+                    return Err(invalid(ValidationReason::CursorStale));
+                }
+                if foreign_space && (!args.fields.is_empty() || args.path.is_some()) {
+                    call.record_space_metadata_witness(&scope.scope().space_id)?;
+                }
+                return Ok(empty(external));
+            }
+            Err(error) => return Err(error),
+        };
+
+        let request = if let Some(previous) = &previous {
+            previous
+                .notes
+                .clone()
+                .map(|cursor| ReadRequest::Continue { cursor })
+        } else {
+            let filter = if args.fields.is_empty() || (!external && !allow_user_doc) {
+                args.fields.compile(&BTreeMap::new())?
+            } else {
+                let schema = call
                     .registry
                     .engine
-                    .list_notes(
-                        refreshed_scope,
-                        ReadRequest::Continue {
-                            cursor: peek_cursor.clone(),
-                        },
-                    )
-                    .await
-                {
-                    Ok(page) => page,
-                    Err(error) => {
-                        commit_post_target_err(
-                            call,
-                            foreign_space,
-                            targeted_project,
-                            has_previous,
-                            &error,
-                        );
-                        return Err(error);
-                    }
-                };
-                if let Err(error) = scope.scope().check(&peek.children.scope) {
-                    let error: PortError = error.into();
-                    commit_post_target_err(
-                        call,
-                        foreign_space,
-                        targeted_project,
-                        has_previous,
-                        &error,
-                    );
-                    return Err(error);
-                }
-                if peek.folder != folder.reference
-                    || peek.children.items.len() > usize::from(limit.get())
-                {
-                    let error = invalid(ValidationReason::InvalidState);
-                    commit_post_target_err(
-                        call,
-                        foreign_space,
-                        targeted_project,
-                        has_previous,
-                        &error,
-                    );
-                    return Err(error);
-                }
-                let mut found_visible = false;
-                for card in peek.children.items {
-                    let metadata = card.document.provenance();
-                    if metadata.class() != DocClass::UserDoc
-                        || folder.cover_note.as_ref() == Some(&metadata.reference().note_id)
-                    {
-                        continue;
-                    }
-                    match corpus::note_metadata(call, &scope, metadata).await {
-                        Ok(()) => {
-                            found_visible = true;
-                            break;
-                        }
-                        Err(error) if corpus::hidden(&error) => (),
-                        Err(error) => {
-                            commit_post_target_err(
-                                call,
-                                foreign_space,
-                                targeted_project,
-                                has_previous,
-                                &error,
-                            );
-                            return Err(error);
-                        }
-                    }
-                }
-                if found_visible {
-                    admitted_next = Some(peek_cursor);
-                    break;
-                }
-                let Some(next) = peek.children.next else {
-                    reached_end = true;
-                    break;
-                };
-                peek_cursor = next;
-            }
-            if admitted_next.is_none() && !reached_end {
-                let error = invalid(ValidationReason::BudgetExceeded);
-                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-                return Err(error);
-            }
-            next_notes = admitted_next;
-        }
-    }
-
-    let mut folders = Vec::new();
-    let mut next_folders = None;
-    let mut folders_cut = None;
-    if previous
-        .as_ref()
-        .is_none_or(|cursor| cursor.folders.is_some())
-    {
-        let (after, at_seq) = match previous {
-            Some(cursor) => (cursor.folders, cursor.folders_cut),
-            None => (None, None),
-        };
-        let refreshed_scope = match call.refresh_space(&scope) {
-            Ok(s) => s,
-            Err(error) => {
-                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-                return Err(error);
-            }
-        };
-        let page = match call
-            .registry
-            .engine
-            .list_child_folders(
-                refreshed_scope,
-                Some(folder.reference.folder_id.clone()),
-                after.clone(),
-                at_seq,
-                limit,
-            )
-            .await
-        {
-            Ok(page) => page,
-            Err(error) => {
-                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-                return Err(error);
-            }
-        };
-        if page.items.len() > usize::from(limit.get())
-            || page
-                .next
-                .as_ref()
-                .is_some_and(|next| after.as_ref().is_some_and(|after| next <= after))
-        {
-            let error = invalid(ValidationReason::InvalidState);
-            commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-            return Err(error);
-        }
-        next_folders = page.next;
-        folders_cut = next_folders.as_ref().map(|_| page.cut_seq);
-        for child in &page.items {
-            if child.history != folder.history
-                || child.parent.as_ref() != Some(&folder.reference.folder_id)
-            {
-                let error = invalid(ValidationReason::InvalidState);
-                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-                return Err(error);
-            }
-        }
-        folders = match corpus::folder_metadata_batch(call, &scope, &page.items).await {
-            Ok(folders) => folders,
-            Err(error) => {
-                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-                return Err(error);
-            }
-        };
-        if !external && let Some(peek_after) = next_folders.clone() {
-            const MAX_OVERFLOW_PEEK_FOLDERS: usize = 64;
-            let peek_limit = PageLimit::new(MAX_OVERFLOW_PEEK_FOLDERS as u16)?;
-            let refreshed_scope = match call.refresh_space(&scope) {
-                Ok(s) => s,
-                Err(error) => {
-                    commit_post_target_err(
-                        call,
-                        foreign_space,
-                        targeted_project,
-                        has_previous,
-                        &error,
-                    );
-                    return Err(error);
-                }
+                    .space_schema(call.refresh_space(&scope)?)
+                    .await?;
+                args.fields.compile(&schema)?
             };
-            let peek = match call
+            Some(ReadRequest::Open {
+                query: NoteQuery {
+                    folder: Some(folder.reference.folder_id.clone()),
+                    recursive: false,
+                    classes: [DocClass::UserDoc].into(),
+                    lifecycle: LifecycleMask::Active,
+                    filter,
+                    tag: tag.clone(),
+                    sort: SortSpec::default(),
+                    limit,
+                },
+                causal: target.causal(),
+            })
+        };
+        let mut items = Vec::new();
+        let mut next_notes = None;
+        let mut incomplete = false;
+        let mut total = if external {
+            previous.as_ref().and_then(|cursor| cursor.total)
+        } else {
+            None
+        };
+        if allow_user_doc && let Some(request) = request {
+            let refreshed_scope = call.refresh_space(&scope)?;
+            let page = call
+                .registry
+                .engine
+                .list_notes(refreshed_scope, request)
+                .await?;
+            scope.scope().check(&page.children.scope)?;
+            if page.folder != folder.reference
+                || page.children.items.len() > usize::from(limit.get())
+            {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            if external {
+                total = Some(page.total);
+            }
+            incomplete = page.children.incomplete;
+            next_notes = page.children.next;
+            for card in page.children.items {
+                let metadata = card.document.provenance();
+                if metadata.class() != DocClass::UserDoc
+                    || folder.cover_note.as_ref() == Some(&metadata.reference().note_id)
+                {
+                    continue;
+                }
+                match corpus::note_metadata(call, &scope, metadata).await {
+                    Ok(()) => items.push(json!({
+                        "noteId": metadata.reference().note_id,
+                        "versionToken": metadata.revision(),
+                        "title": card.title,
+                        "path": card.path,
+                        "tags": card.tags,
+                        "viewType": card.view_type,
+                    })),
+                    Err(error) if corpus::hidden(&error) => (),
+                    Err(error) => return Err(error),
+                }
+            }
+            if !external && let Some(mut peek_cursor) = next_notes.clone() {
+                const MAX_OVERFLOW_PEEK_PAGES: usize = 16;
+                let mut admitted_next = None;
+                let mut reached_end = false;
+                for _ in 0..MAX_OVERFLOW_PEEK_PAGES {
+                    let refreshed_scope = call.refresh_space(&scope)?;
+                    let peek = call
+                        .registry
+                        .engine
+                        .list_notes(
+                            refreshed_scope,
+                            ReadRequest::Continue {
+                                cursor: peek_cursor.clone(),
+                            },
+                        )
+                        .await?;
+                    scope.scope().check(&peek.children.scope)?;
+                    if peek.folder != folder.reference
+                        || peek.children.items.len() > usize::from(limit.get())
+                    {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    let mut found_visible = false;
+                    for card in peek.children.items {
+                        let metadata = card.document.provenance();
+                        if metadata.class() != DocClass::UserDoc
+                            || folder.cover_note.as_ref() == Some(&metadata.reference().note_id)
+                        {
+                            continue;
+                        }
+                        match corpus::note_metadata(call, &scope, metadata).await {
+                            Ok(()) => {
+                                found_visible = true;
+                                break;
+                            }
+                            Err(error) if corpus::hidden(&error) => (),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    if found_visible {
+                        admitted_next = Some(peek_cursor);
+                        break;
+                    }
+                    let Some(next) = peek.children.next else {
+                        reached_end = true;
+                        break;
+                    };
+                    peek_cursor = next;
+                }
+                if admitted_next.is_none() && !reached_end {
+                    return Err(invalid(ValidationReason::BudgetExceeded));
+                }
+                next_notes = admitted_next;
+            }
+        }
+
+        let mut folders = Vec::new();
+        let mut next_folders = None;
+        let mut folders_cut = None;
+        if previous
+            .as_ref()
+            .is_none_or(|cursor| cursor.folders.is_some())
+        {
+            let (after, at_seq) = match previous {
+                Some(cursor) => (cursor.folders, cursor.folders_cut),
+                None => (None, None),
+            };
+            let refreshed_scope = call.refresh_space(&scope)?;
+            let page = call
                 .registry
                 .engine
                 .list_child_folders(
                     refreshed_scope,
                     Some(folder.reference.folder_id.clone()),
-                    Some(peek_after.clone()),
-                    folders_cut,
-                    peek_limit,
+                    after.clone(),
+                    at_seq,
+                    limit,
                 )
-                .await
+                .await?;
+            if page.items.len() > usize::from(limit.get())
+                || page
+                    .next
+                    .as_ref()
+                    .is_some_and(|next| after.as_ref().is_some_and(|after| next <= after))
             {
-                Ok(page) => page,
-                Err(error) => {
-                    commit_post_target_err(
-                        call,
-                        foreign_space,
-                        targeted_project,
-                        has_previous,
-                        &error,
-                    );
-                    return Err(error);
-                }
-            };
-            if peek.items.len() > MAX_OVERFLOW_PEEK_FOLDERS
-                || peek.next.as_ref().is_some_and(|next| next <= &peek_after)
-            {
-                let error = invalid(ValidationReason::InvalidState);
-                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-                return Err(error);
+                return Err(invalid(ValidationReason::InvalidState));
             }
-            let mut admitted_after = None;
-            let mut prev_cursor = peek_after;
-            for child in &peek.items {
+            next_folders = page.next;
+            folders_cut = next_folders.as_ref().map(|_| page.cut_seq);
+            for child in &page.items {
                 if child.history != folder.history
                     || child.parent.as_ref() != Some(&folder.reference.folder_id)
-                    || child.reference.folder_id <= prev_cursor
                 {
-                    let error = invalid(ValidationReason::InvalidState);
-                    commit_post_target_err(
-                        call,
-                        foreign_space,
-                        targeted_project,
-                        has_previous,
-                        &error,
-                    );
-                    return Err(error);
-                }
-                match corpus::folder_metadata(call, &scope, child).await {
-                    Ok(_) => {
-                        admitted_after = Some(prev_cursor);
-                        break;
-                    }
-                    Err(error) if corpus::hidden(&error) => {
-                        prev_cursor = child.reference.folder_id.clone();
-                    }
-                    Err(error) => {
-                        commit_post_target_err(
-                            call,
-                            foreign_space,
-                            targeted_project,
-                            has_previous,
-                            &error,
-                        );
-                        return Err(error);
-                    }
+                    return Err(invalid(ValidationReason::InvalidState));
                 }
             }
-            if admitted_after.is_none() && peek.next.is_some() {
-                let error = invalid(ValidationReason::BudgetExceeded);
-                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-                return Err(error);
-            }
-            next_folders = admitted_after;
-            if next_folders.is_none() {
-                folders_cut = None;
+            folders = corpus::folder_metadata_batch(call, &scope, &page.items).await?;
+            if !external && let Some(peek_after) = next_folders.clone() {
+                const MAX_OVERFLOW_PEEK_FOLDERS: usize = 64;
+                let peek_limit = PageLimit::new(MAX_OVERFLOW_PEEK_FOLDERS as u16)?;
+                let refreshed_scope = call.refresh_space(&scope)?;
+                let peek = call
+                    .registry
+                    .engine
+                    .list_child_folders(
+                        refreshed_scope,
+                        Some(folder.reference.folder_id.clone()),
+                        Some(peek_after.clone()),
+                        folders_cut,
+                        peek_limit,
+                    )
+                    .await?;
+                if peek.items.len() > MAX_OVERFLOW_PEEK_FOLDERS
+                    || peek.next.as_ref().is_some_and(|next| next <= &peek_after)
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                let mut admitted_after = None;
+                let mut prev_cursor = peek_after;
+                for child in &peek.items {
+                    if child.history != folder.history
+                        || child.parent.as_ref() != Some(&folder.reference.folder_id)
+                        || child.reference.folder_id <= prev_cursor
+                    {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    match corpus::folder_metadata(call, &scope, child).await {
+                        Ok(_) => {
+                            admitted_after = Some(prev_cursor);
+                            break;
+                        }
+                        Err(error) if corpus::hidden(&error) => {
+                            prev_cursor = child.reference.folder_id.clone();
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if admitted_after.is_none() && peek.next.is_some() {
+                    return Err(invalid(ValidationReason::BudgetExceeded));
+                }
+                next_folders = admitted_after;
+                if next_folders.is_none() {
+                    folders_cut = None;
+                }
             }
         }
-    }
-    let mut output = json!({ "items": items, "folders": folders });
-    if incomplete {
-        output["incomplete"] = json!(true);
-    }
-    if let Some(total) = total {
-        output["total"] = json!(total);
-    }
-    if next_notes.is_some() || next_folders.is_some() {
-        let static_fingerprint = match note_static_fingerprint(
-            call,
-            &folder.reference.space_id,
-            &filter_key,
-            tag.as_deref(),
-            limit,
-        ) {
-            Ok(fp) => fp,
-            Err(error) => {
-                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-                return Err(error);
+        let mut output = json!({ "items": items, "folders": folders });
+        if incomplete {
+            output["incomplete"] = json!(true);
+        }
+        if let Some(total) = total {
+            output["total"] = json!(total);
+        }
+        if next_notes.is_some() || next_folders.is_some() {
+            let static_fingerprint = note_static_fingerprint(
+                call,
+                &folder.reference.space_id,
+                &filter_key,
+                tag.as_deref(),
+                limit,
+            )?;
+            let token = call.registry.note_cursors.insert(
+                call.auth.principal().clone(),
+                NoteContinuation {
+                    folder: folder.reference.clone(),
+                    scope: folder.history.clone(),
+                    static_fingerprint,
+                    fingerprint,
+                    notes: next_notes,
+                    folders: next_folders,
+                    folders_cut,
+                    total,
+                },
+            )?;
+            output["nextCursor"] = json!(token);
+        }
+        let handle = if let Some(handle) = args.project {
+            Some(handle)
+        } else if external && folder.cover_note.is_none() {
+            if let Some(project) = &target.project {
+                let source = session::project_for_folder(call, project).await?;
+                Some(format!("{}/{}", target.slug, source.project_slug))
+            } else {
+                None
             }
-        };
-        let token = match call.registry.note_cursors.insert(
-            call.auth.principal().clone(),
-            NoteContinuation {
-                folder: folder.reference.clone(),
-                scope: folder.history.clone(),
-                static_fingerprint,
-                fingerprint,
-                notes: next_notes,
-                folders: next_folders,
-                folders_cut,
-                total,
-            },
-        ) {
-            Ok(token) => token,
-            Err(error) => {
-                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-                return Err(error);
-            }
-        };
-        output["nextCursor"] = json!(token);
-    }
-    let handle = if let Some(handle) = args.project {
-        Some(handle)
-    } else if external && folder.cover_note.is_none() {
-        if let Some(project) = &target.project {
-            let source = match session::project_for_folder(call, project).await {
-                Ok(source) => source,
-                Err(error) => {
-                    commit_post_target_err(
-                        call,
-                        foreign_space,
-                        targeted_project,
-                        has_previous,
-                        &error,
-                    );
-                    return Err(error);
-                }
-            };
-            Some(format!("{}/{}", target.slug, source.project_slug))
         } else {
             None
+        };
+        let page = folder_page(
+            call,
+            &scope,
+            allow_user_doc,
+            &folder,
+            &folder_info,
+            handle.as_deref(),
+        )
+        .await?;
+        if let Some(page) = page {
+            output["folderPage"] = page;
         }
-    } else {
-        None
-    };
-    let page = match folder_page(
-        call,
-        &scope,
-        allow_user_doc,
-        &folder,
-        &folder_info,
-        handle.as_deref(),
-    )
-    .await
-    {
-        Ok(page) => page,
-        Err(error) => {
-            commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
-            return Err(error);
+        Ok(output)
+    }
+    .await;
+    if let Err(error) = outcome {
+        call.rollback_egress(err_checkpoint);
+        let should_witness_space = if foreign_space {
+            targeted_project
+                || has_previous
+                || args.path.is_some()
+                || !args.fields.is_empty()
+                || notarium_core::auth::PendingTaint::commits_on_error(&error)
+        } else {
+            notarium_core::auth::PendingTaint::commits_on_error(&error)
+        };
+        if should_witness_space {
+            call.witness_foreign_space_error(
+                &scope.scope().space_id,
+                super::super::ForeignSpaceWitnessKind::Metadata,
+            )?;
         }
-    };
-    if let Some(page) = page {
-        output["folderPage"] = page;
+        return Err(error);
     }
-    Ok(output)
-}
-
-fn commit_post_target_err(
-    call: &ToolCallContext<'_>,
-    foreign_space: bool,
-    targeted_project: bool,
-    _has_previous: bool,
-    _error: &PortError,
-) {
-    if foreign_space && targeted_project {
-        call.commit_external_read();
-    }
+    outcome
 }
 
 async fn directory(

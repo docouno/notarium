@@ -393,40 +393,6 @@ pub(super) async fn record_folder_origin(
     Ok(())
 }
 
-pub(super) async fn record_space_origin(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-) -> Result<(), PortError> {
-    if !call.is_in_app() {
-        return Ok(());
-    }
-    let proof = call
-        .registry
-        .catalog
-        .disclosure(
-            call.account().with_preflight_taint(),
-            CatalogDisclosure::Space(scope.scope().clone()),
-        )
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    if !matches!(
-        proof.current(),
-        ProviderCurrentContent::Space { history, .. } if history == scope.scope()
-    ) {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    if let Some(selection) =
-        source_policy(call, scope, |project| proof.current().in_project(project))
-            .await
-            .map_err(|err| call.collapse_hidden(err))?
-    {
-        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)
-            .map_err(|err| call.collapse_hidden(err.into()))?;
-        call.record_current(proof.current())?;
-    }
-    Ok(())
-}
-
 pub(super) async fn note_document(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -968,7 +934,6 @@ pub(super) async fn authorize_nearest_folder_write(
         class,
     )
     .await?;
-    record_folder_origin(call, read_scope, &anchor.reference).await?;
     let _ = authorize_folder_direct_write(
         call,
         write_scope,

@@ -701,12 +701,19 @@ pub(super) async fn retrieve(
         Ok(result)
     }
     .await;
-    if outcome.is_err() && observed_foreign {
-        call.commit_external_read();
-        if let Some(mut space_ctx) = observed_foreign_scope.filter(|_| !external) {
-            space_ctx.budget = call.budget();
-            let _ = corpus::record_space_origin(call, &space_ctx).await;
+    if let Err(err) = outcome {
+        if observed_foreign {
+            if let Some(space_ctx) = observed_foreign_scope.filter(|_| !external) {
+                call.witness_foreign_space_error(
+                    &space_ctx.scope().space_id,
+                    super::super::ForeignSpaceWitnessKind::Metadata,
+                )?;
+            } else {
+                call.commit_external_read();
+                call.preserve_egress_on_transient_error();
+            }
         }
+        return Err(err);
     }
     outcome
 }

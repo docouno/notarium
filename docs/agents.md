@@ -121,6 +121,12 @@ branch taint while still enforcing `DocClass::Skill` egress consent. Under
 hidden disclosure/consent failures (`ClassEgressForbidden`,
 `ProviderConsentRequired`, `AccessDenied`, `SpaceReadOnly`,
 `Provider::Unavailable`) to `ResourceNotFound` to eliminate existence oracles.
+Primary-Space preflight rejections leave empty error egress (preserving
+`edit_note` body-read witnesses), consented foreign-Space rejections roll back
+partial witnesses to a single Space-level witness (`space_metadata`,
+`space_projects`, or `skill_spaces`) with external-read taint, and transient
+operational errors roll back pre-error egress at the single tool exit unless
+completed-read egress was explicitly preserved.
 Encrypted notes are excluded from both surfaces.
 
 Search and recall use the configured embedding provider for clean query text
@@ -254,10 +260,11 @@ token limit or content filter preserves the partial model text and the
 interruption reason in the model entry and ends the run with a failure event.
 
 Local composition supplies an exclusive open data-root writer and shares a
-`RevocationHub` (backed by `CancellationRegistry`) across the supervisor and
-control/provider services. Post-commit revocations cancel matching admissions,
-active provider calls and viewer subscriptions immediately without blocking
-cross-service fences.
+`RevocationHub` (backed by `CancellationRegistry` and a monotonic
+`pending_watermark` across staged pending revocation states) across the
+supervisor and control/provider services. Post-commit revocations cancel
+matching admissions, active provider calls and viewer subscriptions immediately
+without blocking cross-service fences.
 
 Clustered composition supplies `ClusterRunAuthority` tied to the active
 Space writer. Enroll each serving instance's local hub in the shared

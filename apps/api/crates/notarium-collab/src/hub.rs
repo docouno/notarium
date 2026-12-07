@@ -155,6 +155,8 @@ pub(crate) struct HubInner {
     unsettled_shutdown_rooms: Mutex<HashMap<(HistoryScope, NoteId), UnsettledRoomMeta>>,
     accept_closed: Cancellation,
     shutdown: Cancellation,
+    #[cfg(test)]
+    admit_error_for_test: Mutex<Option<PortError>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -224,6 +226,8 @@ impl CollabHub {
             unsettled_shutdown_rooms: Mutex::default(),
             accept_closed: Cancellation::default(),
             shutdown: Cancellation::default(),
+            #[cfg(test)]
+            admit_error_for_test: Mutex::default(),
         });
         runtime.spawn(watch_storage(
             Arc::downgrade(&inner),
@@ -1306,6 +1310,15 @@ impl HubInner {
         outbound: &PeerOutbound,
         deadline: Instant,
     ) -> Result<Option<(RoomHandle, PeerRole)>, PortError> {
+        #[cfg(test)]
+        if let Some(error) = self
+            .admit_error_for_test
+            .lock()
+            .expect("admit_error_for_test")
+            .take()
+        {
+            return Err(error);
+        }
         if self.accept_closed.is_cancelled() {
             outbound.guard.close(SessionClose::GOING_AWAY);
             return Ok(None);
@@ -3085,6 +3098,78 @@ mod tests {
             !sub.is_alive(),
             "CollabRevocationSubscriber must report dead once CollabHub is dropped"
         );
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_peer_maps_not_ready_to_unavailable_and_policy_errors_to_policy() {
+        let dir = TestDir::new("hub-attach-peer-close");
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([93; 16]),
+            notarium_core::epoch::DataRoot::new(&dir.0),
+        ))
+        .await
+        .unwrap();
+        let hub = CollabHub::new(store.clone(), CollabConfig::default()).unwrap();
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([15; 16]),
+            incarnation: HistoryIncarnation::from_bytes([16; 16]),
+        };
+        let note = NoteId::from_bytes([25; 16]);
+        let ctx = session_ctx(
+            &scope,
+            1,
+            PrincipalId::from_bytes([35; 16]),
+            AuthSessionId::from_bytes([45; 16]),
+        );
+        let cases: [(u64, PortError, SessionClose); 3] = [
+            (
+                1,
+                DomainError::validation(ValidationReason::NotReady).into(),
+                SessionClose::UNAVAILABLE,
+            ),
+            (2, DomainError::AccessDenied.into(), SessionClose::POLICY),
+            (
+                3,
+                DomainError::validation(ValidationReason::ClassMismatch).into(),
+                SessionClose::POLICY,
+            ),
+        ];
+        for (peer_id, injected, expected_close) in cases {
+            *hub.0.admit_error_for_test.lock().unwrap() = Some(injected);
+            let guard = PeerGuard::new(CollabSessionAuth::new(
+                Box::new(NoopLease),
+                Cancellation::default(),
+                None,
+            ));
+            let (mut session, outbound, _ingress) = CollabPeerSession::pair(
+                store.clone(),
+                ctx.clone(),
+                note.clone(),
+                Arc::clone(&guard),
+            );
+            let mut pending = PendingPeer {
+                guard,
+                id: peer_id,
+                room: None,
+            };
+            let attached = attach_peer(
+                &hub.0,
+                &mut pending,
+                ctx.clone(),
+                &note,
+                &LineageHello::Fresh,
+                &outbound,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+            assert!(attached.is_none());
+            assert_eq!(
+                session.recv().await,
+                Some(SessionEvent::Close(expected_close))
+            );
+        }
+        drop(hub);
         runtime.shutdown().await.unwrap();
     }
 }

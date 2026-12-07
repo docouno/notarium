@@ -173,7 +173,6 @@ pub(super) async fn admit_project_boundary(
         has_version_token.then_some(DocClass::AgentMemory),
     )
     .await?;
-    corpus::record_folder_origin(call, &scope, folder).await?;
     Ok(scope)
 }
 
@@ -210,16 +209,6 @@ pub(super) async fn admit_user_boundary(
         has_version_token.then_some(DocClass::AgentMemory),
     )
     .await?;
-    let root = call
-        .registry
-        .engine
-        .resolve_folder_path(scope.with_preflight_taint(), None, String::new())
-        .await
-        .map_err(|err| call.collapse_hidden(err))?
-        .ok_or(DomainError::ResourceNotFound)?;
-    corpus::record_folder_origin(call, &scope, &root.reference)
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
     Ok(())
 }
 
@@ -319,7 +308,6 @@ pub(super) async fn handle(
             input.version_token.as_ref().map(|_| DocClass::AgentMemory),
         )
         .await?;
-        corpus::record_folder_origin(call, &scope, &folder_ref).await?;
     }
     if matches!(call.target, EgressTarget::InAppProvider { .. }) && input.version_token.is_some() {
         match call

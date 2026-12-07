@@ -152,8 +152,9 @@ access to its exact approved Space role and all approved Space-level skills
 bound to exact revisions while staying confined to its project for all other
 notes. Every accessible Space in `EngineAuthContext` is represented by a
 single flat `SpaceGrant` (Space-wide or pinned to one project root on the
-primary Space; secondary Shared Spaces are admitted only under Space-wide
-provider consent).
+primary Space; `for_in_app_provider` and provider reconciliation enforce that
+secondary Shared and Instance Space grants never carry `project_root` and are
+admitted only under Space-wide provider consent).
 
 `ContentPart` binds an extracted chunk to the original shared canonical document,
 source digest, body ranges and source heading context. It verifies that the exact

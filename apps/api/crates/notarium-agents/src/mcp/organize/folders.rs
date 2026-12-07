@@ -349,14 +349,9 @@ async fn admit_folder_snapshot(
         None,
     ))
     .await?;
-    let class = match scope.auth().folder_mutation_class(&scope.scope().space_id) {
-        Ok(class) => class,
-        Err(DomainError::SpaceReadOnly) => {
-            Box::pin(corpus::record_folder_origin(call, scope, &folder.reference)).await?;
-            return Err(DomainError::SpaceReadOnly.into());
-        }
-        Err(err) => return Err(err.into()),
-    };
+    let class = scope
+        .auth()
+        .folder_mutation_class(&scope.scope().space_id)?;
     corpus::admit_folder_write(
         call,
         scope,
@@ -364,8 +359,7 @@ async fn admit_folder_snapshot(
         &folder.ancestor_folders,
         class,
     )
-    .await?;
-    corpus::record_folder_origin(call, scope, &folder.reference).await
+    .await
 }
 
 async fn resolve_snapshot(
@@ -440,7 +434,6 @@ async fn authorize_space_wide_rename_project(
         if selection.project_only.is_some() {
             return Err(DomainError::ResourceNotFound.into());
         }
-        call.record_space_projects_witness(&scope.scope().space_id)?;
     }
     Ok(())
 }
@@ -493,12 +486,6 @@ async fn plan(
                         &corpus::join_folder_path(&dest.path, source_leaf),
                     )
                 {
-                    Box::pin(corpus::record_folder_origin(
-                        call,
-                        &address.scope,
-                        &existing.reference,
-                    ))
-                    .await?;
                     return Err(DomainError::PathConflict {
                         target: PathTarget {
                             space_id: address.scope.scope().space_id.clone(),
@@ -570,12 +557,6 @@ async fn plan(
                     &existing.path,
                     &corpus::join_folder_path(parent_path, &args.name),
                 ) {
-                    Box::pin(corpus::record_folder_origin(
-                        call,
-                        &address.scope,
-                        &existing.reference,
-                    ))
-                    .await?;
                     return Err(DomainError::PathConflict {
                         target: PathTarget {
                             space_id: address.scope.scope().space_id.clone(),
@@ -638,8 +619,6 @@ async fn plan(
                         if existing.folder != project.folder
                             && lookup_key(&existing.project_slug) == lookup_key(&args.slug) =>
                     {
-                        Box::pin(corpus::record_folder_origin(call, &scope, &existing.folder))
-                            .await?;
                         return Err(DomainError::PathConflict {
                             target: PathTarget {
                                 space_id: scope.scope().space_id.clone(),
@@ -663,12 +642,6 @@ async fn plan(
                 && existing.reference != source.reference
                 && corpus::same_folder_path(&existing.path, &args.slug)
             {
-                Box::pin(corpus::record_folder_origin(
-                    call,
-                    &scope,
-                    &existing.reference,
-                ))
-                .await?;
                 return Err(DomainError::PathConflict {
                     target: PathTarget {
                         space_id: scope.scope().space_id.clone(),

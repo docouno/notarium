@@ -511,9 +511,14 @@ recoverable.
   direct changes to advance the lineage. The storage executor owns admitted
   work and reconciles ambiguous room transitions under the Space lock.
   [Live collaboration](collab.md#carrier-and-durability)
-- **Job pagination.** `list_jobs` binds each cursor to the original Space cut.
-  Continuation returns `CursorStale` if the cut advances or a heartbeat changes
-  progress visible to the query. Consumers can open a new read at the current cut.
+- **Job pagination and visibility.** `content_jobs` stores a 5-bit
+  `required_classes_mask` (including `EncryptedNote` whenever plaintext
+  `Export` touches an encrypted note) indexed by `idx_content_jobs_created_seq`
+  so `list_jobs` filters caller-readable jobs in a single keyset query with no
+  temp sort, `job_progress_digest` tracks active-job progress without full-table
+  scans, and cursor continuations fail closed (`CursorStale`) if the cut
+  advances, caller `read_classes` changes, or a heartbeat changes progress
+  visible to the query. Consumers can open a new read at the current cut.
 - **Chat DAG and pending queue:** `chat_entries` enforces a `256 KiB` UTF-8
   per-entry payload cap, stores `<= 32 KiB` messages inline, and transparently
   stages `> 32 KiB` payloads into verified CAS inside `append_chat` and
@@ -558,11 +563,14 @@ recoverable.
   thread-level taint bitmask separating `TAINT_EXTERNAL_SPACE = 1 << 0` and
   `TAINT_SECRET_CONTENT = 1 << 1` (secret-only proposals persist
   `TAINT_SECRET_CONTENT` without fabricating bit 0, while explicit
-  `AppendChat { tainted: true }` adds `TAINT_EXTERNAL_SPACE`). Once a thread
-  acquires any taint bit, every subsequent read, fork, append, claim,
-  queued-input replay, post-admission state-disclosing error, and direct-write
-  gate on that thread inherits the exact monotonic mask; clean autonomous writes
-  start a new thread. `ChatPort::reclaim_local_abandoned_run` (gated by
+  `AppendChat { tainted: true }` adds `TAINT_EXTERNAL_SPACE`). Every persisted
+  `ThreadRevisionMetadata` stores the exact `taint_mask` alongside its legacy
+  boolean flag so recovery and batched `ChangeRead::Seed` replay restore the
+  exact bitmask. Once a thread acquires any taint bit, every subsequent read,
+  fork, append, claim, queued-input replay, post-admission state-disclosing
+  error, and direct-write gate on that thread inherits the exact monotonic mask
+  through a unified `BoundaryTaint` guard; clean autonomous writes start a new
+  thread. `ChatPort::reclaim_local_abandoned_run` (gated by
   `ServicePurpose::ChatRecovery` and current writer generation/epoch) clears a
   local abandoned active run claim and its pending inputs atomically in one
   canonical transaction, stamping `cancelled_by_run_id` so retries across

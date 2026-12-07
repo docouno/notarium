@@ -197,17 +197,13 @@ pub(super) async fn witness_unavailable_episode_project(
     {
         return Ok(());
     }
-    call.commit_external_read();
     if selection.project_only.is_none() && !project_pinned_grant {
-        if let Err(err) = corpus::record_space_origin(call, &scope).await
-            && !corpus::hidden(&err)
-        {
-            return Err(err);
-        }
-        call.record_space_projects_witness(space_id)?;
+        call.witness_foreign_space_error(space_id, super::ForeignSpaceWitnessKind::Projects)?;
         if require_skill_consent {
-            call.record_skill_space_witness(space_id)?;
+            call.witness_foreign_space_error(space_id, super::ForeignSpaceWitnessKind::Skill)?;
         }
+    } else {
+        call.commit_external_read();
     }
     Ok(())
 }

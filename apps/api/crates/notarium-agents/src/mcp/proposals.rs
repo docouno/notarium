@@ -120,24 +120,22 @@ async fn precheck_project_proposal_space(
     Ok((scope, is_foreign))
 }
 
-async fn commit_foreign_project_miss(call: &ToolCallContext<'_>, scope: &SpaceContext) {
-    call.commit_external_read();
-    let _ = corpus::record_space_origin(call, scope).await;
-    let _ = call.record_space_projects_witness(&scope.scope().space_id);
-}
-
 async fn admit_proposal_targets(
     call: &ToolCallContext<'_>,
     planning: &ToolCallContext<'_>,
     args: &Value,
-    touched_foreign: &mut bool,
+    touched_foreign: &mut Option<(SpaceId, super::ForeignSpaceWitnessKind)>,
 ) -> Result<(), PortError> {
-    let is_foreign_space = |space_id: &SpaceId| {
-        !call.auth.is_instance_space(space_id)
-            && call
-                .auth
-                .pinned_write_space()
-                .is_some_and(|pin| pin != space_id)
+    let record_non_primary = |slot: &mut Option<(SpaceId, super::ForeignSpaceWitnessKind)>,
+                              space_id: &SpaceId,
+                              kind: super::ForeignSpaceWitnessKind| {
+        if call
+            .auth
+            .pinned_write_space()
+            .is_some_and(|pin| pin != space_id)
+        {
+            *slot = Some((space_id.clone(), kind));
+        }
     };
     match call.tool {
         ToolName::EditNote | ToolName::DeleteNote | ToolName::MoveNote | ToolName::RenameNote => {
@@ -145,13 +143,12 @@ async fn admit_proposal_targets(
             let (scope, note) = corpus::locate_note_preflight(call, &note_id)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
-            if is_foreign_space(&scope.scope().space_id) {
-                *touched_foreign = true;
-            }
+            record_non_primary(
+                touched_foreign,
+                &scope.scope().space_id,
+                super::ForeignSpaceWitnessKind::Metadata,
+            );
             corpus::admit_provider_note_read(call, &scope, &note)
-                .await
-                .map_err(|err| call.collapse_hidden(err))?;
-            corpus::record_note_origin_by_id(call, &scope, &note_id)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
             let owner_scope = planning.space(scope.scope().clone())?;
@@ -160,75 +157,55 @@ async fn admit_proposal_targets(
             corpus::admit_note_write(planning, &owner_scope, &owner_note).await?;
             note_tools::authorize_proposal_note_class(owner_note.facts.class)?;
             note_tools::authorize_note_write(&owner_scope, &owner_note.facts)?;
-            note_tools::preflight_proposal(call, planning, call.tool, args)
-                .await
-                .inspect_err(|err| {
-                    if notarium_core::auth::PendingTaint::commits_on_error(err) {
-                        call.commit_staged_taint();
-                        if *touched_foreign {
-                            call.commit_external_read();
-                        }
-                    }
-                })
+            note_tools::preflight_proposal(call, planning, call.tool, args).await
         }
         ToolName::CreateNote | ToolName::CreateNotes => {
             note_tools::preflight_proposal(call, planning, call.tool, args).await?;
             let handle = args["project"]
                 .as_str()
                 .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
-            let (precheck_scope, is_foreign) = precheck_project_proposal_space(
+            let (precheck_scope, _) = precheck_project_proposal_space(
                 call,
                 handle,
                 Some(notarium_core::classes::DocClass::UserDoc),
             )
             .await?;
-            if is_foreign {
-                *touched_foreign = true;
-            }
+            record_non_primary(
+                touched_foreign,
+                &precheck_scope.scope().space_id,
+                super::ForeignSpaceWitnessKind::Projects,
+            );
             let project = session::resolve_project(call, handle)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
-            let post_resolve = async {
-                let scope = session::space(call, &project.folder.space_id)
-                    .await
-                    .map_err(|err| call.collapse_hidden(err))?;
-                let folder = call
-                    .registry
-                    .catalog
-                    .folder(call.account(), project.folder.clone())
-                    .await
-                    .map_err(|err| call.collapse_hidden(err))?;
-                corpus::admit_folder_write(
-                    call,
-                    &scope,
-                    &project.folder,
-                    &folder.ancestor_folders,
-                    notarium_core::classes::DocClass::UserDoc,
-                )
+            let scope = session::space(call, &project.folder.space_id)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
-                corpus::record_folder_origin(call, &scope, &project.folder)
-                    .await
-                    .map_err(|err| call.collapse_hidden(err))?;
-                let owner_scope = planning.space(scope.scope().clone())?;
-                let owner_write_scope = owner_scope.clone().restrict_to_project(&project.folder)?;
-                let _ = corpus::authorize_folder_direct_write(
-                    planning,
-                    &owner_write_scope,
-                    &project.folder,
-                    Some(project.folder.folder_id.clone()),
-                    notarium_core::classes::DocClass::UserDoc,
-                )
-                .await?;
-                Ok(())
-            }
-            .await;
-            if let Err(err) = post_resolve {
-                if is_foreign && notarium_core::auth::PendingTaint::commits_on_error(&err) {
-                    commit_foreign_project_miss(call, &precheck_scope).await;
-                }
-                return Err(err);
-            }
+            let folder = call
+                .registry
+                .catalog
+                .folder(call.account(), project.folder.clone())
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
+            corpus::admit_folder_write(
+                call,
+                &scope,
+                &project.folder,
+                &folder.ancestor_folders,
+                notarium_core::classes::DocClass::UserDoc,
+            )
+            .await
+            .map_err(|err| call.collapse_hidden(err))?;
+            let owner_scope = planning.space(scope.scope().clone())?;
+            let owner_write_scope = owner_scope.clone().restrict_to_project(&project.folder)?;
+            let _ = corpus::authorize_folder_direct_write(
+                planning,
+                &owner_write_scope,
+                &project.folder,
+                Some(project.folder.folder_id.clone()),
+                notarium_core::classes::DocClass::UserDoc,
+            )
+            .await?;
             Ok(())
         }
         ToolName::Link => {
@@ -237,13 +214,12 @@ async fn admit_proposal_targets(
             let (scope, note) = corpus::locate_note_preflight(call, &note_id)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
-            if is_foreign_space(&scope.scope().space_id) {
-                *touched_foreign = true;
-            }
+            record_non_primary(
+                touched_foreign,
+                &scope.scope().space_id,
+                super::ForeignSpaceWitnessKind::Metadata,
+            );
             corpus::admit_provider_note_read(call, &scope, &note)
-                .await
-                .map_err(|err| call.collapse_hidden(err))?;
-            corpus::record_note_origin_by_id(call, &scope, &note_id)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
             let owner_scope = planning.space(scope.scope().clone())?;
@@ -269,9 +245,11 @@ async fn admit_proposal_targets(
                 .control
                 .inspect_memory_target(planning.account(), target, parsed.category().to_owned())
                 .await?;
-            if is_foreign_space(&snapshot.scope.space_id) {
-                *touched_foreign = true;
-            }
+            record_non_primary(
+                touched_foreign,
+                &snapshot.scope.space_id,
+                super::ForeignSpaceWitnessKind::Metadata,
+            );
             if call
                 .auth
                 .spaces()
@@ -293,14 +271,6 @@ async fn admit_proposal_targets(
             corpus::admit_folder_boundary(call, &scope, &folder_ref, &[], required_class)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
-            corpus::record_folder_origin(call, &scope, &folder_ref)
-                .await
-                .map_err(|err| call.collapse_hidden(err))?;
-            if parsed.has_version_token() && snapshot.revision.is_some() {
-                corpus::record_note_origin_by_id(call, &scope, &snapshot.resolved.note.note_id)
-                    .await
-                    .map_err(|err| call.collapse_hidden(err))?;
-            }
             Ok(())
         }
         ToolName::RememberAboutProject => {
@@ -308,7 +278,7 @@ async fn admit_proposal_targets(
             let handle = args["project"]
                 .as_str()
                 .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
-            let (precheck_scope, is_foreign) = precheck_project_proposal_space(
+            let (precheck_scope, _) = precheck_project_proposal_space(
                 call,
                 handle,
                 parsed
@@ -316,9 +286,11 @@ async fn admit_proposal_targets(
                     .then_some(notarium_core::classes::DocClass::AgentMemory),
             )
             .await?;
-            if is_foreign {
-                *touched_foreign = true;
-            }
+            record_non_primary(
+                touched_foreign,
+                &precheck_scope.scope().space_id,
+                super::ForeignSpaceWitnessKind::Projects,
+            );
             let target = parsed
                 .resolve_target(call, ToolName::RememberAboutProject)
                 .await
@@ -326,29 +298,19 @@ async fn admit_proposal_targets(
             let MemoryTarget::Project { folder } = &target else {
                 return Err(invalid(ValidationReason::InvalidQuery));
             };
-            let post_resolve = async {
-                let scope =
-                    super::memory::admit_project_boundary(call, folder, parsed.has_version_token())
-                        .await
-                        .map_err(|err| call.collapse_hidden(err))?;
-                let owner_scope = planning.space(scope.scope().clone())?;
-                let _ = corpus::authorize_folder_direct_write(
-                    planning,
-                    &owner_scope,
-                    folder,
-                    Some(folder.folder_id.clone()),
-                    notarium_core::classes::DocClass::AgentMemory,
-                )
-                .await?;
-                Ok(())
-            }
-            .await;
-            if let Err(err) = post_resolve {
-                if is_foreign && notarium_core::auth::PendingTaint::commits_on_error(&err) {
-                    commit_foreign_project_miss(call, &precheck_scope).await;
-                }
-                return Err(err);
-            }
+            let scope =
+                super::memory::admit_project_boundary(call, folder, parsed.has_version_token())
+                    .await
+                    .map_err(|err| call.collapse_hidden(err))?;
+            let owner_scope = planning.space(scope.scope().clone())?;
+            let _ = corpus::authorize_folder_direct_write(
+                planning,
+                &owner_scope,
+                folder,
+                Some(folder.folder_id.clone()),
+                notarium_core::classes::DocClass::AgentMemory,
+            )
+            .await?;
             Ok(())
         }
         _ => Err(invalid(ValidationReason::InvalidQuery)),
@@ -372,11 +334,10 @@ pub(super) async fn prepare(
         .await?;
     let planning = call.detached_human(owner);
     // Enforce live InAppProvider consent, destination bounds, and pure argument
-    // validation before marking external taint or reading any note content/titles
-    // under detached human authority. If an existing consented foreign target
-    // fails write admission (`SpaceReadOnly` / `AbilityWriteForbidden`), commit
-    // external-read taint so existence/lock/role probes cannot stay untainted.
-    let mut touched_foreign = call.auth.taint().has_external_read();
+    // validation before reading any note content/titles under detached human
+    // authority. If an existing consented foreign target fails admission,
+    // emit a single Space-level error witness and external-read taint.
+    let mut touched_foreign: Option<(SpaceId, super::ForeignSpaceWitnessKind)> = None;
     let checkpoint = call.egress_checkpoint();
     if let Err(error) = Box::pin(admit_proposal_targets(
         call,
@@ -386,15 +347,15 @@ pub(super) async fn prepare(
     ))
     .await
     {
-        if !notarium_core::auth::PendingTaint::commits_on_error(&error)
-            || (matches!(error, PortError::Domain(DomainError::ResourceNotFound))
-                && !call.auth.taint().is_tainted())
-        {
-            call.rollback_egress(checkpoint);
-        } else {
-            call.commit_staged_taint();
-            if touched_foreign || call.auth.taint().has_external_read() {
-                call.commit_external_read();
+        call.rollback_egress(checkpoint);
+        if notarium_core::auth::PendingTaint::commits_on_error(&error) {
+            if let Some((ref space_id, kind)) = touched_foreign {
+                call.commit_staged_taint();
+                call.witness_foreign_space_error(space_id, kind)?;
+            } else if !matches!(error, PortError::Domain(DomainError::ResourceNotFound))
+                || call.auth.taint().is_tainted()
+            {
+                call.commit_staged_taint();
             }
         }
         return Err(error);
@@ -404,35 +365,48 @@ pub(super) async fn prepare(
     // authority cannot leak foreign corpus or lock state while leaving the caller
     // untainted, without fabricating `TAINT_EXTERNAL_SPACE` on secret-only runs.
     call.commit_staged_taint();
-    if touched_foreign || call.auth.taint().has_external_read() {
+    if let Some((ref space_id, _)) = touched_foreign
+        && !call.auth.is_instance_space(space_id)
+    {
         call.commit_external_read();
     }
-    let action = match call.tool {
+    let plan_checkpoint = call.egress_checkpoint();
+    let action_res = match call.tool {
         ToolName::Link | ToolName::LinkMany => {
-            match Box::pin(organize::plan_links(&planning, call, call.tool, args)).await {
-                Ok(links) => ProposedAction::Links(links),
-                Err(err) => {
-                    call.commit_staged_taint();
-                    return Err(err);
-                }
-            }
+            Box::pin(organize::plan_links(&planning, call, call.tool, args))
+                .await
+                .map(ProposedAction::Links)
         }
         ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
-            match Box::pin(plan_memory(&planning, call, call.tool, args)).await {
-                Ok(mem) => ProposedAction::Memory(mem),
-                Err(err) => {
-                    call.commit_staged_taint();
-                    return Err(err);
-                }
-            }
+            Box::pin(plan_memory(&planning, call, call.tool, args))
+                .await
+                .map(ProposedAction::Memory)
         }
-        _ => match Box::pin(note_tools::plan_proposal(&planning, call, call.tool, args)).await {
-            Ok(notes) => ProposedAction::Notes(notes),
-            Err(err) => {
+        _ => Box::pin(note_tools::plan_proposal(&planning, call, call.tool, args))
+            .await
+            .map(ProposedAction::Notes),
+    };
+    let action = match action_res {
+        Ok(action) => action,
+        Err(error) => {
+            // Preserve `EditNote` body witnesses (e.g. failed `findReplace` /
+            // `replaceSection` after `corpus::note_document` read body text)
+            // and `LinkMany` foreign Space error witnesses recorded per item.
+            // For all other tools, roll back partial witnesses and emit at most
+            // a single Space-level witness for consented foreign Spaces.
+            if notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                if !matches!(call.tool, ToolName::EditNote | ToolName::LinkMany) {
+                    call.rollback_egress(plan_checkpoint);
+                }
                 call.commit_staged_taint();
-                return Err(err);
+                if let Some((ref space_id, kind)) = touched_foreign {
+                    call.witness_foreign_space_error(space_id, kind)?;
+                }
+            } else {
+                call.rollback_egress(plan_checkpoint);
             }
-        },
+            return Err(error);
+        }
     };
     call.commit_staged_taint();
     let id = proposal_id(&binding.thread, call_id, &action)?;
@@ -1066,13 +1040,20 @@ async fn plan_memory(
     let current = input
         .inspect(owner.registry.control.as_ref(), owner.account())
         .await?;
-    let provider_scope = match pre_admitted_project_scope {
+    let (provider_scope, witness_folder) = match pre_admitted_project_scope {
         Some(scope) => {
             scope
                 .scope()
                 .check(&current.scope)
                 .map_err(|e| provider.collapse_hidden(e.into()))?;
-            scope
+            let folder_ref = match &input.target {
+                MemoryTarget::Project { folder } => folder.clone(),
+                MemoryTarget::User { .. } => notarium_core::model::FolderRef {
+                    space_id: current.scope.space_id.clone(),
+                    folder_id: current.parent.clone(),
+                },
+            };
+            (scope, folder_ref)
         }
         None => {
             if provider
@@ -1097,21 +1078,21 @@ async fn plan_memory(
             corpus::admit_folder_boundary(provider, &scope, &folder_ref, &[], required_class)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
-            corpus::record_folder_origin(provider, &scope, &folder_ref)
-                .await
-                .map_err(|err| provider.collapse_hidden(err))?;
-            scope
+            (scope, folder_ref)
         }
     };
-    if input.version_token.is_some() && current.revision.is_some() {
-        corpus::record_note_origin_by_id(provider, &provider_scope, &current.resolved.note.note_id)
-            .await
-            .map_err(|err| provider.collapse_hidden(err))?;
-    }
     if let Some(expected) = &input.version_token
         && current.revision.as_ref() != Some(expected)
     {
         return Err(memory_conflict(current.revision));
+    }
+    corpus::record_folder_origin(provider, &provider_scope, &witness_folder)
+        .await
+        .map_err(|err| provider.collapse_hidden(err))?;
+    if input.version_token.is_some() && current.revision.is_some() {
+        corpus::record_note_origin_by_id(provider, &provider_scope, &current.resolved.note.note_id)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
     }
     Ok(PreparedMemory {
         scope: current.scope,

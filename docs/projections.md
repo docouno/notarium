@@ -137,7 +137,10 @@ When a mutation cannot be represented in the bounded overlay, the read waits
 for projection through its command boundary. A deadline or cancellation ends
 that wait. A continuation keeps its opened cut while derived state stays at that
 cut (or across rotation on the retired generation's final cut) and still checks
-current lifecycle and authority; once derived advances in the same generation,
+current lifecycle and authority through the unified `admit_delivery` /
+`finalize_delivery` gate (`LiveSpaceHandle -> publication` lock order, failing
+closed when admissions are permanently closed while permitting Blue-Green
+generation rotation); once derived advances in the same generation,
 continuation returns `CursorStale`. Each Space uses its own event broadcast channel so bursts in one Space do not
 lag subscribers in another. Canonical `Purge`, `MintAndPurge`, and
 `RedactChatEntry` advance `required_erasure_seq` synchronously at commit so
