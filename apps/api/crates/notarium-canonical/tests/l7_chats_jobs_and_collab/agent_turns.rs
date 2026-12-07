@@ -2352,6 +2352,86 @@ async fn boundary_taint_and_taint_mask_invariants(store: &CanonicalStore) {
         "acquire_egress must commit external boundary taint on error when foreign Space is in disclosure set"
     );
 
+    // 1b. `acquire_egress` `Ok` path MUST also commit Space-boundary taint for
+    // foreign `extra_spaces` and foreign `primary`+`project` even when `origins` is empty.
+    let ok_extra_auth = human_auth
+        .for_agent_run(
+            sample_run_id(0xe2),
+            primary_scope.space_id.clone(),
+            ChatAudience::Personal,
+            human_auth.spaces().clone(),
+        )
+        .unwrap();
+    let mut extra_lease = store
+        .acquire_egress(
+            AccountContext::new(ok_extra_auth.clone(), make_budget()),
+            ProviderEgressRequest {
+                origins: Vec::new(),
+                primary: primary_scope.clone(),
+                project: None,
+                extra_spaces: BTreeSet::from([foreign_scope.space_id.clone()]),
+                project_folders: BTreeSet::new(),
+                approved_abilities: None,
+            },
+            Cancellation::default(),
+        )
+        .await
+        .expect("acquire_egress Ok with foreign extra_spaces must succeed");
+    assert!(
+        ok_extra_auth.taint().has_external_read(),
+        "acquire_egress Ok with foreign extra_spaces and empty origins must commit TAINT_EXTERNAL_SPACE"
+    );
+    extra_lease.close().await.unwrap();
+
+    let foreign_rec = store.read_space(&foreign_scope.space_id).await.unwrap();
+    let foreign_proj_id = sample_folder_id(0xee);
+    store
+        .create_folder(CreateFolderSpec {
+            scope: foreign_scope.clone(),
+            active_epoch: foreign_rec.active_epoch,
+            folder_id: foreign_proj_id.clone(),
+            parent: None,
+            slug: "foreign-ok-proj".into(),
+            display_name: "Foreign Ok Project".into(),
+            is_project: true,
+            project_slug: Some("foreign-ok-proj".into()),
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let ok_proj_auth = human_auth
+        .for_agent_run(
+            sample_run_id(0xe3),
+            primary_scope.space_id.clone(),
+            ChatAudience::Personal,
+            human_auth.spaces().clone(),
+        )
+        .unwrap();
+    let mut proj_lease = store
+        .acquire_egress(
+            AccountContext::new(ok_proj_auth.clone(), make_budget()),
+            ProviderEgressRequest {
+                origins: Vec::new(),
+                primary: foreign_scope.clone(),
+                project: Some(FolderRef {
+                    space_id: foreign_scope.space_id.clone(),
+                    folder_id: foreign_proj_id.clone(),
+                }),
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::from([foreign_proj_id]),
+                approved_abilities: None,
+            },
+            Cancellation::default(),
+        )
+        .await
+        .expect("acquire_egress Ok with foreign primary+project must succeed");
+    assert!(
+        ok_proj_auth.taint().has_external_read(),
+        "acquire_egress Ok with foreign primary+project and empty origins must commit TAINT_EXTERNAL_SPACE"
+    );
+    proj_lease.close().await.unwrap();
+
     // 2. `ReplayPolicy::Chat`: `IdempotencyKeyReused` commits exact thread taint mask
     // on tainted threads (`TAINT_SECRET_CONTENT` without fabricating `TAINT_EXTERNAL_SPACE`),
     // while leaving clean threads at 0 taint.

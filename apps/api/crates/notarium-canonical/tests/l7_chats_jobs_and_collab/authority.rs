@@ -444,6 +444,30 @@ yPC8DpksHoMx+2Y=\n\
             "PostgreSQL list_jobs {label} plan must not add a Sort node, got:\n{plan}"
         );
     }
+    let digest_plan = store
+        .explain_job_progress_digest_plan_for_test(&scope.space_id, 31)
+        .await
+        .unwrap();
+    assert!(
+        digest_plan.contains("idx_content_jobs_claim"),
+        "job_progress_digest plan must seek idx_content_jobs_claim (not scan PK), got:\n{digest_plan}"
+    );
+    assert!(
+        !digest_plan.contains("TEMP B-TREE") && !digest_plan.contains("Sort"),
+        "job_progress_digest plan must not perform SQL sort, got:\n{digest_plan}"
+    );
+    let claim_plan = store
+        .explain_claim_next_job_plan_for_test(&scope.space_id, 1_700_000_000_000)
+        .await
+        .unwrap();
+    assert!(
+        claim_plan.contains("idx_content_jobs_claim"),
+        "claim_next_job plan must seek idx_content_jobs_claim, got:\n{claim_plan}"
+    );
+    assert!(
+        !claim_plan.contains("idx_content_jobs_created_seq"),
+        "claim_next_job plan must not scan full history via idx_content_jobs_created_seq, got:\n{claim_plan}"
+    );
 
     let thread = sample_thread_id(226);
     store

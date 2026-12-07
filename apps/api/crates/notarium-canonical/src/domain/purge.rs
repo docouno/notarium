@@ -1824,38 +1824,45 @@ async fn execute_sql_erasure_for_old_note_tx(
                 }
                 erased_detail_ids.push(rcpt_pay_id);
             }
-            "content_job" => match tx {
-                BackendConn::Sqlite(conn) => {
-                    sqlx::query(
-                        "UPDATE content_jobs
-                         SET payload_msgpack = NULL, result_msgpack = NULL,
-                             artifacts_json = '[]', payload_erased_by_purge = 1,
-                             required_classes_mask = required_classes_mask | 2
-                         WHERE space_id = ? AND job_id = ?",
-                    )
-                    .bind(scope.space_id.as_str())
-                    .bind(&pid)
-                    .execute(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("sqlite_erase_job_pay", err.to_string())
-                    })?;
+            "content_job" => {
+                let enc_bit = crate::peers::doc_class_mask_bit(DocClass::EncryptedNote);
+                match tx {
+                    BackendConn::Sqlite(conn) => {
+                        sqlx::query(
+                            "UPDATE content_jobs
+                             SET payload_msgpack = NULL, result_msgpack = NULL,
+                                 artifacts_json = '[]', payload_erased_by_purge = 1,
+                                 required_classes_mask = required_classes_mask | ?
+                             WHERE space_id = ? AND job_id = ?",
+                        )
+                        .bind(enc_bit)
+                        .bind(scope.space_id.as_str())
+                        .bind(&pid)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_erase_job_pay", err.to_string())
+                        })?;
+                    }
+                    BackendConn::Postgres(conn) => {
+                        sqlx::query(
+                            "UPDATE content_jobs
+                             SET payload_msgpack = NULL, result_msgpack = NULL,
+                                 artifacts_json = '[]', payload_erased_by_purge = 1,
+                                 required_classes_mask = required_classes_mask | $1
+                             WHERE space_id = $2 AND job_id = $3",
+                        )
+                        .bind(enc_bit)
+                        .bind(scope.space_id.as_str())
+                        .bind(&pid)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("pg_erase_job_pay", err.to_string())
+                        })?;
+                    }
                 }
-                BackendConn::Postgres(conn) => {
-                    sqlx::query(
-                        "UPDATE content_jobs
-                         SET payload_msgpack = NULL, result_msgpack = NULL,
-                             artifacts_json = '[]', payload_erased_by_purge = 1,
-                             required_classes_mask = required_classes_mask | 2
-                         WHERE space_id = $1 AND job_id = $2",
-                    )
-                    .bind(scope.space_id.as_str())
-                    .bind(&pid)
-                    .execute(&mut **conn)
-                    .await
-                    .map_err(|err| internal_not_committed("pg_erase_job_pay", err.to_string()))?;
-                }
-            },
+            }
             _ => {}
         }
     }

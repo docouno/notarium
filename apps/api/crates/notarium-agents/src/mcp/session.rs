@@ -202,8 +202,6 @@ pub(super) async fn witness_unavailable_episode_project(
         if require_skill_consent {
             call.witness_foreign_space_error(space_id, super::ForeignSpaceWitnessKind::Skill)?;
         }
-    } else {
-        call.commit_external_read();
     }
     Ok(())
 }
@@ -331,6 +329,9 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     let external = matches!(call.target, EgressTarget::ExternalMcp);
     let mut spaces = Vec::new();
     let mut pending_taints = Vec::new();
+    let mut failed_foreign: Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)> =
+        None;
+    let err_checkpoint = call.egress_checkpoint();
     let collected: Result<(), PortError> = async {
         for card in readable_spaces(call).await?.into_values() {
             let space = card.space;
@@ -350,7 +351,9 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                     }),
                     None => CatalogDisclosure::Space(ctx.scope().clone()),
                 };
-                let Some((proof, taint)) = project_metadata(call, ctx, source, true).await? else {
+                let Some((proof, taint)) =
+                    project_metadata(call, ctx, source, true, &mut failed_foreign).await?
+                else {
                     continue;
                 };
                 if let Some(taint) = taint {
@@ -384,8 +387,16 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     }
     .await;
     if let Err(error) = collected {
+        call.rollback_egress(err_checkpoint);
         if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-            commit_pending_taints_on_error(call, pending_taints);
+            commit_pending_taints_on_error(
+                call,
+                pending_taints,
+                super::ForeignSpaceWitnessKind::Metadata,
+            )?;
+            if let Some((space_id, kind)) = failed_foreign {
+                call.witness_foreign_space_error(&space_id, kind)?;
+            }
         }
         return Err(error);
     }
@@ -412,6 +423,9 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     let spaces = readable_spaces(call).await?;
     let mut items = Vec::new();
     let mut pending_taints = Vec::new();
+    let mut failed_foreign: Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)> =
+        None;
+    let err_checkpoint = call.egress_checkpoint();
     let collected: Result<(), PortError> = async {
         match call.target.clone() {
             EgressTarget::ExternalMcp => {
@@ -464,6 +478,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                             scope,
                             CatalogDisclosure::Folder(folder.clone()),
                             true,
+                            &mut failed_foreign,
                         )
                         .await?
                         {
@@ -492,6 +507,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                                 scope,
                                 CatalogDisclosure::SpaceProjects(space.history.clone()),
                                 true,
+                                &mut failed_foreign,
                             )
                             .await?
                         }
@@ -540,8 +556,16 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     }
     .await;
     if let Err(error) = collected {
+        call.rollback_egress(err_checkpoint);
         if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-            commit_pending_taints_on_error(call, pending_taints);
+            commit_pending_taints_on_error(
+                call,
+                pending_taints,
+                super::ForeignSpaceWitnessKind::Projects,
+            )?;
+            if let Some((space_id, kind)) = failed_foreign {
+                call.witness_foreign_space_error(&space_id, kind)?;
+            }
         }
         return Err(error);
     }
@@ -568,16 +592,22 @@ impl PendingMetadataTaint {
     }
 }
 
-fn commit_pending_taints_on_error(call: &ToolCallContext<'_>, pending: Vec<PendingMetadataTaint>) {
+fn commit_pending_taints_on_error(
+    call: &ToolCallContext<'_>,
+    pending: Vec<PendingMetadataTaint>,
+    kind: super::ForeignSpaceWitnessKind,
+) -> Result<(), PortError> {
     let pinned = call.auth.pinned_write_space();
     for taint in pending {
-        let foreign = !call.auth.is_instance_space(&taint.scope.scope().space_id)
-            && pinned.is_some_and(|space| space != &taint.scope.scope().space_id);
+        let space_id = taint.scope.scope().space_id.clone();
+        let foreign = !call.auth.is_instance_space(&space_id)
+            && pinned.is_some_and(|space| space != &space_id);
         let _ = taint.commit();
         if foreign {
-            call.commit_external_read();
+            call.witness_foreign_space_error(&space_id, kind)?;
         }
     }
+    Ok(())
 }
 
 async fn project_metadata(
@@ -585,7 +615,14 @@ async fn project_metadata(
     scope: SpaceContext,
     source: CatalogDisclosure,
     record_origin: bool,
+    failed_foreign: &mut Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)>,
 ) -> Result<Option<(Value, Option<PendingMetadataTaint>)>, PortError> {
+    let witness_kind = match &source {
+        CatalogDisclosure::SpaceProjects(_) => super::ForeignSpaceWitnessKind::Projects,
+        CatalogDisclosure::Space(_) | CatalogDisclosure::Folder(_) => {
+            super::ForeignSpaceWitnessKind::Metadata
+        }
+    };
     let auth = call.account();
     let foreign_space = !auth.auth().is_instance_space(&scope.scope().space_id)
         && auth
@@ -612,14 +649,24 @@ async fn project_metadata(
         Err(error) if corpus::hidden(&error) => return Ok(None),
         Err(error) => {
             if foreign_space && notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                call.commit_external_read();
+                *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
             }
             return Err(error);
         }
     };
-    admit_project_metadata_proof(call, scope, proof, selection, record_origin, foreign_space)
+    admit_project_metadata_proof(
+        call,
+        scope,
+        proof,
+        selection,
+        record_origin,
+        foreign_space,
+        witness_kind,
+        failed_foreign,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn admit_project_metadata_proof(
     call: &ToolCallContext<'_>,
     scope: SpaceContext,
@@ -627,6 +674,8 @@ fn admit_project_metadata_proof(
     selection: Option<notarium_core::ports::ProviderSelection>,
     record_origin: bool,
     foreign_space: bool,
+    witness_kind: super::ForeignSpaceWitnessKind,
+    failed_foreign: &mut Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)>,
 ) -> Result<Option<(Value, Option<PendingMetadataTaint>)>, PortError> {
     let preflight_auth = scope.auth().with_preflight_taint();
     let mut deferred_policy = None;
@@ -645,15 +694,15 @@ fn admit_project_metadata_proof(
             return if corpus::hidden(&error) {
                 Ok(None)
             } else {
-                if foreign_space {
-                    call.commit_external_read();
+                if foreign_space && notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                    *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
                 }
                 Err(error)
             };
         }
         if record_origin && let Err(error) = call.record_current(proof.current()) {
-            if foreign_space {
-                call.commit_external_read();
+            if foreign_space && notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
             }
             return Err(error);
         }

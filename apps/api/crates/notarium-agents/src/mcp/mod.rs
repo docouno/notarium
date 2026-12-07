@@ -1018,6 +1018,7 @@ pub(super) struct NarrowedSpace {
     pub project_only: Option<FolderRef>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum ForeignSpaceWitnessKind {
     Metadata,
     Projects,
@@ -1814,6 +1815,27 @@ impl<'a> ToolCallContext<'a> {
     pub(super) fn rollback_egress(&self, checkpoint: BranchEgressScope) {
         let mut guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
         *guard = checkpoint;
+    }
+
+    pub(super) fn added_space_witnesses_since(
+        &self,
+        checkpoint: &BranchEgressScope,
+    ) -> (
+        std::collections::BTreeSet<SpaceId>,
+        std::collections::BTreeSet<SpaceId>,
+    ) {
+        let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
+        let projects = guard
+            .space_projects
+            .difference(&checkpoint.space_projects)
+            .cloned()
+            .collect();
+        let skills = guard
+            .skill_spaces
+            .difference(&checkpoint.skill_spaces)
+            .cloned()
+            .collect();
+        (projects, skills)
     }
 
     pub(super) fn clone_egress(&self) -> BranchEgressScope {

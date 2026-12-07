@@ -104,11 +104,6 @@ async fn observe_note_with_class(
         }
         .into());
     }
-    if matches!(call.target, EgressTarget::InAppProvider { .. })
-        && call.tool != ToolName::DeleteNote
-    {
-        corpus::note_metadata(call, &scope, &current.metadata).await?;
-    }
     Ok((
         NoteRoute {
             scope: scope.scope().clone(),

@@ -576,6 +576,18 @@ impl ControlService {
                     scope.check(fresh_ctx.auth())?;
                     let owner =
                         user_read(rtx.inner_mut(), fresh_ctx.auth().principal().as_str()).await?;
+                    let active_instance = Self::active_instance_space(rtx.inner_mut(), false)
+                        .await?
+                        .map(|(id, _, _)| id);
+                    if fresh_ctx.auth().instance_space() != auth.instance_space() {
+                        return Err(DomainError::ControlRevisionConflict {
+                            current: ControlRevision::new(owner.revision as u64)?,
+                        }
+                        .into());
+                    }
+                    if active_instance.as_ref() != fresh_ctx.auth().instance_space() {
+                        return Err(access_denied());
+                    }
                     match self
                         .verify_schedule_approval_db(
                             rtx.inner_mut(),
@@ -830,10 +842,18 @@ impl ControlService {
         budget: &OperationBudget,
         definition: &ScheduleDefinition,
         skills: &[AbilityRef],
-    ) -> Result<(Box<dyn ScheduleAbilityLease>, BTreeSet<AbilityIdentity>), PortError> {
+    ) -> Result<
+        (
+            Box<dyn ScheduleAbilityLease>,
+            BTreeSet<AbilityIdentity>,
+            Option<SpaceId>,
+        ),
+        PortError,
+    > {
         let (mut rtx, auth) = self
             .open_revalidated_read(budget, &ctx.budget.request, ctx.auth())
             .await?;
+        let prechecked_instance = auth.instance_space().cloned();
         let mutes = budget
             .run(
                 list_ability_mutes_db(rtx.inner_mut(), auth.principal()),
@@ -883,7 +903,7 @@ impl ControlService {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        Ok((lease, mutes))
+        Ok((lease, mutes, prechecked_instance))
     }
 }
 

@@ -168,8 +168,8 @@ pub(super) async fn retrieve(
     let mut own_degradation = BTreeSet::new();
     let mut foreign_degradation = BTreeSet::new();
     let mut any_vector_ran = false;
-    let mut observed_foreign = false;
-    let mut observed_foreign_scope: Option<SpaceContext> = None;
+    let mut observed_foreign_space: Option<notarium_core::ids::SpaceId> = None;
+    let err_checkpoint = call.egress_checkpoint();
     let target = resolved.target;
     let outcome: Result<Value, PortError> = async {
         if let Some(target) = target.as_ref() {
@@ -223,8 +223,7 @@ pub(super) async fn retrieve(
                             // Targeting a consented foreign project observes that Space even
                             // when class intersection leaves no searchable classes or zero hits.
                             call.auth.taint().mark_external_read();
-                            observed_foreign = true;
-                            observed_foreign_scope = Some(raw_scope.clone());
+                            observed_foreign_space = Some(raw_scope.scope().space_id.clone());
                             if let Some(proj) = &effective_project {
                                 corpus::record_folder_origin(call, &raw_scope, proj).await?;
                             }
@@ -702,16 +701,12 @@ pub(super) async fn retrieve(
     }
     .await;
     if let Err(err) = outcome {
-        if observed_foreign {
-            if let Some(space_ctx) = observed_foreign_scope.filter(|_| !external) {
-                call.witness_foreign_space_error(
-                    &space_ctx.scope().space_id,
-                    super::super::ForeignSpaceWitnessKind::Metadata,
-                )?;
-            } else {
-                call.commit_external_read();
-                call.preserve_egress_on_transient_error();
-            }
+        call.rollback_egress(err_checkpoint);
+        if let Some(space_id) = observed_foreign_space {
+            call.witness_foreign_space_error(
+                &space_id,
+                super::super::ForeignSpaceWitnessKind::Metadata,
+            )?;
         }
         return Err(err);
     }

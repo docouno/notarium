@@ -62,9 +62,11 @@ impl ControlService {
                     }
                     .await;
                     match res {
-                        Ok((pin, mutes)) => {
-                            (None, Ok(Some((pin.abilities().to_vec(), mutes))), Some(pin))
-                        }
+                        Ok((pin, mutes, prechecked_instance)) => (
+                            None,
+                            Ok(Some((pin.abilities().to_vec(), mutes, prechecked_instance))),
+                            Some(pin),
+                        ),
                         Err(error) => (None, Err(error), None),
                     }
                 }
@@ -104,9 +106,13 @@ impl ControlService {
                                                 )
                                                 .await
                                             {
-                                                Ok((pin, mutes)) => (
+                                                Ok((pin, mutes, prechecked_instance)) => (
                                                     observed_revs,
-                                                    Ok(Some((pin.abilities().to_vec(), mutes))),
+                                                    Ok(Some((
+                                                        pin.abilities().to_vec(),
+                                                        mutes,
+                                                        prechecked_instance,
+                                                    ))),
                                                     Some(pin),
                                                 ),
                                                 Err(error) => (observed_revs, Err(error), None),
@@ -137,7 +143,7 @@ impl ControlService {
             let body_res = write_budget.run(async {
             let (owner,_) = self.scoped_manager(tx.inner_mut(),ctx.auth(),ctx.auth().principal()).await?;
             let auth = self.revalidate(tx.inner_mut(),ctx.auth()).await?;
-            let active_instance = Self::active_instance_space(tx.inner_mut(), false)
+            let active_instance = Self::active_instance_space(tx.inner_mut(), true)
                 .await?
                 .map(|(id, _, _)| id);
             let current = AccountContext::new(auth,budget.context(ctx.budget.request.clone()));
@@ -235,11 +241,19 @@ impl ControlService {
                         owner.personal_space_id.as_deref(),
                         active_instance.as_ref(),
                     )?;
-                    let (descriptors, prechecked_mutes) = approved
+                    let (descriptors, prechecked_mutes, prechecked_instance) = approved
                         .as_ref()
                         .map_err(Clone::clone)?
                         .as_ref()
                         .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                    if *prechecked_instance != active_instance
+                        || prechecked_instance.as_ref() != current.auth().instance_space()
+                    {
+                        return Err(DomainError::ControlRevisionConflict {
+                            current: ControlRevision::new(owner.revision as u64)?,
+                        }
+                        .into());
+                    }
                     match self
                         .verify_schedule_approval_db(
                             tx.inner_mut(),
@@ -342,11 +356,19 @@ impl ControlService {
                                 return Err(invalid(ValidationReason::InvalidTimestamp));
                             }
                         }
-                        let (descriptors, prechecked_mutes) = approved
+                        let (descriptors, prechecked_mutes, prechecked_instance) = approved
                             .as_ref()
                             .map_err(Clone::clone)?
                             .as_ref()
                             .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                        if *prechecked_instance != active_instance
+                            || prechecked_instance.as_ref() != current.auth().instance_space()
+                        {
+                            return Err(DomainError::ControlRevisionConflict {
+                                current: ControlRevision::new(owner.revision as u64)?,
+                            }
+                            .into());
+                        }
                         match self
                             .verify_schedule_approval_db(
                                 tx.inner_mut(),

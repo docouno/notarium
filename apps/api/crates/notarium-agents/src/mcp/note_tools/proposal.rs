@@ -1435,7 +1435,7 @@ async fn observe_note_for_proposal(
         if metadata.lifecycle() != Lifecycle::Active {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let _ = corpus::note_document(provider, &provider_scope, &before.document)
+        corpus::admit_note_metadata_write(provider, &provider_scope, &metadata)
             .await
             .map_err(|err| provider.collapse_hidden(err))?;
         let revision = metadata.revision().clone();
@@ -1478,7 +1478,11 @@ async fn observe_note_for_proposal(
         }
         .into());
     }
-    if !read_document {
+    if let Some(doc) = &doc_snap {
+        let _ = corpus::note_document(provider, &provider_scope, &doc.document)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
+    } else {
         corpus::record_note_origin_by_id(provider, &provider_scope, note)
             .await
             .map_err(|err| provider.collapse_hidden(err))?;

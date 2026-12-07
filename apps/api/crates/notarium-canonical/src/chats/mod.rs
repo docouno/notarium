@@ -3153,7 +3153,7 @@ async fn append_chat_tx(
         run: run_opt,
         kind: input.kind,
         body: body_out,
-        tainted: effective_tainted,
+        tainted: thread_tainted,
         compacts_through: input.compacts_through,
         referenced_notes: input.referenced_notes,
         thread_revision: Some(new_thread_rev.clone()),

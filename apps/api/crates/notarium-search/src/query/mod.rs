@@ -503,9 +503,13 @@ impl SearchEngine {
                 delivery,
             })
             .await?;
-        let (mut chat_hits, chat_truncated, chat_overflow_witness) = if let Some(state) =
-            state.filter(|_| recall.is_none() && request.include_chats && !browse)
-        {
+        let (mut chat_hits, chat_truncated, chat_overflow_witness) = if let Some(state) = state
+            .filter(|_| {
+                recall.is_none()
+                    && request.include_chats
+                    && !browse
+                    && !matches!(filter.chat_access, EligibleChatAccess::None)
+            }) {
             if hits.is_empty() {
                 ctx.budget = clock.remaining()?;
                 self.search_chats(&ctx, clock, &request, snapshot, state, filter)
@@ -1049,6 +1053,17 @@ fn dense_node_set_to_bitmap(
     }
 }
 
+#[derive(Clone)]
+pub(super) enum EligibleChatAccess {
+    None,
+    SpaceGroupOnly,
+    SpaceGroupAndOwner(PrincipalId),
+    KeeperLog {
+        owner: PrincipalId,
+        thread: notarium_core::ids::ChatThreadId,
+    },
+}
+
 struct Eligible {
     cut: SnapshotCut,
     classes: BTreeSet<DocClass>,
@@ -1057,7 +1072,7 @@ struct Eligible {
     folders: Option<BTreeSet<FolderId>>,
     ordinals: Option<Arc<Bitmap>>,
     chat_folders: Option<Arc<Bitmap>>,
-    chat_viewer: Option<PrincipalId>,
+    chat_access: EligibleChatAccess,
     nodes: Option<Bitmap>,
 }
 
@@ -1172,16 +1187,39 @@ impl Eligible {
             folders,
             ordinals,
             chat_folders,
-            chat_viewer: chat_space
-                .filter(|space| {
-                    space.kind != notarium_core::auth::SpaceKind::Instance
-                        && (ctx
-                            .auth()
-                            .can_view_own_personal_chat(space, root, false)
-                            .is_ok()
-                            || ctx.auth().keeper_log().is_some())
-                })
-                .map(|_| ctx.auth().principal().clone()),
+            chat_access: match chat_space {
+                Some(space) if ctx.auth().can_view_chat(space, root, false).is_ok() => {
+                    if matches!(
+                        ctx.auth().kind(),
+                        notarium_core::auth::PrincipalKind::Keeper(_)
+                    ) || ctx.auth().keeper_log().is_some()
+                    {
+                        match ctx.auth().keeper_log() {
+                            Some(thread)
+                                if ctx
+                                    .auth()
+                                    .pinned_write_space()
+                                    .is_none_or(|pin| pin == &space.id) =>
+                            {
+                                EligibleChatAccess::KeeperLog {
+                                    owner: ctx.auth().principal().clone(),
+                                    thread: thread.clone(),
+                                }
+                            }
+                            _ => EligibleChatAccess::None,
+                        }
+                    } else if ctx
+                        .auth()
+                        .can_view_own_personal_chat(space, root, false)
+                        .is_ok()
+                    {
+                        EligibleChatAccess::SpaceGroupAndOwner(ctx.auth().principal().clone())
+                    } else {
+                        EligibleChatAccess::SpaceGroupOnly
+                    }
+                }
+                _ => EligibleChatAccess::None,
+            },
             nodes,
         })
     }

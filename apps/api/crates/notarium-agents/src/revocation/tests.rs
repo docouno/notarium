@@ -1212,7 +1212,7 @@ fn pending_stage_sweep_skips_in_flight_submitters_and_handoff() {
         .unwrap();
     let k_idle = PendingCredentialKey {
         scope: scope.clone(),
-        thread,
+        thread: thread.clone(),
         input: PendingInputId::from_bytes([41; 16]),
     };
     let r_idle = hub
@@ -1225,9 +1225,27 @@ fn pending_stage_sweep_skips_in_flight_submitters_and_handoff() {
         )
         .unwrap();
     hub.mark_pending_queued(r_idle);
+    let k_handoff = PendingCredentialKey {
+        scope: scope.clone(),
+        thread,
+        input: PendingInputId::from_bytes([42; 16]),
+    };
+    let r_handoff = hub
+        .register_pending(
+            context(42),
+            k_handoff.clone(),
+            auth.clone(),
+            &make_id(42),
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    hub.mark_pending_appended(r_handoff);
+    let handoff_lock = hub.pending(&k_handoff).unwrap().handoff.clone();
+    let _handoff_guard = handoff_lock.try_lock().unwrap();
 
-    // Advance sweep clock past PENDING_CREDENTIAL_TTL: `k_idle` (`submitters == 0`) expires,
-    // `k_active` (`submitters == 1`) is protected.
+    // Advance sweep clock past PENDING_CREDENTIAL_TTL: `k_idle` (`submitters == 0`,
+    // `Queued`) expires, while `k_active` (`submitters == 1`) and `k_handoff`
+    // (`AppendedHandoff` with live handoff lock) are protected.
     let future = Instant::now() + PENDING_CREDENTIAL_TTL + Duration::from_secs(1);
     {
         let mut state = hub.inner.lock();
@@ -1239,7 +1257,204 @@ fn pending_stage_sweep_skips_in_flight_submitters_and_handoff() {
         "InFlight submitter (submitters > 0) must never be swept by TTL"
     );
     assert!(
+        hub.pending(&k_handoff).is_some(),
+        "AppendedHandoff with live handoff lock must never be swept by TTL"
+    );
+    assert!(
         hub.pending(&k_idle).is_none(),
         "settled Queued entry past TTL with no active thread must be swept"
     );
+}
+
+#[test]
+fn finish_registered_pending_preserves_unknown_commit_stage() {
+    let hub = RevocationHub::new_local();
+    let space = SpaceId::from_bytes([0x95; 16]);
+    let scope = HistoryScope {
+        space_id: space.clone(),
+        incarnation: HistoryIncarnation::from_bytes([0x96; 16]),
+    };
+    let thread = ChatThreadId::from_bytes([0x97; 16]);
+    let auth = caller(0x98, &space, AuthenticatedCredential::TrustedNone);
+    let id = CommandIdentity {
+        scope: scope.clone(),
+        actor: auth.principal().clone(),
+        key: CommandKey::from_bytes([50; 16]),
+        hash: ContentDigest::from_bytes([50; 32]),
+    };
+    let key = PendingCredentialKey {
+        scope,
+        thread,
+        input: PendingInputId::from_bytes([50; 16]),
+    };
+    let r1 = hub
+        .register_pending(
+            context(50),
+            key.clone(),
+            auth.clone(),
+            &id,
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    hub.mark_pending_unknown(r1);
+    assert!(hub.pending(&key).is_some());
+
+    // A retry re-registers the same key and observes non-committing `Full`/`Changed`,
+    // calling `finish_registered_pending`. Because attempt 1 is `UnknownCommit`,
+    // the credential must remain retained until canonical reconciliation settles it.
+    let r2 = hub
+        .register_pending(
+            context(51),
+            key.clone(),
+            auth,
+            &id,
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    hub.finish_registered_pending(r2);
+    let retained = hub
+        .pending(&key)
+        .expect("UnknownCommit credential must survive retry finish_registered_pending");
+    assert!(!retained.cancellation.is_cancelled());
+}
+
+#[test]
+fn register_pending_rejects_taint_widening_and_authority_drift() {
+    let hub = RevocationHub::new_local();
+    let space = SpaceId::from_bytes([0x99; 16]);
+    let extra_space = SpaceId::from_bytes([0x9A; 16]);
+    let scope = HistoryScope {
+        space_id: space.clone(),
+        incarnation: HistoryIncarnation::from_bytes([0x9B; 16]),
+    };
+    let thread = ChatThreadId::from_bytes([0x9C; 16]);
+    let owner_grant = || SpaceGrant {
+        role: SpaceRole::Owner,
+        read_classes: DocClass::all(),
+        write_classes: DocClass::all(),
+        project_root: None,
+    };
+    let clean_auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x9D; 16]),
+            GrantId::from_bytes([0x9E; 16]),
+            BTreeMap::from([
+                (space.clone(), owner_grant()),
+                (extra_space.clone(), owner_grant()),
+            ]),
+            true,
+        )
+        .with_human_management(true)
+        .with_credential(AuthenticatedCredential::TrustedNone),
+    );
+    let id = CommandIdentity {
+        scope: scope.clone(),
+        actor: clean_auth.principal().clone(),
+        key: CommandKey::from_bytes([52; 16]),
+        hash: ContentDigest::from_bytes([52; 32]),
+    };
+    let key = PendingCredentialKey {
+        scope,
+        thread,
+        input: PendingInputId::from_bytes([52; 16]),
+    };
+    let r1 = hub
+        .register_pending(
+            context(52),
+            key.clone(),
+            clean_auth.clone(),
+            &id,
+            ChatRunOptions::default(),
+        )
+        .unwrap();
+    hub.mark_pending_unknown(r1);
+
+    // Retry with newly tainted auth must fail closed with `CrossSpaceTainted`.
+    let tainted_auth = clean_auth.with_staged_taint();
+    tainted_auth.taint().mark_external_read();
+    let taint_err = hub
+        .register_pending(
+            context(53),
+            key.clone(),
+            tainted_auth,
+            &id,
+            ChatRunOptions::default(),
+        )
+        .err()
+        .expect("tainted retry must not reuse clean pending credential");
+    assert!(matches!(
+        taint_err,
+        PortError::Domain(DomainError::CrossSpaceTainted)
+    ));
+
+    // Retry with narrowed Space grants must fail closed with `IdempotencyKeyReused`.
+    let narrowed_spaces = clean_auth
+        .clone()
+        .restrict_to_spaces(&BTreeSet::from([space.clone()]));
+    let space_err = hub
+        .register_pending(
+            context(54),
+            key.clone(),
+            narrowed_spaces,
+            &id,
+            ChatRunOptions::default(),
+        )
+        .err()
+        .expect("narrowed-space retry must not widen via prior pending credential");
+    assert!(matches!(
+        space_err,
+        PortError::Domain(DomainError::IdempotencyKeyReused)
+    ));
+
+    // Retry with `human_management = false` must fail closed with `IdempotencyKeyReused`.
+    let no_mgmt = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            clean_auth.principal().clone(),
+            clean_auth.grant().clone(),
+            clean_auth.spaces().clone(),
+            true,
+        )
+        .with_human_management(false)
+        .with_credential(AuthenticatedCredential::TrustedNone),
+    );
+    let mgmt_err = hub
+        .register_pending(
+            context(55),
+            key.clone(),
+            no_mgmt,
+            &id,
+            ChatRunOptions::default(),
+        )
+        .err()
+        .expect("human_management mismatch must fail IdempotencyKeyReused");
+    assert!(matches!(
+        mgmt_err,
+        PortError::Domain(DomainError::IdempotencyKeyReused)
+    ));
+
+    // Retry with `ability_write = false` must fail closed with `IdempotencyKeyReused`.
+    let no_ability_write = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            clean_auth.principal().clone(),
+            clean_auth.grant().clone(),
+            clean_auth.spaces().clone(),
+            false,
+        )
+        .with_human_management(true)
+        .with_credential(AuthenticatedCredential::TrustedNone),
+    );
+    let ab_err = hub
+        .register_pending(
+            context(56),
+            key,
+            no_ability_write,
+            &id,
+            ChatRunOptions::default(),
+        )
+        .err()
+        .expect("ability_write mismatch must fail IdempotencyKeyReused");
+    assert!(matches!(
+        ab_err,
+        PortError::Domain(DomainError::IdempotencyKeyReused)
+    ));
 }

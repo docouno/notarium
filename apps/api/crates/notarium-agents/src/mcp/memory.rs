@@ -309,27 +309,6 @@ pub(super) async fn handle(
         )
         .await?;
     }
-    if matches!(call.target, EgressTarget::InAppProvider { .. }) && input.version_token.is_some() {
-        match call
-            .registry
-            .engine
-            .get_note_metadata(
-                scope.with_preflight_taint(),
-                notarium_core::ports::GetNote {
-                    note: note.note_id.clone(),
-                    revision: None,
-                    causal: notarium_core::receipt::CausalBasis::Await(Default::default()),
-                },
-            )
-            .await
-        {
-            Ok(observed) => {
-                corpus::note_metadata(call, &scope, &observed.metadata).await?;
-            }
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => {}
-            Err(error) => return Err(error),
-        }
-    }
     let identity = call.command_identity(&snapshot.scope, "append_memory", 0);
     let mutation = input.into_mutation(
         snapshot.resolved,

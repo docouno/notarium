@@ -8,7 +8,7 @@ mod schema;
 
 pub(crate) use analysis::ChunkRelevance;
 pub use analysis::{TOKENIZER_VERSION, extract_note_body};
-pub use collector::LexicalFilter;
+pub use collector::{ChatVisibility, LexicalFilter};
 pub(crate) use pool::IdleReaderOwner;
 pub use pool::{ReaderCache, SeedLease, WriterPool};
 
@@ -729,7 +729,7 @@ impl<'a> LexicalFilter<'a> {
             notes,
             classes,
             include_chats,
-            chat_viewer: None,
+            chat_visibility: ChatVisibility::SpaceGroupOnly,
             excluded: None,
             budget: None,
         }
@@ -746,7 +746,12 @@ impl<'a> LexicalFilter<'a> {
     }
 
     pub fn visible_chats_for(mut self, principal: &'a PrincipalId) -> Self {
-        self.chat_viewer = Some(principal);
+        self.chat_visibility = ChatVisibility::SpaceGroupAndOwner(principal);
+        self
+    }
+
+    pub fn visible_keeper_log(mut self, owner: &'a PrincipalId, thread: &'a ChatThreadId) -> Self {
+        self.chat_visibility = ChatVisibility::KeeperLog { owner, thread };
         self
     }
 }

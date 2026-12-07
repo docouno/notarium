@@ -15,7 +15,7 @@ impl ControlService {
         ctx: &MaintenanceContext,
         budget: &OperationBudget,
         observed: &AgentSchedulesRow,
-    ) -> Result<Option<ClaimedApproval>, PortError> {
+    ) -> Result<Option<(Option<SpaceId>, ClaimedApproval)>, PortError> {
         let info = schedule_info(observed)?;
         let scope = ScheduleScope::from(&info.definition);
         let probe_run = AgentRunId::from_bytes([0; 16]);
@@ -54,6 +54,7 @@ impl ControlService {
         let Some((auth, _, mutes)) = source? else {
             return Ok(None);
         };
+        let prechecked_instance = auth.instance_space().cloned();
         let keeper = scope.keeper(
             &auth,
             probe_run,
@@ -74,15 +75,18 @@ impl ControlService {
                         )
                         .await?
                     {
-                        PinnedScheduleApproval::ProjectUnavailable(pin) => {
-                            Ok(Some(ClaimedApproval::SpaceUnavailable(pin)))
-                        }
-                        PinnedScheduleApproval::RoleChanged(pin) => {
-                            Ok(Some(ClaimedApproval::RoleChanged(pin, mutes)))
-                        }
-                        PinnedScheduleApproval::Ready(pin) => {
-                            Ok(Some(ClaimedApproval::Ready(pin, mutes)))
-                        }
+                        PinnedScheduleApproval::ProjectUnavailable(pin) => Ok(Some((
+                            prechecked_instance,
+                            ClaimedApproval::SpaceUnavailable(pin),
+                        ))),
+                        PinnedScheduleApproval::RoleChanged(pin) => Ok(Some((
+                            prechecked_instance,
+                            ClaimedApproval::RoleChanged(pin, mutes),
+                        ))),
+                        PinnedScheduleApproval::Ready(pin) => Ok(Some((
+                            prechecked_instance,
+                            ClaimedApproval::Ready(pin, mutes),
+                        ))),
                     }
                 },
                 CommitEffect::NotCommitted,
@@ -115,16 +119,24 @@ impl ControlService {
             };
 
             let (prechecked_claim, mut schedule_pin) = match prechecked {
-                Ok(Some(ClaimedApproval::Ready(pin, mutes))) => {
+                Ok(Some((prechecked_instance, ClaimedApproval::Ready(pin, mutes)))) => {
                     let snapshot = (pin.abilities().to_vec(), pin.history().clone(), mutes);
-                    (Ok(Some(Ok(snapshot))), Some(pin))
+                    (Ok(Some((prechecked_instance, Ok(snapshot)))), Some(pin))
                 }
-                Ok(Some(ClaimedApproval::SpaceUnavailable(pin))) => {
-                    (Ok(Some(Err((SchedulePauseReason::SpaceUnavailable, None)))), pin)
-                }
-                Ok(Some(ClaimedApproval::RoleChanged(pin, mutes))) => {
-                    (Ok(Some(Err((SchedulePauseReason::RoleChanged, Some(mutes))))), pin)
-                }
+                Ok(Some((prechecked_instance, ClaimedApproval::SpaceUnavailable(pin)))) => (
+                    Ok(Some((
+                        prechecked_instance,
+                        Err((SchedulePauseReason::SpaceUnavailable, None)),
+                    ))),
+                    pin,
+                ),
+                Ok(Some((prechecked_instance, ClaimedApproval::RoleChanged(pin, mutes)))) => (
+                    Ok(Some((
+                        prechecked_instance,
+                        Err((SchedulePauseReason::RoleChanged, Some(mutes))),
+                    ))),
+                    pin,
+                ),
                 Ok(None) => (Ok(None), None),
                 Err(error) => (Err(error), None),
             };
@@ -221,7 +233,15 @@ impl ControlService {
                     }
                     match prechecked_claim.as_ref().map_err(|error| error.clone())? {
                         None => return Err(DomainError::ControlRevisionConflict { current: info.revision }.into()),
-                        Some(Err((reason, prechecked_mutes))) => {
+                        Some((prechecked_instance, _))
+                            if prechecked_instance.as_ref() != auth.instance_space() =>
+                        {
+                            return Err(DomainError::ControlRevisionConflict {
+                                current: info.revision,
+                            }
+                            .into());
+                        }
+                        Some((_, Err((reason, prechecked_mutes)))) => {
                             if let Some(expected_mutes) = prechecked_mutes {
                                 let current_mutes =
                                     list_ability_mutes_db(tx.inner_mut(), auth.principal()).await?;
@@ -237,7 +257,7 @@ impl ControlService {
                             }
                             (Some(*reason), None)
                         }
-                        Some(Ok((abilities, history, prechecked_mutes))) => {
+                        Some((_, Ok((abilities, history, prechecked_mutes)))) => {
                             let keeper = scope.keeper(
                                 &auth, run.clone(),
                                 note_refs(&info.definition.approved_role, &info.approved_skills),

@@ -246,18 +246,29 @@ pub(super) async fn submit(
             leaf_taint.commit(ctx.auth());
             return Ok(outcome);
         }
-        let prepared = deadline
+        let prepared = match deadline
             .prepare(&ctx.budget, || {
                 PreparedBlobSource::prepare_async(request.body.as_bytes(), store.blob_codec())
             })
-            .await?;
-        Some(
-            deadline
-                .prepare(&ctx.budget, || {
-                    store.stage_blob_for_batch(&space.scope, space.active_epoch, &prepared)
-                })
-                .await?,
-        )
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
+            }
+        };
+        let ticket = match deadline
+            .prepare(&ctx.budget, || {
+                store.stage_blob_for_batch(&space.scope, space.active_epoch, &prepared)
+            })
+            .await
+        {
+            Ok(ticket) => ticket,
+            Err(err) => {
+                return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
+            }
+        };
+        Some(ticket)
     } else {
         None
     };

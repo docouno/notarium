@@ -161,8 +161,8 @@ Space reads (`TAINT_EXTERNAL_SPACE`) and secret-content reads
 `chat_threads.ext_space_tainted_mask` (secret-only proposals persist bit 1
 without fabricating external-Space bit 0), and run settlement retires exact
 run-cancelled pending credentials via `cancelled_by_run_id` across `Cleared` and
-`Changed` retries (including closing/archived Space retries) while tracking
-uncertain dismisses. In a
+`Changed` retries (including closing/archived Space retries) using explicit
+`PendingStage` lifecycle tracking and `pending_watermark` reconciliation. In a
 Personal chat anchored in a Personal Space (`SpaceKind::Personal`), a
 reversible note or memory action with a tainted thread or an out-of-Space
 target can produce a proposal when the interactive owner has permission on the

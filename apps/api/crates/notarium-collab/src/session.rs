@@ -9,8 +9,10 @@ use std::{
 
 use notarium_canonical::CanonicalStore;
 use notarium_core::{
+    DomainError,
     auth::ResourceFacts,
     classes::DocClass,
+    error::{PortError, ValidationReason},
     ids::{LeaseEpoch, LineageEpoch, NoteId},
     model::HistoryScope,
     ports::{CallBudget, Cancellation, RevocationLease, SpaceContext},
@@ -300,7 +302,7 @@ impl CollabPeerReceiver {
                 ),
                 _ => return Err(SessionClose::POLICY),
             };
-            let facts = facts.map_err(|_| SessionClose::POLICY)?;
+            let facts = facts.map_err(|error| close_for_auth_error(&error))?;
             if is_authorized(context, role, &facts) {
                 Ok(())
             } else {
@@ -309,7 +311,7 @@ impl CollabPeerReceiver {
         };
         let res = timeout(budget.remaining, check)
             .await
-            .unwrap_or(Err(SessionClose::POLICY));
+            .unwrap_or(Err(SessionClose::UNAVAILABLE));
         if res.is_ok()
             && let (Some(before), Some(after)) =
                 (gen_before, self.store.sqlite_auth_commit_generation())
@@ -757,6 +759,21 @@ impl Drop for PeerGuard {
     }
 }
 
+/// Maps a storage authorization or admission error to its documented transport
+/// close code (`1011 UNAVAILABLE` for operational failures and `NotReady`;
+/// `1008 POLICY` for domain access/lease/lineage denials).
+pub(crate) fn close_for_auth_error(error: &PortError) -> SessionClose {
+    match error {
+        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::NotReady =>
+        {
+            SessionClose::UNAVAILABLE
+        }
+        PortError::Domain(_) => SessionClose::POLICY,
+        _ => SessionClose::UNAVAILABLE,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use notarium_core::{
@@ -920,5 +937,57 @@ mod tests {
         assert!(guard.finish_delivery(Ok(()), true));
         released.try_recv().unwrap();
         assert!(matches!(guard.ending(), Some(Ending::Closed(close)) if close == expected_close));
+    }
+
+    #[test]
+    fn close_for_auth_error_separates_operational_and_not_ready_from_policy() {
+        use notarium_core::{
+            error::{CommitEffect, OperationalFailure, RetryAdvice},
+            ids::ContentDigest,
+        };
+        assert_eq!(
+            close_for_auth_error(&PortError::from(DomainError::validation(
+                ValidationReason::NotReady
+            ))),
+            SessionClose::UNAVAILABLE
+        );
+        assert_eq!(
+            close_for_auth_error(&PortError::Unavailable(
+                OperationalFailure::new(
+                    ContentDigest::from_bytes([0xE1; 32]),
+                    CommitEffect::NotCommitted,
+                    RetryAdvice::Never,
+                    false,
+                )
+                .unwrap()
+            )),
+            SessionClose::UNAVAILABLE
+        );
+        assert_eq!(
+            close_for_auth_error(&PortError::DeadlineExceeded(
+                OperationalFailure::new(
+                    ContentDigest::from_bytes([0xE2; 32]),
+                    CommitEffect::NotCommitted,
+                    RetryAdvice::Never,
+                    false,
+                )
+                .unwrap()
+            )),
+            SessionClose::UNAVAILABLE
+        );
+        assert_eq!(
+            close_for_auth_error(&PortError::from(DomainError::AccessDenied)),
+            SessionClose::POLICY
+        );
+        assert_eq!(
+            close_for_auth_error(&PortError::from(DomainError::ResourceNotFound)),
+            SessionClose::POLICY
+        );
+        assert_eq!(
+            close_for_auth_error(&PortError::from(DomainError::validation(
+                ValidationReason::ClassMismatch
+            ))),
+            SessionClose::POLICY
+        );
     }
 }

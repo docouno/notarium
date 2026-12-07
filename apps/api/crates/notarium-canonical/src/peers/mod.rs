@@ -924,7 +924,7 @@ fn decode_content_job_row(
     })
 }
 
-fn doc_class_mask_bit(class: DocClass) -> i32 {
+pub(crate) const fn doc_class_mask_bit(class: DocClass) -> i32 {
     match class {
         DocClass::UserDoc => 1 << 0,
         DocClass::EncryptedNote => 1 << 1,
@@ -1682,6 +1682,34 @@ async fn list_jobs_impl(
     boundary.finish_boundary(ctx.auth(), tx_result)
 }
 
+const SQLITE_JOB_PROGRESS_DIGEST_SQL: &str = "SELECT job_id, completed_units, total_units
+     FROM content_jobs
+     WHERE space_id = ?1
+       AND state IN ('queued', 'running')
+       AND state = 'running'
+       AND (required_classes_mask & ?2) = required_classes_mask";
+
+const PG_JOB_PROGRESS_DIGEST_SQL: &str = "SELECT job_id, completed_units, total_units
+     FROM content_jobs
+     WHERE space_id = $1
+       AND state IN ('queued', 'running')
+       AND state = 'running'
+       AND (required_classes_mask & $2) = required_classes_mask";
+
+const SQLITE_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM content_jobs
+     WHERE space_id = ?1
+       AND state IN ('queued', 'running')
+       AND (state = 'queued' OR (state = 'running' AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?2))
+     ORDER BY created_seq ASC, job_id ASC
+     LIMIT 1";
+
+const PG_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM content_jobs
+     WHERE space_id = $1
+       AND state IN ('queued', 'running')
+       AND (state = 'queued' OR (state = 'running' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2))
+     ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
+     LIMIT 1";
+
 /// Heartbeats can change the visible progress of a running job without a SpaceSeq.
 /// Hash only jobs whose `required_classes_mask` is satisfied by `caller_mask`
 /// so hidden exports never trigger spurious `CursorStale`.
@@ -1695,34 +1723,29 @@ async fn job_progress_digest(
         return Ok(None);
     }
     type ProgressRow = (String, i64, Option<i64>);
-    let rows: Vec<ProgressRow> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_as::<_, ProgressRow>(
-            "SELECT job_id, completed_units, total_units
-             FROM content_jobs
-             WHERE space_id = ?1
-               AND state = 'running'
-               AND (required_classes_mask & ?2) = required_classes_mask
-             ORDER BY job_id ASC",
-        )
-        .bind(space_id.as_str())
-        .bind(caller_mask)
-        .fetch_all(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("sqlite_job_progress_digest", err.to_string()))?,
-        BackendConn::Postgres(conn) => sqlx::query_as::<_, ProgressRow>(
-            "SELECT job_id, completed_units, total_units
-             FROM content_jobs
-             WHERE space_id = $1
-               AND state = 'running'
-               AND (required_classes_mask & $2) = required_classes_mask
-             ORDER BY job_id COLLATE \"C\" ASC",
-        )
-        .bind(space_id.as_str())
-        .bind(caller_mask)
-        .fetch_all(&mut **conn)
-        .await
-        .map_err(|err| crate::runtime::pg_read_error("job_progress_digest", err))?,
+    // Omit SQL `ORDER BY job_id` so both SQLite and PostgreSQL seek
+    // `idx_content_jobs_claim (space_id, state, ...)` instead of scanning all
+    // historical jobs in `(space_id, job_id)` PK order, then sort in Rust using
+    // byte-wise `str::cmp` (identical to SQLite BINARY / PostgreSQL COLLATE "C").
+    let mut rows: Vec<ProgressRow> = match tx {
+        BackendConn::Sqlite(conn) => {
+            sqlx::query_as::<_, ProgressRow>(SQLITE_JOB_PROGRESS_DIGEST_SQL)
+                .bind(space_id.as_str())
+                .bind(caller_mask)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_job_progress_digest", err.to_string())
+                })?
+        }
+        BackendConn::Postgres(conn) => sqlx::query_as::<_, ProgressRow>(PG_JOB_PROGRESS_DIGEST_SQL)
+            .bind(space_id.as_str())
+            .bind(caller_mask)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("job_progress_digest", err))?,
     };
+    rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut hash = blake3::Hasher::new();
     for (job_id, done, total) in rows {
         hash.update(job_id.as_bytes());
@@ -1893,6 +1916,126 @@ impl CanonicalStore {
                             .await
                             .map_err(|err| {
                                 crate::runtime::pg_read_error("pg_explain_list_jobs", err)
+                            })?;
+                        Ok(rows.join("\n"))
+                    }
+                }
+            })
+        })
+        .await
+    }
+
+    /// Returns the joined `EXPLAIN QUERY PLAN` (SQLite) or `EXPLAIN (COSTS OFF)`
+    /// (PostgreSQL, with `SET LOCAL enable_seqscan = off`) output for the exact
+    /// production `job_progress_digest` SQL.
+    pub async fn explain_job_progress_digest_plan_for_test(
+        &self,
+        space_id: &SpaceId,
+        caller_mask: i32,
+    ) -> Result<String, PortError> {
+        let space_str = space_id.as_str().to_owned();
+        self.with_read_tx(|tx| {
+            Box::pin(async move {
+                match tx {
+                    BackendConn::Sqlite(conn) => {
+                        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("EXPLAIN QUERY PLAN ");
+                        qb.push(SQLITE_JOB_PROGRESS_DIGEST_SQL);
+                        let rows: Vec<(i64, i64, i64, String)> = qb
+                            .build_query_as()
+                            .bind(&space_str)
+                            .bind(caller_mask)
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed(
+                                    "sqlite_explain_job_progress_digest",
+                                    err.to_string(),
+                                )
+                            })?;
+                        Ok(rows
+                            .into_iter()
+                            .map(|(_, _, _, detail)| detail)
+                            .collect::<Vec<_>>()
+                            .join("\n"))
+                    }
+                    BackendConn::Postgres(conn) => {
+                        sqlx::query("SET LOCAL enable_seqscan = off")
+                            .execute(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                crate::runtime::pg_read_error("pg_explain_disable_seqscan", err)
+                            })?;
+                        let mut qb =
+                            sqlx::QueryBuilder::<sqlx::Postgres>::new("EXPLAIN (COSTS OFF) ");
+                        qb.push(PG_JOB_PROGRESS_DIGEST_SQL);
+                        let rows: Vec<String> = qb
+                            .build_query_scalar()
+                            .bind(&space_str)
+                            .bind(caller_mask)
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                crate::runtime::pg_read_error("pg_explain_job_progress_digest", err)
+                            })?;
+                        Ok(rows.join("\n"))
+                    }
+                }
+            })
+        })
+        .await
+    }
+
+    /// Returns the joined `EXPLAIN QUERY PLAN` (SQLite) or `EXPLAIN (COSTS OFF)`
+    /// (PostgreSQL, with `SET LOCAL enable_seqscan = off`) output for the exact
+    /// production `claim_next_job` candidate-selection SQL.
+    pub async fn explain_claim_next_job_plan_for_test(
+        &self,
+        space_id: &SpaceId,
+        now_ms: i64,
+    ) -> Result<String, PortError> {
+        let space_str = space_id.as_str().to_owned();
+        self.with_read_tx(|tx| {
+            Box::pin(async move {
+                match tx {
+                    BackendConn::Sqlite(conn) => {
+                        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("EXPLAIN QUERY PLAN ");
+                        qb.push(SQLITE_CLAIM_NEXT_JOB_SQL);
+                        let rows: Vec<(i64, i64, i64, String)> = qb
+                            .build_query_as()
+                            .bind(&space_str)
+                            .bind(now_ms)
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed(
+                                    "sqlite_explain_claim_next_job",
+                                    err.to_string(),
+                                )
+                            })?;
+                        Ok(rows
+                            .into_iter()
+                            .map(|(_, _, _, detail)| detail)
+                            .collect::<Vec<_>>()
+                            .join("\n"))
+                    }
+                    BackendConn::Postgres(conn) => {
+                        sqlx::query("SET LOCAL enable_seqscan = off")
+                            .execute(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                crate::runtime::pg_read_error("pg_explain_disable_seqscan", err)
+                            })?;
+                        let mut qb =
+                            sqlx::QueryBuilder::<sqlx::Postgres>::new("EXPLAIN (COSTS OFF) ");
+                        qb.push(PG_CLAIM_NEXT_JOB_SQL);
+                        let rows: Vec<String> = qb
+                            .build_query_scalar()
+                            .bind(&space_str)
+                            .bind(now_ms)
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                crate::runtime::pg_read_error("pg_explain_claim_next_job", err)
                             })?;
                         Ok(rows.join("\n"))
                     }
@@ -2241,45 +2384,39 @@ async fn claim_next_job_impl(
     let scope_read = scope.clone();
 
     // Quick read precheck so empty queues do not allocate sequence numbers or write transactions.
-    let candidate_opt: Option<JobId> = deadline.prepare(budget, || store
-        .with_read_tx_budget(Some(budget), |tx| {
-            Box::pin(async move {
-                let srec = load_space_record(tx, &scope_read.space_id).await?;
-                srec.scope.check(&scope_read)?;
-                let raw_opt: Option<String> = match tx {
-                    BackendConn::Sqlite(conn) => sqlx::query_scalar(
-                        "SELECT job_id FROM content_jobs
-                         WHERE space_id = ?
-                           AND (state = 'queued' OR (state = 'running' AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?))
-                         ORDER BY created_seq ASC, job_id ASC
-                         LIMIT 1",
-                    )
-                    .bind(scope_read.space_id.as_str())
-                    .bind(now_check)
-                    .fetch_optional(&mut **conn)
-                    .await
-                    .map_err(|err| internal_not_committed("sqlite_probe_claim_job", err.to_string()))?,
-                    BackendConn::Postgres(conn) => sqlx::query_scalar(
-                        "SELECT job_id FROM content_jobs
-                         WHERE space_id = $1
-                           AND (state = 'queued' OR (state = 'running' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2))
-                         ORDER BY created_seq ASC, job_id ASC
-                         LIMIT 1",
-                    )
-                    .bind(scope_read.space_id.as_str())
-                    .bind(now_check)
-                    .fetch_optional(&mut **conn)
-                    .await
-                    .map_err(|err| crate::runtime::pg_read_error("pg_probe_claim_job", err))?,
-                };
-                match raw_opt {
-                    Some(s) => Ok(Some(JobId::parse(&s).map_err(|_| {
-                        internal_not_committed("corrupt_claim_job_id", "invalid JobId")
-                    })?)),
-                    None => Ok(None),
-                }
+    let candidate_opt: Option<JobId> = deadline
+        .prepare(budget, || {
+            store.with_read_tx_budget(Some(budget), |tx| {
+                Box::pin(async move {
+                    let srec = load_space_record(tx, &scope_read.space_id).await?;
+                    srec.scope.check(&scope_read)?;
+                    let raw_opt: Option<String> = match tx {
+                        BackendConn::Sqlite(conn) => sqlx::query_scalar(SQLITE_CLAIM_NEXT_JOB_SQL)
+                            .bind(scope_read.space_id.as_str())
+                            .bind(now_check)
+                            .fetch_optional(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed("sqlite_probe_claim_job", err.to_string())
+                            })?,
+                        BackendConn::Postgres(conn) => sqlx::query_scalar(PG_CLAIM_NEXT_JOB_SQL)
+                            .bind(scope_read.space_id.as_str())
+                            .bind(now_check)
+                            .fetch_optional(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                crate::runtime::pg_read_error("pg_probe_claim_job", err)
+                            })?,
+                    };
+                    match raw_opt {
+                        Some(s) => Ok(Some(JobId::parse(&s).map_err(|_| {
+                            internal_not_committed("corrupt_claim_job_id", "invalid JobId")
+                        })?)),
+                        None => Ok(None),
+                    }
+                })
             })
-        }))
+        })
         .await?;
 
     if candidate_opt.is_none() {
@@ -2307,23 +2444,20 @@ async fn claim_next_job_impl(
             Box::pin(async move {
                 let now_ms = now_unix_ms()?;
                 let next_id_opt: Option<String> = match tx {
-                    BackendConn::Sqlite(conn) => sqlx::query_scalar(
-                        "SELECT job_id FROM content_jobs
-                         WHERE space_id = ?
-                           AND (state = 'queued' OR (state = 'running' AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?))
-                         ORDER BY created_seq ASC, job_id ASC
-                         LIMIT 1",
-                    )
-                    .bind(scope_cl.space_id.as_str())
-                    .bind(now_ms)
-                    .fetch_optional(&mut **conn)
-                    .await
-                    .map_err(|err| internal_not_committed("sqlite_select_claim_job", err.to_string()))?,
+                    BackendConn::Sqlite(conn) => sqlx::query_scalar(SQLITE_CLAIM_NEXT_JOB_SQL)
+                        .bind(scope_cl.space_id.as_str())
+                        .bind(now_ms)
+                        .fetch_optional(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_select_claim_job", err.to_string())
+                        })?,
                     BackendConn::Postgres(conn) => sqlx::query_scalar(
                         "SELECT job_id FROM content_jobs
                          WHERE space_id = $1
+                           AND state IN ('queued', 'running')
                            AND (state = 'queued' OR (state = 'running' AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2))
-                         ORDER BY created_seq ASC, job_id ASC
+                         ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
                          LIMIT 1
                          FOR UPDATE",
                     )

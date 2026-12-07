@@ -809,7 +809,8 @@ CREATE TABLE IF NOT EXISTS content_jobs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_content_jobs_claim
-    ON content_jobs (space_id, state, lease_until_ms, job_id);
+    ON content_jobs (space_id, state, lease_until_ms, created_seq, job_id)
+    WHERE state IN ('queued', 'running');
 
 CREATE INDEX IF NOT EXISTS idx_content_jobs_created_seq
     ON content_jobs (space_id, created_seq DESC, job_id ASC);

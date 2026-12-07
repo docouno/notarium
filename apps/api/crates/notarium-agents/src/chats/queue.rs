@@ -265,8 +265,8 @@ impl AgentRunSupervisor {
             let mut submitted = self
                 .publish_input(ctx.clone(), input.clone(), &mut route)
                 .await;
-            if let Err(first) = &submitted
-                && unknown_commit(first)
+            let mut saw_unknown = matches!(&submitted, Err(first) if unknown_commit(first));
+            if saw_unknown
                 && !ownership_lost.is_cancelled()
                 && route.as_ref().is_none_or(|lease| lease.check().is_ok())
                 && let Ok(retry_budget) = refresh_budget(&ctx.budget, op_deadline)
@@ -274,14 +274,17 @@ impl AgentRunSupervisor {
                 ctx.budget = retry_budget;
                 match self.publish_input(ctx.clone(), input, &mut route).await {
                     Ok(outcome) => submitted = Ok(outcome),
-                    Err(retry) if unknown_commit(&retry) => submitted = Err(retry),
+                    Err(retry) if unknown_commit(&retry) => {
+                        saw_unknown = true;
+                        submitted = Err(retry);
+                    }
                     Err(_) => (),
                 }
             }
             let outcome = match submitted {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    if unknown_commit(&error) {
+                    if unknown_commit(&error) || saw_unknown {
                         pending_guard.mark_unknown();
                     }
                     return Err(error);
@@ -289,7 +292,11 @@ impl AgentRunSupervisor {
             };
             match &outcome {
                 SubmitUserChatOutcome::Full { .. } | SubmitUserChatOutcome::Changed => {
-                    pending_guard.finish();
+                    if saw_unknown {
+                        pending_guard.mark_unknown();
+                    } else {
+                        pending_guard.finish();
+                    }
                 }
                 SubmitUserChatOutcome::Queued(_) => {
                     pending_guard.mark_queued();

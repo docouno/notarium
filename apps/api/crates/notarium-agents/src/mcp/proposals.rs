@@ -84,8 +84,10 @@ async fn precheck_project_proposal_space(
 ) -> Result<(SpaceContext, bool), PortError> {
     let (space_slug, _) = session::project_handle(handle)?;
     let scope = session::space_by_slug(call, space_slug).await?;
+    if scope.auth().is_instance_space(&scope.scope().space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let is_foreign = call.is_in_app()
-        && !scope.auth().is_instance_space(&scope.scope().space_id)
         && scope
             .auth()
             .pinned_write_space()
@@ -129,10 +131,11 @@ async fn admit_proposal_targets(
     let record_non_primary = |slot: &mut Option<(SpaceId, super::ForeignSpaceWitnessKind)>,
                               space_id: &SpaceId,
                               kind: super::ForeignSpaceWitnessKind| {
-        if call
-            .auth
-            .pinned_write_space()
-            .is_some_and(|pin| pin != space_id)
+        if !call.auth.is_instance_space(space_id)
+            && call
+                .auth
+                .pinned_write_space()
+                .is_some_and(|pin| pin != space_id)
         {
             *slot = Some((space_id.clone(), kind));
         }
@@ -390,10 +393,12 @@ pub(super) async fn prepare(
         Ok(action) => action,
         Err(error) => {
             // Preserve `EditNote` body witnesses (e.g. failed `findReplace` /
-            // `replaceSection` after `corpus::note_document` read body text)
-            // and `LinkMany` foreign Space error witnesses recorded per item.
-            // For all other tools, roll back partial witnesses and emit at most
-            // a single Space-level witness for consented foreign Spaces.
+            // `replaceSection` after `corpus::note_document` read body text).
+            // For `LinkMany`, `organize::plan_links` rolls back partial `Ready`
+            // witnesses on fatal errors and emits only Space-level foreign error
+            // witnesses; for all other tools, roll back partial witnesses and
+            // emit at most a single Space-level witness for consented foreign
+            // Spaces.
             if notarium_core::auth::PendingTaint::commits_on_error(&error) {
                 if !matches!(call.tool, ToolName::EditNote | ToolName::LinkMany) {
                     call.rollback_egress(plan_checkpoint);

@@ -449,12 +449,19 @@ impl RevocationHub {
             state.ensure_open()?;
             let expired = state.sweep_expired_pending(now);
             let outcome = if let Some(existing) = state.pending.get_mut(&key) {
-                if existing.command_key != identity.key
+                if (auth.taint().bits() & !existing.auth.taint().bits()) != 0 {
+                    Err(DomainError::CrossSpaceTainted.into())
+                } else if existing.command_key != identity.key
                     || existing.command_hash != identity.hash
                     || existing.options != options
                     || existing.auth.principal() != auth.principal()
                     || existing.auth.grant() != auth.grant()
                     || existing.auth.credential() != auth.credential()
+                    || existing.auth.spaces() != auth.spaces()
+                    || existing.auth.instance_space() != auth.instance_space()
+                    || existing.auth.human_management() != auth.human_management()
+                    || existing.auth.ability_write() != auth.ability_write()
+                    || existing.auth.bearer_scope() != auth.bearer_scope()
                 {
                     Err(DomainError::IdempotencyKeyReused.into())
                 } else {
@@ -578,12 +585,7 @@ impl RevocationHub {
                 && entry.registration == registration.id
             {
                 entry.submitters = entry.submitters.saturating_sub(1);
-                if entry.submitters == 0
-                    && matches!(
-                        entry.stage,
-                        PendingStage::InFlight | PendingStage::UnknownCommit
-                    )
-                {
+                if entry.submitters == 0 && entry.stage == PendingStage::InFlight {
                     state.pending.remove(&registration.key)
                 } else {
                     None

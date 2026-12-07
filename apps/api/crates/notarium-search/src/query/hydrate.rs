@@ -574,8 +574,15 @@ impl SearchEngine {
                     true,
                 )
                 .within(budget);
-                if let Some(viewer) = eligible_page.chat_viewer.as_ref() {
-                    filter = filter.visible_chats_for(viewer);
+                match &eligible_page.chat_access {
+                    super::EligibleChatAccess::None => return Ok((Vec::new(), None)),
+                    super::EligibleChatAccess::SpaceGroupOnly => {}
+                    super::EligibleChatAccess::SpaceGroupAndOwner(viewer) => {
+                        filter = filter.visible_chats_for(viewer);
+                    }
+                    super::EligibleChatAccess::KeeperLog { owner, thread } => {
+                        filter = filter.visible_keeper_log(owner, thread);
+                    }
                 }
                 state_page.lexical.chat_page(
                     &state_page.searcher,

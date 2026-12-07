@@ -673,7 +673,8 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 }
             };
             guard.finish_snapshot().await;
-            pending_taint.commit(ctx.auth());
+            boundary.stage(pending_taint);
+            boundary.to_pending().commit(ctx.auth());
             Ok(Box::new(EgressLease {
                 guard: Some(guard),
                 cancellation,

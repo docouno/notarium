@@ -1776,31 +1776,16 @@ async fn attach_peer(
             Ok(Some(pair)) => pair,
             Ok(None) => return None,
             Err(error) => {
-                match &error {
-                    PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                        if diagnostic.reason == ValidationReason::NotReady =>
-                    {
-                        tracing::warn!(
-                            code = error.code(),
-                            space_id = %ctx.scope().space_id,
-                            note_id = %note,
-                            "collaboration peer admission temporarily unavailable"
-                        );
-                        guard.close(SessionClose::UNAVAILABLE);
-                    }
-                    PortError::Domain(_) => {
-                        guard.close(SessionClose::POLICY);
-                    }
-                    _ => {
-                        tracing::warn!(
-                            code = error.code(),
-                            space_id = %ctx.scope().space_id,
-                            note_id = %note,
-                            "collaboration peer admission failed"
-                        );
-                        guard.close(SessionClose::UNAVAILABLE);
-                    }
+                let close = crate::session::close_for_auth_error(&error);
+                if close == SessionClose::UNAVAILABLE {
+                    tracing::warn!(
+                        code = error.code(),
+                        space_id = %ctx.scope().space_id,
+                        note_id = %note,
+                        "collaboration peer admission unavailable"
+                    );
                 }
+                guard.close(close);
                 return None;
             }
         };

@@ -112,7 +112,7 @@ pub enum ProposalHumanAccess {
     Write,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpaceGrant {
     pub role: SpaceRole,
     pub read_classes: BTreeSet<DocClass>,
@@ -2119,6 +2119,9 @@ impl EngineAuthContext {
             && self.inactive_management_space.is_none()
             && self.human_management
             && self.kind == PrincipalKind::DirectHuman
+    }
+    pub fn ability_write(&self) -> bool {
+        self.ability_write
     }
     pub fn authorize_human_management(&self) -> DomainResult<()> {
         if !self.human_management() {

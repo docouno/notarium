@@ -4574,11 +4574,78 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
         );
         // Foreign proposal rejection commits external taint and a single
         // Space-level `space_metadata` witness with no per-note witnesses.
+        // Start from a `TAINT_SECRET_CONTENT`-only run so we prove the call
+        // transitions `has_external_read()` from `false` to `true`.
+        let prop_thread_secret =
+            ChatThreadId::from_bytes([0xD5, 5, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        fixture
+            .canonical
+            .create_chat(
+                personal.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal.scope().clone(),
+                        actor: actor.clone(),
+                        key: CommandKey::from_bytes([
+                            0xD5, 5, 16, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                        ]),
+                        hash: ContentDigest::from_bytes([0xD1; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::CreateChat {
+                        thread: prop_thread_secret.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner: actor.clone(),
+                        project_folder: None,
+                        title: "Secret-only foreign proposal run".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let secret_fprop_run_id =
+            AgentRunId::from_bytes([0xD5, 5, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let secret_fprop_run = human
+            .auth()
+            .for_agent_run(
+                secret_fprop_run_id.clone(),
+                personal.scope().space_id.clone(),
+                ChatAudience::Personal,
+                human.auth().spaces().clone(),
+            )
+            .unwrap();
+        fixture
+            .canonical
+            .claim_active_run(
+                SpaceContext::new(secret_fprop_run.clone(), personal.scope().clone(), budget())
+                    .unwrap(),
+                notarium_core::ports::ClaimChatRun {
+                    thread: prop_thread_secret.clone(),
+                    run: secret_fprop_run_id,
+                    expected_leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+                    previous_run: None,
+                },
+            )
+            .await
+            .unwrap();
+        secret_fprop_run
+            .taint()
+            .mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
+        assert!(
+            !secret_fprop_run.taint().has_external_read(),
+            "pg={pg}: secret-only run must start without TAINT_EXTERNAL_SPACE"
+        );
+        let prop_binding_secret = notarium_agents::mcp::PersonalToolInvocation {
+            source: personal.scope().clone(),
+            thread: prop_thread_secret,
+            leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+            owner: human.clone(),
+        };
         let (fprop_err, fprop_egress) = *local
             .registry
             .call_personal_tool_with_egress_for_test(
-                make_w_ctx(tainted_ok_run, 16),
-                prop_binding_1,
+                make_w_ctx(secret_fprop_run.clone(), 16),
+                prop_binding_secret,
                 "edit_note",
                 json!({
                     "ref": dup_skill_id,
@@ -4597,11 +4664,90 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
             "pg={pg}: foreign Skill edit_note proposal must fail AbilityWriteForbidden, got {fprop_err:?}"
         );
         assert!(
+            secret_fprop_run.taint().has_external_read(),
+            "pg={pg}: foreign proposal rejection must transition has_external_read() to true"
+        );
+        assert!(
             fprop_egress
                 .space_metadata
                 .contains(&consented_shared.history.space_id)
                 && fprop_egress.notes.is_empty(),
             "pg={pg}: foreign proposal rejection must emit Space-level space_metadata witness only, got {fprop_egress:?}"
+        );
+
+        // Project-targeted proposal addressing `<instance-slug>/<proj>` must fail
+        // `ResourceNotFound` without emitting an unconsented `space_projects` witness
+        // for the Instance Space (which would brick Turn 2 with ClassEgressForbidden).
+        let inst_space_id = human
+            .auth()
+            .instance_space()
+            .cloned()
+            .expect("human auth must expose bootstrapped Instance Space");
+        let inst_slug = fixture
+            .control
+            .list_spaces(human.clone(), ControlPageRequest::new(100, None).unwrap())
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|card| card.space.id == inst_space_id)
+            .expect("Instance Space card")
+            .slug;
+        let (inst_prop_err, inst_prop_egress) = *local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(tainted_ok_run.clone(), 17),
+                prop_binding_1.clone(),
+                "create_note",
+                json!({
+                    "project": format!("{inst_slug}/anything"),
+                    "title": "Instance Project Probe",
+                    "body": "should fail cleanly",
+                }),
+            )
+            .await
+            .err()
+            .expect("proposal targeting Instance Space project handle must fail");
+        assert!(
+            matches!(
+                inst_prop_err,
+                PortError::Domain(DomainError::ResourceNotFound)
+            ),
+            "pg={pg}: Instance Space project proposal must fail ResourceNotFound, got {inst_prop_err:?}"
+        );
+        assert!(
+            inst_prop_egress.space_projects.is_empty() && inst_prop_egress.is_empty(),
+            "pg={pg}: Instance Space project proposal rejection must not emit space_projects witness, got {inst_prop_egress:?}"
+        );
+
+        // Primary `edit_note` proposal failing on stale `versionToken` (`RevisionConflict`)
+        // before body inspection must not leak an exact `NoteEgressWitness`.
+        let (edit_prop_conflict, edit_prop_egress) = *local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(tainted_ok_run, 18),
+                prop_binding_1,
+                "edit_note",
+                json!({
+                    "ref": src_id,
+                    "operation": "replace",
+                    "content": "# Stale Proposal\n",
+                    "versionToken": RevisionId::from_bytes([0xD9; 16]),
+                }),
+            )
+            .await
+            .err()
+            .expect("edit_note proposal with stale versionToken must fail RevisionConflict");
+        assert!(
+            matches!(
+                edit_prop_conflict,
+                PortError::Domain(DomainError::RevisionConflict { .. })
+            ),
+            "pg={pg}: expected RevisionConflict on stale edit_note proposal, got {edit_prop_conflict:?}"
+        );
+        assert!(
+            edit_prop_egress.notes.is_empty(),
+            "pg={pg}: edit_note proposal RevisionConflict before body inspection must not emit NoteEgressWitness, got {edit_prop_egress:?}"
         );
 
         let prop_thread_2 =
@@ -4698,12 +4844,14 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
             tainted_proj_user_mem.err()
         );
 
-        // (f) Nested folder witness in `admit_destination_anchor` (`create_notes`),
-        //     `project_root`-pinned foreign Space miss without `space_projects` witness,
-        //     and `remember_about_user` `SpaceReadOnly` root-folder witness.
+        // (f) Primary-Space batch rollback (`create_notes`, `link_many`), cross-project
+        //     `move_note` post-move witness validity, `project_root`-pinned secondary
+        //     foreign Space stripping, `remember_about_user` preflight witness omission,
+        //     and transient/domain error witness isolation across `whoami`,
+        //     `get_my_projects`, `list_abilities`, and `search`.
         Box::pin(async {
-            // (f1) `create_notes` hitting a write-locked nested subfolder `"locked/child"`
-            //      must witness the nested locked folder in `egress.folders`.
+            // (f1) Primary `create_notes` hitting a write-locked nested subfolder
+            //      `"locked-sub/child"` rolls back pre-failure item witnesses cleanly.
             let locked_folder_id =
                 FolderId::from_bytes([0xD5, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
             fixture
@@ -4753,8 +4901,9 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                 "pg={pg}: primary create_notes rejected item must roll back egress cleanly, got {:?}",
                 batch_res.egress
             );
-            // Mixed primary batches keep succeeded item witnesses while rolling
-            // back failed items.
+            // Mixed primary batches keep succeeded item witnesses while rolling back
+            // pre-failure witnesses recorded by failed items (item 1 resolves `src_id`
+            // in `prepare_links` before `admit_destination_anchor_for_replay` fails).
             let mixed_create = local
                 .registry
                 .call_tool_with_egress_for_test(
@@ -4764,7 +4913,12 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                         "project": proj_handle,
                         "notes": [
                             { "title": "Mixed Batch Good Note", "body": "ok" },
-                            { "title": "Mixed Batch Locked Note", "body": "no", "path": "locked-sub/child" }
+                            {
+                                "title": "Mixed Batch Locked Note",
+                                "body": "no",
+                                "path": "locked-sub/child",
+                                "links": [{ "relation": "references", "to": src_id }]
+                            }
                         ],
                     }),
                 )
@@ -4781,14 +4935,43 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
             assert!(
                 !mixed_create
                     .egress
+                    .notes
+                    .iter()
+                    .any(|w| w.reference.note_id == src_id),
+                "pg={pg}: mixed create_notes must roll back failed item link witness `src_id`, got {:?}",
+                mixed_create.egress.notes
+            );
+            assert!(
+                !mixed_create
+                    .egress
                     .folders
                     .iter()
                     .any(|w| w.reference.folder_id == locked_folder_id),
                 "pg={pg}: mixed create_notes must roll back failed item folder witness, got {:?}",
                 mixed_create.egress.folders
             );
-            let missing_link_src =
-                NoteId::from_bytes([0xD5, 8, 9, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+            // Create a target note titled `"emphasis*"`: in `mixed_links`, item 1
+            // resolves and witnesses `emphasis_target` via `corpus::note_metadata`
+            // before `format_link_line("*rel", ..., Some("emphasis*"))` rejects it,
+            // proving per-item `rollback_egress(item_checkpoint)` is non-vacuous.
+            let emphasis_target = local
+                .registry
+                .call_tool_with_egress_for_test(
+                    make_w_ctx(witness_auth.clone(), 86),
+                    "create_note",
+                    json!({
+                        "project": proj_handle,
+                        "title": "emphasis*",
+                        "body": "target for link rollback proof",
+                    }),
+                )
+                .await
+                .expect("create emphasis target note")
+                .structured_content["noteId"]
+                .as_str()
+                .map(NoteId::parse)
+                .unwrap()
+                .unwrap();
             let mixed_links = local
                 .registry
                 .call_tool_with_egress_for_test(
@@ -4797,7 +4980,7 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                     json!({
                         "links": [
                             { "from": src_id, "relation": "references", "toTitle": "Mixed Batch Good Note" },
-                            { "from": missing_link_src, "relation": "references", "toTitle": "Nowhere" }
+                            { "from": src_id, "relation": "*rel", "to": emphasis_target }
                         ]
                     }),
                 )
@@ -4815,9 +4998,188 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                         .egress
                         .notes
                         .iter()
-                        .any(|w| w.reference.note_id == missing_link_src),
-                "pg={pg}: mixed link_many must keep succeeded source witness and exclude failed item, got {:?}",
+                        .any(|w| w.reference.note_id == emphasis_target),
+                "pg={pg}: mixed link_many must keep succeeded source witness and roll back failed item's witnessed target, got {:?}",
                 mixed_links.egress.notes
+            );
+
+            // Cross-project `move_note` must emit ONLY the post-move `NoteEgressWitness`
+            // so Turn 2 `acquire_egress` does not fail with `SourceMismatch` on a stale
+            // pre-move project witness; rejected `rename_note` must emit empty egress.
+            let proj_b_id =
+                FolderId::from_bytes([0xD5, 8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+            fixture
+                .canonical
+                .create_folder(CreateFolderSpec {
+                    scope: personal.scope().clone(),
+                    active_epoch: personal_rec.active_epoch,
+                    folder_id: proj_b_id.clone(),
+                    parent: None,
+                    slug: "move-dest-proj".into(),
+                    display_name: "Move Dest Proj".into(),
+                    is_project: true,
+                    project_slug: Some("move-dest-proj".into()),
+                    actor: actor.clone(),
+                    timestamp: None,
+                })
+                .await
+                .unwrap();
+            let move_res = local
+                .registry
+                .call_tool_with_egress_for_test(
+                    make_w_ctx(witness_auth.clone(), 87),
+                    "move_note",
+                    json!({
+                        "ref": emphasis_target,
+                        "toFolder": "move-dest-proj",
+                    }),
+                )
+                .await
+                .expect("cross-project move_note must succeed");
+            assert_eq!(
+                move_res.egress.notes.len(),
+                1,
+                "pg={pg}: cross-project move_note must record only post-move NoteEgressWitness (no stale pre-move witness), got {:?}",
+                move_res.egress.notes
+            );
+            let moved_witness = move_res.egress.notes.iter().next().unwrap();
+            assert_eq!(
+                moved_witness.project.as_ref(),
+                Some(&proj_b_id),
+                "pg={pg}: move_note witness must carry post-move project_id, got {moved_witness:?}"
+            );
+            let move_thread =
+                ChatThreadId::from_bytes([0xD5, 8, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+            fixture
+                .canonical
+                .create_chat(
+                    personal.clone(),
+                    Mutation {
+                        identity: CommandIdentity {
+                            scope: personal.scope().clone(),
+                            actor: actor.clone(),
+                            key: CommandKey::from_bytes([
+                                0xD5, 8, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                            ]),
+                            hash: ContentDigest::from_bytes([0xD7; 32]),
+                        },
+                        preconditions: Preconditions::default(),
+                        input: notarium_core::ports::CreateChat {
+                            thread: move_thread.clone(),
+                            kind: ChatThreadKind::Personal,
+                            owner: actor.clone(),
+                            project_folder: None,
+                            title: "Move Turn-2 Egress Check".into(),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            let move_run_id =
+                AgentRunId::from_bytes([0xD5, 8, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+            let move_run_auth = human
+                .auth()
+                .for_agent_run(
+                    move_run_id.clone(),
+                    personal.scope().space_id.clone(),
+                    ChatAudience::Personal,
+                    human.auth().spaces().clone(),
+                )
+                .unwrap();
+            let move_run_ctx =
+                SpaceContext::new(move_run_auth.clone(), personal.scope().clone(), budget())
+                    .unwrap();
+            fixture
+                .canonical
+                .claim_active_run(
+                    move_run_ctx.clone(),
+                    notarium_core::ports::ClaimChatRun {
+                        thread: move_thread.clone(),
+                        run: move_run_id,
+                        expected_leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+                        previous_run: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let move_entry = fixture
+                .canonical
+                .append_chat(
+                    move_run_ctx,
+                    Mutation {
+                        identity: CommandIdentity {
+                            scope: personal.scope().clone(),
+                            actor: actor.clone(),
+                            key: CommandKey::from_bytes([
+                                0xD5, 8, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                            ]),
+                            hash: ContentDigest::from_bytes([0xD8; 32]),
+                        },
+                        preconditions: Preconditions::default(),
+                        input: notarium_core::ports::AppendChat {
+                            thread: move_thread.clone(),
+                            parent: notarium_core::ids::ThreadEntrySeq::ZERO,
+                            kind: notarium_core::ports::ChatEntryKind::Model,
+                            body: notarium_core::ports::ChatInputBody::Text("moved".into()),
+                            referenced_notes: Vec::new(),
+                            tool_calls: Vec::new(),
+                            compacts_through: None,
+                            egress_delta: Some(move_res.egress.clone()),
+                            interruption: None,
+                            proposed_diff: None,
+                            proposed_effect: None,
+                            tainted: false,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            let move_entry_digest = ContentDigest::from_bytes(
+                *blake3::hash(b"moved").as_bytes(),
+            );
+            let mut turn2_lease = fixture
+                .canonical
+                .acquire_egress(
+                    AccountContext::new(move_run_auth, budget()),
+                    notarium_core::ports::ProviderEgressRequest {
+                        origins: vec![notarium_core::classes::ProviderOrigin::Chat {
+                            space: personal.scope().space_id.clone(),
+                            thread: move_thread,
+                            entry: move_entry.value.seq,
+                            digest: move_entry_digest,
+                            project: None,
+                        }],
+                        primary: personal.scope().clone(),
+                        project: None,
+                        extra_spaces: BTreeSet::new(),
+                        project_folders: BTreeSet::new(),
+                        approved_abilities: None,
+                    },
+                    Cancellation::default(),
+                )
+                .await
+                .expect("pg/sqlite: Turn-2 acquire_egress must succeed after cross-project move_note");
+            turn2_lease.close().await.unwrap();
+            let (move_locked_err, move_locked_egress) = *local
+                .registry
+                .call_tool_with_egress_for_test(
+                    make_w_ctx(witness_auth.clone(), 88),
+                    "move_note",
+                    json!({
+                        "ref": emphasis_target,
+                        "toFolder": "alpha-proj/locked-sub",
+                    }),
+                )
+                .await
+                .err()
+                .expect("move_note into write-locked folder must fail");
+            assert!(
+                matches!(move_locked_err, PortError::Domain(DomainError::SpaceReadOnly)),
+                "pg={pg}: expected SpaceReadOnly on move_note into locked folder, got {move_locked_err:?}"
+            );
+            assert!(
+                move_locked_egress.is_empty(),
+                "pg={pg}: rejected move_note must emit empty egress (no preflight NoteEgressWitness), got {move_locked_egress:?}"
             );
 
             // (f2) `project_root`-pinned secondary foreign Space is stripped by
@@ -4938,10 +5300,18 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
             );
 
             // (f4) `whoami` and `get_my_projects` transient errors roll back
-            //      pre-error witnesses at the single tool exit.
+            //      pre-error witnesses deterministically (always failing on the
+            //      lexicographically second Space so at least one prior Space
+            //      disclosure succeeds first), while foreign domain `BudgetExceeded`
+            //      errors roll back prior witnesses and emit the failing foreign
+            //      Space witness + external taint; `list_abilities` transient errors
+            //      on a consented foreign Space roll back both egress and taint.
             struct TransientFailCatalog {
                 inner: Arc<dyn notarium_core::ports::ControlCatalogPort>,
                 fail_space: SpaceId,
+                succeeded_disclosures: Arc<std::sync::atomic::AtomicUsize>,
+                domain_budget_error: bool,
+                fail_abilities_space: Option<SpaceId>,
             }
             impl notarium_core::ports::ControlCatalogPort for TransientFailCatalog {
                 fn disclosure(
@@ -4955,19 +5325,32 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                         notarium_core::ports::CatalogDisclosure::Folder(f) => &f.space_id,
                     };
                     if target_space == &self.fail_space {
-                        return Box::pin(async {
-                            Err(PortError::Unavailable(
-                                notarium_core::error::OperationalFailure::new(
-                                    ContentDigest::from_bytes([0xFA; 32]),
-                                    notarium_core::error::CommitEffect::NotCommitted,
-                                    notarium_core::error::RetryAdvice::Never,
-                                    false,
-                                )
-                                .unwrap(),
-                            ))
+                        let domain_budget_error = self.domain_budget_error;
+                        return Box::pin(async move {
+                            if domain_budget_error {
+                                Err(PortError::Domain(DomainError::validation(
+                                    ValidationReason::BudgetExceeded,
+                                )))
+                            } else {
+                                Err(PortError::Unavailable(
+                                    notarium_core::error::OperationalFailure::new(
+                                        ContentDigest::from_bytes([0xFA; 32]),
+                                        notarium_core::error::CommitEffect::NotCommitted,
+                                        notarium_core::error::RetryAdvice::Never,
+                                        false,
+                                    )
+                                    .unwrap(),
+                                ))
+                            }
                         });
                     }
-                    self.inner.disclosure(ctx, source)
+                    let counter = Arc::clone(&self.succeeded_disclosures);
+                    let fut = self.inner.disclosure(ctx, source);
+                    Box::pin(async move {
+                        let res = fut.await?;
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(res)
+                    })
                 }
                 fn space(
                     &self,
@@ -5023,6 +5406,23 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                     ctx: SpaceContext,
                     project: Option<FolderId>,
                 ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::catalog::AbilitySummary>> {
+                    if self
+                        .fail_abilities_space
+                        .as_ref()
+                        .is_some_and(|s| s == &ctx.scope().space_id)
+                    {
+                        return Box::pin(async {
+                            Err(PortError::Unavailable(
+                                notarium_core::error::OperationalFailure::new(
+                                    ContentDigest::from_bytes([0xFC; 32]),
+                                    notarium_core::error::CommitEffect::NotCommitted,
+                                    notarium_core::error::RetryAdvice::Never,
+                                    false,
+                                )
+                                .unwrap(),
+                            ))
+                        });
+                    }
                     self.inner.list_space_abilities(ctx, project)
                 }
                 fn ability_summary(
@@ -5116,13 +5516,21 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                     self.inner.inspect_memory_target(ctx, target, category)
                 }
             }
+            let deterministic_fail_space = std::cmp::max(
+                personal.scope().space_id.clone(),
+                consented_shared.history.space_id.clone(),
+            );
+            let succeeded_disclosures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let transient_registry = ToolRegistry::new(
                 Arc::new(ControlPlane::new(local.provider.clone())),
                 Arc::new(TransientFailCatalog {
                     inner: Arc::new(SystemAbilityCatalog::new(Arc::new(
                         fixture.canonical.clone(),
                     ))),
-                    fail_space: consented_shared.history.space_id.clone(),
+                    fail_space: deterministic_fail_space,
+                    succeeded_disclosures: Arc::clone(&succeeded_disclosures),
+                    domain_budget_error: false,
+                    fail_abilities_space: Some(consented_shared.history.space_id.clone()),
                 }),
                 Arc::new(TestEngine(
                     fixture.canonical.clone(),
@@ -5131,6 +5539,7 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                 fixture.control.clone(),
             );
             for (tag, tool) in [(90u8, "whoami"), (91u8, "get_my_projects")] {
+                succeeded_disclosures.store(0, std::sync::atomic::Ordering::SeqCst);
                 let run_auth = human
                     .auth()
                     .for_agent_run(
@@ -5144,7 +5553,7 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                     .unwrap();
                 let (t_err, t_egress) = *transient_registry
                     .call_tool_with_egress_for_test(
-                        make_w_ctx(run_auth, tag),
+                        make_w_ctx(run_auth.clone(), tag),
                         tool,
                         json!({}),
                     )
@@ -5156,9 +5565,119 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                     "pg={pg}: {tool} transient failure must return Unavailable, got {t_err:?}"
                 );
                 assert!(
+                    succeeded_disclosures.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                    "pg={pg}: {tool} rollback test must observe at least 1 succeeded disclosure before injecting Unavailable"
+                );
+                assert!(
                     t_egress.is_empty(),
                     "pg={pg}: {tool} transient error must roll back pre-error egress, got {t_egress:?}"
                 );
+                assert!(
+                    !run_auth.taint().has_external_read(),
+                    "pg={pg}: {tool} transient error must not commit external taint"
+                );
+            }
+
+            // Foreign `list_abilities` transient error must roll back egress AND
+            // avoid prematurely committing `TAINT_EXTERNAL_SPACE`.
+            let ab_transient_auth = human
+                .auth()
+                .for_agent_run(
+                    AgentRunId::from_bytes([0xD5, 9, 92, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                    personal.scope().space_id.clone(),
+                    ChatAudience::Personal,
+                    human.auth().spaces().clone(),
+                )
+                .unwrap();
+            let (ab_t_err, ab_t_egress) = *transient_registry
+                .call_tool_with_egress_for_test(
+                    make_w_ctx(ab_transient_auth.clone(), 92),
+                    "list_abilities",
+                    json!({ "space": consented_shared.slug }),
+                )
+                .await
+                .err()
+                .expect("foreign list_abilities transient failure must return error");
+            assert!(
+                matches!(ab_t_err, PortError::Unavailable(_)),
+                "pg={pg}: foreign list_abilities transient failure must return Unavailable, got {ab_t_err:?}"
+            );
+            assert!(
+                ab_t_egress.is_empty(),
+                "pg={pg}: foreign list_abilities transient error must roll back all egress (including skill_spaces), got {ab_t_egress:?}"
+            );
+            assert!(
+                !ab_transient_auth.taint().has_external_read(),
+                "pg={pg}: foreign list_abilities transient error must not commit external taint"
+            );
+
+            // Foreign domain `BudgetExceeded` from `catalog.disclosure` in `whoami`
+            // and `get_my_projects` must emit the foreign Space witness + external taint.
+            let budget_fail_registry = ToolRegistry::new(
+                Arc::new(ControlPlane::new(local.provider.clone())),
+                Arc::new(TransientFailCatalog {
+                    inner: Arc::new(SystemAbilityCatalog::new(Arc::new(
+                        fixture.canonical.clone(),
+                    ))),
+                    fail_space: consented_shared.history.space_id.clone(),
+                    succeeded_disclosures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    domain_budget_error: true,
+                    fail_abilities_space: None,
+                }),
+                Arc::new(TestEngine(
+                    fixture.canonical.clone(),
+                    fixture.projections.clone(),
+                )),
+                fixture.control.clone(),
+            );
+            for (tag, tool, expect_projects) in
+                [(93u8, "whoami", false), (94u8, "get_my_projects", true)]
+            {
+                let b_auth = human
+                    .auth()
+                    .for_agent_run(
+                        AgentRunId::from_bytes([
+                            0xD5, 9, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        personal.scope().space_id.clone(),
+                        ChatAudience::Personal,
+                        human.auth().spaces().clone(),
+                    )
+                    .unwrap();
+                let (b_err, b_egress) = *budget_fail_registry
+                    .call_tool_with_egress_for_test(make_w_ctx(b_auth.clone(), tag), tool, json!({}))
+                    .await
+                    .err()
+                    .expect("foreign disclosure BudgetExceeded must fail");
+                assert!(
+                    matches!(
+                        b_err,
+                        PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                            if diagnostic.reason == ValidationReason::BudgetExceeded
+                    ),
+                    "pg={pg}: {tool} foreign disclosure BudgetExceeded expected, got {b_err:?}"
+                );
+                assert!(
+                    b_auth.taint().has_external_read(),
+                    "pg={pg}: {tool} foreign disclosure BudgetExceeded must commit external taint"
+                );
+                if expect_projects {
+                    assert!(
+                        b_egress
+                            .space_projects
+                            .contains(&consented_shared.history.space_id)
+                            && !b_egress.space_projects.contains(&personal.scope().space_id),
+                        "pg={pg}: get_my_projects foreign BudgetExceeded must witness only foreign space_projects, got {b_egress:?}"
+                    );
+                } else {
+                    assert!(
+                        b_egress
+                            .space_metadata
+                            .contains(&consented_shared.history.space_id)
+                            && !b_egress.space_metadata.contains(&personal.scope().space_id),
+                        "pg={pg}: whoami foreign BudgetExceeded must witness only foreign space_metadata, got {b_egress:?}"
+                    );
+                }
             }
 
             // (f5) Live `AgentRunSupervisor::enqueue_input` active-run handoff

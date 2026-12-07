@@ -3688,6 +3688,188 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
         "pg={pg}: None->Some(I1) instance_space divergence in precheck_keeper_catalog must fail AuthenticationFailed, got {precheck_none_to_some:?}"
     );
 
+    // 0b2. Mid-pin `instance_space` TOCTOU between precheck and commit/revalidation must fail
+    //      closed with `ControlRevisionConflict` in `claim_schedule`, `create_schedule`, and
+    //      `schedule_ability_candidate`.
+    let toctou_sched_id = ScheduleId::from_bytes([0x81; 16]);
+    let mut toctou_def = base_def.clone();
+    toctou_def.title = "Instance Space TOCTOU".into();
+    let toctou_created = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 241).await,
+                input: CreateSchedule {
+                    id: toctou_sched_id.clone(),
+                    definition: toctou_def.clone(),
+                    approved_skills: Vec::new(),
+                    next_slot: exp_slot,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    // `claim_schedule`: `None -> Some(I1)` mid-pin.
+    fixture.observer.execute(deactivate_inst_sql).await;
+    fixture
+        .catalog
+        .pin_schedule_gate
+        .enabled
+        .store(true, Ordering::SeqCst);
+    let (claim_none_to_some, ()) = tokio::join!(
+        service.claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: toctou_sched_id.clone(),
+                slot: exp_slot,
+                current_role: role.clone(),
+                expected: toctou_created.revision,
+            },
+        ),
+        async {
+            fixture
+                .catalog
+                .pin_schedule_gate
+                .entered
+                .acquire()
+                .await
+                .unwrap()
+                .forget();
+            fixture.observer.execute(reactivate_inst_sql).await;
+            fixture.catalog.pin_schedule_gate.release.add_permits(1);
+        }
+    );
+    assert!(
+        matches!(
+            claim_none_to_some,
+            Err(PortError::Domain(
+                DomainError::ControlRevisionConflict { .. }
+            ))
+        ),
+        "pg={pg}: claim_schedule None->Some(I1) mid-pin drift must fail ControlRevisionConflict, got {claim_none_to_some:?}"
+    );
+    // `claim_schedule`: `Some(I1) -> None` mid-pin.
+    fixture
+        .catalog
+        .pin_schedule_gate
+        .enabled
+        .store(true, Ordering::SeqCst);
+    let (claim_some_to_none, ()) = tokio::join!(
+        service.claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: toctou_sched_id,
+                slot: exp_slot,
+                current_role: role.clone(),
+                expected: toctou_created.revision,
+            },
+        ),
+        async {
+            fixture
+                .catalog
+                .pin_schedule_gate
+                .entered
+                .acquire()
+                .await
+                .unwrap()
+                .forget();
+            fixture.observer.execute(deactivate_inst_sql).await;
+            fixture.catalog.pin_schedule_gate.release.add_permits(1);
+        }
+    );
+    assert!(
+        matches!(
+            claim_some_to_none,
+            Err(PortError::Domain(
+                DomainError::ControlRevisionConflict { .. }
+            ))
+        ),
+        "pg={pg}: claim_schedule Some(I1)->None mid-pin drift must fail ControlRevisionConflict, got {claim_some_to_none:?}"
+    );
+    // `create_schedule`: `None -> Some(I1)` ABA mid-pin (caller session holds `Some(I1)`).
+    fixture
+        .catalog
+        .pin_schedule_gate
+        .enabled
+        .store(true, Ordering::SeqCst);
+    let create_toctou_id = identity(&service, &ctx, 242).await;
+    let (create_none_to_some, ()) = tokio::join!(
+        service.create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: create_toctou_id,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([0x82; 16]),
+                    definition: toctou_def,
+                    approved_skills: Vec::new(),
+                    next_slot: exp_slot,
+                    paused: false,
+                },
+            },
+        ),
+        async {
+            fixture
+                .catalog
+                .pin_schedule_gate
+                .entered
+                .acquire()
+                .await
+                .unwrap()
+                .forget();
+            fixture.observer.execute(reactivate_inst_sql).await;
+            fixture.catalog.pin_schedule_gate.release.add_permits(1);
+        }
+    );
+    assert!(
+        matches!(
+            create_none_to_some,
+            Err(PortError::Domain(
+                DomainError::ControlRevisionConflict { .. }
+            ))
+        ),
+        "pg={pg}: create_schedule None->Some(I1) mid-pin drift must fail ControlRevisionConflict, got {create_none_to_some:?}"
+    );
+    // `schedule_ability_candidate`: `Some(I1) -> None` mid-pin.
+    fixture
+        .catalog
+        .pin_schedule_gate
+        .enabled
+        .store(true, Ordering::SeqCst);
+    let (candidate_some_to_none, ()) = tokio::join!(
+        service.schedule_ability_candidate(
+            ctx.clone(),
+            ScheduleAbilitySelection {
+                space: personal.space.id.clone(),
+                project: None,
+                role: role.identity.clone(),
+            },
+        ),
+        async {
+            fixture
+                .catalog
+                .pin_schedule_gate
+                .entered
+                .acquire()
+                .await
+                .unwrap()
+                .forget();
+            fixture.observer.execute(deactivate_inst_sql).await;
+            fixture.catalog.pin_schedule_gate.release.add_permits(1);
+        }
+    );
+    assert!(
+        matches!(
+            candidate_some_to_none,
+            Err(PortError::Domain(
+                DomainError::ControlRevisionConflict { .. }
+            ))
+        ),
+        "pg={pg}: schedule_ability_candidate Some(I1)->None mid-pin drift must fail ControlRevisionConflict, got {candidate_some_to_none:?}"
+    );
+    fixture.observer.execute(reactivate_inst_sql).await;
+
     // 0c. Project-scoped `schedule_history_checked` on `sibling_proj_ref` with rotated
     //     `history.incarnation` must fail `HistoryIncarnationMismatch` BEFORE calling `Catalog::project`.
     let rotated_proj_sched_id = ScheduleId::from_bytes([0x7E; 16]);
