@@ -574,6 +574,12 @@ yPC8DpksHoMx+2Y=\n\
             || claim_plan.contains("lease_until_ms <="),
         "claim_next_job plan must range-seek expired leases on lease_until_ms <= now, got:\n{claim_plan}"
     );
+    assert!(
+        claim_plan.contains("created_seq<?")
+            || claim_plan.contains("created_seq<=")
+            || claim_plan.contains("created_seq <="),
+        "claim_next_job fallback plan must range-bound idx_content_jobs_running_created on created_seq <= max_seq, got:\n{claim_plan}"
+    );
 
     // Restricted-mask `list_jobs` EXPLAIN verification (lacking EncryptedNote, mask = 15):
     // every arm must seek `idx_content_jobs_mask_created_seq` (unfiltered) or
@@ -785,9 +791,61 @@ yPC8DpksHoMx+2Y=\n\
         "when >= 65 expired running jobs exist, fallback must pick earliest created_seq"
     );
 
-    // 3. Worker job RPCs must reject Archived Spaces with ResourceNotFound
-    //    without advancing `spaces.last_seq`, and resume once reactivated.
-    use notarium_core::ports::ControlCatalogPort;
+    // 3. Worker job RPCs and snapshot-only collab checkpoints must reject Archived
+    //    Spaces with ResourceNotFound without advancing `spaces.last_seq`, and resume
+    //    once reactivated.
+    use notarium_core::ports::{ControlCatalogPort, NoteWritePort};
+    let collab_note_id = sample_note_id(254);
+    let collab_carrier = "---\ntitle: Archived Snapshot Check\n---\n# Archived Snapshot Check\n";
+    let collab_created = store
+        .create_note(
+            fallback_ctx.clone(),
+            next_mutation(
+                &fallback_scope,
+                &owner,
+                notarium_core::ports::CreateNote {
+                    note: collab_note_id.clone(),
+                    class: DocClass::UserDoc,
+                    parent: Some(sample_folder_id(253)),
+                    slug: "archived-snapshot-check".into(),
+                    carrier: collab_carrier.to_owned(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let collab_session = store
+        .open_collab_session(
+            &make_budget(),
+            notarium_canonical::OpenCollabSession {
+                scope: fallback_scope.clone(),
+                note: collab_note_id.clone(),
+                owner_id: "collab-archived-check".to_owned(),
+                expected_carrier_rev: collab_created.value.revision.clone(),
+                expected_lease: None,
+                expected_lineage: None,
+                initial_yrs_snapshot: Some(vec![1, 2, 3]),
+                allow_fenced_recovery: false,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .append_collab_update(
+            &make_budget(),
+            notarium_canonical::AppendCollabUpdate {
+                scope: fallback_scope.clone(),
+                note: collab_note_id.clone(),
+                owner_id: "collab-archived-check".to_owned(),
+                expected_lease: collab_session.lease_epoch,
+                expected_lineage: collab_session.lineage_epoch,
+                update_seq: 1,
+                update_bytes: vec![7, 8],
+            },
+        )
+        .await
+        .unwrap();
     let seq_before_archive = store
         .read_space(&fallback_scope.space_id)
         .await
@@ -854,6 +912,25 @@ yPC8DpksHoMx+2Y=\n\
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
+    assert!(matches!(
+        store
+            .checkpoint_collab_session(
+                &make_budget(),
+                notarium_canonical::CheckpointCollabSession {
+                    scope: fallback_scope.clone(),
+                    note: collab_note_id.clone(),
+                    owner_id: "collab-archived-check".to_owned(),
+                    expected_lease: collab_session.lease_epoch,
+                    expected_lineage: collab_session.lineage_epoch,
+                    yrs_snapshot: vec![4, 5, 6],
+                    compacted_through_update_seq: Some(1),
+                    carrier_settlement: None,
+                    unchanged_carrier_digest: None,
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
     assert_eq!(
         store
             .read_space(&fallback_scope.space_id)
@@ -883,6 +960,18 @@ yPC8DpksHoMx+2Y=\n\
         .unwrap();
     assert!(matches!(
         store
+            .claim_next_job(
+                &make_budget(),
+                &fallback_scope,
+                "worker-fallback",
+                Duration::MAX,
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidRange
+    ));
+    assert!(matches!(
+        store
             .heartbeat_job_lease(
                 &make_budget(),
                 &fallback_scope,
@@ -891,6 +980,38 @@ yPC8DpksHoMx+2Y=\n\
                 second_claim.job.lease,
                 Duration::ZERO,
                 1,
+                Some(2),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidRange
+    ));
+    assert!(matches!(
+        store
+            .heartbeat_job_lease(
+                &make_budget(),
+                &fallback_scope,
+                &second_claim.job.id,
+                "worker-fallback",
+                second_claim.job.lease,
+                Duration::MAX,
+                1,
+                Some(2),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidRange
+    ));
+    assert!(matches!(
+        store
+            .heartbeat_job_lease(
+                &make_budget(),
+                &fallback_scope,
+                &second_claim.job.id,
+                "worker-fallback",
+                second_claim.job.lease,
+                Duration::from_secs(30),
+                3,
                 Some(2),
             )
             .await,
@@ -922,6 +1043,25 @@ yPC8DpksHoMx+2Y=\n\
                 "worker-fallback",
                 second_claim.job.lease,
                 JobCompletionOutcome::Succeeded {
+                    completed_units: 3,
+                    total_units: Some(2),
+                    artifacts: Vec::new(),
+                    result_msgpack: None,
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidRange
+    ));
+    assert!(matches!(
+        store
+            .complete_job(
+                &make_budget(),
+                &fallback_scope,
+                &second_claim.job.id,
+                "worker-fallback",
+                second_claim.job.lease,
+                JobCompletionOutcome::Succeeded {
                     completed_units: u64::MAX,
                     total_units: None,
                     artifacts: Vec::new(),
@@ -932,6 +1072,23 @@ yPC8DpksHoMx+2Y=\n\
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::InvalidRange
     ));
+    store
+        .checkpoint_collab_session(
+            &make_budget(),
+            notarium_canonical::CheckpointCollabSession {
+                scope: fallback_scope.clone(),
+                note: collab_note_id.clone(),
+                owner_id: "collab-archived-check".to_owned(),
+                expected_lease: collab_session.lease_epoch,
+                expected_lineage: collab_session.lineage_epoch,
+                yrs_snapshot: vec![4, 5, 6],
+                compacted_through_update_seq: Some(1),
+                carrier_settlement: None,
+                unchanged_carrier_digest: None,
+            },
+        )
+        .await
+        .expect("snapshot-only checkpoint_collab_session must succeed after Space reactivation");
     store
         .heartbeat_job_lease(
             &make_budget(),

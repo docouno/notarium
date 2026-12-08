@@ -358,6 +358,7 @@ pub(super) async fn prepare(
     args: Value,
 ) -> Result<Draft, PortError> {
     personal_source(call, binding).await?;
+    validate_proposal_size_prebound(call.tool, &args)?;
     let owner = call
         .registry
         .control
@@ -385,7 +386,13 @@ pub(super) async fn prepare(
         if notarium_core::auth::PendingTaint::commits_on_error(&error)
             && let Some((ref space_id, kind)) = touched_foreign
         {
-            call.witness_foreign_space_error(space_id, kind)?;
+            let effective_kind =
+                if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
+                    kind.max(super::ForeignSpaceWitnessKind::Skill)
+                } else {
+                    kind
+                };
+            call.witness_foreign_space_error(space_id, effective_kind)?;
         }
         return Err(error);
     }
@@ -493,6 +500,8 @@ pub(super) async fn prepare(
             // witnesses. Deduplicate Space-level error witnesses per Space using
             // monotonic kind promotion (`Metadata < Projects < Skill`).
             if notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                let observed_skill_spaces =
+                    call.observed_non_primary_skill_spaces_since(&plan_checkpoint);
                 let keep_plan_egress = call.tool == ToolName::EditNote
                     || plan_completed
                     || (call.tool == ToolName::LinkMany && !plan_completed);
@@ -501,10 +510,22 @@ pub(super) async fn prepare(
                 }
                 let mut merged_foreign = extra_foreign_spaces;
                 if let Some((space_id, kind)) = touched_foreign {
+                    let effective_kind =
+                        if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
+                            kind.max(super::ForeignSpaceWitnessKind::Skill)
+                        } else {
+                            kind
+                        };
                     merged_foreign
                         .entry(space_id)
-                        .and_modify(|cur| *cur = (*cur).max(kind))
-                        .or_insert(kind);
+                        .and_modify(|cur| *cur = (*cur).max(effective_kind))
+                        .or_insert(effective_kind);
+                }
+                for skill_space in observed_skill_spaces {
+                    merged_foreign
+                        .entry(skill_space)
+                        .and_modify(|cur| *cur = (*cur).max(super::ForeignSpaceWitnessKind::Skill))
+                        .or_insert(super::ForeignSpaceWitnessKind::Skill);
                 }
                 for (space_id, kind) in &merged_foreign {
                     call.witness_foreign_space_error(space_id, *kind)?;
@@ -894,9 +915,22 @@ fn validate_reversible_input(tool: ToolName, args: &Value) -> Result<(), PortErr
             Ok(())
         }
         ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
+            let _ = MemoryArgs::parse(args.clone())?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_proposal_size_prebound(tool: ToolName, args: &Value) -> Result<(), PortError> {
+    match tool {
+        ToolName::CreateNote | ToolName::CreateNotes => {
+            note_tools::validate_proposal_size_prebound(tool, args)
+        }
+        ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
             let parsed = MemoryArgs::parse(args.clone())?;
             if parsed.serialized_payload_len()?
-                > notarium_core::ports::AppendChat::MAX_STRUCTURED_BODY_BYTES - 1024
+                > notarium_core::ports::AppendChat::MAX_STRUCTURED_BODY_BYTES - 256
             {
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
@@ -944,21 +978,25 @@ pub(super) async fn needs_proposal(
             let project = args["project"]
                 .as_str()
                 .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
-            precheck_project_proposal_space(
+            let (_, is_foreign) = precheck_project_proposal_space(
                 call,
                 project,
                 Some(notarium_core::classes::DocClass::UserDoc),
             )
             .await?;
-            let project = session::resolve_project(call, project).await?;
-            external(&project.folder.space_id)
+            if is_foreign {
+                true
+            } else {
+                let project = session::resolve_project(call, project).await?;
+                external(&project.folder.space_id)
+            }
         }
         ToolName::RememberAboutProject => {
             let parsed = MemoryArgs::parse(args.clone())?;
             let project = args["project"]
                 .as_str()
                 .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
-            precheck_project_proposal_space(
+            let (_, is_foreign) = precheck_project_proposal_space(
                 call,
                 project,
                 parsed
@@ -966,8 +1004,12 @@ pub(super) async fn needs_proposal(
                     .then_some(notarium_core::classes::DocClass::AgentMemory),
             )
             .await?;
-            let project = session::resolve_project(call, project).await?;
-            external(&project.folder.space_id)
+            if is_foreign {
+                true
+            } else {
+                let project = session::resolve_project(call, project).await?;
+                external(&project.folder.space_id)
+            }
         }
         ToolName::EditNote
         | ToolName::DeleteNote

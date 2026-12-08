@@ -135,11 +135,27 @@ impl LexState {
             }
             match b {
                 b'!' | b'&' if !self.plain => {
-                    // A node property may precede a block scalar. URI tag
-                    // punctuation is not quote/flow syntax of the scalar itself.
+                    // A node property may precede a block scalar. Verbatim tags
+                    // (`!<...>`) end at `>`; shorthand tags and anchors stop at
+                    // whitespace or flow indicators (`, [ ] { }`) per YAML 1.2
+                    // so flow closures like `{ a: !!str}` stay balanced.
                     self.node_start.get_or_insert(i);
-                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                        i += 1;
+                    if b == b'!' && bytes.get(i + 1) == Some(&b'<') {
+                        i += 2;
+                        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>'
+                        {
+                            i += 1;
+                        }
+                        if bytes.get(i) == Some(&b'>') {
+                            i += 1;
+                        }
+                    } else {
+                        while i < bytes.len()
+                            && !bytes[i].is_ascii_whitespace()
+                            && !matches!(bytes[i], b',' | b'[' | b']' | b'{' | b'}')
+                        {
+                            i += 1;
+                        }
                     }
                     continue;
                 }

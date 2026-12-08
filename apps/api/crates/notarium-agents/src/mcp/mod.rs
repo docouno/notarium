@@ -1844,6 +1844,36 @@ impl<'a> ToolCallContext<'a> {
                 spaces.insert(bucket.space_id.clone());
             }
         }
+        for space_id in guard.skill_spaces.difference(&checkpoint.skill_spaces) {
+            if self.auth.pinned_write_space() != Some(space_id) {
+                spaces.insert(space_id.clone());
+            }
+        }
+        spaces
+    }
+
+    pub(super) fn observed_non_primary_out_of_project_note_spaces_since(
+        &self,
+        checkpoint: &BranchEgressScope,
+        project: &notarium_core::model::FolderRef,
+    ) -> std::collections::BTreeSet<SpaceId> {
+        let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
+        let mut spaces = std::collections::BTreeSet::new();
+        for note in guard.notes.difference(&checkpoint.notes) {
+            if self.auth.pinned_write_space() != Some(&note.reference.space_id)
+                && !note.matches_project(project)
+            {
+                spaces.insert(note.reference.space_id.clone());
+            }
+        }
+        for bucket in guard.note_buckets.difference(&checkpoint.note_buckets) {
+            if self.auth.pinned_write_space() != Some(&bucket.space_id)
+                && (bucket.space_id != project.space_id
+                    || bucket.project.as_ref() != Some(&project.folder_id))
+            {
+                spaces.insert(bucket.space_id.clone());
+            }
+        }
         spaces
     }
 
@@ -1935,7 +1965,11 @@ impl<'a> ToolCallContext<'a> {
         space_id: &SpaceId,
     ) -> Result<(), PortError> {
         self.record_egress_with(Some(space_id), |scope| {
-            scope.space_metadata.insert(space_id.clone());
+            // Do not emit a weaker Space-level metadata witness when `skill_spaces`
+            // already covers this Space.
+            if !scope.skill_spaces.contains(space_id) {
+                scope.space_metadata.insert(space_id.clone());
+            }
         })
     }
 
@@ -1950,6 +1984,9 @@ impl<'a> ToolCallContext<'a> {
 
     pub(super) fn record_skill_space_witness(&self, space_id: &SpaceId) -> Result<(), PortError> {
         self.record_egress_with(Some(space_id), |scope| {
+            // `skill_spaces` strictly subsumes Space-level metadata witnesses for
+            // the same Space; promote in place so one Space never retains both.
+            scope.space_metadata.remove(space_id);
             scope.skill_spaces.insert(space_id.clone());
         })
     }

@@ -169,6 +169,7 @@ pub(super) async fn retrieve(
     let mut foreign_degradation = BTreeSet::new();
     let mut any_vector_ran = false;
     let mut observed_foreign_space: Option<notarium_core::ids::SpaceId> = None;
+    let mut observed_foreign_skill_space = false;
     let err_checkpoint = call.egress_checkpoint();
     let target = resolved.target;
     let outcome: Result<Value, PortError> = async {
@@ -244,6 +245,15 @@ pub(super) async fn retrieve(
                 }
             }
             if run_query {
+                if foreign_space && effective_classes.contains(&DocClass::Skill) {
+                    // Searching/recalling Skill documents in a consented foreign Space
+                    // observes foreign Skill presence/absence even on zero hits.
+                    observed_foreign_skill_space = true;
+                    call.witness_foreign_space_error(
+                        &raw_scope.scope().space_id,
+                        super::super::ForeignSpaceWitnessKind::Skill,
+                    )?;
+                }
                 let query = SearchQuery {
                     text: args.query.clone(),
                     filter: unrestricted(),
@@ -701,14 +711,24 @@ pub(super) async fn retrieve(
     }
     .await;
     if let Err(err) = outcome {
+        let observed_skill_spaces = call.observed_non_primary_skill_spaces_since(&err_checkpoint);
         call.rollback_egress(err_checkpoint);
-        if let Some(space_id) = observed_foreign_space
-            && notarium_core::auth::PendingTaint::commits_on_error(&err)
-        {
-            call.witness_foreign_space_error(
-                &space_id,
-                super::super::ForeignSpaceWitnessKind::Metadata,
-            )?;
+        if notarium_core::auth::PendingTaint::commits_on_error(&err) {
+            if let Some(space_id) = observed_foreign_space {
+                let kind =
+                    if observed_foreign_skill_space || observed_skill_spaces.contains(&space_id) {
+                        super::super::ForeignSpaceWitnessKind::Skill
+                    } else {
+                        super::super::ForeignSpaceWitnessKind::Metadata
+                    };
+                call.witness_foreign_space_error(&space_id, kind)?;
+            }
+            for skill_space in observed_skill_spaces {
+                call.witness_foreign_space_error(
+                    &skill_space,
+                    super::super::ForeignSpaceWitnessKind::Skill,
+                )?;
+            }
         }
         return Err(err);
     }

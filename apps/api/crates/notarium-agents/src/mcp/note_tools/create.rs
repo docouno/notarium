@@ -281,7 +281,7 @@ async fn project_placement(
     })
 }
 
-fn validate_draft_syntax(draft: &NoteDraft, folder_page: bool) -> Result<(), PortError> {
+fn validate_draft_syntax(draft: &NoteDraft, folder_page: bool) -> Result<String, PortError> {
     if folder_page && draft.file_name.is_some() {
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
@@ -311,16 +311,17 @@ fn validate_draft_syntax(draft: &NoteDraft, folder_page: bool) -> Result<(), Por
         }
     }
     let _ = clean_path(draft.path.as_deref().unwrap_or_default())?;
-    let _ = finalize_document(
+    let plan = finalize_document(
         &draft.body,
         DocClass::UserDoc,
         &NoteId::from_bytes([1; 16]),
         &fields(draft, &title),
     )?;
+    let carrier = patch::apply(&draft.body, &plan)?;
     for link in &draft.links {
         organize::validate_link_args(link)?;
     }
-    Ok(())
+    Ok(carrier)
 }
 
 impl PreparedDraft {
@@ -749,8 +750,9 @@ async fn execute(
 ) -> Result<(Committed<NoteRevision>, FolderId), PortError> {
     let scope = call.refresh_space(&placement.write_scope)?;
     let project_id = placement.project.reference.folder_id.clone();
-    let (suffix, suffix_replayed) = if matches!(call.target, EgressTarget::ExternalMcp)
-        && (!prepared.raw_path.is_empty() || prepared.draft.idempotency_key.is_some())
+    let (suffix, suffix_replayed) = if !prepared.raw_path.is_empty()
+        || (matches!(call.target, EgressTarget::ExternalMcp)
+            && prepared.draft.idempotency_key.is_some())
     {
         let raw_path_digest = derive_digest(
             "notarium.mcp.create-raw-path.v1",

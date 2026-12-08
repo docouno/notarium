@@ -154,6 +154,21 @@ pub(super) async fn admit_folder_boundary(
     if !call.is_in_app() {
         return Ok(());
     }
+    let Some(grant) = call.auth.spaces().get(&folder.space_id) else {
+        return Err(DomainError::ResourceNotFound.into());
+    };
+    if grant
+        .project_root
+        .as_ref()
+        .is_some_and(|root| &folder.folder_id != root && !ancestors.contains(root))
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if let Some(class) = required_class
+        && !grant.read_classes.contains(&class)
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let admitted = source_policy(call, scope, |boundary| {
         folder.space_id == boundary.space_id
             && (folder.folder_id == boundary.folder_id || ancestors.contains(&boundary.folder_id))
@@ -179,6 +194,17 @@ pub(super) async fn admit_space_root_boundary(
 ) -> Result<(), PortError> {
     if !call.is_in_app() {
         return Ok(());
+    }
+    let Some(grant) = call.auth.spaces().get(&scope.scope().space_id) else {
+        return Err(DomainError::ResourceNotFound.into());
+    };
+    if grant.project_root.is_some() {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if let Some(class) = required_class
+        && !grant.read_classes.contains(&class)
+    {
+        return Err(DomainError::ResourceNotFound.into());
     }
     let admitted = source_policy(call, scope, |_| false)
         .await
@@ -243,6 +269,27 @@ async fn note_policy(
     if !call.is_in_app() {
         return Ok(None);
     }
+    if metadata.class() == DocClass::EncryptedNote
+        || metadata.current_class() == DocClass::EncryptedNote
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let Some(grant) = call.auth.spaces().get(&scope.scope().space_id) else {
+        return Err(DomainError::ResourceNotFound.into());
+    };
+    if !grant.read_classes.contains(&metadata.class())
+        || !grant.read_classes.contains(&metadata.current_class())
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if let Some(root) = &grant.project_root
+        && !metadata.in_project(&FolderRef {
+            space_id: scope.scope().space_id.clone(),
+            folder_id: root.clone(),
+        })
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let admitted = source_policy(call, scope, |project| metadata.in_project(project))
         .await
         .map_err(|err| call.collapse_hidden(err))?;
@@ -254,6 +301,13 @@ async fn note_policy(
             || !rule.policy.allowed_classes.contains(&metadata.class())
     }) {
         return Err(DomainError::ResourceNotFound.into());
+    }
+    if metadata.lifecycle() == Lifecycle::Active
+        && metadata.current_lifecycle() == Lifecycle::Active
+        && let Some(rule) = &admitted
+    {
+        ClassEgressFence::provider_note_metadata_preflight(metadata, scope.auth(), &rule.policy)
+            .map_err(|err| call.collapse_hidden(err.into()))?;
     }
     Ok(admitted)
 }

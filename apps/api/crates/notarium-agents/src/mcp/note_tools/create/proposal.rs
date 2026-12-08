@@ -94,34 +94,47 @@ pub(in crate::mcp::note_tools) async fn describe(
     )
 }
 
-fn draft_serialized_lower_bound(draft: &super::NoteDraft) -> Result<usize, PortError> {
-    let mut bytes = serde_json::to_vec(&draft.body)
-        .map_err(|_| invalid(ValidationReason::InvalidState))?
-        .len();
-    bytes = bytes.saturating_add(
-        serde_json::to_vec(&(
-            &draft.title,
-            &draft.path,
-            &draft.note_type,
-            &draft.tags,
-            &draft.file_name,
-        ))
-        .map_err(|_| invalid(ValidationReason::InvalidState))?
-        .len(),
-    );
-    for link in &draft.links {
-        bytes = bytes.saturating_add(
-            serde_json::to_vec(&(&link.relation, &link.to, &link.to_title))
-                .map_err(|_| invalid(ValidationReason::InvalidState))?
-                .len(),
-        );
-    }
-    Ok(bytes)
+fn normalized_carrier_lower_bound(carrier: &str) -> Result<usize, PortError> {
+    serde_json::to_vec(carrier)
+        .map(|bytes| bytes.len())
+        .map_err(|_| invalid(ValidationReason::InvalidState))
 }
 
-/// Validate create proposal input shape and envelope-size prebounds without
-/// touching canonical note content.
+/// Validate pure create argument shape without applying proposal-only envelope
+/// size bounds so direct writes on the primary Space are never capped by the
+/// chat proposal envelope limit.
 pub(in crate::mcp::note_tools) fn preflight_input(
+    tool: ToolName,
+    args: &Value,
+) -> Result<(), PortError> {
+    match tool {
+        ToolName::CreateNote => {
+            let input: CreateInput = decode(args.clone())?;
+            let _ = super::validate_draft_syntax(&input.draft, input.folder_page)?;
+            Ok(())
+        }
+        ToolName::CreateNotes => {
+            let input: BatchInput = decode(args.clone())?;
+            let any_ready = input.notes.into_iter().any(|raw| {
+                decode::<super::NoteDraft>(raw)
+                    .and_then(|draft| super::validate_draft_syntax(&draft, false))
+                    .is_ok()
+            });
+            if !any_ready {
+                return Err(invalid(ValidationReason::InvalidQuery));
+            }
+            Ok(())
+        }
+        _ => Err(invalid(ValidationReason::InvalidQuery)),
+    }
+}
+
+/// Enforce proposal-only envelope size lower bounds using normalized carriers
+/// (`finalize_document`, deduplicated tags, trimmed titles) before probing any
+/// target. In `CreateNotes`, rejected items shrink to a short error code, so
+/// only fail up-front when every syntax-valid draft individually exceeds the
+/// envelope limit.
+pub(in crate::mcp::note_tools) fn preflight_proposal_size(
     tool: ToolName,
     args: &Value,
 ) -> Result<(), PortError> {
@@ -129,28 +142,32 @@ pub(in crate::mcp::note_tools) fn preflight_input(
     match tool {
         ToolName::CreateNote => {
             let input: CreateInput = decode(args.clone())?;
-            if draft_serialized_lower_bound(&input.draft)? > max_body {
+            let carrier = super::validate_draft_syntax(&input.draft, input.folder_page)?;
+            if normalized_carrier_lower_bound(&carrier)? > max_body {
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
-            super::validate_draft_syntax(&input.draft, input.folder_page)
+            Ok(())
         }
         ToolName::CreateNotes => {
             let input: BatchInput = decode(args.clone())?;
-            let mut total_bytes = 0usize;
-            let mut any_ready = false;
+            let mut any_valid = false;
+            let mut any_fits = false;
             for raw in input.notes {
-                if let Ok(draft) = decode::<super::NoteDraft>(raw) {
-                    total_bytes = total_bytes.saturating_add(draft_serialized_lower_bound(&draft)?);
-                    if super::validate_draft_syntax(&draft, false).is_ok() {
-                        any_ready = true;
+                if let Ok(draft) = decode::<super::NoteDraft>(raw)
+                    && let Ok(carrier) = super::validate_draft_syntax(&draft, false)
+                {
+                    any_valid = true;
+                    if normalized_carrier_lower_bound(&carrier)? <= max_body {
+                        any_fits = true;
+                        break;
                     }
                 }
             }
-            if total_bytes > max_body {
-                return Err(invalid(ValidationReason::BudgetExceeded));
-            }
-            if !any_ready {
+            if !any_valid {
                 return Err(invalid(ValidationReason::InvalidQuery));
+            }
+            if !any_fits {
+                return Err(invalid(ValidationReason::BudgetExceeded));
             }
             Ok(())
         }
@@ -289,13 +306,44 @@ pub(in crate::mcp::note_tools) async fn prepare(
                             | notarium_core::DomainError::RateLimited { .. }
                     ) =>
             {
+                let item_skill_spaces =
+                    provider.observed_non_primary_skill_spaces_since(&item_checkpoint);
+                let item_out_of_project_spaces = provider
+                    .observed_non_primary_out_of_project_note_spaces_since(
+                        &item_checkpoint,
+                        &place.project.reference,
+                    );
                 provider.rollback_egress(item_checkpoint);
+                for skill_space in &item_skill_spaces {
+                    provider.witness_foreign_space_error(
+                        skill_space,
+                        super::super::super::ForeignSpaceWitnessKind::Skill,
+                    )?;
+                }
+                for out_space in &item_out_of_project_spaces {
+                    if !item_skill_spaces.contains(out_space) {
+                        provider.witness_foreign_space_error(
+                            out_space,
+                            super::super::super::ForeignSpaceWitnessKind::Metadata,
+                        )?;
+                    }
+                }
                 CreateStep::Invalid {
                     code: error.code().to_owned(),
                 }
             }
             Err(error) => {
+                let item_skill_spaces =
+                    provider.observed_non_primary_skill_spaces_since(&item_checkpoint);
                 provider.rollback_egress(item_checkpoint);
+                if notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                    for skill_space in &item_skill_spaces {
+                        provider.witness_foreign_space_error(
+                            skill_space,
+                            super::super::super::ForeignSpaceWitnessKind::Skill,
+                        )?;
+                    }
+                }
                 return Err(error);
             }
         });

@@ -649,17 +649,20 @@ row in place without forking, idle timeouts, or closed lifecycle states; unnamed
 starts (`name = NULL`) open a fresh session per command key. Named sessions
 share a unique account-wide `(owner_id, name)` namespace, so `get_episode_by_name`,
 named `StartEpisode` (`EpisodeSelector::Name` / `EpisodeSelector::New { name: Some(_) }`),
-and `update_episode(EpisodeMutation::Full { name: Some(_), .. })` require an
-unnarrowed account-wide credential with at least one readable non-Instance Space:
-`get_episode_by_name` rejects Space-narrowed, project-pinned, `Keeper`,
+and `update_episode(EpisodeMutation::Full(EpisodeUpdate { name: Some(_), .. }))`
+require an unnarrowed account-wide credential with at least one readable non-Instance
+Space: `get_episode_by_name` rejects Space-narrowed, project-pinned, `Keeper`,
 `InAppProvider`, and `Shared` `AgentRun` callers with `ResourceNotFound` before
-querying `agent_sessions`, whereas named `StartEpisode` and
-`update_episode(EpisodeMutation::Full { name: Some(_), .. })` reject
-non-external principals (`Keeper`, `InAppProvider`, and `AgentRun`, including
+querying `agent_sessions`, whereas fresh named `StartEpisode` and
+`update_episode(EpisodeMutation::Full(EpisodeUpdate { name: Some(_), .. }))` commands
+reject non-external principals (`Keeper`, `InAppProvider`, and `AgentRun`, including
 `Shared` `AgentRun`) with `AccessDenied` (with read-scoped bearers rejected
 earlier on `EpisodeMutation::Full` with `SpaceReadOnly`) and Space-narrowed,
 project-pinned, or zero-readable-Space external callers with `ResourceNotFound`
-before querying `agent_sessions`.
+before querying `agent_sessions`. Idempotent replays of already-committed named
+`StartEpisode` or `EpisodeMutation::Full` commands first look up the saved command's
+episode ID and enforce `episode_visible_to_narrowed` under the caller's live authority
+before returning the replayed episode.
 For admitted account-wide callers, `get_episode_by_name` performs an indexed O(1)
 lookup by `(owner_id, name)` returning `Ok(None)` when absent, and `StartEpisode`
 binds an explicit `active_role` atomically inside the same episode write transaction

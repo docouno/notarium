@@ -156,10 +156,26 @@ fn tokens(source: &str) -> DomainResult<Vec<Token>> {
                 Kind::Indicator
             }
             b'!' if !continuing => {
-                // Tags are node properties, not part of a plain scalar. The YAML
-                // parser validates their spelling; retain their concrete bytes.
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
+                // Tags are node properties, not part of a plain scalar. Per
+                // YAML 1.2, verbatim tags (`!<...>`) end at `>`, while
+                // shorthand tags stop at whitespace or flow indicators
+                // (`, [ ] { }`) so compact flow values like `{ a: !!str}` keep
+                // their closing delimiters balanced.
+                if bytes.get(i + 1) == Some(&b'<') {
+                    i += 2;
+                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b'>') {
+                        i += 1;
+                    }
+                } else {
+                    while i < bytes.len()
+                        && !bytes[i].is_ascii_whitespace()
+                        && !matches!(bytes[i], b',' | b'[' | b']' | b'{' | b'}')
+                    {
+                        i += 1;
+                    }
                 }
                 Kind::Property
             }
@@ -1295,6 +1311,46 @@ mod root_writeability_tests {
                         if diagnostic.reason == ValidationReason::FmNotWritable
                 ),
                 "{label}: expected FmNotWritable, got {err:?}"
+            );
+        }
+
+        // Compact flow tags/anchors adjacent to `,` or `}` must not swallow
+        // flow delimiters during `cst()` tokenization or `Carrier::scan`.
+        for (label, doc) in [
+            ("flow !!str}", "title: old\noptions: { a: !!str}\n"),
+            ("flow !!str]", "title: old\noptions: [!!str]\n"),
+            (
+                "flow verbatim tag",
+                "title: old\noptions: { a: !<tag:yaml.org,2002:str>}\n",
+            ),
+            ("flow !!str,", "title: old\noptions: { a: !!str, b: 2 }\n"),
+        ] {
+            let splices = edit_nested_mapping(
+                doc,
+                &[FieldEdit::Set {
+                    key: "title".into(),
+                    value: YamlValue::String("new".into()),
+                }],
+                &[],
+                "\n",
+            )
+            .unwrap_or_else(|err| panic!("{label}: unrelated key edit must succeed, got {err:?}"));
+            assert!(!splices.is_empty(), "{label}: expected surgical splice");
+        }
+        for (label, note) in [
+            ("carrier flow !!str}", "---\nmeta: { a: !!str}\n---\nBody\n"),
+            ("carrier flow &anc}", "---\nmeta: { a: &anc}\n---\nBody\n"),
+            (
+                "carrier verbatim tag}",
+                "---\nmeta: { a: !<tag:yaml.org,2002:str>}\n---\nBody\n",
+            ),
+        ] {
+            let scanned = crate::carrier::Carrier::scan(note)
+                .unwrap_or_else(|err| panic!("{label}: Carrier::scan must succeed, got {err:?}"));
+            assert_eq!(
+                &note[scanned.body.start()..scanned.body.end()],
+                "Body\n",
+                "{label}: body boundary must stay intact"
             );
         }
     }

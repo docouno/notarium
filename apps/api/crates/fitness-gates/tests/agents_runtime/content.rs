@@ -928,6 +928,119 @@ async fn exercise_session_relative_folder_mutations_target_the_listed_folder(pg:
         Some(self_named.clone()),
         "create_notes path=\"plans\" must target live plans/plans subfolder: {batch_in_self}"
     );
+    // `list_notes` folderPage.createWith.path must be project-relative even when a
+    // self-named `plans/plans` subfolder exists ("" for project root, "plans" for plans/plans).
+    let list_root_with_self = call(
+        &fixture,
+        human,
+        120,
+        "list_notes",
+        json!({ "project": project_handle }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(
+        list_root_with_self["folderPage"]["folderPath"], "plans",
+        "project root folderPath must remain Space-relative: {list_root_with_self}"
+    );
+    assert_eq!(
+        list_root_with_self["folderPage"]["createWith"]["path"], "",
+        "project root createWith.path must be empty project-relative path: {list_root_with_self}"
+    );
+    let list_self_sub = call(
+        &fixture,
+        human,
+        121,
+        "list_notes",
+        json!({ "project": project_handle, "path": "plans" }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(
+        list_self_sub["folderPage"]["folderPath"], "plans/plans",
+        "self-named subfolder folderPath must be Space-relative: {list_self_sub}"
+    );
+    assert_eq!(
+        list_self_sub["folderPage"]["createWith"]["path"], "plans",
+        "self-named subfolder createWith.path must be project-relative: {list_self_sub}"
+    );
+    // When both `plans/plans/sub` and `plans/sub` exist live, creating
+    // `path = "plans/sub/new-child"` must prefer live nested `plans/plans/sub/new-child`.
+    let _sibling_sub_note = call(
+        &fixture,
+        human,
+        122,
+        "create_note",
+        json!({
+            "project": project_handle,
+            "path": "sub",
+            "title": "Sibling Sub Note",
+            "body": "Creates plans/sub alongside live plans/plans/sub",
+        }),
+    )
+    .await
+    .unwrap();
+    let nested_new_child = call(
+        &fixture,
+        human,
+        123,
+        "create_note",
+        json!({
+            "project": project_handle,
+            "path": "plans/sub/new-child",
+            "title": "Nested New Child",
+            "body": "Must prefer live plans/plans/sub over plans/sub",
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    let nested_new_child_id = NoteId::parse(nested_new_child["noteId"].as_str().unwrap()).unwrap();
+    let nested_new_child_meta = fixture
+        .canonical
+        .get_note_metadata(
+            space.clone(),
+            notarium_core::ports::GetNote {
+                note: nested_new_child_id,
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    let nested_new_child_folder = fixture
+        .canonical
+        .resolve_folder_path(space.clone(), nested_new_child_meta.parent, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        nested_new_child_folder.path, "plans/plans/sub/new-child",
+        "plans/sub/new-child must nest under live plans/plans/sub: {nested_new_child}"
+    );
+    // Same-key replay (direction 1): fail commit with NotCommitted while `plans/plans`
+    // exists live so `create_path_suffix` journals `stripped_segments = 0`.
+    fixture.projections.fail_next_create_note_not_committed();
+    let replay_live_args = json!({
+        "project": project_handle,
+        "path": "plans",
+        "title": "Replay Live Self",
+        "body": "Journaled stripped_segments=0 must survive plans/plans rename",
+    });
+    let live_attempt1 = call(
+        &fixture,
+        human,
+        118,
+        "create_note",
+        replay_live_args.clone(),
+    )
+    .await;
+    assert!(
+        live_attempt1.is_err(),
+        "first attempt must fail NotCommitted after journaling create_path_suffix"
+    );
     let rename_self = call(
         &fixture,
         human,
@@ -987,6 +1100,81 @@ async fn exercise_session_relative_folder_mutations_target_the_listed_folder(pg:
         list_root_after_alias["folderPage"]["folderId"],
         project.as_str(),
         "live project root must win over stale plans/plans alias: {list_root_after_alias}"
+    );
+    // Same-key replay (direction 2): while `plans/plans` is absent, fail commit with
+    // NotCommitted so `create_path_suffix` journals `stripped_segments = 1` (project root).
+    fixture.projections.fail_next_create_note_not_committed();
+    let replay_root_args = json!({
+        "project": project_handle,
+        "path": "plans",
+        "title": "Replay Root After Rename",
+        "body": "Journaled stripped_segments=1 must survive re-creation of plans/plans",
+    });
+    let root_attempt1 = call(
+        &fixture,
+        human,
+        119,
+        "create_note",
+        replay_root_args.clone(),
+    )
+    .await;
+    assert!(
+        root_attempt1.is_err(),
+        "first attempt while plans/plans is absent must fail NotCommitted after journaling"
+    );
+    // Now replay key 118: even though `plans/plans` was renamed away, its journaled
+    // `stripped_segments = 0` must recreate/land in `plans/plans` (no IdempotencyKeyReused).
+    let live_attempt2 = call(&fixture, human, 118, "create_note", replay_live_args)
+        .await
+        .expect("same-key replay after rename must preserve live-first plans/plans decision")
+        .structured_content;
+    let live_attempt2_id = NoteId::parse(live_attempt2["noteId"].as_str().unwrap()).unwrap();
+    let live_attempt2_meta = fixture
+        .canonical
+        .get_note_metadata(
+            space.clone(),
+            notarium_core::ports::GetNote {
+                note: live_attempt2_id,
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    let live_attempt2_folder = fixture
+        .canonical
+        .resolve_folder_path(space.clone(), live_attempt2_meta.parent, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        live_attempt2_folder.path, "plans/plans",
+        "replayed key 118 must land in plans/plans, got {}",
+        live_attempt2_folder.path
+    );
+    // Now that `plans/plans` exists live again, replay key 119: its journaled
+    // `stripped_segments = 1` must STILL land at project root `plans`.
+    let root_attempt2 = call(&fixture, human, 119, "create_note", replay_root_args)
+        .await
+        .expect("same-key replay after plans/plans re-creation must preserve project-root decision")
+        .structured_content;
+    let root_attempt2_id = NoteId::parse(root_attempt2["noteId"].as_str().unwrap()).unwrap();
+    let root_attempt2_meta = fixture
+        .canonical
+        .get_note_metadata(
+            space.clone(),
+            notarium_core::ports::GetNote {
+                note: root_attempt2_id,
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        root_attempt2_meta.parent,
+        Some(project.clone()),
+        "replayed key 119 must stay at project root even after plans/plans was recreated: {root_attempt2}"
     );
     let move_self = call(
         &fixture,

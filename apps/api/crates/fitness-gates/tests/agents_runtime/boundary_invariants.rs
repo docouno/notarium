@@ -4256,6 +4256,174 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                 );
             }
         }
+        // Explicit `space` matching `ProjectUnavailable` episode's Space (`includeAllProjects: false`)
+        // must fail closed with `ResourceNotFound` + `skill_spaces` witness rather than widening
+        // to Space-wide abilities.
+        let unavail_space_run = human
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([0xD6, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                personal.scope().space_id.clone(),
+                ChatAudience::Personal,
+                human.auth().spaces().clone(),
+            )
+            .unwrap()
+            .with_chat_episode(gone_ep_id.clone());
+        let (sp_err, sp_egress) = *local
+            .registry
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(unavail_space_run.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: CommandKey::from_bytes([
+                        0xD6, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                },
+                "list_abilities",
+                json!({
+                    "space": consented_shared.slug,
+                    "session": gone_ep_id.to_string(),
+                }),
+            )
+            .await
+            .err()
+            .expect("explicit space matching ProjectUnavailable episode must fail closed");
+        assert!(
+            matches!(sp_err, PortError::Domain(DomainError::ResourceNotFound)),
+            "pg={pg}: explicit space + ProjectUnavailable must fail ResourceNotFound, got {sp_err:?}"
+        );
+        assert!(
+            unavail_space_run.taint().has_external_read()
+                && sp_egress
+                    .skill_spaces
+                    .contains(&consented_shared.history.space_id),
+            "pg={pg}: explicit space + ProjectUnavailable must commit taint + skill_spaces witness, got {sp_egress:?}"
+        );
+        // Searching `class: "skill"` in a consented foreign project MUST emit
+        // `skill_spaces(consented_shared)` + external taint on BOTH:
+        //  (a) a post-boundary domain error (`Err(ResourceNotFound)`), and
+        //  (b) a zero-hit `Ok` search.
+        let skill_err_run = human
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([0xD6, 0x0A, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                personal.scope().space_id.clone(),
+                ChatAudience::Personal,
+                human.auth().spaces().clone(),
+            )
+            .unwrap();
+        let (skill_search_err, skill_err_egress) = *local
+            .registry
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(skill_err_run.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: CommandKey::from_bytes([
+                        0xD6, 0x0A, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                },
+                "search",
+                json!({
+                    "project": format!("{}/shared-ep-proj", consented_shared.slug),
+                    "class": "skill",
+                    "query": "zzz-absent-foreign-skill-query-99999",
+                }),
+            )
+            .await
+            .err()
+            .expect("unindexed foreign Skill search should fail ResourceNotFound");
+        assert!(
+            matches!(
+                skill_search_err,
+                PortError::Domain(DomainError::ResourceNotFound)
+            ),
+            "pg={pg}: expected ResourceNotFound on unindexed foreign Skill search, got {skill_search_err:?}"
+        );
+        assert!(
+            skill_err_run.taint().has_external_read()
+                && skill_err_egress
+                    .skill_spaces
+                    .contains(&consented_shared.history.space_id)
+                && !skill_err_egress
+                    .space_metadata
+                    .contains(&consented_shared.history.space_id),
+            "pg={pg}: post-boundary foreign Skill search error must emit skill_spaces only + taint, got {skill_err_egress:?}"
+        );
+
+        let zero_hit_proj = Arc::new(ProjectionFixtures::default());
+        zero_hit_proj.install(crate::engine::ProjectionFixture {
+            view_owner: NoteRef {
+                space_id: consented_shared.history.space_id.clone(),
+                note_id: NoteId::from_bytes([0xD6, 0x0B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            },
+            notes: Vec::new(),
+        });
+        let zero_hit_registry = ToolRegistry::new(
+            Arc::new(ControlPlane::new(local.provider.clone())),
+            Arc::new(SystemAbilityCatalog::new(Arc::new(
+                fixture.canonical.clone(),
+            ))),
+            Arc::new(TestEngine(fixture.canonical.clone(), zero_hit_proj)),
+            fixture.control.clone(),
+        );
+        let skill_ok_run = human
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([0xD6, 0x0B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                personal.scope().space_id.clone(),
+                ChatAudience::Personal,
+                human.auth().spaces().clone(),
+            )
+            .unwrap();
+        let skill_search_res = zero_hit_registry
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(skill_ok_run.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: CommandKey::from_bytes([
+                        0xD6, 0x0B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                },
+                "search",
+                json!({
+                    "project": format!("{}/shared-ep-proj", consented_shared.slug),
+                    "class": "skill",
+                    "query": "zzz-absent-foreign-skill-query-99999",
+                }),
+            )
+            .await
+            .expect("zero-hit foreign Skill search must succeed");
+        assert!(
+            skill_search_res.structured_content["results"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
+            "pg={pg}: expected zero hits for absent foreign Skill search"
+        );
+        assert!(
+            skill_ok_run.taint().has_external_read()
+                && skill_search_res
+                    .egress
+                    .skill_spaces
+                    .contains(&consented_shared.history.space_id)
+                && !skill_search_res
+                    .egress
+                    .space_metadata
+                    .contains(&consented_shared.history.space_id),
+            "pg={pg}: zero-hit foreign Skill search must commit taint + skill_spaces witness, got {:?}",
+            skill_search_res.egress
+        );
     }
 
     // 7. Primary-Space mutation preflight rejections leave empty error egress
@@ -5431,13 +5599,10 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             lm_exec_mixed.egress.notes
         );
 
-        // Oversized proposal envelope (`BudgetExceeded`) must roll back
-        // exact `NoteEgressWitness`es recorded during planning.
-        // Use 261_800 bytes so `preflight_input` (<= 261_888) passes,
-        // `plan_proposal` genuinely witnesses `emphasis_target`, and
-        // post-encode envelope framing trips `proposals.rs` `BudgetExceeded`.
-        let oversized_body = "x".repeat(261_800);
-        let (prop_budget_err, prop_budget_egress) = *local
+        // (a) Proposal size prebound (`CreateNote` normalized carrier > 261_888 B)
+        //     must fail `BudgetExceeded` BEFORE probing any link targets (0 egress).
+        let prebound_body = "x".repeat(261_900);
+        let (prop_prebound_err, prop_prebound_egress) = *local
             .registry
             .call_personal_tool_with_egress_for_test(
                 make_w_ctx(tainted_ok_run.clone(), 98),
@@ -5445,25 +5610,239 @@ async fn exercise_authored_link_sec7_f1_to_f3(
                 "create_note",
                 json!({
                     "project": proj_handle,
-                    "title": "Oversized Proposal Envelope",
-                    "body": oversized_body,
+                    "title": "Prebound Proposal Envelope",
+                    "body": prebound_body,
                     "links": [{ "relation": "references", "to": emphasis_target }],
                 }),
             )
             .await
             .err()
-            .expect("oversized proposal envelope must fail BudgetExceeded");
+            .expect("prebound oversized proposal must fail BudgetExceeded");
+        assert!(
+            matches!(
+                prop_prebound_err,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::BudgetExceeded
+            ),
+            "pg={pg}: prebound oversized proposal must fail BudgetExceeded, got {prop_prebound_err:?}"
+        );
+        assert!(
+            prop_prebound_egress.is_empty(),
+            "pg={pg}: prebound proposal BudgetExceeded must emit zero egress, got {prop_prebound_egress:?}"
+        );
+
+        // (b) Post-plan `CreateNote` `BudgetExceeded` (normalized carrier <= 261_888 B
+        //     passes prebound, planning witnesses `emphasis_target`, then encoded
+        //     `ProposedDiffEnvelopeV1` exceeds 261_888 B) MUST preserve `emphasis_target`
+        //     in `egress.notes`.
+        let post_plan_body = "x".repeat(261_000);
+        let (prop_budget_err, prop_budget_egress) = *local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(tainted_ok_run.clone(), 131),
+                prop_binding_1.clone(),
+                "create_note",
+                json!({
+                    "project": proj_handle,
+                    "title": "Post-Plan Oversized Proposal Envelope",
+                    "body": post_plan_body,
+                    "links": [{ "relation": "references", "to": emphasis_target }],
+                }),
+            )
+            .await
+            .err()
+            .expect("post-plan oversized proposal envelope must fail BudgetExceeded");
         assert!(
             matches!(
                 prop_budget_err,
                 PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
                     if diagnostic.reason == ValidationReason::BudgetExceeded
             ),
-            "pg={pg}: oversized proposal envelope must fail BudgetExceeded, got {prop_budget_err:?}"
+            "pg={pg}: post-plan oversized proposal envelope must fail BudgetExceeded, got {prop_budget_err:?}"
         );
         assert!(
-            prop_budget_egress.is_empty(),
-            "pg={pg}: oversized primary proposal BudgetExceeded must roll back exact link/folder witnesses, got {prop_budget_egress:?}"
+            prop_budget_egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == emphasis_target),
+            "pg={pg}: post-plan proposal BudgetExceeded must preserve probed emphasis_target witness, got {prop_budget_egress:?}"
+        );
+
+        // (c) Untainted direct primary `create_note` is NEVER capped by the 256 KiB
+        //     proposal envelope limit (both >262 KiB body and 128 duplicate long tags),
+        //     and a tainted `create_note` proposal with 128 duplicate 700-CJK-char tags
+        //     (raw JSON ~269 KiB, normalized carrier ~2.2 KiB) MUST succeed, as must a
+        //     `create_notes` proposal containing one valid draft plus one invalid 265 KiB draft.
+        let dup_cjk_tag = "\u{4E2D}".repeat(700);
+        let dup_tags: Vec<String> = vec![dup_cjk_tag; 128];
+        let direct_large = local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(witness_auth.clone(), 132),
+                prop_binding_1.clone(),
+                "create_note",
+                json!({
+                    "project": proj_handle,
+                    "title": "Direct Large Primary Note",
+                    "body": "y".repeat(263_000),
+                    "tags": dup_tags,
+                }),
+            )
+            .await
+            .expect("untainted direct primary create_note >256 KiB must succeed");
+        assert_eq!(
+            direct_large.structured_content["outcome"],
+            json!("created"),
+            "pg={pg}: untainted primary create_note must execute directly, got {:?}",
+            direct_large.structured_content
+        );
+        let dedup_prop = local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(tainted_ok_run.clone(), 133),
+                prop_binding_1.clone(),
+                "create_note",
+                json!({
+                    "project": proj_handle,
+                    "title": "Deduped Tags Proposal",
+                    "body": "compact body",
+                    "tags": dup_tags,
+                }),
+            )
+            .await
+            .expect(
+                "tainted proposal with 128 duplicate long tags must succeed after normalization",
+            );
+        assert_eq!(
+            dedup_prop.structured_content["outcome"],
+            json!("approvalRequired")
+        );
+        let batch_mixed_prop = local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(tainted_ok_run.clone(), 134),
+                prop_binding_1.clone(),
+                "create_notes",
+                json!({
+                    "project": proj_handle,
+                    "notes": [
+                        { "title": "Compact Valid Draft", "body": "ok" },
+                        { "title": "Invalid Huge Draft", "body": "z".repeat(265_000), "fileName": "index.md" },
+                    ],
+                }),
+            )
+            .await
+            .expect("create_notes proposal with 1 valid draft + 1 invalid >256 KiB draft must succeed");
+        assert_eq!(
+            batch_mixed_prop.structured_content["outcome"],
+            json!("approvalRequired")
+        );
+        let (batch_all_huge_err, batch_all_huge_egress) = *local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(tainted_ok_run.clone(), 135),
+                prop_binding_1.clone(),
+                "create_notes",
+                json!({
+                    "project": proj_handle,
+                    "notes": [
+                        { "title": "Huge Draft 1", "body": "z".repeat(262_000) },
+                        { "title": "Huge Draft 2", "body": "z".repeat(262_000) },
+                    ],
+                }),
+            )
+            .await
+            .err()
+            .expect("create_notes proposal where every valid draft exceeds 256 KiB must fail BudgetExceeded");
+        assert!(
+            matches!(
+                batch_all_huge_err,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::BudgetExceeded
+            ) && batch_all_huge_egress.is_empty(),
+            "pg={pg}: all-oversized create_notes proposal must fail BudgetExceeded with zero egress, got err={batch_all_huge_err:?} egress={batch_all_huge_egress:?}"
+        );
+
+        // (d) `InAppProvider` direct `create_note` MUST journal `create_path_suffix`
+        //     so a same-key retry after `NotCommitted` preserves the original path
+        //     interpretation even if a self-named subfolder is created in between.
+        let proj_path = proj_handle
+            .split_once('/')
+            .map(|(_, slug)| slug.to_owned())
+            .unwrap();
+        let in_app_replay_args = json!({
+            "project": proj_handle,
+            "path": proj_path,
+            "title": "InApp Replay Root Path",
+            "body": "InApp create_path_suffix journal test",
+        });
+        fixture.projections.fail_next_create_note_not_committed();
+        let in_app_attempt1 = local
+            .registry
+            .call_tool_with_egress_for_test(
+                make_w_ctx(witness_auth.clone(), 136),
+                "create_note",
+                in_app_replay_args.clone(),
+            )
+            .await;
+        assert!(
+            in_app_attempt1.is_err(),
+            "pg={pg}: first InAppProvider create_note attempt must fail NotCommitted after journaling"
+        );
+        // Create a self-named subfolder `<proj_path>/<proj_path>` before replaying key 136.
+        fixture
+            .canonical
+            .ensure_folder_path(
+                personal.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal.scope().clone(),
+                        actor: actor.clone(),
+                        key: CommandKey::from_bytes([
+                            0xD8, 137, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([0x89; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::EnsureFolderPath {
+                        base: Some(proj_id.clone()),
+                        path: proj_path.clone(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let in_app_attempt2 = local
+            .registry
+            .call_tool_with_egress_for_test(
+                make_w_ctx(witness_auth.clone(), 136),
+                "create_note",
+                in_app_replay_args,
+            )
+            .await
+            .expect("InAppProvider same-key retry must succeed using journaled create_path_suffix");
+        let in_app_note_id = NoteId::parse(
+            in_app_attempt2.structured_content["noteId"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let in_app_meta = fixture
+            .canonical
+            .get_note_metadata(
+                personal.clone(),
+                GetNote {
+                    note: in_app_note_id,
+                    revision: None,
+                    causal: CausalBasis::Await(Default::default()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            in_app_meta.parent,
+            Some(proj_id.clone()),
+            "pg={pg}: InAppProvider replay must preserve project-root destination even after self-named subfolder creation"
         );
 
         // (f2) `project_root`-pinned secondary foreign Space is stripped by
@@ -7983,22 +8362,11 @@ async fn exercise_ability_egress_step_6_to_7(
     inst_prop_run_id: &AgentRunId,
     inst_prop_binding: &notarium_agents::mcp::PersonalToolInvocation,
 ) {
-    // 6a. `LinkMany` pure input prebound: raw args > 261_888 bytes fails
-    //     `BudgetExceeded` before touching any foreign note (0 taint, 0 egress).
-    let huge_title_prebound = "\u{4E2D}".repeat(950);
-    let mut prebound_links = vec![json!({
-        "from": foreign_note_id,
-        "relation": "references",
-        "to": NoteId::from_bytes([0xFD; 16]),
-    })];
-    for i in 0..95 {
-        prebound_links.push(json!({
-            "from": src_id,
-            "relation": "mentions",
-            "toTitle": format!("{huge_title_prebound}-{i}"),
-        }));
-    }
-    let lm_prebound_auth = skill_human
+    // 6a. `CreateNote` normalized proposal prebound on an untainted foreign
+    //     target: body > 261_888 bytes fails `BudgetExceeded` before resolving
+    //     the foreign project slug (0 external taint, 0 egress).
+    let foreign_proj_handle = format!("{consented_shared_slug}/nonexistent-project-oracle-check");
+    let cn_prebound_auth = skill_human
         .auth()
         .for_agent_run(
             inst_prop_run_id.clone(),
@@ -8007,31 +8375,32 @@ async fn exercise_ability_egress_step_6_to_7(
             skill_human.auth().spaces().clone(),
         )
         .unwrap();
-    lm_prebound_auth
-        .taint()
-        .mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
-    let (lm_prebound_err, lm_prebound_egress) = *local
+    let (cn_prebound_err, cn_prebound_egress) = *local
         .registry
         .call_personal_tool_with_egress_for_test(
-            ability_probe_ctx(local, lm_prebound_auth.clone(), 119),
+            ability_probe_ctx(local, cn_prebound_auth.clone(), 119),
             inst_prop_binding.clone(),
-            "link_many",
-            json!({ "links": prebound_links }),
+            "create_note",
+            json!({
+                "project": foreign_proj_handle,
+                "title": "Oversized Foreign Proposal",
+                "body": "x".repeat(262_000),
+            }),
         )
         .await
         .err()
-        .expect("oversized link_many input must fail BudgetExceeded prebound");
+        .expect("oversized foreign create_note proposal must fail BudgetExceeded prebound");
     assert!(
         matches!(
-            lm_prebound_err,
+            cn_prebound_err,
             PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
                 if diagnostic.reason == ValidationReason::BudgetExceeded
         ),
-        "pg={pg}: oversized link_many input must fail BudgetExceeded prebound, got {lm_prebound_err:?}"
+        "pg={pg}: oversized foreign create_note proposal must fail BudgetExceeded prebound, got {cn_prebound_err:?}"
     );
     assert!(
-        lm_prebound_egress.is_empty() && !lm_prebound_auth.taint().has_external_read(),
-        "pg={pg}: input-prebound BudgetExceeded must leave egress empty and avoid external taint, got {lm_prebound_egress:?}"
+        cn_prebound_egress.is_empty() && !cn_prebound_auth.taint().has_external_read(),
+        "pg={pg}: proposal-prebound BudgetExceeded must leave egress empty and avoid external taint, got {cn_prebound_egress:?}"
     );
 
     // 6b. `LinkMany` proposal post-plan `BudgetExceeded`: args JSON stays under
@@ -8149,11 +8518,22 @@ async fn exercise_ability_egress_step_6_to_7(
         )
         .await
         .unwrap();
-    let mut ready_skill_links = vec![json!({
-        "from": foreign_note_id,
-        "relation": "references",
-        "to": foreign_skill_target,
-    })];
+    let mut ready_skill_links = vec![
+        // Item 0 (`Rejected` in `consented_shared`) records `space_metadata` first;
+        // item 1 (`Ready` targeting foreign `Skill` in `consented_shared`) then
+        // forces promotion to `skill_spaces` on post-plan `BudgetExceeded`,
+        // superseding `space_metadata` so the Space never retains both.
+        json!({
+            "from": foreign_note_id,
+            "relation": "references",
+            "to": NoteId::from_bytes([0xFD; 16]),
+        }),
+        json!({
+            "from": foreign_note_id,
+            "relation": "references",
+            "to": foreign_skill_target,
+        }),
+    ];
     for i in 0..89 {
         ready_skill_links.push(json!({
             "from": src_id,

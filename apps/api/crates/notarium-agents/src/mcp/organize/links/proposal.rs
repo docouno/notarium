@@ -61,12 +61,6 @@ pub(in crate::mcp) fn validate_link_proposal_input(
     name: ToolName,
     args: &Value,
 ) -> Result<(), PortError> {
-    let args_bytes = serde_json::to_vec(args)
-        .map_err(|_| invalid(ValidationReason::InvalidState))?
-        .len();
-    if args_bytes > notarium_core::ports::AppendChat::MAX_STRUCTURED_BODY_BYTES - 256 {
-        return Err(invalid(ValidationReason::BudgetExceeded));
-    }
     match name {
         ToolName::Link => {
             let input: LinkInput = decode(args.clone())?;

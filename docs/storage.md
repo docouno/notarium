@@ -43,7 +43,7 @@ schema transactionally and reconciles interrupted collaboration room fences.
 SQLite resumes pending blob retirements and sweeps only local CAS publications
 carrying positive crash-intent markers (`blobs/.staging/pub.<space>.<pub>.inflight`)
 before removing leftover `.tmp` staging files (leaving unmarked committed blobs
-untouched). Online snapshots against a live local CAS must use `BackupPort`
+untouched). Online snapshots against a live local CAS must use `BackupParticipantPort`
 (which clears `open_session_id = NULL`) rather than raw mid-session external
 copies of `canonical.sqlite`. Shutdown
 drains in three phases (stop writers, drain active backup/retirement cleanups,
@@ -545,8 +545,10 @@ recoverable.
   and `idx_content_jobs_running_created` (keyed by `(space_id, created_seq, job_id, lease_until_ms)`)
   so `claim_next_job` probes up to 65 expired running leases via
   `idx_content_jobs_running_lease` without scanning live leases and falls back to
-  an exact FIFO seek on `idx_content_jobs_running_created` only on large outage
-  backlogs. Compact table `space_job_progress_versions` (at most 32 mask rows
+  an exact FIFO seek on `idx_content_jobs_running_created` bounded by
+  `created_seq <= max_seq` only on large outage backlogs (when no earlier queued
+  job caps `max_seq`, this fallback scans earlier active running leases linearly
+  until the first expired lease). Compact table `space_job_progress_versions` (at most 32 mask rows
   per Space, bumped on heartbeat progress changes) backs `job_progress_digest` in
   O(1) without scanning `content_jobs`.
   `list_jobs` filters caller-readable jobs in a single keyset query with no

@@ -159,6 +159,8 @@ pub(crate) struct HubInner {
     shutdown: Cancellation,
     #[cfg(test)]
     admit_error_for_test: Mutex<Option<PortError>>,
+    #[cfg(test)]
+    on_unsettled_slot_locked_for_test: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -246,6 +248,8 @@ impl CollabHub {
             shutdown: Cancellation::default(),
             #[cfg(test)]
             admit_error_for_test: Mutex::default(),
+            #[cfg(test)]
+            on_unsettled_slot_locked_for_test: Mutex::default(),
         });
         if let Some(signals) = signals {
             runtime.spawn(watch_storage(
@@ -453,6 +457,16 @@ impl CollabHub {
                     error
                 }
             })?;
+            #[cfg(test)]
+            if let Some(hook) = self
+                .0
+                .on_unsettled_slot_locked_for_test
+                .lock()
+                .expect("test hook")
+                .take()
+            {
+                hook();
+            }
             if budget.cancellation.is_cancelled() {
                 return Err(shutdown_cancelled_error(
                     b"collab_shutdown_recovery",
@@ -2683,14 +2697,26 @@ mod tests {
             },
         );
 
-        // Pre-start cancelled shutdown (before entering `recover_unhosted`) must stay NotCommitted.
-        let pre_cancelled = hub.0.budget();
-        pre_cancelled.cancellation.cancel();
-        match hub.shutdown(&pre_cancelled).await.unwrap_err() {
+        // Pre-start cancelled shutdown (before entering `recover_unhosted`):
+        // cancel right after acquiring the unsettled room slot so we reach the
+        // `collab_shutdown_recovery` boundary at line 456 rather than exiting
+        // in the active-rooms loop, and verify `CommitEffect::NotCommitted`.
+        let post_slot_cancelled = hub.0.budget();
+        let cancel_trigger = post_slot_cancelled.cancellation.clone();
+        *hub.0.on_unsettled_slot_locked_for_test.lock().unwrap() =
+            Some(Box::new(move || cancel_trigger.cancel()));
+        match hub.shutdown(&post_slot_cancelled).await.unwrap_err() {
             PortError::Cancelled(failure) => {
                 assert_eq!(failure.effect(), CommitEffect::NotCommitted);
+                assert_eq!(
+                    failure.diagnostic_ref(),
+                    ContentDigest::from_bytes(
+                        *blake3::hash(b"collab_shutdown_recovery").as_bytes()
+                    ),
+                    "cancellation at unsettled recovery boundary must report collab_shutdown_recovery"
+                );
             }
-            other => panic!("expected pre-start Cancelled, got {other:?}"),
+            other => panic!("expected post-slot pre-recovery Cancelled, got {other:?}"),
         }
 
         // Shut down canonical storage so `recover_unhosted` fails operationally; because

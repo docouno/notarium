@@ -617,6 +617,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             allow_user_doc,
             &folder,
             &folder_info,
+            target.project.as_ref(),
             handle.as_deref(),
         )
         .await?;
@@ -738,6 +739,7 @@ async fn folder_page(
     allow_user_doc: bool,
     folder: &FolderSnapshot,
     folder_info: &Value,
+    project: Option<&notarium_core::model::FolderRef>,
     handle: Option<&str>,
 ) -> Result<Option<Value>, PortError> {
     if !allow_user_doc {
@@ -824,8 +826,28 @@ async fn folder_page(
             .is_ok()
         {
             call.mark_disclosed_write_capability();
+            let create_path = if let Some(project) = project {
+                if folder.reference == *project {
+                    String::new()
+                } else {
+                    let home = call
+                        .registry
+                        .engine
+                        .resolve_folder_path(
+                            call.refresh_space(scope)?,
+                            Some(project.folder_id.clone()),
+                            String::new(),
+                        )
+                        .await?;
+                    home.as_ref()
+                        .and_then(|root| corpus::strip_folder_prefix(&folder.path, &root.path))
+                        .unwrap_or_else(|| folder.path.clone())
+                }
+            } else {
+                folder.path.clone()
+            };
             page["createWith"] =
-                json!({ "project": handle, "path": folder_info["path"], "folderPage": true });
+                json!({ "project": handle, "path": create_path, "folderPage": true });
         }
     }
     Ok(Some(page))

@@ -1056,10 +1056,50 @@ async fn cleanup_operational_tables(pg: bool) {
     );
 
     // Child-before-parent unlock parity: even when the rotated cursor starts at
-    // a parent-call bucket (`start != 0`), deleting expired `agent_call_details`
-    // in the same call must unlock and prune their parent expired `agent_calls`
-    // instead of returning `has_more = false` with eligible parent rows left behind.
+    // bucket `3` (`finished_calls`, iterating `[3, 4, 0, 1, 2]` so parent
+    // `finished_calls` runs BEFORE child `details`), deleting expired
+    // `agent_call_details` in the same call must unlock and prune their parent
+    // expired `agent_calls` instead of returning `has_more = false` with
+    // eligible parent rows left behind.
     let _ = control.cleanup_telemetry(maintenance(), 200).await.unwrap();
+    let cur_settings = control.telemetry_settings(ctx.clone()).await.unwrap();
+    control
+        .update_telemetry_settings(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&control, &ctx, 90).await,
+                input: TelemetrySettings {
+                    detailed_enabled: true,
+                    ..cur_settings
+                },
+            },
+        )
+        .await
+        .unwrap();
+    // Prune a single expired pending call (bucket 2) so `last_active = Some(2)`
+    // advances `telemetry_cleanup_cursor` to `(2 + 1) % 5 = 3` (parent-before-child).
+    let advance_id = RequestId::from_bytes([88; 16]);
+    control
+        .begin_agent_call(
+            ctx.clone(),
+            BeginAgentCall {
+                call: advance_id.clone(),
+                request: advance_id,
+                episode: None,
+                operation: AgentOperation::Search,
+                transport: AgentTransport::Mcp,
+                effect: AgentEffect::Read,
+                input_bytes: 10,
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .observer
+        .execute("UPDATE agent_calls SET started_at = 1000 WHERE finished_at IS NULL")
+        .await;
+    let advanced = control.cleanup_telemetry(maintenance(), 200).await.unwrap();
+    assert_eq!(advanced.calls, 1);
     let unlocked_id = RequestId::from_bytes([89; 16]);
     control
         .begin_agent_call(
@@ -1093,6 +1133,14 @@ async fn cleanup_operational_tables(pg: bool) {
         )
         .await
         .unwrap();
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM agent_call_details")
+            .await,
+        1,
+        "setup must persist an agent_call_details row locking its parent agent_call"
+    );
     fixture
         .observer
         .execute("UPDATE agent_calls SET started_at = 1000, finished_at = 1000")
@@ -1103,6 +1151,18 @@ async fn cleanup_operational_tables(pg: bool) {
         .await;
     let drained = control.cleanup_telemetry(maintenance(), 200).await.unwrap();
     assert!(!drained.has_more);
+    assert_eq!(drained.details, 1, "expired detail row must be pruned");
+    assert_eq!(
+        drained.calls, 1,
+        "newly unlocked parent agent_call must be pruned in the same rotated pass"
+    );
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM agent_call_details")
+            .await,
+        0
+    );
     assert_eq!(
         fixture
             .observer

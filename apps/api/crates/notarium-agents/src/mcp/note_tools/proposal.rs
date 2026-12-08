@@ -1345,6 +1345,18 @@ pub(in crate::mcp) fn validate_proposal_input(
     }
 }
 
+pub(in crate::mcp) fn validate_proposal_size_prebound(
+    tool: ToolName,
+    args: &Value,
+) -> Result<(), PortError> {
+    match tool {
+        ToolName::CreateNote | ToolName::CreateNotes => {
+            create::proposal::preflight_proposal_size(tool, args)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Validate pure note-tool proposal arguments and (for `MoveNote`) destination
 /// folder consent before marking cross-space `BranchTaint` or probing any note
 /// bodies under detached human authority.

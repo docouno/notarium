@@ -127,7 +127,7 @@ impl ProjectionEngine {
         projection: &MaintenanceContext,
         scope: &HistoryScope,
     ) -> Result<BacklinkOwner, PortError> {
-        match self.live_handle(scope) {
+        match self.live_handle_async(scope, &projection.budget).await {
             Ok(_) => return Ok(BacklinkOwner::Local),
             Err(error) if error == owner_unavailable() => (),
             Err(error) => return Err(error),
@@ -555,7 +555,7 @@ impl ProjectionEngine {
             scopes.insert(row.thread_space_id.clone(), current);
         }
 
-        let projection = self.projection_context_for(ctx);
+        let mut projection = self.projection_context_for(ctx);
         let mut routes = BTreeMap::new();
         for (id, current) in scopes {
             if let Some(current) = current {
@@ -564,6 +564,8 @@ impl ProjectionEngine {
                 } else if candidates.iter().any(|row| {
                     row.thread_space_id == id && row.source_incarnation == current.incarnation
                 }) {
+                    projection.budget.remaining =
+                        ctx.budget.remaining.saturating_sub(started.elapsed());
                     let owner = self.backlink_owner(&projection, &current).await?;
                     routes.insert(id, (current, owner));
                 }

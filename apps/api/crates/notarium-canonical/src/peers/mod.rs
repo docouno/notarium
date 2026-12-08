@@ -1752,8 +1752,9 @@ const PG_CLAIM_EXPIRED_FIFO_SQL: &str = "SELECT job_id, created_seq FROM content
 ///    regardless of how many live running jobs exist).
 /// 3. Only if an outage backlog produces >= 65 expired running jobs, seek the
 ///    oldest expired job in exact `(created_seq, job_id)` FIFO order via
-///    `idx_content_jobs_running_created` (bounded by the queued candidate's
-///    `created_seq` when present).
+///    `idx_content_jobs_running_created` bounded by `created_seq <= max_seq`
+///    (when no earlier queued job caps `max_seq`, this fallback scans earlier
+///    still-active running leases linearly until the first expired lease).
 async fn select_claim_next_job_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
@@ -2723,6 +2724,8 @@ async fn claim_next_job_impl(
     if worker_id.trim().is_empty() || lease_duration.is_zero() {
         return Err(DomainError::validation(ValidationReason::InvalidRange).into());
     }
+    let dur_ms = i64::try_from(lease_duration.as_millis().max(1))
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidRange))?;
     let now_check = now_unix_ms()?;
     let scope_read = scope.clone();
 
@@ -2764,7 +2767,6 @@ async fn claim_next_job_impl(
     }
     let scope_cl = space_rec.scope.clone();
     let worker_owned = worker_id.to_owned();
-    let dur_ms = i64::try_from(lease_duration.as_millis().max(1)).unwrap_or(60_000);
 
     let intent = PreparedWriteIntent {
         scope: scope_cl.clone(),
@@ -2936,6 +2938,11 @@ async fn heartbeat_job_lease_impl(
     if worker_id.trim().is_empty() || lease_duration.is_zero() {
         return Err(DomainError::validation(ValidationReason::InvalidRange).into());
     }
+    let dur_ms = i64::try_from(lease_duration.as_millis().max(1))
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidRange))?;
+    if total_units.is_some_and(|total| completed_units > total) {
+        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+    }
     let comp_i64 = i64::try_from(completed_units)
         .map_err(|_| DomainError::validation(ValidationReason::InvalidRange))?;
     let tot_i64 = total_units
@@ -2945,7 +2952,6 @@ async fn heartbeat_job_lease_impl(
     let scope_cl = scope.clone();
     let jid = job_id.clone();
     let worker_owned = worker_id.to_owned();
-    let dur_ms = i64::try_from(lease_duration.as_millis().max(1)).unwrap_or(60_000);
 
     let inner = std::sync::Arc::clone(&store.inner);
     let space = scope.space_id.clone();
@@ -3090,6 +3096,9 @@ async fn complete_job_impl(
             ..
         } => (*completed_units, *total_units),
     };
+    if tot_check.is_some_and(|total| comp_check > total) {
+        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+    }
     let comp_i64 = i64::try_from(comp_check)
         .map_err(|_| DomainError::validation(ValidationReason::InvalidRange))?;
     let tot_i64 = tot_check
@@ -4062,6 +4071,9 @@ async fn checkpoint_collab_snapshot_impl(
         .with_standalone_command(space, timing, Ok, move |tx| {
             Box::pin(async move {
                 let srec = lock_peer_space(tx, &inner, &spec.scope).await?;
+                if srec.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 if is_note_purge_fenced_tx(tx, &srec.scope.space_id, spec.note.as_str()).await? {
                     return Err(DomainError::ResourceNotFound.into());
                 }

@@ -820,6 +820,14 @@ async fn resolve_ability_target_scope(
         let project = if include_all_projects {
             grant_root.or(in_app_primary)
         } else {
+            if let Some(ep) = loaded_episode.filter(|ep| {
+                ep.diagnostics
+                    .contains(&EpisodeDiagnostic::ProjectUnavailable)
+                    && ep.unavailable_project_space.as_ref() == Some(&space_id)
+            }) {
+                session::witness_unavailable_episode_project(call, ep, true).await?;
+                return Err(DomainError::ResourceNotFound.into());
+            }
             let same_space_hint = loaded_episode
                 .filter(|ep| {
                     !ep.diagnostics
@@ -1230,12 +1238,16 @@ async fn list_with_project(
             );
             let same_space_hint = !ignore_session_project_hint
                 && preloaded_episode.as_ref().is_some_and(|ep| {
-                    !ep.diagnostics
+                    if ep
+                        .diagnostics
                         .contains(&EpisodeDiagnostic::ProjectUnavailable)
-                        && ep
-                            .project_hint
+                    {
+                        ep.unavailable_project_space.as_ref() == Some(space_id)
+                    } else {
+                        ep.project_hint
                             .as_ref()
                             .is_some_and(|hint| &hint.space_id == space_id)
+                    }
                 });
             has_project_target = if ignore_session_project_hint {
                 grant_root || in_app_primary

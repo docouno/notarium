@@ -21624,7 +21624,10 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .await
         .expect("authoring system page 1")
         .structured_content;
-    if let Some(sys_cursor) = sys_page1["nextCursor"].as_str() {
+    let sys_cursor = sys_page1["nextCursor"]
+        .as_str()
+        .expect("authoring system page 1 must emit nextCursor");
+    {
         let (auth_sys2, acc_sys2) = make_in_app_run(2, human_with_s2.auth().spaces().clone());
         let sys_cross_err = fixture
             .registry
@@ -21690,7 +21693,10 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .await
         .expect("external no-default page 1")
         .structured_content;
-    if let Some(ext_cursor) = ext_sys_page1["nextCursor"].as_str() {
+    let ext_cursor = ext_sys_page1["nextCursor"]
+        .as_str()
+        .expect("external no-default authoring system page 1 must emit nextCursor");
+    {
         let ext_cross_err = fixture
             .registry
             .call_tool(

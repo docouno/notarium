@@ -103,6 +103,7 @@ impl Cancellation {
     /// `self`) so parent-retention pointers remain an acyclic DAG without
     /// leaking strong `Arc` cycles.
     pub fn link_child(&self, child: &Self) {
+        static LINK_LOCK: Mutex<()> = Mutex::new(());
         if Arc::ptr_eq(&self.0, &child.0) {
             return;
         }
@@ -110,35 +111,45 @@ impl Cancellation {
             child.cancel();
             return;
         }
-        if self.has_ancestor(&child.0) {
-            return;
-        }
-        let child_ptr = Arc::as_ptr(&child.0);
-        {
-            let mut guard = self.0.wakers.lock().unwrap_or_else(|e| e.into_inner());
-            if self.is_cancelled() {
-                drop(guard);
-                child.cancel();
+        let should_cancel_child = {
+            // Serialize cycle checks with DAG edge insertion so concurrent
+            // bidirectional `link_child` calls (`a -> b` and `b -> a`) cannot
+            // both pass `has_ancestor` and form a strong `Arc` parent cycle.
+            // Lock hierarchy stays strictly `LINK_LOCK -> single node.wakers`,
+            // and `LINK_LOCK` is always released before any `child.cancel()`.
+            let _dag_guard = LINK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if self.has_ancestor(&child.0) {
                 return;
             }
-            guard.children.retain(|weak| weak.strong_count() > 0);
-            if !guard
-                .children
-                .iter()
-                .any(|weak| std::ptr::eq(weak.as_ptr(), child_ptr))
-            {
-                guard.children.push(Arc::downgrade(&child.0));
+            let child_ptr = Arc::as_ptr(&child.0);
+            let parent_cancelled = {
+                let mut guard = self.0.wakers.lock().unwrap_or_else(|e| e.into_inner());
+                if self.is_cancelled() {
+                    true
+                } else {
+                    guard.children.retain(|weak| weak.strong_count() > 0);
+                    if !guard
+                        .children
+                        .iter()
+                        .any(|weak| std::ptr::eq(weak.as_ptr(), child_ptr))
+                    {
+                        guard.children.push(Arc::downgrade(&child.0));
+                    }
+                    false
+                }
+            };
+            if !parent_cancelled {
+                let mut cguard = child.0.wakers.lock().unwrap_or_else(|e| e.into_inner());
+                if !child.is_cancelled() && !cguard.parents.iter().any(|p| Arc::ptr_eq(p, &self.0))
+                {
+                    cguard.parents.push(Arc::clone(&self.0));
+                }
             }
-        }
-        {
-            let mut cguard = child.0.wakers.lock().unwrap_or_else(|e| e.into_inner());
-            if !child.is_cancelled() && !cguard.parents.iter().any(|p| Arc::ptr_eq(p, &self.0)) {
-                cguard.parents.push(Arc::clone(&self.0));
-            }
-        }
+            parent_cancelled
+        };
         // Re-check after wiring parent retention in case `self.cancel()` raced
         // between the two locks.
-        if self.is_cancelled() {
+        if should_cancel_child || self.is_cancelled() {
             child.cancel();
         }
     }
@@ -768,5 +779,37 @@ mod tests {
             weak_a.upgrade().is_none() && weak_b.upgrade().is_none() && weak_c.upgrade().is_none(),
             "rejected cyclic link_child must not leak CancellationState Arcs"
         );
+    }
+
+    #[test]
+    fn link_child_concurrent_bidirectional_never_leaks_arcs() {
+        for _ in 0..64 {
+            let a = Cancellation::default();
+            let b = Cancellation::default();
+            let weak_a = std::sync::Arc::downgrade(&a.0);
+            let weak_b = std::sync::Arc::downgrade(&b.0);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let a1 = a.clone();
+            let b1 = b.clone();
+            let bar1 = std::sync::Arc::clone(&barrier);
+            let t1 = std::thread::spawn(move || {
+                bar1.wait();
+                a1.link_child(&b1);
+            });
+            let a2 = a.clone();
+            let b2 = b.clone();
+            let bar2 = std::sync::Arc::clone(&barrier);
+            let t2 = std::thread::spawn(move || {
+                bar2.wait();
+                b2.link_child(&a2);
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+            drop((a, b));
+            assert!(
+                weak_a.upgrade().is_none() && weak_b.upgrade().is_none(),
+                "concurrent bidirectional link_child must never form a strong Arc cycle"
+            );
+        }
     }
 }

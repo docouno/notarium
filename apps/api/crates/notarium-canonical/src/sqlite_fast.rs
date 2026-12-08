@@ -43,12 +43,17 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+type AfterCheckoutReleaseHook = Arc<StdMutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 pub(crate) struct SqliteFastReadPool {
     db_path: PathBuf,
     sem: Arc<Semaphore>,
     checkouts: Arc<tokio::sync::RwLock<()>>,
     writer_active_read_sem: Arc<Semaphore>,
     conns: Arc<StdMutex<Vec<rusqlite::Connection>>>,
+    #[cfg(test)]
+    after_checkout_release_hook: AfterCheckoutReleaseHook,
 }
 
 #[derive(Default)]
@@ -112,7 +117,17 @@ impl SqliteFastReadPool {
             checkouts: Arc::new(tokio::sync::RwLock::new(())),
             writer_active_read_sem: Arc::new(Semaphore::new(1)),
             conns: Arc::new(StdMutex::new(initial)),
+            #[cfg(test)]
+            after_checkout_release_hook: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_checkout_release_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_checkout_release_hook
+            .lock()
+            .expect("after checkout release hook mutex") = Some(Box::new(hook));
     }
 
     #[cfg(test)]
@@ -222,6 +237,8 @@ impl SqliteFastReadPool {
         let caller_deadline = caller_deadline_tokio.into_std();
         let caller_cancel = budget.map(|b| b.cancellation.clone());
 
+        #[cfg(test)]
+        let after_checkout_release_hook = Arc::clone(&self.after_checkout_release_hook);
         let run = move |wal: &SqliteWalCoordinator,
                         pool: &StdMutex<Vec<rusqlite::Connection>>,
                         db_path: &std::path::Path,
@@ -319,6 +336,16 @@ impl SqliteFastReadPool {
                 }
             };
             drop(checkout);
+            #[cfg(test)]
+            {
+                let hook = after_checkout_release_hook
+                    .lock()
+                    .expect("after checkout release hook mutex")
+                    .take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             if cancelled() {
                 return Err(native_read_cancelled());
             }
