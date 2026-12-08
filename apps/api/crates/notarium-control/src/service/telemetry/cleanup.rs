@@ -61,6 +61,12 @@ impl ControlService {
                     let base_share = (total_limit / BUCKETS) as i64;
                     let extra = total_limit % BUCKETS;
                     let mut hit_cap = [false; BUCKETS];
+                    // Buckets 2 (`pending_calls`) and 3 (`finished_calls`) require child
+                    // `details` (0) and `retrievals` (1) to be pruned first. When rotated
+                    // bucket order runs 2/3 before 0/1 (or 0/1 delete children during
+                    // spillover), track newly unlocked parent-call buckets so we never
+                    // return `has_more = false` while unlocked expired `agent_calls` remain.
+                    let mut unlocked_calls = [false; 2];
                     let mut last_active: Option<usize> = None;
 
                     let cutoffs = CleanupCutoffs {
@@ -90,6 +96,12 @@ impl ControlService {
                         remaining -= deleted;
                         if deleted > 0 {
                             last_active = Some(bucket);
+                            if matches!(bucket, 0 | 1) {
+                                unlocked_calls = [true, true];
+                            }
+                        }
+                        if matches!(bucket, 2 | 3) {
+                            unlocked_calls[bucket - 2] = false;
                         }
                         if deleted == cap {
                             hit_cap[bucket] = true;
@@ -97,24 +109,32 @@ impl ControlService {
                     }
 
                     // Spill unused budget fairly across any buckets that still have work
-                    // (or were skipped with `share == 0` when `limit < BUCKETS`), preserving
-                    // exact `limit` throughput while alternating fairly at `limit = 1`.
-                    for pass in 0..2 {
+                    // (were skipped with `share == 0`, hit their cap, or are parent-call
+                    // buckets unlocked by child deletions in buckets 0/1), preserving exact
+                    // `limit` throughput while alternating fairly at `limit = 1`.
+                    for pass in 0..3 {
                         if remaining <= 0 {
                             break;
                         }
                         let candidates: Vec<usize> = (0..BUCKETS)
                             .map(|offset| (start + offset) % BUCKETS)
                             .filter(|&bucket| {
-                                if pass == 0 {
-                                    let offset = (bucket + BUCKETS - start) % BUCKETS;
-                                    let had_share = base_share > 0 || offset < extra;
-                                    !had_share || hit_cap[bucket]
-                                } else {
-                                    hit_cap[bucket]
+                                let unlocked =
+                                    matches!(bucket, 2 | 3) && unlocked_calls[bucket - 2];
+                                match pass {
+                                    0 => {
+                                        let offset = (bucket + BUCKETS - start) % BUCKETS;
+                                        let had_share = base_share > 0 || offset < extra;
+                                        !had_share || hit_cap[bucket] || unlocked
+                                    }
+                                    1 => hit_cap[bucket] || unlocked,
+                                    _ => unlocked,
                                 }
                             })
                             .collect();
+                        if candidates.is_empty() {
+                            break;
+                        }
                         let mut active_left = candidates.len() as i64;
                         for bucket in candidates {
                             if remaining <= 0 {
@@ -137,6 +157,12 @@ impl ControlService {
                             remaining -= deleted;
                             if deleted > 0 {
                                 last_active = Some(bucket);
+                                if matches!(bucket, 0 | 1) {
+                                    unlocked_calls = [true, true];
+                                }
+                            }
+                            if matches!(bucket, 2 | 3) {
+                                unlocked_calls[bucket - 2] = false;
                             }
                             hit_cap[bucket] = deleted == cap;
                         }

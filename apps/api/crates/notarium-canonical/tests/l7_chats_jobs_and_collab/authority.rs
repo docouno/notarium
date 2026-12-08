@@ -685,6 +685,285 @@ yPC8DpksHoMx+2Y=\n\
         job_c.id, job_b.id
     );
 
+    // 2. Fallback path when >= 65 expired running jobs exist:
+    //    `select_claim_next_job_tx` falls back from the `LIMIT 65` lease-ordered
+    //    probe to `idx_content_jobs_running_created`, and an earlier queued job
+    //    beats all >= 65 expired running jobs via the `max_seq` bound.
+    Box::pin(async {
+    let fallback_scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(253),
+            incarnation: sample_incarnation(253),
+            root_folder_id: sample_folder_id(253),
+            slug: "job-claim-fallback".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let fallback_ctx = owner_ctx(&fallback_scope, owner.clone());
+    let earliest_queued = store
+        .create_job(
+            fallback_ctx.clone(),
+            next_mutation(&fallback_scope, &owner, ContentJobKind::Reindex),
+        )
+        .await
+        .unwrap()
+        .value;
+    let earliest_expired = store
+        .create_job(
+            fallback_ctx.clone(),
+            next_mutation(&fallback_scope, &owner, ContentJobKind::Reindex),
+        )
+        .await
+        .unwrap()
+        .value;
+    let mut later_expired = Vec::with_capacity(65);
+    for _ in 0..65 {
+        later_expired.push(
+            store
+                .create_job(
+                    fallback_ctx.clone(),
+                    next_mutation(&fallback_scope, &owner, ContentJobKind::Reindex),
+                )
+                .await
+                .unwrap()
+                .value,
+        );
+    }
+    // Give the earliest expired job a LATER lease_until_ms than all 65 newer
+    // expired jobs so it falls outside the `LIMIT 65` lease-ordered probe.
+    store
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE content_jobs SET state='running', lease_owner='w-old', lease_epoch=1, lease_until_ms=5000 \
+             WHERE space_id='{}' AND job_id='{}'",
+            fallback_scope.space_id.as_str(),
+            earliest_expired.id.as_str()
+        ))
+        .await
+        .unwrap();
+    for (idx, job) in later_expired.iter().enumerate() {
+        store
+            .execute_diagnostic_write_sql_for_test(&format!(
+                "UPDATE content_jobs SET state='running', lease_owner='w-new', lease_epoch=1, lease_until_ms={} \
+                 WHERE space_id='{}' AND job_id='{}'",
+                100 + idx as i64,
+                fallback_scope.space_id.as_str(),
+                job.id.as_str()
+            ))
+            .await
+            .unwrap();
+    }
+    let first_claim = store
+        .claim_next_job(
+            &make_budget(),
+            &fallback_scope,
+            "worker-fallback",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .expect("earliest queued job must beat >= 65 later expired jobs");
+    assert_eq!(first_claim.job.id, earliest_queued.id);
+
+    let second_claim = store
+        .claim_next_job(
+            &make_budget(),
+            &fallback_scope,
+            "worker-fallback",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .expect("fallback scan must claim earliest created_seq among 66 expired jobs");
+    assert_eq!(
+        second_claim.job.id, earliest_expired.id,
+        "when >= 65 expired running jobs exist, fallback must pick earliest created_seq"
+    );
+
+    // 3. Worker job RPCs must reject Archived Spaces with ResourceNotFound
+    //    without advancing `spaces.last_seq`, and resume once reactivated.
+    use notarium_core::ports::ControlCatalogPort;
+    let seq_before_archive = store
+        .read_space(&fallback_scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    store
+        .change_lifecycle(
+            make_budget(),
+            AccountCommandIdentity {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                key: CommandKey::from_bytes([
+                    0xEC, 0x25, 0x30, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+                hash: ContentDigest::from_bytes([0xE1; 32]),
+                expected: notarium_core::ids::ControlRevision::ZERO,
+            },
+            fallback_scope.clone(),
+            SpaceLifecycle::Archived,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .claim_next_job(
+                &make_budget(),
+                &fallback_scope,
+                "worker-archived",
+                Duration::from_secs(30),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        store
+            .heartbeat_job_lease(
+                &make_budget(),
+                &fallback_scope,
+                &second_claim.job.id,
+                "worker-fallback",
+                second_claim.job.lease,
+                Duration::from_secs(30),
+                1,
+                Some(2),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        store
+            .complete_job(
+                &make_budget(),
+                &fallback_scope,
+                &second_claim.job.id,
+                "worker-fallback",
+                second_claim.job.lease,
+                JobCompletionOutcome::Succeeded {
+                    completed_units: 2,
+                    total_units: Some(2),
+                    artifacts: Vec::new(),
+                    result_msgpack: None,
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert_eq!(
+        store
+            .read_space(&fallback_scope.space_id)
+            .await
+            .unwrap()
+            .last_seq,
+        seq_before_archive,
+        "rejected worker RPCs on Archived Space must not advance spaces.last_seq"
+    );
+    // Input validation checks on heartbeat_job_lease / complete_job.
+    store
+        .change_lifecycle(
+            make_budget(),
+            AccountCommandIdentity {
+                owner: owner.clone(),
+                actor: owner.clone(),
+                key: CommandKey::from_bytes([
+                    0xEC, 0x25, 0x30, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                ]),
+                hash: ContentDigest::from_bytes([0xE2; 32]),
+                expected: notarium_core::ids::ControlRevision::new(1).unwrap(),
+            },
+            fallback_scope.clone(),
+            SpaceLifecycle::Active,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .heartbeat_job_lease(
+                &make_budget(),
+                &fallback_scope,
+                &second_claim.job.id,
+                "worker-fallback",
+                second_claim.job.lease,
+                Duration::ZERO,
+                1,
+                Some(2),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidRange
+    ));
+    assert!(matches!(
+        store
+            .heartbeat_job_lease(
+                &make_budget(),
+                &fallback_scope,
+                &second_claim.job.id,
+                "worker-fallback",
+                second_claim.job.lease,
+                Duration::from_secs(30),
+                u64::MAX,
+                None,
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidRange
+    ));
+    assert!(matches!(
+        store
+            .complete_job(
+                &make_budget(),
+                &fallback_scope,
+                &second_claim.job.id,
+                "worker-fallback",
+                second_claim.job.lease,
+                JobCompletionOutcome::Succeeded {
+                    completed_units: u64::MAX,
+                    total_units: None,
+                    artifacts: Vec::new(),
+                    result_msgpack: None,
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidRange
+    ));
+    store
+        .heartbeat_job_lease(
+            &make_budget(),
+            &fallback_scope,
+            &second_claim.job.id,
+            "worker-fallback",
+            second_claim.job.lease,
+            Duration::from_secs(30),
+            1,
+            Some(2),
+        )
+        .await
+        .expect("heartbeat_job_lease must succeed after Space reactivation");
+    store
+        .complete_job(
+            &make_budget(),
+            &fallback_scope,
+            &second_claim.job.id,
+            "worker-fallback",
+            second_claim.job.lease,
+            JobCompletionOutcome::Succeeded {
+                completed_units: 2,
+                total_units: Some(2),
+                artifacts: Vec::new(),
+                result_msgpack: None,
+            },
+        )
+        .await
+        .expect("complete_job must succeed after Space reactivation");
+    })
+    .await;
+
     // Tainted caller probing an existing private thread owned by another principal via
     // `create_chat` must fail `CrossSpaceTainted` before inspecting `chat_threads`.
     let other_owner = sample_principal_id(252);

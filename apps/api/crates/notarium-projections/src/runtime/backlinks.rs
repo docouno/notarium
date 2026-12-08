@@ -64,8 +64,7 @@ impl BacklinkOwner {
         };
         let permit = canonical
             .live_visibility_fence()
-            .space(scope)?
-            .read(budget)
+            .read_verified_for_projection(scope, budget)
             .await?;
         if let Self::Peer { identity, .. } = self {
             let actual = permit.owner_witness();

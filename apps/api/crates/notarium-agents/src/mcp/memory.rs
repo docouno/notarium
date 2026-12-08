@@ -61,6 +61,12 @@ impl MemoryArgs {
         self.version_token.is_some()
     }
 
+    pub(super) fn serialized_payload_len(&self) -> Result<usize, PortError> {
+        serde_json::to_vec(&(&self.category, &self.observation, &self.summary))
+            .map(|bytes| bytes.len())
+            .map_err(|_| invalid(ValidationReason::InvalidState))
+    }
+
     pub(super) async fn resolve_target_for_direct_write(
         &self,
         call: &ToolCallContext<'_>,

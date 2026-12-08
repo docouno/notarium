@@ -61,6 +61,12 @@ pub(in crate::mcp) fn validate_link_proposal_input(
     name: ToolName,
     args: &Value,
 ) -> Result<(), PortError> {
+    let args_bytes = serde_json::to_vec(args)
+        .map_err(|_| invalid(ValidationReason::InvalidState))?
+        .len();
+    if args_bytes > notarium_core::ports::AppendChat::MAX_STRUCTURED_BODY_BYTES - 256 {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
     match name {
         ToolName::Link => {
             let input: LinkInput = decode(args.clone())?;
@@ -150,7 +156,7 @@ pub(in crate::mcp) async fn plan_links(
 ) -> Result<
     (
         Vec<ProposalLink>,
-        std::collections::BTreeSet<(SpaceId, super::super::super::ForeignSpaceWitnessKind)>,
+        std::collections::BTreeMap<SpaceId, super::super::super::ForeignSpaceWitnessKind>,
     ),
     PortError,
 > {
@@ -163,10 +169,20 @@ pub(in crate::mcp) async fn plan_links(
     if links.is_empty() || links.len() > 100 {
         return Err(invalid(ValidationReason::InvalidLimit));
     }
+    let record_foreign =
+        |map: &mut std::collections::BTreeMap<
+            SpaceId,
+            super::super::super::ForeignSpaceWitnessKind,
+        >,
+         space_id: SpaceId,
+         kind: super::super::super::ForeignSpaceWitnessKind| {
+            map.entry(space_id)
+                .and_modify(|cur| *cur = (*cur).max(kind))
+                .or_insert(kind);
+        };
     let plan_checkpoint = provider.egress_checkpoint();
     let mut observed_non_primary_spaces =
-        std::collections::BTreeSet::<(SpaceId, super::super::super::ForeignSpaceWitnessKind)>::new(
-        );
+        std::collections::BTreeMap::<SpaceId, super::super::super::ForeignSpaceWitnessKind>::new();
     let mut observed = BTreeMap::<Source, RevisionId>::new();
     let mut planned = Vec::with_capacity(links.len());
     for link in links {
@@ -243,8 +259,17 @@ pub(in crate::mcp) async fn plan_links(
         .await;
         match attempted {
             Ok(plan) => {
-                if let Some(entry) = item_non_primary_space {
-                    observed_non_primary_spaces.insert(entry);
+                if let Some((space_id, kind)) = item_non_primary_space {
+                    record_foreign(&mut observed_non_primary_spaces, space_id, kind);
+                }
+                for skill_space in
+                    provider.observed_non_primary_skill_spaces_since(&item_checkpoint)
+                {
+                    record_foreign(
+                        &mut observed_non_primary_spaces,
+                        skill_space,
+                        super::super::super::ForeignSpaceWitnessKind::Skill,
+                    );
                 }
                 planned.push(ProposalLink::Ready(plan));
             }
@@ -259,9 +284,27 @@ pub(in crate::mcp) async fn plan_links(
                         error.clone(),
                     )) =>
             {
+                let item_skill_spaces =
+                    provider.observed_non_primary_skill_spaces_since(&item_checkpoint);
                 provider.rollback_egress(item_checkpoint);
+                let mut item_witnesses = std::collections::BTreeMap::new();
                 if let Some((space_id, kind)) = item_non_primary_space {
-                    observed_non_primary_spaces.insert((space_id.clone(), kind));
+                    record_foreign(&mut observed_non_primary_spaces, space_id.clone(), kind);
+                    record_foreign(&mut item_witnesses, space_id, kind);
+                }
+                for skill_space in item_skill_spaces {
+                    record_foreign(
+                        &mut observed_non_primary_spaces,
+                        skill_space.clone(),
+                        super::super::super::ForeignSpaceWitnessKind::Skill,
+                    );
+                    record_foreign(
+                        &mut item_witnesses,
+                        skill_space,
+                        super::super::super::ForeignSpaceWitnessKind::Skill,
+                    );
+                }
+                for (space_id, kind) in item_witnesses {
                     if let Err(witness_err) = provider.witness_foreign_space_error(&space_id, kind)
                     {
                         provider.rollback_egress(plan_checkpoint);
@@ -276,10 +319,19 @@ pub(in crate::mcp) async fn plan_links(
                 });
             }
             Err(error) => {
+                let skill_spaces =
+                    provider.observed_non_primary_skill_spaces_since(&plan_checkpoint);
                 provider.rollback_egress(plan_checkpoint);
                 if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                    if let Some(entry) = item_non_primary_space {
-                        observed_non_primary_spaces.insert(entry);
+                    if let Some((space_id, kind)) = item_non_primary_space {
+                        record_foreign(&mut observed_non_primary_spaces, space_id, kind);
+                    }
+                    for skill_space in skill_spaces {
+                        record_foreign(
+                            &mut observed_non_primary_spaces,
+                            skill_space,
+                            super::super::super::ForeignSpaceWitnessKind::Skill,
+                        );
                     }
                     for (space_id, kind) in &observed_non_primary_spaces {
                         provider.witness_foreign_space_error(space_id, *kind)?;

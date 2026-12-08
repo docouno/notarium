@@ -356,11 +356,13 @@ impl RunStream {
         Arc::clone(&self.redaction)
     }
 
-    fn sync_redaction(&self, state: &mut StreamState) {
+    fn sync_redaction(&self, state: &mut StreamState) -> bool {
         let redaction = self.redaction.borrow().clone();
         if state.apply_redaction(&redaction) {
             self.changed.send_replace(state.signal());
+            return true;
         }
+        false
     }
 
     pub(crate) fn is_redacted(&self) -> bool {
@@ -561,16 +563,16 @@ impl RunStream {
         revision: &RevisionId,
     ) -> bool {
         let mut state = lock(&self.state);
-        self.sync_redaction(&mut state);
+        let mut changed = self.sync_redaction(&mut state);
         if state.terminal.is_some() {
-            return false;
+            return changed;
         }
         if state.advance_redaction(seq, leaf, Some(revision)) {
             state.sync_seq = state.sync_seq.saturating_add(1);
             self.changed.send_replace(state.signal());
-            return true;
+            changed = true;
         }
-        false
+        changed
     }
 
     pub fn finish(&self) -> DomainResult<()> {

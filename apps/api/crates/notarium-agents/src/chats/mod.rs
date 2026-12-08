@@ -827,6 +827,9 @@ impl AgentRunSupervisor {
     ) -> Result<Committed<RedactedChat>, PortError> {
         let service = self.clone();
         detached(async move {
+            if service.inner.shutdown.is_cancelled() {
+                return Err(owner_unavailable());
+            }
             let scope = request.identity.scope.clone();
             let thread = request.input.thread.clone();
             let deadline = deadline_from(account.budget.remaining);
@@ -845,6 +848,7 @@ impl AgentRunSupervisor {
             service.authorize_chat_space_write(&account, &scope).await?;
             refresh_account(&mut account, deadline)?;
             let ownership_lost = account.budget.cancellation.child();
+            service.inner.shutdown.link_child(&ownership_lost);
             account.budget = bounded(&account.budget, MAINTENANCE_BUDGET, ownership_lost);
             let op_deadline = deadline_from(account.budget.remaining);
             let route = service
@@ -899,6 +903,14 @@ impl AgentRunSupervisor {
                     );
                     if let Some(hold) = hold.as_mut() {
                         hold.record_watermark(
+                            redaction_seq,
+                            redaction_leaf,
+                            committed.value.thread_revision.clone(),
+                        );
+                    } else {
+                        service.inner.revocations.record_committed_redaction(
+                            &scope,
+                            &thread,
                             redaction_seq,
                             redaction_leaf,
                             committed.value.thread_revision.clone(),
@@ -1222,8 +1234,19 @@ impl AgentRunSupervisor {
         budget: &mut CallBudget,
         deadline: Instant,
     ) -> Result<ThreadGateGuard, PortError> {
+        if self.inner.shutdown.is_cancelled() {
+            return Err(owner_unavailable());
+        }
+        if budget.cancellation.is_cancelled() {
+            return Err(gate_cancelled());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(gate_deadline());
+        }
         let entry = self.thread_gate(scope, thread);
         if let Ok(guard) = entry.mutex.clone().try_lock_owned() {
+            budget.remaining = remaining;
             return Ok(ThreadGateGuard {
                 _entry: entry,
                 _guard: guard,

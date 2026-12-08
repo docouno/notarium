@@ -822,6 +822,112 @@ async fn exercise_session_relative_folder_mutations_target_the_listed_folder(pg:
         self_named_sub.as_str(),
         "live Space-relative plans/plans/sub must resolve cleanly: {list_self_sub}"
     );
+    // `create_note` / `create_notes` must likewise prefer live `plans/plans` and
+    // `plans/plans/sub` subfolders over stripping the project prefix.
+    let project_handle = format!("{}/plans", store.slug);
+    let created_in_self = call(
+        &fixture,
+        human,
+        114,
+        "create_note",
+        json!({
+            "project": project_handle,
+            "path": "plans",
+            "title": "Inside Self Named",
+            "body": "Nested under plans/plans",
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    let created_in_self_id = NoteId::parse(created_in_self["noteId"].as_str().unwrap()).unwrap();
+    let created_in_self_meta = fixture
+        .canonical
+        .get_note_metadata(
+            space.clone(),
+            notarium_core::ports::GetNote {
+                note: created_in_self_id,
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        created_in_self_meta.parent,
+        Some(self_named.clone()),
+        "create_note path=\"plans\" must target live plans/plans subfolder: {created_in_self}"
+    );
+    let created_in_self_sub = call(
+        &fixture,
+        human,
+        115,
+        "create_note",
+        json!({
+            "project": project_handle,
+            "path": "plans/sub",
+            "title": "Inside Self Sub",
+            "body": "Nested under plans/plans/sub",
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    let created_in_self_sub_id =
+        NoteId::parse(created_in_self_sub["noteId"].as_str().unwrap()).unwrap();
+    let created_in_self_sub_meta = fixture
+        .canonical
+        .get_note_metadata(
+            space.clone(),
+            notarium_core::ports::GetNote {
+                note: created_in_self_sub_id,
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        created_in_self_sub_meta.parent,
+        Some(self_named_sub.clone()),
+        "create_note path=\"plans/sub\" must target live plans/plans/sub subfolder: {created_in_self_sub}"
+    );
+    let batch_in_self = call(
+        &fixture,
+        human,
+        116,
+        "create_notes",
+        json!({
+            "project": project_handle,
+            "notes": [{
+                "path": "plans",
+                "title": "Batch Inside Self Named",
+                "body": "Batch nested under plans/plans",
+            }],
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    let batch_note_id =
+        NoteId::parse(batch_in_self["results"][0]["noteId"].as_str().unwrap()).unwrap();
+    let batch_meta = fixture
+        .canonical
+        .get_note_metadata(
+            space.clone(),
+            notarium_core::ports::GetNote {
+                note: batch_note_id,
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        batch_meta.parent,
+        Some(self_named.clone()),
+        "create_notes path=\"plans\" must target live plans/plans subfolder: {batch_in_self}"
+    );
     let rename_self = call(
         &fixture,
         human,
@@ -833,6 +939,40 @@ async fn exercise_session_relative_folder_mutations_target_the_listed_folder(pg:
     .unwrap()
     .structured_content;
     assert_eq!(rename_self["folderId"], self_named.as_str());
+    let created_after_rename = call(
+        &fixture,
+        human,
+        117,
+        "create_note",
+        json!({
+            "project": project_handle,
+            "path": "plans",
+            "title": "At Root After Rename",
+            "body": "Stale alias plans/plans must not hijack project root",
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    let created_after_rename_id =
+        NoteId::parse(created_after_rename["noteId"].as_str().unwrap()).unwrap();
+    let created_after_rename_meta = fixture
+        .canonical
+        .get_note_metadata(
+            space.clone(),
+            notarium_core::ports::GetNote {
+                note: created_after_rename_id,
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        created_after_rename_meta.parent,
+        Some(project.clone()),
+        "after renaming plans/plans away, create_note path=\"plans\" must strip prefix to project root: {created_after_rename}"
+    );
     let list_root_after_alias = call(
         &fixture,
         human,

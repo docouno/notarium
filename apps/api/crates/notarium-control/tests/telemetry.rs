@@ -1055,6 +1055,63 @@ async fn cleanup_operational_tables(pg: bool) {
         "limit=1 round-robin must also delete 1 finished call instead of starving it"
     );
 
+    // Child-before-parent unlock parity: even when the rotated cursor starts at
+    // a parent-call bucket (`start != 0`), deleting expired `agent_call_details`
+    // in the same call must unlock and prune their parent expired `agent_calls`
+    // instead of returning `has_more = false` with eligible parent rows left behind.
+    let _ = control.cleanup_telemetry(maintenance(), 200).await.unwrap();
+    let unlocked_id = RequestId::from_bytes([89; 16]);
+    control
+        .begin_agent_call(
+            ctx.clone(),
+            BeginAgentCall {
+                call: unlocked_id.clone(),
+                request: unlocked_id.clone(),
+                episode: None,
+                operation: AgentOperation::Search,
+                transport: AgentTransport::Mcp,
+                effect: AgentEffect::Read,
+                input_bytes: 10,
+            },
+        )
+        .await
+        .unwrap();
+    control
+        .finish_agent_call(
+            maintenance(),
+            FinishAgentCall {
+                call: unlocked_id,
+                outcome: AgentOutcome::Succeeded,
+                failure: None,
+                output_bytes: 10,
+                detail: Some(AgentCallDetail {
+                    counters: Default::default(),
+                    resources: vec![],
+                    steps: vec![],
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .observer
+        .execute("UPDATE agent_calls SET started_at = 1000, finished_at = 1000")
+        .await;
+    fixture
+        .observer
+        .execute("UPDATE agent_call_details SET created_at = 1000")
+        .await;
+    let drained = control.cleanup_telemetry(maintenance(), 200).await.unwrap();
+    assert!(!drained.has_more);
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM agent_calls")
+            .await,
+        0,
+        "newly unlocked parent agent_call must be pruned in the same cleanup pass"
+    );
+
     drop(control);
     fixture.close().await;
 }

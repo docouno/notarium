@@ -733,6 +733,69 @@ pub(super) fn strip_optional_project_prefix(
     strip_leading_segments(raw_path, stripped)
 }
 
+/// Resolve a project-relative create path suffix, preferring live subfolders
+/// nested under the project (such as `p/p` or `p/p/sub`) before stripping an
+/// optional pasted project prefix, matching `list_notes` and folder tools.
+pub(super) async fn resolve_create_path_suffix(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    project_id: &FolderId,
+    live_path: &str,
+    saved_digest: Option<(u16, notarium_core::ids::ContentDigest)>,
+    raw_path: &str,
+) -> Result<String, PortError> {
+    let stripped = strip_optional_project_prefix(raw_path, live_path, saved_digest)?;
+    if stripped == raw_path {
+        return Ok(stripped);
+    }
+    let live_exists = |candidate: &str| {
+        let candidate_owned = candidate.to_owned();
+        let expected = corpus::join_folder_path(live_path, candidate);
+        let project_id = project_id.clone();
+        async move {
+            let found = call
+                .registry
+                .engine
+                .resolve_folder_path(
+                    call.refresh_space(scope)?,
+                    Some(project_id),
+                    candidate_owned,
+                )
+                .await?;
+            Ok::<bool, PortError>(
+                found.is_some_and(|folder| corpus::same_folder_path(&folder.path, &expected)),
+            )
+        }
+    };
+    if live_exists(raw_path).await? {
+        return Ok(raw_path.to_owned());
+    }
+    if !stripped.is_empty() && live_exists(&stripped).await? {
+        return Ok(stripped);
+    }
+    let raw_count = segment_count(raw_path)?;
+    let stripped_count = segment_count(&stripped)?;
+    let prefix_count = usize::from(raw_count.saturating_sub(stripped_count));
+    if prefix_count > 0 {
+        let matched_prefix = raw_path
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .take(prefix_count)
+            .collect::<Vec<_>>()
+            .join("/");
+        if live_exists(&matched_prefix).await? {
+            let stripped_head_exists = match stripped.split('/').find(|seg| !seg.is_empty()) {
+                Some(head) => live_exists(head).await?,
+                None => false,
+            };
+            if !stripped_head_exists {
+                return Ok(raw_path.to_owned());
+            }
+        }
+    }
+    Ok(stripped)
+}
+
 pub(super) fn segment_count(path: &str) -> Result<u16, PortError> {
     u16::try_from(path.split('/').filter(|seg| !seg.is_empty()).count())
         .map_err(|_| invalid(ValidationReason::InvalidPathComponent))

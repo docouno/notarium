@@ -163,6 +163,9 @@ async fn admit_proposal_targets(
             let owner_scope = planning.space(scope.scope().clone())?;
             let owner_note =
                 corpus::note_in_space_preflight(planning, &owner_scope, &note_id).await?;
+            corpus::admit_provider_note_read(call, &scope, &owner_note)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
             if owner_note.facts.class == notarium_core::classes::DocClass::Skill {
                 record_non_primary(
                     touched_foreign,
@@ -170,7 +173,6 @@ async fn admit_proposal_targets(
                     super::ForeignSpaceWitnessKind::Skill,
                 );
             }
-            corpus::admit_note_write(planning, &owner_scope, &owner_note).await?;
             note_tools::authorize_proposal_note_class(owner_note.facts.class)?;
             note_tools::authorize_note_write(&owner_scope, &owner_note.facts)?;
             note_tools::preflight_proposal(call, planning, call.tool, args).await
@@ -248,6 +250,9 @@ async fn admit_proposal_targets(
             let owner_scope = planning.space(scope.scope().clone())?;
             let owner_note =
                 corpus::note_in_space_preflight(planning, &owner_scope, &note_id).await?;
+            corpus::admit_provider_note_read(call, &scope, &owner_note)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
             if owner_note.facts.class == notarium_core::classes::DocClass::Skill {
                 record_non_primary(
                     touched_foreign,
@@ -255,7 +260,6 @@ async fn admit_proposal_targets(
                     super::ForeignSpaceWitnessKind::Skill,
                 );
             }
-            corpus::admit_note_write(planning, &owner_scope, &owner_note).await?;
             organize::authorize_link_source_owner(&owner_scope, &owner_note.facts)?;
             Ok(())
         }
@@ -396,16 +400,21 @@ pub(super) async fn prepare(
     }
     let plan_checkpoint = call.egress_checkpoint();
     let mut plan_completed = false;
-    let mut extra_foreign_spaces: std::collections::BTreeSet<(
+    let mut extra_foreign_spaces: std::collections::BTreeMap<
         SpaceId,
         super::ForeignSpaceWitnessKind,
-    )> = std::collections::BTreeSet::new();
+    > = std::collections::BTreeMap::new();
     let draft_res: Result<Draft, PortError> = async {
         let action = match call.tool {
             ToolName::Link | ToolName::LinkMany => {
                 let (links, observed_spaces) =
                     Box::pin(organize::plan_links(&planning, call, call.tool, args)).await?;
-                extra_foreign_spaces.extend(observed_spaces);
+                for (space_id, kind) in observed_spaces {
+                    extra_foreign_spaces
+                        .entry(space_id)
+                        .and_modify(|cur| *cur = (*cur).max(kind))
+                        .or_insert(kind);
+                }
                 ProposedAction::Links(links)
             }
             ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
@@ -420,9 +429,13 @@ pub(super) async fn prepare(
         plan_completed = true;
         for space_id in proposal_target_spaces(&action) {
             if call.auth.pinned_write_space() != Some(&space_id)
-                && !extra_foreign_spaces.iter().any(|(sp, _)| sp == &space_id)
+                && touched_foreign
+                    .as_ref()
+                    .is_none_or(|(sp, _)| sp != &space_id)
             {
-                extra_foreign_spaces.insert((space_id, super::ForeignSpaceWitnessKind::Metadata));
+                extra_foreign_spaces
+                    .entry(space_id)
+                    .or_insert(super::ForeignSpaceWitnessKind::Metadata);
             }
         }
         let id = proposal_id(&binding.thread, call_id, &action)?;
@@ -430,6 +443,13 @@ pub(super) async fn prepare(
             Box::pin(note_tools::preview_proposal(call, notes)).await?
         } else {
             None
+        };
+        // Charge the 34-byte difference between `null` (4B) and `"rev_<32>"`
+        // (38B) when `PreparedMemory.expected_revision` is `None` so envelope
+        // sizing never creates an existence oracle on unconsented memory slots.
+        let optional_revision_slack = match &action {
+            ProposedAction::Memory(memory) if memory.expected_revision.is_none() => 34usize,
+            _ => 0usize,
         };
         let envelope = encode(&ProposedDiffEnvelopeV1 {
             version: 1,
@@ -441,7 +461,9 @@ pub(super) async fn prepare(
             tool: call.tool.name().into(),
             action,
         })?;
-        if envelope.len() > notarium_core::ports::AppendChat::MAX_STRUCTURED_BODY_BYTES - 256 {
+        if envelope.len().saturating_add(optional_revision_slack)
+            > notarium_core::ports::AppendChat::MAX_STRUCTURED_BODY_BYTES - 256
+        {
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
         let payload = json!({
@@ -462,26 +484,30 @@ pub(super) async fn prepare(
         Ok(draft) => Ok(draft),
         Err(error) => {
             // Preserve `EditNote` body witnesses (e.g. failed `findReplace` /
-            // `replaceSection` after `corpus::note_document` read body text).
-            // If `LinkMany` failed inside `organize::plan_links` (`!plan_completed`),
-            // `plan_links` already rolled back partial `Ready` witnesses and
-            // emitted Space-level foreign error witnesses. For post-plan failures
-            // (`preview_proposal`, envelope encoding, `BudgetExceeded`) and all
-            // other tools, roll back `plan_checkpoint` and emit at most Space-level
-            // witnesses for consented foreign Spaces.
+            // `replaceSection` after `corpus::note_document` read body text) and
+            // all post-plan witnesses (`plan_completed`, e.g. `BudgetExceeded` or
+            // `preview_proposal` failures after planning probed link targets or
+            // `versionToken`-matched memory notes). If `LinkMany` failed inside
+            // `organize::plan_links` (`!plan_completed`), `plan_links` already
+            // rolled back partial `Ready` witnesses and emitted Space-level error
+            // witnesses. Deduplicate Space-level error witnesses per Space using
+            // monotonic kind promotion (`Metadata < Projects < Skill`).
             if notarium_core::auth::PendingTaint::commits_on_error(&error) {
                 let keep_plan_egress = call.tool == ToolName::EditNote
+                    || plan_completed
                     || (call.tool == ToolName::LinkMany && !plan_completed);
                 if !keep_plan_egress {
                     call.rollback_egress(plan_checkpoint);
                 }
-                if let Some((ref space_id, kind)) = touched_foreign {
-                    call.witness_foreign_space_error(space_id, kind)?;
+                let mut merged_foreign = extra_foreign_spaces;
+                if let Some((space_id, kind)) = touched_foreign {
+                    merged_foreign
+                        .entry(space_id)
+                        .and_modify(|cur| *cur = (*cur).max(kind))
+                        .or_insert(kind);
                 }
-                for (space_id, kind) in &extra_foreign_spaces {
-                    if touched_foreign.as_ref() != Some(&(space_id.clone(), *kind)) {
-                        call.witness_foreign_space_error(space_id, *kind)?;
-                    }
+                for (space_id, kind) in &merged_foreign {
+                    call.witness_foreign_space_error(space_id, *kind)?;
                 }
             } else {
                 call.rollback_egress(plan_checkpoint);
@@ -868,7 +894,12 @@ fn validate_reversible_input(tool: ToolName, args: &Value) -> Result<(), PortErr
             Ok(())
         }
         ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
-            let _ = MemoryArgs::parse(args.clone())?;
+            let parsed = MemoryArgs::parse(args.clone())?;
+            if parsed.serialized_payload_len()?
+                > notarium_core::ports::AppendChat::MAX_STRUCTURED_BODY_BYTES - 1024
+            {
+                return Err(invalid(ValidationReason::BudgetExceeded));
+            }
             Ok(())
         }
         _ => Ok(()),

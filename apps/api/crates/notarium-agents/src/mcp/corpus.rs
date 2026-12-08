@@ -103,6 +103,9 @@ pub(super) async fn admit_provider_note_read(
     if note.reference.space_id != scope.scope().space_id {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
+    call.auth
+        .can_view_resource(&note.facts)
+        .map_err(|err| call.collapse_hidden(err.into()))?;
     if !call.is_in_app() {
         return Ok(None);
     }

@@ -881,6 +881,48 @@ impl RevocationHub {
         }
     }
 
+    /// Broadcast an already-committed redaction watermark (for example from an
+    /// idempotent replay where no live `ThreadRedactionGuard` was held) to any
+    /// active subscribers on `(scope, thread)` so pre-redaction streams advance
+    /// their generation, mark themselves redacted, and discard unread deltas
+    /// without disturbing post-redaction streams.
+    pub(crate) fn record_committed_redaction(
+        &self,
+        scope: &HistoryScope,
+        thread: &ChatThreadId,
+        seq: SpaceSeq,
+        leaf: Option<ThreadEntrySeq>,
+        revision: RevisionId,
+    ) {
+        let key = (scope.clone(), thread.clone());
+        let signal = {
+            let mut state = self.inner.lock();
+            match state.thread_redactions.get(&key) {
+                Some(weak) => match weak.upgrade() {
+                    Some(signal) => Some(signal),
+                    None => {
+                        state.thread_redactions.remove(&key);
+                        None
+                    }
+                },
+                None => None,
+            }
+        };
+        if let Some(signal) = signal {
+            signal.send_modify(|state| {
+                state.generation = state.generation.saturating_add(1);
+                merge_redaction_watermark(
+                    &mut state.watermark,
+                    RedactionWatermark {
+                        seq,
+                        leaf,
+                        revision,
+                    },
+                );
+            });
+        }
+    }
+
     pub(crate) fn cancel_thread_runs(
         &self,
         scope: &HistoryScope,
@@ -1055,21 +1097,7 @@ impl Drop for ThreadRedactionGuard {
                     }
                 }
                 if let Some(incoming) = watermark {
-                    match &mut state.watermark {
-                        Some(existing) if incoming.seq > existing.seq => {
-                            // Never carry a prior branch's higher `leaf` across a strictly
-                            // newer `SpaceSeq` (e.g. after `fork_chat` moved `head_leaf_seq`
-                            // back to an ancestor).
-                            *existing = incoming;
-                        }
-                        Some(existing) if incoming.seq == existing.seq => {
-                            if existing.leaf.is_none() {
-                                existing.leaf = incoming.leaf;
-                            }
-                        }
-                        Some(_) => {}
-                        None => state.watermark = Some(incoming),
-                    }
+                    merge_redaction_watermark(&mut state.watermark, incoming);
                 }
             });
             drop(signal);
@@ -1082,6 +1110,27 @@ impl Drop for ThreadRedactionGuard {
         {
             state.thread_redactions.remove(&self.key);
         }
+    }
+}
+
+fn merge_redaction_watermark(
+    target: &mut Option<RedactionWatermark>,
+    incoming: RedactionWatermark,
+) {
+    match target {
+        Some(existing) if incoming.seq > existing.seq => {
+            // Never carry a prior branch's higher `leaf` across a strictly
+            // newer `SpaceSeq` (e.g. after `fork_chat` moved `head_leaf_seq`
+            // back to an ancestor).
+            *existing = incoming;
+        }
+        Some(existing) if incoming.seq == existing.seq => {
+            if existing.leaf.is_none() {
+                existing.leaf = incoming.leaf;
+            }
+        }
+        Some(_) => {}
+        None => *target = Some(incoming),
     }
 }
 

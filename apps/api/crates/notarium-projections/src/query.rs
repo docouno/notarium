@@ -1035,10 +1035,8 @@ async fn continued_unranked_window(
     // O(M) pass + O(M) min-heap heapify, popping `UNRANKED_BATCH` IDs per SQL
     // call (`O(M + k log M)`) so pre-cursor rows are never queried in SQL and
     // scanning stops as soon as `capacity` unranked rows are collected.
-    const UNRANKED_BATCH: usize = 200;
     let direction = input.sort.keys()[0].direction;
     let grouped = input.group_by.is_some() || input.board;
-    let stale_cut = || DomainError::validation(ValidationReason::CursorStale);
     let ordinary_after = if cursor_rank(&cursor.cells)?.is_none() {
         let offset = if grouped { 4 } else { 0 };
         let Some(SortCell::Value(ScalarValue::Timestamp(time))) = cursor.cells.get(offset) else {
@@ -1054,21 +1052,62 @@ async fn continued_unranked_window(
         None
     };
 
+    if direction == Direction::Desc {
+        continued_unranked_window_dir::<true>(
+            input,
+            view,
+            group,
+            group_hex,
+            &candidates,
+            capacity,
+            grouped,
+            ordinary_after,
+        )
+        .await
+    } else {
+        continued_unranked_window_dir::<false>(
+            input,
+            view,
+            group,
+            group_hex,
+            &candidates,
+            capacity,
+            grouped,
+            ordinary_after,
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn continued_unranked_window_dir<const DESC: bool>(
+    input: &WindowInput<'_>,
+    view: &ViewRef,
+    group: &GroupKey,
+    group_hex: &str,
+    candidates: &Bitmap,
+    capacity: usize,
+    grouped: bool,
+    ordinary_after: Option<((i64, u16), u16, &str)>,
+) -> Result<Vec<SelectedRow>, PortError> {
+    const UNRANKED_BATCH: usize = 200;
+
     #[derive(Eq, PartialEq)]
-    struct MinHeaderCandidate<'a> {
-        updated: (i64, u16),
-        nanos: u16,
+    struct MinHeaderCandidate<'a, const DESC: bool> {
+        updated_ms: i64,
         note: &'a str,
         dense_id: u32,
-        desc: bool,
+        updated_us: u16,
+        nanos: u16,
     }
-    impl Ord for MinHeaderCandidate<'_> {
+    impl<const DESC: bool> Ord for MinHeaderCandidate<'_, DESC> {
         fn cmp(&self, other: &Self) -> Ordering {
-            let mut order = self
-                .updated
-                .cmp(&other.updated)
-                .then_with(|| self.nanos.cmp(&other.nanos));
-            if self.desc {
+            let mut order = (self.updated_ms, self.updated_us, self.nanos).cmp(&(
+                other.updated_ms,
+                other.updated_us,
+                other.nanos,
+            ));
+            if DESC {
                 order = order.reverse();
             }
             let forward = order.then_with(|| self.note.cmp(other.note));
@@ -1076,37 +1115,49 @@ async fn continued_unranked_window(
             forward.reverse()
         }
     }
-    impl PartialOrd for MinHeaderCandidate<'_> {
+    impl<const DESC: bool> PartialOrd for MinHeaderCandidate<'_, DESC> {
         fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
             Some(self.cmp(other))
         }
     }
 
     let index = input.index;
-    let desc = direction == Direction::Desc;
-    let mut heap_items = Vec::with_capacity(candidates.cardinality() as usize);
+    let mut heap_items = if ordinary_after.is_some() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(candidates.cardinality() as usize)
+    };
     for dense_id in candidates.iter() {
-        let updated = index.updated_at_prefix(dense_id).ok_or_else(stale_cut)?;
         let header = index.note_header(dense_id).ok_or_else(stale_cut)?;
+        let updated = header.updated_prefix();
         let nanos = header.ns_remainder();
-        let note = index.note_id_str(dense_id).ok_or_else(stale_cut)?;
-        if let Some((after_updated, after_nanos, after_note)) = ordinary_after {
+        let note = if let Some((after_updated, after_nanos, after_note)) = ordinary_after {
             let mut order = updated
                 .cmp(&after_updated)
                 .then_with(|| nanos.cmp(&after_nanos));
-            if desc {
+            if DESC {
                 order = order.reverse();
             }
-            if order.then_with(|| note.cmp(after_note)) != Ordering::Greater {
-                continue;
+            match order {
+                Ordering::Less => continue,
+                Ordering::Equal => {
+                    let note = index.note_id_str(dense_id).ok_or_else(stale_cut)?;
+                    if note <= after_note {
+                        continue;
+                    }
+                    note
+                }
+                Ordering::Greater => index.note_id_str(dense_id).ok_or_else(stale_cut)?,
             }
-        }
-        heap_items.push(MinHeaderCandidate {
-            updated,
-            nanos,
+        } else {
+            index.note_id_str(dense_id).ok_or_else(stale_cut)?
+        };
+        heap_items.push(MinHeaderCandidate::<DESC> {
+            updated_ms: updated.0,
             note,
             dense_id,
-            desc,
+            updated_us: updated.1,
+            nanos,
         });
     }
     let mut heap = std::collections::BinaryHeap::from(heap_items);

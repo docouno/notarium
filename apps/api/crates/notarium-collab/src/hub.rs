@@ -2629,6 +2629,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_unsettled_recovery_and_upgrade_effect_unknown_cover_all_variants() {
+        let dir = TestDir::new("hub-unsettled-shutdown-recovery");
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([93; 16]),
+            notarium_core::epoch::DataRoot::new(&dir.0),
+        ))
+        .await
+        .unwrap();
+        let hub = CollabHub::new(store, CollabConfig::default()).unwrap();
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([17; 16]),
+            incarnation: HistoryIncarnation::from_bytes([18; 16]),
+        };
+        let note = NoteId::from_bytes([27; 16]);
+
+        // Direct check that `upgrade_effect_unknown` upgrades Unavailable and Internal.
+        for err in [
+            PortError::Unavailable(
+                OperationalFailure::new(
+                    ContentDigest::from_bytes(*blake3::hash(b"test_unavail").as_bytes()),
+                    CommitEffect::NotCommitted,
+                    RetryAdvice::After(Duration::from_millis(10)),
+                    true,
+                )
+                .unwrap(),
+            ),
+            PortError::Internal(
+                OperationalFailure::new(
+                    ContentDigest::from_bytes(*blake3::hash(b"test_internal").as_bytes()),
+                    CommitEffect::NotCommitted,
+                    RetryAdvice::Never,
+                    false,
+                )
+                .unwrap(),
+            ),
+        ] {
+            let upgraded = upgrade_effect_unknown(err);
+            let effect = match upgraded {
+                PortError::Unavailable(f) | PortError::Internal(f) => f.effect(),
+                other => panic!("unexpected variant after upgrade: {other:?}"),
+            };
+            assert_eq!(effect, CommitEffect::Unknown);
+        }
+
+        // Seed `unsettled_shutdown_rooms` with zero active rooms.
+        hub.0.unsettled_shutdown_rooms.lock().unwrap().insert(
+            (scope.clone(), note.clone()),
+            UnsettledRoomMeta {
+                policy_evicted_scopes: HashSet::new(),
+                policy_evictions_overflowed: false,
+                opening_space_epoch: 0,
+            },
+        );
+
+        // Pre-start cancelled shutdown (before entering `recover_unhosted`) must stay NotCommitted.
+        let pre_cancelled = hub.0.budget();
+        pre_cancelled.cancellation.cancel();
+        match hub.shutdown(&pre_cancelled).await.unwrap_err() {
+            PortError::Cancelled(failure) => {
+                assert_eq!(failure.effect(), CommitEffect::NotCommitted);
+            }
+            other => panic!("expected pre-start Cancelled, got {other:?}"),
+        }
+
+        // Shut down canonical storage so `recover_unhosted` fails operationally; because
+        // recovery started, `CollabHub::shutdown` must report CommitEffect::Unknown.
+        runtime.shutdown().await.unwrap();
+        let mut budget = hub.0.budget();
+        budget.remaining = Duration::from_secs(2);
+        let err = hub.shutdown(&budget).await.unwrap_err();
+        let effect = match err {
+            PortError::Cancelled(f)
+            | PortError::DeadlineExceeded(f)
+            | PortError::Unavailable(f)
+            | PortError::Internal(f) => f.effect(),
+            other => {
+                panic!("expected operational PortError from unsettled recovery, got {other:?}")
+            }
+        };
+        assert_eq!(
+            effect,
+            CommitEffect::Unknown,
+            "failure after initiating unsettled room recovery must report CommitEffect::Unknown"
+        );
+    }
+
+    #[tokio::test]
     async fn live_replacement_room_lifecycle_and_unsettled_cleanup_invariants() {
         let dir = TestDir::new("hub-unsettled-invariants");
         let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(

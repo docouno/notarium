@@ -2733,6 +2733,9 @@ async fn claim_next_job_impl(
                 Box::pin(async move {
                     let srec = load_space_record(tx, &scope_read.space_id).await?;
                     srec.scope.check(&scope_read)?;
+                    if srec.space.lifecycle != SpaceLifecycle::Active {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
                     let raw_opt: Option<String> =
                         select_claim_next_job_tx(tx, &scope_read.space_id, now_check, true).await?;
                     match raw_opt {
@@ -2756,6 +2759,9 @@ async fn claim_next_job_impl(
         })
         .await?;
     space_rec.scope.check(scope)?;
+    if space_rec.space.lifecycle != SpaceLifecycle::Active {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let scope_cl = space_rec.scope.clone();
     let worker_owned = worker_id.to_owned();
     let dur_ms = i64::try_from(lease_duration.as_millis().max(1)).unwrap_or(60_000);
@@ -2769,6 +2775,9 @@ async fn claim_next_job_impl(
         required_semantic_cut: None,
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
+                if item_ctx.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 let now_ms = now_unix_ms()?;
                 let picked =
                     select_claim_next_job_tx(tx, &scope_cl.space_id, now_ms, false).await?;
@@ -2924,6 +2933,15 @@ async fn heartbeat_job_lease_impl(
     total_units: Option<u64>,
 ) -> Result<ContentJob, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(budget, "heartbeat_job_lease");
+    if worker_id.trim().is_empty() || lease_duration.is_zero() {
+        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+    }
+    let comp_i64 = i64::try_from(completed_units)
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidRange))?;
+    let tot_i64 = total_units
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidRange))?;
     let scope_cl = scope.clone();
     let jid = job_id.clone();
     let worker_owned = worker_id.to_owned();
@@ -2935,7 +2953,10 @@ async fn heartbeat_job_lease_impl(
     store
         .with_standalone_command(space, timing, Ok, move |tx| {
             Box::pin(async move {
-                lock_peer_space(tx, &inner, &scope_cl).await?;
+                let srec = lock_peer_space(tx, &inner, &scope_cl).await?;
+                if srec.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
 
                 let Some(LoadedJobRow {
                     job: mut cur_job,
@@ -2955,8 +2976,6 @@ async fn heartbeat_job_lease_impl(
 
                 let now_ms = now_unix_ms()?;
                 let new_until = now_ms.saturating_add(dur_ms);
-                let comp_i64 = completed_units as i64;
-                let tot_i64 = total_units.map(|u| u as i64);
                 let progress_changed = completed_units != cur_job.completed_units
                     || total_units != cur_job.total_units;
 
@@ -3056,12 +3075,37 @@ async fn complete_job_impl(
     outcome: JobCompletionOutcome,
 ) -> Result<Committed<ContentJob>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(budget, "complete_job");
+    if worker_id.trim().is_empty() {
+        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+    }
+    let (comp_check, tot_check) = match &outcome {
+        JobCompletionOutcome::Succeeded {
+            completed_units,
+            total_units,
+            ..
+        }
+        | JobCompletionOutcome::Failed {
+            completed_units,
+            total_units,
+            ..
+        } => (*completed_units, *total_units),
+    };
+    let comp_i64 = i64::try_from(comp_check)
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidRange))?;
+    let tot_i64 = tot_check
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidRange))?;
+
     let space_rec = deadline
         .prepare(budget, || {
             store.read_space_fast_or_pool(&scope.space_id, Some(budget))
         })
         .await?;
     space_rec.scope.check(scope)?;
+    if space_rec.space.lifecycle != SpaceLifecycle::Active {
+        return Err(DomainError::ResourceNotFound.into());
+    }
 
     let scope_cl = space_rec.scope.clone();
     let jid = job_id.clone();
@@ -3076,6 +3120,9 @@ async fn complete_job_impl(
         required_semantic_cut: None,
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
+                if item_ctx.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 let Some(LoadedJobRow {
                     job: mut cur_job,
                     lease_owner: cur_owner,
@@ -3153,8 +3200,8 @@ async fn complete_job_impl(
                         )
                         .bind(state_str)
                         .bind(new_lease.get() as i64)
-                        .bind(comp_u64 as i64)
-                        .bind(tot_opt.map(|u| u as i64))
+                        .bind(comp_i64)
+                        .bind(tot_i64)
                         .bind(&art_json)
                         .bind(res_msgpack.as_deref())
                         .bind(err_slice)
@@ -3184,8 +3231,8 @@ async fn complete_job_impl(
                         )
                         .bind(state_str)
                         .bind(new_lease.get() as i64)
-                        .bind(comp_u64 as i64)
-                        .bind(tot_opt.map(|u| u as i64))
+                        .bind(comp_i64)
+                        .bind(tot_i64)
                         .bind(&art_json)
                         .bind(res_msgpack.as_deref())
                         .bind(err_slice)

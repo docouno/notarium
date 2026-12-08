@@ -87,7 +87,6 @@ struct PreparedDraft {
     title: String,
     slug: String,
     raw_path: String,
-    relative_path: String,
     folder_page: bool,
     carrier: String,
     draft: NoteDraft,
@@ -129,11 +128,15 @@ async fn placement(
                 let project_path = folder_base(call, &write_scope, &project.reference.folder_id)
                     .await?
                     .path;
-                super::strip_optional_project_prefix(
-                    &cleaned,
+                super::resolve_create_path_suffix(
+                    call,
+                    &write_scope,
+                    &project.reference.folder_id,
                     &project_path,
                     project.project_prefix_digest,
-                )?
+                    &cleaned,
+                )
+                .await?
             } else {
                 String::new()
             };
@@ -367,8 +370,6 @@ impl PreparedDraft {
             organize::validate_link_args(link)?;
         }
         let raw_path = clean_path(draft.path.as_deref().unwrap_or_default())?;
-        let relative_path = corpus::strip_folder_prefix(&raw_path, &placement.path)
-            .unwrap_or_else(|| raw_path.clone());
         let plan = finalize_document(
             &draft.body,
             DocClass::UserDoc,
@@ -382,7 +383,6 @@ impl PreparedDraft {
             title,
             slug,
             raw_path,
-            relative_path,
             folder_page,
             carrier,
             draft,
@@ -592,11 +592,15 @@ async fn prepare_links_journaled(
             || async {
                 let read_scope = call.refresh_space(&placement.read_scope)?;
                 let write_scope = call.refresh_space(&placement.write_scope)?;
-                let suffix = super::strip_optional_project_prefix(
-                    &draft.raw_path,
+                let suffix = super::resolve_create_path_suffix(
+                    call,
+                    &write_scope,
+                    &placement.project.reference.folder_id,
                     &placement.path,
                     placement.project.project_prefix_digest,
-                )?;
+                    &draft.raw_path,
+                )
+                .await?;
                 corpus::authorize_nearest_folder_write(
                     call,
                     &read_scope,
@@ -746,7 +750,7 @@ async fn execute(
     let scope = call.refresh_space(&placement.write_scope)?;
     let project_id = placement.project.reference.folder_id.clone();
     let (suffix, suffix_replayed) = if matches!(call.target, EgressTarget::ExternalMcp)
-        && prepared.draft.idempotency_key.is_some()
+        && (!prepared.raw_path.is_empty() || prepared.draft.idempotency_key.is_some())
     {
         let raw_path_digest = derive_digest(
             "notarium.mcp.create-raw-path.v1",
@@ -758,11 +762,15 @@ async fn execute(
                 &prepared.command.key,
                 prepared.command.hash,
                 || async {
-                    let suffix = super::strip_optional_project_prefix(
-                        &prepared.raw_path,
+                    let suffix = super::resolve_create_path_suffix(
+                        call,
+                        &scope,
+                        &project_id,
                         &placement.path,
                         placement.project.project_prefix_digest,
-                    )?;
+                        &prepared.raw_path,
+                    )
+                    .await?;
                     let raw_segments = super::segment_count(&prepared.raw_path)?;
                     let suffix_segments = super::segment_count(&suffix)?;
                     let stripped_segments = raw_segments
@@ -782,11 +790,15 @@ async fn execute(
         (suffix, replayed)
     } else {
         (
-            super::strip_optional_project_prefix(
-                &prepared.raw_path,
+            super::resolve_create_path_suffix(
+                call,
+                &scope,
+                &project_id,
                 &placement.path,
                 placement.project.project_prefix_digest,
-            )?,
+                &prepared.raw_path,
+            )
+            .await?,
             false,
         )
     };

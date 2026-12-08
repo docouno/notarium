@@ -94,9 +94,33 @@ pub(in crate::mcp::note_tools) async fn describe(
     )
 }
 
+fn draft_serialized_lower_bound(draft: &super::NoteDraft) -> Result<usize, PortError> {
+    let mut bytes = serde_json::to_vec(&draft.body)
+        .map_err(|_| invalid(ValidationReason::InvalidState))?
+        .len();
+    bytes = bytes.saturating_add(
+        serde_json::to_vec(&(
+            &draft.title,
+            &draft.path,
+            &draft.note_type,
+            &draft.tags,
+            &draft.file_name,
+        ))
+        .map_err(|_| invalid(ValidationReason::InvalidState))?
+        .len(),
+    );
+    for link in &draft.links {
+        bytes = bytes.saturating_add(
+            serde_json::to_vec(&(&link.relation, &link.to, &link.to_title))
+                .map_err(|_| invalid(ValidationReason::InvalidState))?
+                .len(),
+        );
+    }
+    Ok(bytes)
+}
+
 /// Validate create proposal input shape and envelope-size prebounds without
-/// touching canonical note content. Returns whether any draft declares links
-/// that will probe target notes during planning.
+/// touching canonical note content.
 pub(in crate::mcp::note_tools) fn preflight_input(
     tool: ToolName,
     args: &Value,
@@ -105,24 +129,24 @@ pub(in crate::mcp::note_tools) fn preflight_input(
     match tool {
         ToolName::CreateNote => {
             let input: CreateInput = decode(args.clone())?;
-            if input.draft.body.len() > max_body {
+            if draft_serialized_lower_bound(&input.draft)? > max_body {
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
             super::validate_draft_syntax(&input.draft, input.folder_page)
         }
         ToolName::CreateNotes => {
             let input: BatchInput = decode(args.clone())?;
-            let mut total_body = 0usize;
+            let mut total_bytes = 0usize;
             let mut any_ready = false;
             for raw in input.notes {
                 if let Ok(draft) = decode::<super::NoteDraft>(raw) {
-                    total_body = total_body.saturating_add(draft.body.len());
+                    total_bytes = total_bytes.saturating_add(draft_serialized_lower_bound(&draft)?);
                     if super::validate_draft_syntax(&draft, false).is_ok() {
                         any_ready = true;
                     }
                 }
             }
-            if total_body > max_body {
+            if total_bytes > max_body {
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
             if !any_ready {
@@ -194,11 +218,20 @@ pub(in crate::mcp::note_tools) async fn prepare(
         let plan = async {
             let draft = PreparedDraft::new(owner, &place, draft?, folder_page, index as u16, None)?;
             assert_absent_id(owner, &place.write_scope, &draft.note).await?;
+            let relative_path = super::super::resolve_create_path_suffix(
+                owner,
+                &place.write_scope,
+                &place.project.reference.folder_id,
+                &place.path,
+                place.project.project_prefix_digest,
+                &draft.raw_path,
+            )
+            .await?;
             let destination = resolve_destination(
                 owner,
                 &place.write_scope,
                 Some(place.project.reference.folder_id.clone()),
-                &draft.relative_path,
+                &relative_path,
             )
             .await?;
             corpus::admit_folder_write(

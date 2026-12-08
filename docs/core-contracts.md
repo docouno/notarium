@@ -43,10 +43,11 @@ Two-Phase Space Boundary Gate (`check_space_boundary` +
 `PendingTaint::finish_boundary`, backed by monotonic `u32` `BranchTaint` bits):
 Phase 0 validates Space membership, active lifecycle, history incarnation and
 pure filter syntax without tainting, and Phase 1 stages the Space boundary so
-`Ok` and post-boundary `DomainError` results commit taint while transient
-operational failures (`DomainError::RateLimited` and retryable port errors) and
-resync validation errors (`HistoryIncarnationMismatch`, `NotReady`,
-`GenerationMismatch`) discard it (`PendingTaint::commits_on_error`). Content-bearing `check_read` /
+`Ok` and post-boundary `DomainError` results commit taint while non-`Domain`
+operational `PortError` variants (`Cancelled`, `DeadlineExceeded`,
+`Unavailable`, `Internal`), `DomainError::RateLimited`, and resync validation
+errors (`HistoryIncarnationMismatch`, `NotReady`, `GenerationMismatch`) discard
+it (`PendingTaint::commits_on_error`). Content-bearing `check_read` /
 `check_folder_read` likewise return a linear `#[must_use]` `PendingTaint` that
 callers stage in `TaintScope` and commit on delivery or discard on rejection. Shared chat limits reads
 to its Space (and to matching project-scoped threads when a Keeper is pinned to a

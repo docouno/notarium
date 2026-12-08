@@ -21447,7 +21447,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     //     against an `s2` cursor) fails `ResourceNotFound` BEFORE same-Space `CursorScopeMismatch`,
     //     with ZERO taint!
     let (auth_stage2_base, _) = make_in_app_run(1, human_with_s2.auth().spaces().clone());
-    let auth_stage2 = auth_stage2_base.with_chat_episode(ep_s1_parsed);
+    let auth_stage2 = auth_stage2_base.with_chat_episode(ep_s1_parsed.clone());
     let acc_stage2 = AccountContext::new(auth_stage2.clone(), budget());
     let stage2_cross_err = fixture
         .registry
@@ -21605,6 +21605,493 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         auth_stage3.taint().is_tainted(),
         "pg={pg}: Stage 3 same-Space foreign-project mismatch must commit BranchTaint"
     );
+
+    // (c1) Stage 2 edge-case matrix (all zero-taint):
+    Box::pin(async {
+    // 1. `view: "authoring", scope: "system"` cursor replayed with foreign `space: s2` -> `ResourceNotFound`.
+    let (_auth_sys1, acc_sys1) = make_in_app_run(2, human_with_s2.auth().spaces().clone());
+    let sys_page1 = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_sys1, 14),
+            "list_abilities",
+            json!({
+                "view": "authoring",
+                "scope": "system",
+                "limit": 1,
+            }),
+        )
+        .await
+        .expect("authoring system page 1")
+        .structured_content;
+    if let Some(sys_cursor) = sys_page1["nextCursor"].as_str() {
+        let (auth_sys2, acc_sys2) = make_in_app_run(2, human_with_s2.auth().spaces().clone());
+        let sys_cross_err = fixture
+            .registry
+            .call_tool(
+                in_app_ctx(&acc_sys2, 15),
+                "list_abilities",
+                json!({
+                    "view": "authoring",
+                    "scope": "system",
+                    "space": s2_rec.slug,
+                    "cursor": sys_cursor,
+                    "limit": 1,
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                sys_cross_err,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: system_only cursor replayed with foreign space must fail ResourceNotFound, got {:?}",
+            sys_cross_err.err()
+        );
+        assert!(
+            !auth_sys2.taint().is_tainted(),
+            "pg={pg}: system_only cross-Space cursor rejection must leave taint clear"
+        );
+    }
+    // 2. External caller with NO personal Space grant (default_space == None) replaying
+    //    unscoped cursor with explicit `space: s2` -> `ResourceNotFound`.
+    let mut s2_only_grants = BTreeMap::new();
+    s2_only_grants.insert(
+        s2_rec.scope.space_id.clone(),
+        human_with_s2
+            .auth()
+            .spaces()
+            .get(&s2_rec.scope.space_id)
+            .unwrap()
+            .clone(),
+    );
+    let ext_no_default_auth = human_with_s2
+        .auth()
+        .for_pat(s2_only_grants)
+        .expect("narrow PAT to s2 only");
+    let ext_no_default_acc = AccountContext::new(ext_no_default_auth, budget());
+    let ext_sys_page1 = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: ext_no_default_acc.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xC5, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16,
+                ]),
+            },
+            "list_abilities",
+            json!({
+                "view": "authoring",
+                "scope": "system",
+                "limit": 1,
+            }),
+        )
+        .await
+        .expect("external no-default page 1")
+        .structured_content;
+    if let Some(ext_cursor) = ext_sys_page1["nextCursor"].as_str() {
+        let ext_cross_err = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: ext_no_default_acc.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xC5, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17,
+                    ]),
+                },
+                "list_abilities",
+                json!({
+                    "view": "authoring",
+                    "scope": "system",
+                    "space": s2_rec.slug,
+                    "cursor": ext_cursor,
+                    "limit": 1,
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                ext_cross_err,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: external caller without default Space replaying with foreign space must fail ResourceNotFound, got {:?}",
+            ext_cross_err.err()
+        );
+    }
+    })
+    .await;
+    Box::pin(async {
+    // 3. Space-level cursor (`s2_space_cursor`) + same-Space `project: s2_p1_handle` ->
+    //    Stage 2 `CursorScopeMismatch` with ZERO taint.
+    let (auth_sp_to_proj, _) = make_in_app_run(1, human_with_s2.auth().spaces().clone());
+    let acc_sp_to_proj = AccountContext::new(
+        auth_sp_to_proj.clone().with_chat_episode(ep_s1_parsed.clone()),
+        budget(),
+    );
+    let sp_to_proj_err = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_sp_to_proj, 18),
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "space",
+                "space": s2_rec.slug,
+                "project": s2_p1_handle,
+                "cursor": s2_space_cursor,
+                "limit": 1,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            sp_to_proj_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::CursorScopeMismatch
+        ),
+        "pg={pg}: Space-level cursor with same-Space project must fail Stage 2 CursorScopeMismatch, got {:?}",
+        sp_to_proj_err.err()
+    );
+    assert!(
+        !auth_sp_to_proj.taint().is_tainted(),
+        "pg={pg}: Stage 2 Space-to-project CursorScopeMismatch must leave taint clear"
+    );
+    // 4. Space-level cursor (`s2_space_cursor`) + same-Space `space: s2` + same-Space
+    //    `session: ep_s2_p1` (`View::Runtime`) -> Stage 2 `CursorScopeMismatch` with ZERO taint.
+    let ep_s2_boot = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human_with_s2.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xC5, 0xAB, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "start_session",
+            json!({ "project": s2_p1_handle, "task": "s2 project session" }),
+        )
+        .await
+        .expect("start_session on s2 project")
+        .structured_content;
+    let ep_s2_id = ep_s2_boot["session"]["id"].as_str().unwrap().to_owned();
+    let ep_s2_parsed = EpisodeId::parse(&ep_s2_id).expect("parse ep_s2_id");
+    let (auth_sp_ep_base, _) = make_in_app_run(1, human_with_s2.auth().spaces().clone());
+    let auth_sp_ep = auth_sp_ep_base.with_chat_episode(ep_s2_parsed);
+    let acc_sp_ep = AccountContext::new(auth_sp_ep.clone(), budget());
+    let sp_ep_err = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_sp_ep, 19),
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "space",
+                "space": s2_rec.slug,
+                "session": ep_s2_id,
+                "cursor": s2_space_cursor,
+                "limit": 1,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            sp_ep_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::CursorScopeMismatch
+        ),
+        "pg={pg}: Space-level cursor with same-Space runtime session must fail Stage 2 CursorScopeMismatch, got {:?}",
+        sp_ep_err.err()
+    );
+    assert!(
+        !auth_sp_ep.taint().is_tainted(),
+        "pg={pg}: Stage 2 same-Space session CursorScopeMismatch must leave taint clear"
+    );
+    // 5. Project-level cursor (`s2_p1_cursor`) + `space: s2` dropping `project` ->
+    //    Stage 2 `CursorScopeMismatch` with ZERO taint.
+    let (auth_drop_proj, acc_drop_proj) =
+        make_in_app_run(2, human_with_s2.auth().spaces().clone());
+    let drop_proj_err = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_drop_proj, 20),
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "project",
+                "space": s2_rec.slug,
+                "cursor": s2_p1_cursor,
+                "limit": 1,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            drop_proj_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::CursorScopeMismatch
+        ),
+        "pg={pg}: project cursor replayed with space-only must fail Stage 2 CursorScopeMismatch, got {:?}",
+        drop_proj_err.err()
+    );
+    assert!(
+        !auth_drop_proj.taint().is_tainted(),
+        "pg={pg}: Stage 2 dropped-project CursorScopeMismatch must leave taint clear"
+    );
+    })
+    .await;
+    Box::pin(async {
+    // 6. Foreign Space cursor replayed with omitted `space`/`project`/`session` and
+    //    `primary_project: None` -> Stage 2 `ResourceNotFound` with ZERO taint.
+    let (auth_no_pp1, acc_no_pp1) = make_in_app_run(3, human_with_s2.auth().spaces().clone());
+    let _ = auth_no_pp1;
+    let no_pp_p1 = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: acc_no_pp1,
+                target: EgressTarget::InAppProvider {
+                    provider: local_26b.resource.id.clone(),
+                    model: local_26b.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xC5, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 21,
+                ]),
+            },
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "space",
+                "space": s2_rec.slug,
+                "limit": 1,
+            }),
+        )
+        .await
+        .expect("no-primary-project foreign space page 1")
+        .structured_content;
+    let no_pp_cursor = no_pp_p1["nextCursor"].as_str().unwrap().to_owned();
+    let (auth_no_pp2, acc_no_pp2) = make_in_app_run(3, human_with_s2.auth().spaces().clone());
+    let no_pp_omit_err = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: acc_no_pp2,
+                target: EgressTarget::InAppProvider {
+                    provider: local_26b.resource.id.clone(),
+                    model: local_26b.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xC5, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 22,
+                ]),
+            },
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "space",
+                "cursor": no_pp_cursor,
+                "limit": 1,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            no_pp_omit_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: foreign Space cursor replayed with omitted space/project/session must fail ResourceNotFound, got {:?}",
+        no_pp_omit_err.err()
+    );
+    assert!(
+        !auth_no_pp2.taint().is_tainted(),
+        "pg={pg}: omitted-target foreign cursor rejection must leave taint clear"
+    );
+    })
+    .await;
+    Box::pin(async {
+    // 7. Episode with `ProjectUnavailable` in an un-admitted Space (`unavailable_project_space == None`)
+    //    replaying `no_pp_cursor` (same grants!) must fail Stage 2 `ResourceNotFound` with ZERO taint.
+    let s3_space = fixture
+        .control
+        .create_space(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 0xCD).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xC3; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Unadmitted Episode Space S3".into(),
+                },
+            },
+        )
+        .await
+        .expect("create s3 space")
+        .value;
+    let s3_rec = fixture
+        .canonical
+        .read_space(&s3_space.history.space_id)
+        .await
+        .expect("read s3 space");
+    let s3_p1_id = FolderId::from_bytes([0xC3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: s3_rec.scope.clone(),
+            active_epoch: s3_rec.active_epoch,
+            folder_id: s3_p1_id.clone(),
+            parent: None,
+            slug: "s3-proj".into(),
+            display_name: "S3 Proj".into(),
+            is_project: true,
+            project_slug: Some("s3-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .expect("create s3 project");
+    let human_with_s3 = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .expect("refresh human auth with s3 grant"),
+        budget(),
+    );
+    let ep_s3_boot = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human_with_s3.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xC5, 0xAC, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "start_session",
+            json!({ "project": format!("{}/s3-proj", s3_rec.slug), "task": "s3 unadmitted ep" }),
+        )
+        .await
+        .expect("start_session on s3 project")
+        .structured_content;
+    let ep_s3_id = ep_s3_boot["session"]["id"].as_str().unwrap().to_owned();
+    let ep_s3_parsed = EpisodeId::parse(&ep_s3_id).expect("parse ep_s3_id");
+    // Archive `s3`, then mint a fresh unnarrowed human context: `s3` is no longer
+    // in `auth.spaces()`, so `get_episode(ep_s3)` succeeds with
+    // `ProjectUnavailable` and `unavailable_project_space == None`.
+    let s3_space_ctx = SpaceContext::new(
+        human_with_s3.auth().clone(),
+        s3_rec.scope.clone(),
+        budget(),
+    )
+    .expect("s3 space ctx");
+    let s3_rev = fixture
+        .control
+        .context_scope(
+            human_with_s3.clone(),
+            notarium_core::ports::ContextScope::Space(s3_rec.scope.space_id.clone()),
+        )
+        .await
+        .expect("read s3 context scope")
+        .revision;
+    fixture
+        .control
+        .change_space_lifecycle(
+            s3_space_ctx,
+            notarium_core::ports::SpaceLifecycleChange {
+                command: CommandKey::from_bytes([
+                    0xC5, 0xAD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+                lifecycle: notarium_core::auth::SpaceLifecycle::Archived,
+                expected: s3_rev,
+            },
+        )
+        .await
+        .expect("archive s3 space");
+    let human_after_s3_archive = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .expect("refresh human auth after s3 archive"),
+        budget(),
+    );
+    let loaded_unadm = fixture
+        .control
+        .get_episode(human_after_s3_archive.clone(), ep_s3_parsed)
+        .await
+        .expect("get_episode must succeed with ProjectUnavailable on archived s3");
+    assert!(
+        loaded_unadm
+            .diagnostics
+            .contains(&notarium_core::ports::EpisodeDiagnostic::ProjectUnavailable)
+            && loaded_unadm.unavailable_project_space.is_none(),
+        "pg={pg}: setup must produce ProjectUnavailable with unavailable_project_space == None, got {loaded_unadm:?}"
+    );
+    let ext_s2_p1 = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human_after_s3_archive.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xC5, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24,
+                ]),
+            },
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "space",
+                "space": s2_rec.slug,
+                "limit": 1,
+            }),
+        )
+        .await
+        .expect("external human_after_s3_archive s2 space page 1")
+        .structured_content;
+    let ext_s2_cursor = ext_s2_p1["nextCursor"].as_str().unwrap().to_owned();
+    let unadm_err = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human_after_s3_archive.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xC5, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 23,
+                ]),
+            },
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "space",
+                "session": ep_s3_id,
+                "cursor": ext_s2_cursor,
+                "limit": 1,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            unadm_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: ProjectUnavailable episode in un-admitted Space must fail Stage 2 ResourceNotFound, got {:?}",
+        unadm_err.err()
+    );
+    })
+    .await;
 
     // Stage 3b (Space incarnation rotation): rotate `s2`'s incarnation via `restore_cursors`,
     // then replay `s2_p1_cursor` -> must fail `HistoryIncarnationMismatch`!

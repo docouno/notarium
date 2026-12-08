@@ -677,10 +677,10 @@ pub(crate) async fn get_note_sqlite_local_fast(
                 )) => {
                     let (eager_raw, deferred) = if byte_size <= 64 * 1024 {
                         let pub_id = fast_local_read.publication_id().to_owned();
-                        (
-                            Some((pub_id, fast_local_read.read_verified_or_not_found()?)),
-                            None,
-                        )
+                        match fast_local_read.read_verified_or_not_found() {
+                            Ok(outcome) => (Some((pub_id, outcome)), None),
+                            Err(err) => return Ok((Err(err), boundary)),
+                        }
                     } else {
                         (None, Some(fast_local_read))
                     };

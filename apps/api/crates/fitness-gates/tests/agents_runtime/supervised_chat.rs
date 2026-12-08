@@ -793,6 +793,198 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
         Some(RunTerminal::Finished)
     );
     idle_leaf(fixture, personal, &thread).await;
+
+    // Replayed `redact_chat_entry` (`can_change == false`, e.g. peer already
+    // committed the redaction in canonical storage) MUST still cancel an active
+    // pre-redaction run (`active.admitted_seq < redaction_seq`), mark its
+    // `RunStream` `redacted == true`, and discard unread ephemeral deltas, while
+    // leaving a subsequent post-redaction run completely intact.
+    Box::pin(async {
+    let pre_replay_leaf = idle_leaf(fixture, personal, &thread).await;
+    let pre_replay_submit = supervisor
+        .enqueue_input(
+            owner.clone(),
+            input(221, pre_replay_leaf, "Pre-replay redaction turn."),
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    let SubmitUserChatOutcome::Appended(pre_replay_entry) = pre_replay_submit.outcome else {
+        panic!("expected immediate append for pre-replay redaction turn");
+    };
+    let (mut pre_wire, _) = timeout(Duration::from_secs(15), read_request(&listener))
+        .await
+        .unwrap();
+    let mut pre_witness = supervisor
+        .subscribe(owner.clone(), scope.clone(), thread.clone(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut pre_lagging = supervisor
+        .subscribe(owner.clone(), scope.clone(), thread.clone(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(pre_witness.next().await, StreamRead::Snapshot(_)));
+    assert!(matches!(pre_lagging.next().await, StreamRead::Snapshot(_)));
+    begin_ollama_stream(&mut pre_wire).await;
+    let leaked_chunk = format!(
+        "{}\n",
+        json!({"model":runtime_ability_cases::MODEL, "message":{"role":"assistant","content":"Sensitive pre-redaction delta"}, "done":false})
+    );
+    pre_wire
+        .get_mut()
+        .write_all(format!("{:x}\r\n{leaked_chunk}\r\n", leaked_chunk.len()).as_bytes())
+        .await
+        .unwrap();
+    let StreamRead::Delta(seen_pre) = timeout(Duration::from_secs(10), pre_witness.next())
+        .await
+        .unwrap()
+    else {
+        panic!("expected pre-redaction delta on witness subscriber");
+    };
+    assert_eq!(
+        seen_pre,
+        EphemeralStepEvent::TextDelta {
+            step: 0,
+            text: "Sensitive pre-redaction delta".into(),
+        }
+    );
+    // Commit the redaction directly in canonical storage (simulating a peer node
+    // committing the redaction without notifying local `RevocationHub`).
+    let pre_thread_rev = branch(fixture, personal, &thread, ThreadEntrySeq::ZERO)
+        .await
+        .thread
+        .revision;
+    let peer_redact = Mutation {
+        identity: mutation(222),
+        preconditions: Preconditions::default(),
+        input: RedactChatEntry {
+            thread: thread.clone(),
+            entry: pre_replay_entry.value.seq,
+            expected_thread_revision: pre_thread_rev,
+        },
+    };
+    let peer_committed = fixture
+        .canonical
+        .redact_chat_entry(personal.clone(), peer_redact.clone())
+        .await
+        .unwrap();
+    // Now replay the exact same redaction through `supervisor.redact_chat_entry`:
+    // `current.thread.revision != expected_thread_revision` => `can_change == false`,
+    // `hold == None`. The active pre-redaction run MUST be cancelled and redacted!
+    let replayed_redaction = supervisor
+        .redact_chat_entry(owner.clone(), peer_redact.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        replayed_redaction.receipt.seq(),
+        peer_committed.receipt.seq()
+    );
+    drop(pre_wire);
+    let mut saw_redacted_snapshot = false;
+    let mut saw_terminal = false;
+    timeout(Duration::from_secs(15), async {
+        loop {
+            match pre_lagging.next().await {
+                StreamRead::Delta(delta) => {
+                    panic!("replayed redaction leaked unread ephemeral delta: {delta:?}");
+                }
+                StreamRead::Snapshot(snap) => {
+                    if snap.redacted && snap.revision == peer_committed.value.thread_revision {
+                        saw_redacted_snapshot = true;
+                    }
+                    if snap.terminal.is_some() {
+                        saw_terminal = true;
+                        break;
+                    }
+                }
+                StreamRead::Closed => break,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        saw_redacted_snapshot && saw_terminal,
+        "replayed redaction must mark pre-redaction stream redacted and cancel the run (saw_redacted={saw_redacted_snapshot}, saw_terminal={saw_terminal})"
+    );
+    let post_leaf = idle_leaf(fixture, personal, &thread).await;
+    // Now start a post-redaction run (`admitted_seq >= redaction_seq`) and replay
+    // the same redaction again: the post-redaction run MUST NOT be redacted or cancelled!
+    let post_submit = supervisor
+        .enqueue_input(
+            owner.clone(),
+            input(223, post_leaf, "Post-redaction turn."),
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        post_submit.outcome,
+        SubmitUserChatOutcome::Appended(_)
+    ));
+    let (mut post_wire, _) = timeout(Duration::from_secs(15), read_request(&listener))
+        .await
+        .unwrap();
+    let mut post_witness = supervisor
+        .subscribe(owner.clone(), scope.clone(), thread.clone(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut post_lagging = supervisor
+        .subscribe(owner.clone(), scope.clone(), thread.clone(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(post_witness.next().await, StreamRead::Snapshot(_)));
+    assert!(matches!(post_lagging.next().await, StreamRead::Snapshot(_)));
+    begin_ollama_stream(&mut post_wire).await;
+    let post_chunk = format!(
+        "{}\n",
+        json!({"model":runtime_ability_cases::MODEL, "message":{"role":"assistant","content":"Post-redaction delta"}, "done":false})
+    );
+    post_wire
+        .get_mut()
+        .write_all(format!("{:x}\r\n{post_chunk}\r\n", post_chunk.len()).as_bytes())
+        .await
+        .unwrap();
+    let StreamRead::Delta(post_delta) = timeout(Duration::from_secs(10), post_witness.next())
+        .await
+        .unwrap()
+    else {
+        panic!("expected post-redaction delta on witness");
+    };
+    let _ = supervisor
+        .redact_chat_entry(owner.clone(), peer_redact)
+        .await
+        .unwrap();
+    let StreamRead::Delta(post_saved) = timeout(Duration::from_secs(10), post_lagging.next())
+        .await
+        .unwrap()
+    else {
+        panic!("second redaction replay must not discard post-redaction run deltas");
+    };
+    assert_eq!(post_saved, post_delta);
+    finish_ollama_stream(
+        &mut post_wire,
+        json!({"role":"assistant","content":" finished"}),
+        "stop",
+    )
+    .await;
+    let post_snaps = stream_snapshots(post_lagging).await;
+    assert_eq!(
+        post_snaps.last().and_then(|snap| snap.terminal),
+        Some(RunTerminal::Finished)
+    );
+    assert!(
+        post_snaps.iter().all(|snap| !snap.redacted),
+        "post-redaction run must never be marked redacted by an earlier redaction replay"
+    );
+    idle_leaf(fixture, personal, &thread).await;
+    })
+    .await;
+
     Box::pin(resilience_submit_gate_and_archival(
         fixture,
         personal,

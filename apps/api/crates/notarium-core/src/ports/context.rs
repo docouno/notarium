@@ -45,13 +45,63 @@ impl Cancellation {
     /// transitive chains like `root.child().child()` still propagate `root.cancel()`.
     pub fn child(&self) -> Self {
         let child = Self::default();
-        self.link_child(&child);
+        if self.is_cancelled() {
+            child.cancel();
+            return child;
+        }
+        {
+            let mut guard = self.0.wakers.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_cancelled() {
+                drop(guard);
+                child.cancel();
+                return child;
+            }
+            guard.children.retain(|weak| weak.strong_count() > 0);
+            guard.children.push(Arc::downgrade(&child.0));
+        }
+        {
+            let mut cguard = child.0.wakers.lock().unwrap_or_else(|e| e.into_inner());
+            if !child.is_cancelled() {
+                cguard.parents.push(Arc::clone(&self.0));
+            }
+        }
+        if self.is_cancelled() {
+            child.cancel();
+        }
         child
+    }
+
+    /// Returns `true` if `candidate` is `self` or an ancestor of `self` in the
+    /// parent-retention DAG (preventing strong `Arc` reference cycles).
+    fn has_ancestor(&self, candidate: &Arc<CancellationState>) -> bool {
+        let mut stack = vec![Arc::clone(&self.0)];
+        let mut visited = std::collections::HashSet::new();
+        let mut retained = Vec::new();
+        while let Some(state) = stack.pop() {
+            if Arc::ptr_eq(&state, candidate) {
+                return true;
+            }
+            let addr = Arc::as_ptr(&state) as usize;
+            if !visited.insert(addr) {
+                continue;
+            }
+            let parents = {
+                let guard = state.wakers.lock().unwrap_or_else(|e| e.into_inner());
+                guard.parents.clone()
+            };
+            retained.push(state);
+            stack.extend(parents);
+        }
+        false
     }
 
     /// Synchronously links an existing `child` token so cancelling `self`
     /// cancels `child` before `self.cancel()` returns, without cancelling
     /// `self` when `child` is cancelled independently.
+    ///
+    /// Ignores cyclic edges (where `child` is already `self` or an ancestor of
+    /// `self`) so parent-retention pointers remain an acyclic DAG without
+    /// leaking strong `Arc` cycles.
     pub fn link_child(&self, child: &Self) {
         if Arc::ptr_eq(&self.0, &child.0) {
             return;
@@ -60,6 +110,10 @@ impl Cancellation {
             child.cancel();
             return;
         }
+        if self.has_ancestor(&child.0) {
+            return;
+        }
+        let child_ptr = Arc::as_ptr(&child.0);
         {
             let mut guard = self.0.wakers.lock().unwrap_or_else(|e| e.into_inner());
             if self.is_cancelled() {
@@ -71,7 +125,7 @@ impl Cancellation {
             if !guard
                 .children
                 .iter()
-                .any(|weak| weak.upgrade().is_some_and(|s| Arc::ptr_eq(&s, &child.0)))
+                .any(|weak| std::ptr::eq(weak.as_ptr(), child_ptr))
             {
                 guard.children.push(Arc::downgrade(&child.0));
             }
@@ -93,16 +147,21 @@ impl Cancellation {
         let mut stack = vec![Arc::clone(&self.0)];
         let mut wakers: Vec<Waker> = Vec::new();
         let mut to_finalize: Vec<Arc<CancellationState>> = Vec::new();
-        let mut visited: Vec<usize> = Vec::new();
+        // Retain strong `Arc` handles for every visited node across the entire
+        // traversal so no freed `CancellationState` address can be ABA-reused
+        // by a concurrently attached child before the loop finishes.
+        let mut retained: Vec<Arc<CancellationState>> = Vec::new();
+        let mut visited = std::collections::HashSet::new();
         while let Some(state) = stack.pop() {
             let addr = Arc::as_ptr(&state) as usize;
-            if visited.contains(&addr) {
+            if !visited.insert(addr) {
                 continue;
             }
-            visited.push(addr);
             let live_children = {
                 let mut guard = state.wakers.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.propagated {
+                    drop(guard);
+                    retained.push(state);
                     continue;
                 }
                 state.cancelled.store(true, Ordering::SeqCst);
@@ -123,6 +182,8 @@ impl Cancellation {
             if !live_children.is_empty() {
                 to_finalize.push(state);
                 stack.extend(live_children);
+            } else {
+                retained.push(state);
             }
         }
         for state in to_finalize {
@@ -131,6 +192,7 @@ impl Cancellation {
             guard.children.clear();
             guard.parents.clear();
         }
+        drop(retained);
         // Wake all collected waiters only after every descendant has been marked
         // cancelled so woken tasks never observe a cancelled parent with an
         // uncancelled child.
@@ -686,6 +748,25 @@ mod tests {
         assert!(
             check.saw_child_cancelled.load(Ordering::SeqCst),
             "parent waiter must observe descendants already cancelled when woken"
+        );
+    }
+
+    #[test]
+    fn link_child_rejects_multi_hop_cycles_without_leaking_arcs() {
+        let a = Cancellation::default();
+        let b = a.child();
+        let c = b.child();
+        // Attempting to close a length-2 or length-3 cycle must be ignored so
+        // strong parent-retention Arcs cannot leak when tokens drop uncancelled.
+        b.link_child(&a);
+        c.link_child(&a);
+        let weak_a = std::sync::Arc::downgrade(&a.0);
+        let weak_b = std::sync::Arc::downgrade(&b.0);
+        let weak_c = std::sync::Arc::downgrade(&c.0);
+        drop((a, b, c));
+        assert!(
+            weak_a.upgrade().is_none() && weak_b.upgrade().is_none() && weak_c.upgrade().is_none(),
+            "rejected cyclic link_child must not leak CancellationState Arcs"
         );
     }
 }

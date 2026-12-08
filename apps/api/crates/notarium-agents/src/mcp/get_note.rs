@@ -50,7 +50,7 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
             .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?,
     )?;
     let detailed = args["responseFormat"].as_str() != Some("concise");
-    let (ctx, _) = corpus::locate_note_preflight(call, &note).await?;
+    let (ctx, located) = corpus::locate_note_preflight(call, &note).await?;
     let err_checkpoint = call.egress_checkpoint();
     let mut body_witness: Option<notarium_core::ports::NoteEgressWitness> = None;
     let outcome: Result<NoteOutput, PortError> = async {
@@ -202,7 +202,11 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
             } else {
                 call.witness_foreign_space_error(
                     &ctx.scope().space_id,
-                    super::ForeignSpaceWitnessKind::Metadata,
+                    if located.facts.class == notarium_core::classes::DocClass::Skill {
+                        super::ForeignSpaceWitnessKind::Skill
+                    } else {
+                        super::ForeignSpaceWitnessKind::Metadata
+                    },
                 )?;
             }
         }

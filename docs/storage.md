@@ -43,7 +43,9 @@ schema transactionally and reconciles interrupted collaboration room fences.
 SQLite resumes pending blob retirements and sweeps only local CAS publications
 carrying positive crash-intent markers (`blobs/.staging/pub.<space>.<pub>.inflight`)
 before removing leftover `.tmp` staging files (leaving unmarked committed blobs
-untouched). Shutdown
+untouched). Online snapshots against a live local CAS must use `BackupPort`
+(which clears `open_session_id = NULL`) rather than raw mid-session external
+copies of `canonical.sqlite`. Shutdown
 drains in three phases (stop writers, drain active backup/retirement cleanups,
 stop WAL background checkpoints, close SQL pools, wait for any in-flight local
 CAS blocking operations, and release `DataRootOwnerLock`),

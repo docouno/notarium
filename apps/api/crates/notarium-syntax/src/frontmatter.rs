@@ -325,6 +325,30 @@ fn cst(source: &str) -> DomainResult<MappingCst> {
             starts.push((index, key));
         }
     }
+    // Reject explicit `?` keys, tagged keys, or non-standard prefix tokens
+    // preceding a key so surgical splices never corrupt YAML or surface
+    // `InvalidYaml` on valid inputs that are not safely writable.
+    if !flow {
+        if !starts.is_empty() && starts[0].0 != 0 {
+            return Err(failure(ValidationReason::FmNotWritable));
+        }
+        for t in &ts {
+            if t.depth == 0
+                && leading(source, t.span.start()).is_some_and(|col| col <= indent)
+                && (t.kind == Kind::Property
+                    || (t.kind == Kind::Indicator && t.span.slice(source)? == "?"))
+            {
+                return Err(failure(ValidationReason::FmNotWritable));
+            }
+        }
+    } else if !starts.is_empty()
+        && (starts[0].0 != 1
+            || starts[1..]
+                .iter()
+                .any(|&(idx, _)| !(ts[idx - 1].kind == Kind::Comma && ts[idx - 1].depth == level)))
+    {
+        return Err(failure(ValidationReason::FmNotWritable));
+    }
     let commas: Vec<_> = ts
         .iter()
         .filter(|t| flow && t.kind == Kind::Comma && t.depth == level)
@@ -693,7 +717,10 @@ fn verify_mapping_splices(
             .collect(),
     )?;
     let changed = patch::apply(source, &test_plan)?;
-    let actual = yaml::parse(&changed)?;
+    if changed.len() > yaml::MAX_YAML_BYTES {
+        return Err(failure(ValidationReason::InvalidYaml));
+    }
+    let actual = yaml::parse(&changed).map_err(|_| failure(ValidationReason::FmNotWritable))?;
     let actual = if actual == YamlValue::Null {
         YamlValue::Mapping(BTreeMap::new())
     } else {
@@ -771,13 +798,12 @@ pub(crate) fn edit_nested_mapping(
             continue;
         }
 
-        // Try in-place surgery on an existing non-empty sub-mapping (including
-        // removing its last key while preserving nested YAML comments/trivia).
-        // If an existing non-empty sub-mapping cannot be patched surgically
-        // (e.g., explicit `? key` syntax or anchored nodes), fail atomically
+        // Try in-place surgery on any existing sub-mapping (empty or non-empty,
+        // including removing its last key while preserving nested YAML comments/trivia).
+        // If an existing sub-mapping cannot be patched surgically (e.g., explicit
+        // `? key` syntax, tagged `!!map {}`, or anchored nodes), fail atomically
         // with `FmNotWritable` rather than overwriting its span and wiping comments.
-        let had_non_empty_mapping =
-            matches!(desired.get(*parent_key), Some(YamlValue::Mapping(m)) if !m.is_empty());
+        let had_existing_mapping = matches!(desired.get(*parent_key), Some(YamlValue::Mapping(_)));
         let mut patched_in_place = false;
         if let Some(entry) = entries.get(*parent_key).copied()
             && entry.values.len() == 1
@@ -821,13 +847,13 @@ pub(crate) fn edit_nested_mapping(
                         );
                         patched_in_place = true;
                     }
-                    Err(err) if had_non_empty_mapping => return Err(err),
+                    Err(err) if had_existing_mapping => return Err(err),
                     Err(_) => {}
                 }
-            } else if had_non_empty_mapping {
+            } else if had_existing_mapping {
                 return Err(failure(ValidationReason::FmNotWritable));
             }
-        } else if had_non_empty_mapping {
+        } else if had_existing_mapping {
             return Err(failure(ValidationReason::FmNotWritable));
         }
         if patched_in_place {
@@ -1219,27 +1245,57 @@ mod root_writeability_tests {
             Some(&YamlValue::Mapping(BTreeMap::new()))
         );
 
-        // An existing non-empty sub-mapping with an explicit `? key` that cannot
-        // be surgically edited must fail atomically with `FmNotWritable` rather
-        // than falling back to wholesale replacement that wipes nested comments.
-        let explicit_key_yaml =
-            "id: v1\noptions:\n  ? columns\n  : [title]\n  # preserve explicit comment\n";
-        let explicit_err = edit_nested_mapping(
-            explicit_key_yaml,
-            &[],
-            &[(
-                "options",
-                &[FieldEdit::Unset {
+        // An existing sub-mapping (empty or non-empty) with explicit `? key`,
+        // multiline `?`, flow tagged keys, or `!!map {}` that cannot be
+        // surgically edited must fail atomically with `FmNotWritable` rather
+        // than overwriting comments or surfacing `InvalidYaml`.
+        for (label, doc, edit) in [
+            (
+                "single-line explicit ?",
+                "id: v1\noptions:\n  ? columns\n  : [title]\n  # preserve explicit comment\n",
+                FieldEdit::Unset {
                     key: "columns".into(),
-                }],
-            )],
-            "\n",
-        )
-        .expect_err("non-surgical existing nested mapping must reject instead of wiping comments");
-        assert!(matches!(
-            explicit_err,
-            DomainError::ValidationFailed { diagnostic }
-                if diagnostic.reason == ValidationReason::FmNotWritable
-        ));
+                },
+            ),
+            (
+                "multiline explicit ?",
+                "id: v1\noptions:\n  ?\n    columns\n  : [title]\n  # preserve comment\n",
+                FieldEdit::Unset {
+                    key: "columns".into(),
+                },
+            ),
+            (
+                "flow explicit ?",
+                "id: v1\noptions: { ?\n columns : [title] }\n",
+                FieldEdit::Unset {
+                    key: "columns".into(),
+                },
+            ),
+            (
+                "flow tagged key",
+                "id: v1\noptions: { a: 1, !!str b: 2 }\n",
+                FieldEdit::Unset { key: "b".into() },
+            ),
+            (
+                "empty tagged !!map with comment",
+                "id: v1\noptions: !!map {\n  # preserve comment\n  }\n",
+                FieldEdit::Set {
+                    key: "columns".into(),
+                    value: YamlValue::String("title".into()),
+                },
+            ),
+        ] {
+            let err = edit_nested_mapping(doc, &[], &[("options", &[edit])], "\n").expect_err(
+                &format!("{label}: non-surgical existing nested mapping must reject"),
+            );
+            assert!(
+                matches!(
+                    err,
+                    DomainError::ValidationFailed { ref diagnostic }
+                        if diagnostic.reason == ValidationReason::FmNotWritable
+                ),
+                "{label}: expected FmNotWritable, got {err:?}"
+            );
+        }
     }
 }

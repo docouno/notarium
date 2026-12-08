@@ -631,13 +631,32 @@ impl FastLocalBlobReadPlan {
         &self.publication_id
     }
 
-    pub(crate) fn read_verified_or_not_found(&self) -> Result<LocalBlobReadOutcome, PortError> {
+    fn read_verified_or_not_found_unguarded(&self) -> Result<LocalBlobReadOutcome, PortError> {
         self.local.read_verified_or_not_found(
             &self.space_id,
             &self.publication_id,
             self.digest,
             self.raw_size,
         )
+    }
+
+    pub(crate) fn read_verified_or_not_found(&self) -> Result<LocalBlobReadOutcome, PortError> {
+        let gate = self.local.op_gate();
+        let guard = gate.try_read().map_err(|_| {
+            unavailable_retryable(
+                "local_cas_shutting_down",
+                "canonical storage is shutting down",
+                Duration::from_millis(50),
+            )
+        })?;
+        if *guard {
+            return Err(unavailable_retryable(
+                "local_cas_shutting_down",
+                "canonical storage is shutting down",
+                Duration::from_millis(50),
+            ));
+        }
+        self.read_verified_or_not_found_unguarded()
     }
 
     pub(crate) async fn read_verified_or_not_found_async(
@@ -654,7 +673,7 @@ impl FastLocalBlobReadPlan {
                     "caller left before the local blob read started",
                 )
             })?;
-            plan.read_verified_or_not_found()
+            plan.read_verified_or_not_found_unguarded()
         })
         .await
         .map_err(|err| internal_not_committed("local_cas_fast_read_join", err.to_string()))?;

@@ -1824,6 +1824,29 @@ impl<'a> ToolCallContext<'a> {
         *guard = checkpoint;
     }
 
+    pub(super) fn observed_non_primary_skill_spaces_since(
+        &self,
+        checkpoint: &BranchEgressScope,
+    ) -> std::collections::BTreeSet<SpaceId> {
+        let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
+        let mut spaces = std::collections::BTreeSet::new();
+        for note in guard.notes.difference(&checkpoint.notes) {
+            if note.class == notarium_core::classes::DocClass::Skill
+                && self.auth.pinned_write_space() != Some(&note.reference.space_id)
+            {
+                spaces.insert(note.reference.space_id.clone());
+            }
+        }
+        for bucket in guard.note_buckets.difference(&checkpoint.note_buckets) {
+            if bucket.class == notarium_core::classes::DocClass::Skill
+                && self.auth.pinned_write_space() != Some(&bucket.space_id)
+            {
+                spaces.insert(bucket.space_id.clone());
+            }
+        }
+        spaces
+    }
+
     #[allow(clippy::type_complexity)]
     pub(super) fn added_ability_witnesses_since(
         &self,

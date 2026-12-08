@@ -7983,19 +7983,71 @@ async fn exercise_ability_egress_step_6_to_7(
     inst_prop_run_id: &AgentRunId,
     inst_prop_binding: &notarium_agents::mcp::PersonalToolInvocation,
 ) {
-    // 6. `LinkMany` proposal post-plan `BudgetExceeded`: item 0 is a `Rejected` foreign
-    //    item (targeting missing note in `consented_shared` after locating `foreign_note_id`),
-    //    items 1..96 are `Ready` primary items whose large `toTitle` values push the
-    //    serialized proposal envelope past `261_888` (`BudgetExceeded`).
-    //    Post-plan rollback MUST preserve `space_metadata(consented_shared)` + external taint
-    //    while rolling back exact `NoteEgressWitness`es.
-    let long_title = "\u{4E2D}".repeat(950);
-    let mut huge_links = vec![json!({
+    // 6a. `LinkMany` pure input prebound: raw args > 261_888 bytes fails
+    //     `BudgetExceeded` before touching any foreign note (0 taint, 0 egress).
+    let huge_title_prebound = "\u{4E2D}".repeat(950);
+    let mut prebound_links = vec![json!({
         "from": foreign_note_id,
         "relation": "references",
         "to": NoteId::from_bytes([0xFD; 16]),
     })];
     for i in 0..95 {
+        prebound_links.push(json!({
+            "from": src_id,
+            "relation": "mentions",
+            "toTitle": format!("{huge_title_prebound}-{i}"),
+        }));
+    }
+    let lm_prebound_auth = skill_human
+        .auth()
+        .for_agent_run(
+            inst_prop_run_id.clone(),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            skill_human.auth().spaces().clone(),
+        )
+        .unwrap();
+    lm_prebound_auth
+        .taint()
+        .mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
+    let (lm_prebound_err, lm_prebound_egress) = *local
+        .registry
+        .call_personal_tool_with_egress_for_test(
+            ability_probe_ctx(local, lm_prebound_auth.clone(), 119),
+            inst_prop_binding.clone(),
+            "link_many",
+            json!({ "links": prebound_links }),
+        )
+        .await
+        .err()
+        .expect("oversized link_many input must fail BudgetExceeded prebound");
+    assert!(
+        matches!(
+            lm_prebound_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: oversized link_many input must fail BudgetExceeded prebound, got {lm_prebound_err:?}"
+    );
+    assert!(
+        lm_prebound_egress.is_empty() && !lm_prebound_auth.taint().has_external_read(),
+        "pg={pg}: input-prebound BudgetExceeded must leave egress empty and avoid external taint, got {lm_prebound_egress:?}"
+    );
+
+    // 6b. `LinkMany` proposal post-plan `BudgetExceeded`: args JSON stays under
+    //     261_888 bytes (~246 KiB), passes input prebound, plans item 0 (a
+    //     `Rejected` foreign item targeting missing note in `consented_shared`)
+    //     plus items 1..90 (`Ready` primary items) whose expanded `LinkPlan`
+    //     envelope crosses 261_888 bytes (`BudgetExceeded`).
+    //     Post-plan error handling MUST preserve `space_metadata(consented_shared)`
+    //     + external taint while rejected item 0's exact notes stay rolled back.
+    let long_title = "\u{4E2D}".repeat(900);
+    let mut huge_links = vec![json!({
+        "from": foreign_note_id,
+        "relation": "references",
+        "to": NoteId::from_bytes([0xFD; 16]),
+    })];
+    for i in 0..89 {
         huge_links.push(json!({
             "from": src_id,
             "relation": "mentions",
@@ -8037,12 +8089,124 @@ async fn exercise_ability_egress_step_6_to_7(
         lm_budget_egress
             .space_metadata
             .contains(consented_shared_space)
-            && lm_budget_egress.notes.is_empty(),
-        "pg={pg}: link_many post-plan BudgetExceeded must preserve rejected foreign space_metadata and roll back exact notes, got {lm_budget_egress:?}"
+            && !lm_budget_egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == *foreign_note_id)
+            && lm_budget_egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == *src_id),
+        "pg={pg}: link_many post-plan BudgetExceeded must preserve rejected foreign space_metadata and Ready note witnesses while keeping rejected item notes rolled back, got {lm_budget_egress:?}"
     );
     assert!(
         lm_budget_auth.taint().has_external_read(),
         "pg={pg}: link_many post-plan BudgetExceeded with rejected foreign item must commit external taint"
+    );
+
+    // 6c. `LinkMany` post-plan `BudgetExceeded` with a `Ready` foreign item
+    //     targeting a `Skill` note MUST preserve exact `NoteEgressWitness` for
+    //     the probed `Skill` target AND promote Space witness to `skill_spaces`
+    //     without emitting redundant `space_metadata` alongside `skill_spaces`.
+    let shared_rec = fixture
+        .canonical
+        .read_space(consented_shared_space)
+        .await
+        .unwrap();
+    let foreign_skill_target =
+        NoteId::from_bytes([0xD5, 0x6C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                skill_human.auth().clone(),
+                shared_rec.scope.clone(),
+                budget(),
+            )
+            .unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared_rec.scope.clone(),
+                    actor: skill_human.auth().principal().clone(),
+                    key: CommandKey::from_bytes([
+                        0xD5, 0x6C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0x6C; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: foreign_skill_target.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "shared-budget-target-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: skill\nname: shared-budget-target-skill\ndescription: Target\n---\nSkill body\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let mut ready_skill_links = vec![json!({
+        "from": foreign_note_id,
+        "relation": "references",
+        "to": foreign_skill_target,
+    })];
+    for i in 0..89 {
+        ready_skill_links.push(json!({
+            "from": src_id,
+            "relation": "mentions",
+            "toTitle": format!("{long_title}-s-{i}"),
+        }));
+    }
+    let lm_skill_auth = skill_human
+        .auth()
+        .for_agent_run(
+            inst_prop_run_id.clone(),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            skill_human.auth().spaces().clone(),
+        )
+        .unwrap();
+    lm_skill_auth
+        .taint()
+        .mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
+    let (lm_skill_err, lm_skill_egress) = *local
+        .registry
+        .call_personal_tool_with_egress_for_test(
+            ability_probe_ctx(local, lm_skill_auth.clone(), 120),
+            inst_prop_binding.clone(),
+            "link_many",
+            json!({ "links": ready_skill_links }),
+        )
+        .await
+        .err()
+        .expect("oversized link_many targeting foreign Skill must fail BudgetExceeded");
+    assert!(
+        matches!(
+            lm_skill_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: oversized link_many targeting foreign Skill must fail BudgetExceeded, got {lm_skill_err:?}"
+    );
+    assert!(
+        lm_skill_egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == foreign_skill_target && w.class == DocClass::Skill),
+        "pg={pg}: post-plan BudgetExceeded must preserve exact Skill target NoteEgressWitness, got {lm_skill_egress:?}"
+    );
+    assert!(
+        lm_skill_egress
+            .skill_spaces
+            .contains(consented_shared_space)
+            && !lm_skill_egress
+                .space_metadata
+                .contains(consented_shared_space),
+        "pg={pg}: foreign Space witness must promote to skill_spaces without redundant space_metadata, got {lm_skill_egress:?}"
     );
 
     // 7. `directory.rs:250` hidden `record_folder_origin` on first-page foreign project

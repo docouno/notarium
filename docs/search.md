@@ -60,8 +60,10 @@ before shutting down canonical storage.
   neighbors determine the degree penalty and can receive a boost or become
   the next frontier. All visits in a layer check their first 64 candidates
   before requesting replacements. Each subsequent refill batch checks at most
-  `max(open_slots, min_prefetch)` candidates per visit (doubling `min_prefetch`
-  from 2 up to 64 across refill rounds) while capping accepted neighbors at 64.
+  `max(open_slots, probe_step)` candidates per visit (doubling a visit's
+  `probe_step` from 2 up to 64 only after uncached denials) while pruning
+  unreferenced prefetched entries to stay within the remaining admission budget
+  and capping accepted neighbors at 64.
   A full visit skips the rest of its page.
   Across all hops, the provider search checks up to 1,040 additional
   distinct neighbors for admission. All seeds and hops share

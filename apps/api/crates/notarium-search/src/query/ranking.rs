@@ -352,33 +352,34 @@ async fn resolve_recipient_visits<'a>(
     // All visits get a first pass before any visit can spend the shared
     // metadata budget on its second half. Already-claimed nodes for the same
     // seed do not consume another visit's fanout quota or metadata budget.
-    // Metadata prefetching grows exponentially on refill rounds (`O(log fanout)`
-    // projection/SQL round-trips) while `recipient.admit` is still invoked only
-    // for the minimal notes needed to fill open fanout slots.
+    // Metadata prefetching grows exponentially per visit only after uncached
+    // denials (`O(log fanout)` projection/SQL round-trips), while pruning
+    // unreferenced entries so `prefetched.len() <= *remaining` at every round
+    // and `recipient.admit` runs only for minimal notes filling open slots.
     let mut admitted_by_visit: Vec<RecipientVisitOutcome> = Vec::new();
     let mut pending = Vec::new();
     for (visit_idx, (seed_idx, page)) in visits.enumerate() {
         admitted_by_visit.push((Vec::new(), 0));
         if !page.is_empty() {
-            pending.push((visit_idx, seed_idx, page, usize::from(GRAPH_FANOUT)));
+            pending.push((visit_idx, seed_idx, page, usize::from(GRAPH_FANOUT), 0usize));
         }
     }
     let mut layer_claimed: Vec<HashSet<u32>> = vec![HashSet::new(); seed_count];
     let mut prefetched: HashMap<NoteId, super::hydrate::PrefetchedCandidate> = HashMap::new();
     let mut truncated = false;
-    let mut min_prefetch: usize = 0;
     while !pending.is_empty() {
         admission.clock.remaining()?;
         if *remaining > 0 {
             let mut batch_ids: Vec<NoteId> = Vec::new();
             let mut batch_seen: HashSet<&NoteId> = HashSet::new();
-            let prefetch_cap = *remaining;
-            for &(_, seed_idx, page, slots) in &pending {
-                if batch_ids.len() >= prefetch_cap {
+            let mut keep_prefetched: HashSet<&NoteId> = HashSet::new();
+            let resident_cap = *remaining;
+            for &(_, seed_idx, page, slots, probe_step) in &pending {
+                if keep_prefetched.len() + batch_ids.len() >= resident_cap {
                     break;
                 }
                 let claimed = &layer_claimed[seed_idx];
-                let target_probe = slots.max(min_prefetch);
+                let target_probe = slots.max(probe_step);
                 let mut probed = 0usize;
                 for (node, note) in page {
                     if claimed.contains(&node.index(generation)?) {
@@ -395,9 +396,15 @@ async fn resolve_recipient_visits<'a>(
                         }
                         None => {}
                     }
-                    if !prefetched.contains_key(note) && batch_seen.insert(note) {
+                    if prefetched.contains_key(note) {
+                        if keep_prefetched.insert(note)
+                            && keep_prefetched.len() + batch_ids.len() >= resident_cap
+                        {
+                            break;
+                        }
+                    } else if batch_seen.insert(note) {
                         batch_ids.push(note.clone());
-                        if batch_ids.len() >= prefetch_cap {
+                        if keep_prefetched.len() + batch_ids.len() >= resident_cap {
                             break;
                         }
                     }
@@ -407,20 +414,25 @@ async fn resolve_recipient_visits<'a>(
                     }
                 }
             }
+            if !prefetched.is_empty() {
+                prefetched.retain(|note, _| keep_prefetched.contains(note));
+            }
             if !batch_ids.is_empty() {
                 admission
                     .prefetch_graph_candidates(engine, &batch_ids, &mut prefetched)
                     .await?;
             }
+        } else {
+            prefetched.clear();
         }
         let mut next_pending = Vec::with_capacity(pending.len());
-        let step_budget = min_prefetch.max(1);
-        for (visit_idx, seed_idx, page, slots) in pending {
+        for (visit_idx, seed_idx, page, slots, probe_step) in pending {
             let claimed = &mut layer_claimed[seed_idx];
             let (out, claimed_skipped) = &mut admitted_by_visit[visit_idx];
-            let target_step = slots.max(step_budget);
+            let target_step = slots.max(probe_step);
             let mut checked_this_round = 0usize;
             let mut consumed = 0usize;
+            let mut had_uncached_denial = false;
             for (node, note) in page {
                 if out.len() >= usize::from(GRAPH_FANOUT) {
                     break;
@@ -461,6 +473,8 @@ async fn resolve_recipient_visits<'a>(
                 if allowed {
                     claimed.insert(idx);
                     out.push((*node, note.clone()));
+                } else {
+                    had_uncached_denial = true;
                 }
                 if checked_this_round >= target_step && *remaining > 0 {
                     break;
@@ -469,15 +483,19 @@ async fn resolve_recipient_visits<'a>(
             let remaining_slots = usize::from(GRAPH_FANOUT).saturating_sub(out.len());
             let rest = &page[consumed..];
             if !rest.is_empty() && remaining_slots > 0 {
-                next_pending.push((visit_idx, seed_idx, rest, remaining_slots));
+                let next_probe_step = if had_uncached_denial {
+                    if probe_step == 0 {
+                        2
+                    } else {
+                        (probe_step * 2).min(usize::from(GRAPH_FANOUT))
+                    }
+                } else {
+                    0
+                };
+                next_pending.push((visit_idx, seed_idx, rest, remaining_slots, next_probe_step));
             }
         }
         pending = next_pending;
-        min_prefetch = if min_prefetch == 0 {
-            2
-        } else {
-            (min_prefetch * 2).min(usize::from(GRAPH_FANOUT))
-        };
     }
     Ok((truncated, admitted_by_visit))
 }
