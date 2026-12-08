@@ -1147,17 +1147,40 @@ async fn exercise_shared_isolation_and_revoked_space(
     }
 
     // Narrowed write callers must never assign or rename an episode's global name via
-    // `EpisodeMutation::Full` (both colliding hidden names and unused names fail closed
-    // uniformly with `ResourceNotFound`).
+    // `EpisodeMutation::Full` (both colliding hidden names owned by another episode in an
+    // inaccessible Space and unused names fail closed uniformly with `ResourceNotFound`).
+    let hidden_named = "hidden-other-space-episode".to_owned();
+    let _hidden_ep = result(
+        service
+            .start_or_resume_episode(
+                amb_ctx.clone(),
+                AccountMutation {
+                    identity: identity(service, amb_ctx, 0xA7).await,
+                    input: StartEpisode {
+                        selector: EpisodeSelector::Name(hidden_named.clone()),
+                        project_hint: None,
+                        active_role: None,
+                        expected_project_hint: ExpectedEpisodeProject::Any,
+                    },
+                },
+            )
+            .await
+            .expect("seed distinct named episode for collision probe")
+            .value,
+    );
     let narrowed_write_auth = amb_ctx
         .auth()
         .restrict_to_spaces(&std::collections::BTreeSet::from([amb_space_history
             .space_id
             .clone()]));
     let narrowed_write_ctx = AccountContext::new(narrowed_write_auth, budget());
-    for (idx, probe) in ["concurrent-name-proj-role", "narrowed-fresh-global-name"]
-        .into_iter()
-        .enumerate()
+    for (idx, probe) in [
+        hidden_named.as_str(),
+        "concurrent-name-proj-role",
+        "narrowed-fresh-global-name",
+    ]
+    .into_iter()
+    .enumerate()
     {
         not_found(
             service

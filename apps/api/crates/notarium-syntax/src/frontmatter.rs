@@ -773,6 +773,11 @@ pub(crate) fn edit_nested_mapping(
 
         // Try in-place surgery on an existing non-empty sub-mapping (including
         // removing its last key while preserving nested YAML comments/trivia).
+        // If an existing non-empty sub-mapping cannot be patched surgically
+        // (e.g., explicit `? key` syntax or anchored nodes), fail atomically
+        // with `FmNotWritable` rather than overwriting its span and wiping comments.
+        let had_non_empty_mapping =
+            matches!(desired.get(*parent_key), Some(YamlValue::Mapping(m)) if !m.is_empty());
         let mut patched_in_place = false;
         if let Some(entry) = entries.get(*parent_key).copied()
             && entry.values.len() == 1
@@ -797,24 +802,33 @@ pub(crate) fn edit_nested_mapping(
             } else {
                 (false, None)
             };
-            if let Some((sub_start, sub_end)) = range
-                && let Ok(sub_splices) = edit_mapping(&source[sub_start..sub_end], child_edits, eol)
-            {
-                if child_desired.is_empty() && !is_flow_sub {
-                    nested_splices.push((
-                        span(entry.prefix.end(), entry.prefix.end())?,
-                        " {}".to_owned(),
-                    ));
+            if let Some((sub_start, sub_end)) = range {
+                match edit_mapping(&source[sub_start..sub_end], child_edits, eol) {
+                    Ok(sub_splices) => {
+                        if child_desired.is_empty() && !is_flow_sub {
+                            nested_splices.push((
+                                span(entry.prefix.end(), entry.prefix.end())?,
+                                " {}".to_owned(),
+                            ));
+                        }
+                        for (s, text) in sub_splices {
+                            nested_splices
+                                .push((span(sub_start + s.start(), sub_start + s.end())?, text));
+                        }
+                        desired.insert(
+                            (*parent_key).to_owned(),
+                            YamlValue::Mapping(child_desired.clone()),
+                        );
+                        patched_in_place = true;
+                    }
+                    Err(err) if had_non_empty_mapping => return Err(err),
+                    Err(_) => {}
                 }
-                for (s, text) in sub_splices {
-                    nested_splices.push((span(sub_start + s.start(), sub_start + s.end())?, text));
-                }
-                desired.insert(
-                    (*parent_key).to_owned(),
-                    YamlValue::Mapping(child_desired.clone()),
-                );
-                patched_in_place = true;
+            } else if had_non_empty_mapping {
+                return Err(failure(ValidationReason::FmNotWritable));
             }
+        } else if had_non_empty_mapping {
+            return Err(failure(ValidationReason::FmNotWritable));
         }
         if patched_in_place {
             continue;
@@ -1204,5 +1218,28 @@ mod root_writeability_tests {
             flow_root.get("options"),
             Some(&YamlValue::Mapping(BTreeMap::new()))
         );
+
+        // An existing non-empty sub-mapping with an explicit `? key` that cannot
+        // be surgically edited must fail atomically with `FmNotWritable` rather
+        // than falling back to wholesale replacement that wipes nested comments.
+        let explicit_key_yaml =
+            "id: v1\noptions:\n  ? columns\n  : [title]\n  # preserve explicit comment\n";
+        let explicit_err = edit_nested_mapping(
+            explicit_key_yaml,
+            &[],
+            &[(
+                "options",
+                &[FieldEdit::Unset {
+                    key: "columns".into(),
+                }],
+            )],
+            "\n",
+        )
+        .expect_err("non-surgical existing nested mapping must reject instead of wiping comments");
+        assert!(matches!(
+            explicit_err,
+            DomainError::ValidationFailed { diagnostic }
+                if diagnostic.reason == ValidationReason::FmNotWritable
+        ));
     }
 }

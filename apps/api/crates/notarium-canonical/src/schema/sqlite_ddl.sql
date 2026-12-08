@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS schema_meta (
     initialized_at_sec INTEGER NOT NULL,
     initialized_at_nsec INTEGER NOT NULL CHECK (initialized_at_nsec >= 0 AND initialized_at_nsec < 1000000000),
     updated_at_sec INTEGER NOT NULL,
-    updated_at_nsec INTEGER NOT NULL CHECK (updated_at_nsec >= 0 AND updated_at_nsec < 1000000000)
+    updated_at_nsec INTEGER NOT NULL CHECK (updated_at_nsec >= 0 AND updated_at_nsec < 1000000000),
+    open_session_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS spaces (
@@ -818,6 +819,10 @@ CREATE INDEX IF NOT EXISTS idx_content_jobs_queued
 
 CREATE INDEX IF NOT EXISTS idx_content_jobs_running_lease
     ON content_jobs (space_id, lease_until_ms ASC, created_seq ASC, job_id ASC)
+    WHERE state = 'running' AND lease_until_ms IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_content_jobs_running_created
+    ON content_jobs (space_id, created_seq ASC, job_id ASC, lease_until_ms)
     WHERE state = 'running' AND lease_until_ms IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_content_jobs_created_seq

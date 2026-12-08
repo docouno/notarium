@@ -304,18 +304,38 @@ impl FolderAddress {
         let Some(project) = &self.project else {
             return resolve_snapshot(call, &self.scope, None, path).await;
         };
+        if path.is_empty() {
+            return Ok(project.clone());
+        }
         let base = Some(project.reference.folder_id.clone());
+        let expected_rel = corpus::join_folder_path(&project.path, path);
+        let mut project_alias: Option<FolderSnapshot> = None;
+        match resolve_snapshot(call, &self.scope, base.clone(), path).await {
+            Ok(folder) => {
+                if corpus::same_folder_path(&folder.path, &expected_rel) {
+                    return Ok(folder);
+                }
+                project_alias = Some(folder);
+            }
+            Err(PortError::Domain(DomainError::ResourceNotFound)) => {}
+            Err(error) => return Err(error),
+        }
+        let mut stripped_alias: Option<FolderSnapshot> = None;
         if let Some(suffix) = corpus::strip_folder_prefix(path, &project.path) {
-            match resolve_snapshot(call, &self.scope, base.clone(), &suffix).await {
-                Ok(folder) => return Ok(folder),
+            let expected_stripped = corpus::join_folder_path(&project.path, &suffix);
+            match resolve_snapshot(call, &self.scope, base, &suffix).await {
+                Ok(folder) => {
+                    if corpus::same_folder_path(&folder.path, &expected_stripped) {
+                        return Ok(folder);
+                    }
+                    stripped_alias = Some(folder);
+                }
                 Err(PortError::Domain(DomainError::ResourceNotFound)) => {}
                 Err(error) => return Err(error),
             }
         }
-        match resolve_snapshot(call, &self.scope, base, path).await {
-            Ok(folder) => return Ok(folder),
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => {}
-            Err(error) => return Err(error),
+        if let Some(folder) = project_alias.or(stripped_alias) {
+            return Ok(folder);
         }
         // A whole-Space credential can fall back to an older Space-relative alias
         // (e.g. a renamed project's former slug), provided the resolved folder

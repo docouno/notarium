@@ -89,9 +89,8 @@ impl AgentRunSupervisor {
         refresh_account(&mut account, deadline)?;
         self.authorize_chat_space_write(&account, &scope).await?;
         refresh_account(&mut account, deadline)?;
-        let caller_cancellation = account.budget.cancellation.clone();
-        let ownership_lost = Cancellation::default();
-        let _cancel_bridge = CancelBridge::link(caller_cancellation, ownership_lost.clone());
+        let ownership_lost = account.budget.cancellation.child();
+        self.inner.shutdown.link_child(&ownership_lost);
         account.budget = bounded(&account.budget, MAINTENANCE_BUDGET, ownership_lost.clone());
         let op_deadline = deadline.min(deadline_from(account.budget.remaining));
         let mut route = self

@@ -1192,8 +1192,12 @@ fn run_sqlite_spool_on_owner_thread(
         )
         .map_err(|err| internal_not_committed("sqlite_verify_progress", err.to_string()))?;
         // Holds protect source CAS objects until the backup owner releases them.
-        // Normalize the private copy before hashing and publishing its single database file.
-        dst.execute_batch("PRAGMA journal_mode = DELETE; DELETE FROM backup_holds;")
+        // Normalize the private copy before hashing and publishing its single database file,
+        // and clear `open_session_id` so opening a backup copy against a live CAS can never
+        // match an active open session's `.inflight` markers.
+        dst.execute_batch(
+            "PRAGMA journal_mode = DELETE; DELETE FROM backup_holds; UPDATE schema_meta SET open_session_id = NULL WHERE singleton_id = 1;",
+        )
             .map_err(|err| {
                 internal_not_committed("sqlite_backup_clear_source_holds", err.to_string())
             })?;

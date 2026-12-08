@@ -1007,6 +1007,54 @@ async fn cleanup_operational_tables(pg: bool) {
         "remaining half of batch budget must prune terminal calls in the same cycle"
     );
 
+    // At `limit = 1`, steady orphaned pending calls must NOT starve finished calls
+    // across consecutive cleanup passes (round-robin fairness between buckets).
+    for seed in 87u8..=88u8 {
+        let id = RequestId::from_bytes([seed; 16]);
+        control
+            .begin_agent_call(
+                ctx.clone(),
+                BeginAgentCall {
+                    call: id.clone(),
+                    request: id,
+                    episode: None,
+                    operation: AgentOperation::Search,
+                    transport: AgentTransport::Mcp,
+                    effect: AgentEffect::Read,
+                    input_bytes: 10,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    fixture
+        .observer
+        .execute(
+            "UPDATE agent_calls SET started_at = 1000, finished_at = CASE WHEN finished_at IS NOT NULL THEN 1000 ELSE NULL END",
+        )
+        .await;
+    // Two `limit = 1` passes with 2 pending + 2 finished must delete 1 from each bucket.
+    for _ in 0..2 {
+        let step = control.cleanup_telemetry(maintenance(), 1).await.unwrap();
+        assert_eq!(step.calls, 1);
+    }
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM agent_calls WHERE finished_at IS NULL")
+            .await,
+        1,
+        "limit=1 round-robin must delete 1 pending call over two passes"
+    );
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM agent_calls WHERE finished_at IS NOT NULL")
+            .await,
+        1,
+        "limit=1 round-robin must also delete 1 finished call instead of starving it"
+    );
+
     drop(control);
     fixture.close().await;
 }

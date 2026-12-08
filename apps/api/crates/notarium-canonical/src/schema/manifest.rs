@@ -67,6 +67,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("initialized_at_nsec", Int, false),
             col("updated_at_sec", Int, false),
             col("updated_at_nsec", Int, false),
+            col("open_session_id", Text, true),
         ],
         indexes: &[],
         history_incarnation: HistoryIncarnationPolicy::None,
@@ -772,6 +773,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         indexes: &[
             "idx_content_jobs_queued",
             "idx_content_jobs_running_lease",
+            "idx_content_jobs_running_created",
             "idx_content_jobs_created_seq",
             "idx_content_jobs_state_created_seq",
             "idx_content_jobs_mask_created_seq",

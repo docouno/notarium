@@ -170,6 +170,10 @@ pub(crate) struct CanonicalInner {
         std::sync::Mutex<Option<crate::backup::BackupExporterMemoryStats>>,
     #[cfg(feature = "test-support")]
     pub backup_step_delay_us: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-support")]
+    pub max_anc256_spine_rows_override: std::sync::atomic::AtomicI64,
+    #[cfg(feature = "test-support")]
+    pub downward_compaction_fallback_hits: Arc<std::sync::atomic::AtomicU64>,
     /// Seqlock-style SQLite writer commit generation: even when idle, odd while
     /// a SQLite `COMMIT` is in flight (or a cancelled `sqlx` commit is draining).
     pub sqlite_writer_commit_gen: std::sync::atomic::AtomicU64,
@@ -185,7 +189,7 @@ pub(crate) struct CanonicalInner {
     /// also advanced `sqlite_auth_commit_gen`.
     pub sqlite_auth_commit_drain_needed: AtomicBool,
     pub shutting_down: AtomicBool,
-    pub local_cas_op_gate: Arc<tokio::sync::RwLock<()>>,
+    pub local_cas_op_gate: Arc<tokio::sync::RwLock<bool>>,
     pub owner_locks: Mutex<Vec<DataRootOwnerLock>>,
 }
 
@@ -577,6 +581,11 @@ impl CanonicalRuntime {
             }
         };
 
+        let local_cas_op_gate = match &blobs {
+            BlobBackendDriver::Local(local) => local.op_gate(),
+            BlobBackendDriver::S3(_) => Arc::new(tokio::sync::RwLock::new(false)),
+        };
+
         let inner = Arc::new(CanonicalInner {
             config,
             witness,
@@ -609,12 +618,16 @@ impl CanonicalRuntime {
             last_backup_memory_stats: std::sync::Mutex::new(None),
             #[cfg(feature = "test-support")]
             backup_step_delay_us: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "test-support")]
+            max_anc256_spine_rows_override: std::sync::atomic::AtomicI64::new(0),
+            #[cfg(feature = "test-support")]
+            downward_compaction_fallback_hits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sqlite_writer_commit_gen: std::sync::atomic::AtomicU64::new(0),
             sqlite_auth_commit_gen: std::sync::atomic::AtomicU64::new(0),
             sqlite_commit_drain_needed: AtomicBool::new(false),
             sqlite_auth_commit_drain_needed: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
-            local_cas_op_gate: Arc::new(tokio::sync::RwLock::new(())),
+            local_cas_op_gate,
             owner_locks: Mutex::new(locks),
         });
 
@@ -667,6 +680,7 @@ impl CanonicalRuntime {
                     })
                     .await??;
             }
+            store.rotate_local_open_session_id().await?;
             Ok::<(), PortError>(())
         }
         .await;
@@ -770,14 +784,18 @@ impl CanonicalRuntime {
             }
         }
         // Drain any in-flight local CAS blocking operations (including startup
-        // staging/orphan sweeps if `open` was cancelled) before releasing the
-        // exclusive `DataRootOwnerLock`.
-        let _cas_drain = self.inner.local_cas_op_gate.write().await;
-        let mut locks = self.inner.owner_locks.lock().await;
-        locks.clear();
+        // staging/orphan sweeps if `open` was cancelled), permanently close the
+        // gate so late callers cannot enter after shutdown, drop cached CAS
+        // directory descriptors, and then release the exclusive `DataRootOwnerLock`.
+        let mut cas_closed = self.inner.local_cas_op_gate.write().await;
+        *cas_closed = true;
         if let BlobBackendDriver::Local(local) = &self.inner.blobs {
             local.clear_cached_dirs();
         }
+        let mut locks = self.inner.owner_locks.lock().await;
+        locks.clear();
+        drop(locks);
+        drop(cas_closed);
         Ok(())
     }
 }
@@ -785,6 +803,20 @@ impl CanonicalRuntime {
 impl CanonicalStore {
     pub fn installation_id(&self) -> &InstallationId {
         &self.inner.config.installation_id
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn set_max_anc256_spine_rows_for_test(&self, limit: Option<i64>) {
+        self.inner
+            .max_anc256_spine_rows_override
+            .store(limit.unwrap_or(0), Ordering::Release);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn downward_compaction_fallback_hits_for_test(&self) -> u64 {
+        self.inner
+            .downward_compaction_fallback_hits
+            .load(Ordering::Acquire)
     }
 
     pub(crate) async fn run_local_cas_blocking<T, F>(
@@ -796,7 +828,8 @@ impl CanonicalStore {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let guard = Arc::clone(&self.inner.local_cas_op_gate).read_owned().await;
+        let guard =
+            crate::blobs::acquire_local_cas_read_gate(&self.inner.local_cas_op_gate).await?;
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             f()

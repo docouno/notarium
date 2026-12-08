@@ -153,9 +153,23 @@ async fn admit_proposal_targets(
             corpus::admit_provider_note_read(call, &scope, &note)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
+            if note.facts.class == notarium_core::classes::DocClass::Skill {
+                record_non_primary(
+                    touched_foreign,
+                    &scope.scope().space_id,
+                    super::ForeignSpaceWitnessKind::Skill,
+                );
+            }
             let owner_scope = planning.space(scope.scope().clone())?;
             let owner_note =
                 corpus::note_in_space_preflight(planning, &owner_scope, &note_id).await?;
+            if owner_note.facts.class == notarium_core::classes::DocClass::Skill {
+                record_non_primary(
+                    touched_foreign,
+                    &scope.scope().space_id,
+                    super::ForeignSpaceWitnessKind::Skill,
+                );
+            }
             corpus::admit_note_write(planning, &owner_scope, &owner_note).await?;
             note_tools::authorize_proposal_note_class(owner_note.facts.class)?;
             note_tools::authorize_note_write(&owner_scope, &owner_note.facts)?;
@@ -224,9 +238,23 @@ async fn admit_proposal_targets(
             corpus::admit_provider_note_read(call, &scope, &note)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
+            if note.facts.class == notarium_core::classes::DocClass::Skill {
+                record_non_primary(
+                    touched_foreign,
+                    &scope.scope().space_id,
+                    super::ForeignSpaceWitnessKind::Skill,
+                );
+            }
             let owner_scope = planning.space(scope.scope().clone())?;
             let owner_note =
                 corpus::note_in_space_preflight(planning, &owner_scope, &note_id).await?;
+            if owner_note.facts.class == notarium_core::classes::DocClass::Skill {
+                record_non_primary(
+                    touched_foreign,
+                    &scope.scope().space_id,
+                    super::ForeignSpaceWitnessKind::Skill,
+                );
+            }
             corpus::admit_note_write(planning, &owner_scope, &owner_note).await?;
             organize::authorize_link_source_owner(&owner_scope, &owner_note.facts)?;
             Ok(())
@@ -368,8 +396,10 @@ pub(super) async fn prepare(
     }
     let plan_checkpoint = call.egress_checkpoint();
     let mut plan_completed = false;
-    let mut extra_foreign_spaces: std::collections::BTreeSet<SpaceId> =
-        std::collections::BTreeSet::new();
+    let mut extra_foreign_spaces: std::collections::BTreeSet<(
+        SpaceId,
+        super::ForeignSpaceWitnessKind,
+    )> = std::collections::BTreeSet::new();
     let draft_res: Result<Draft, PortError> = async {
         let action = match call.tool {
             ToolName::Link | ToolName::LinkMany => {
@@ -389,8 +419,10 @@ pub(super) async fn prepare(
         };
         plan_completed = true;
         for space_id in proposal_target_spaces(&action) {
-            if call.auth.pinned_write_space() != Some(&space_id) {
-                extra_foreign_spaces.insert(space_id);
+            if call.auth.pinned_write_space() != Some(&space_id)
+                && !extra_foreign_spaces.iter().any(|(sp, _)| sp == &space_id)
+            {
+                extra_foreign_spaces.insert((space_id, super::ForeignSpaceWitnessKind::Metadata));
             }
         }
         let id = proposal_id(&binding.thread, call_id, &action)?;
@@ -446,15 +478,9 @@ pub(super) async fn prepare(
                 if let Some((ref space_id, kind)) = touched_foreign {
                     call.witness_foreign_space_error(space_id, kind)?;
                 }
-                for space_id in &extra_foreign_spaces {
-                    if touched_foreign
-                        .as_ref()
-                        .is_none_or(|(touched, _)| touched != space_id)
-                    {
-                        call.witness_foreign_space_error(
-                            space_id,
-                            super::ForeignSpaceWitnessKind::Metadata,
-                        )?;
+                for (space_id, kind) in &extra_foreign_spaces {
+                    if touched_foreign.as_ref() != Some(&(space_id.clone(), *kind)) {
+                        call.witness_foreign_space_error(space_id, *kind)?;
                     }
                 }
             } else {

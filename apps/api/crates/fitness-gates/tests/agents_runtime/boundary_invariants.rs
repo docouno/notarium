@@ -4765,10 +4765,11 @@ async fn exercise_authored_link_sec7_a_to_e(
         );
         assert!(
             fprop_egress
-                .space_metadata
+                .skill_spaces
                 .contains(&consented_shared.history.space_id)
+                && fprop_egress.space_metadata.is_empty()
                 && fprop_egress.notes.is_empty(),
-            "pg={pg}: foreign proposal rejection must emit Space-level space_metadata witness only, got {fprop_egress:?}"
+            "pg={pg}: foreign Skill proposal rejection must emit Space-level skill_spaces witness only, got {fprop_egress:?}"
         );
 
         // Project-targeted proposal addressing `<instance-slug>/<proj>` must fail
@@ -7484,7 +7485,7 @@ async fn exercise_ability_egress_step_1_to_3(
         .unwrap();
 
     // 2. Proposals (`edit_note` and `link`) targeting an `Instance` Skill note must
-    //    fail `AbilityWriteForbidden` and emit `space_metadata(Instance)` with ZERO external taint.
+    //    fail `AbilityWriteForbidden` and emit `skill_spaces(Instance)` with ZERO external taint.
     //    Seed each personal run with `TAINT_SECRET_CONTENT` only (`is_tainted() == true` so
     //    `call_personal_tool` enters `proposals::prepare`, while `has_external_read() == false`).
     let inst_prop_thread =
@@ -7592,8 +7593,8 @@ async fn exercise_ability_egress_step_1_to_3(
             "pg={pg}: {tool} proposal targeting Instance Skill must fail AbilityWriteForbidden, got {err:?}"
         );
         assert!(
-            egress.space_metadata.contains(inst_space_id),
-            "pg={pg}: {tool} proposal targeting Instance Skill must emit space_metadata(Instance), got {egress:?}"
+            egress.skill_spaces.contains(inst_space_id) && egress.space_metadata.is_empty(),
+            "pg={pg}: {tool} proposal targeting Instance Skill must emit skill_spaces(Instance) only, got {egress:?}"
         );
         assert!(
             !inst_run.taint().has_external_read(),

@@ -650,9 +650,14 @@ starts (`name = NULL`) open a fresh session per command key. Named sessions
 share a unique account-wide `(owner_id, name)` namespace, so `get_episode_by_name`,
 named `StartEpisode` (`EpisodeSelector::Name` / `EpisodeSelector::New { name: Some(_) }`),
 and `update_episode(EpisodeMutation::Full { name: Some(_), .. })` require an
-unnarrowed account-wide credential with at least one readable non-Instance Space
-(rejecting Space-narrowed, project-pinned, `Keeper`, `InAppProvider`, and `Shared`
-`AgentRun` callers uniformly with `ResourceNotFound` before querying `agent_sessions`).
+unnarrowed account-wide credential with at least one readable non-Instance Space:
+`get_episode_by_name` rejects Space-narrowed, project-pinned, `Keeper`,
+`InAppProvider`, and `Shared` `AgentRun` callers with `ResourceNotFound` before
+querying `agent_sessions`, whereas named `StartEpisode` and
+`update_episode(EpisodeMutation::Full { name: Some(_), .. })` reject non-external
+principals (`Keeper`, `InAppProvider`, and non-external `AgentRun`) with
+`AccessDenied` and Space-narrowed, project-pinned, or `Shared` external callers
+with `ResourceNotFound` before querying `agent_sessions`.
 For admitted account-wide callers, `get_episode_by_name` performs an indexed O(1)
 lookup by `(owner_id, name)` returning `Ok(None)` when absent, and `StartEpisode`
 binds an explicit `active_role` atomically inside the same episode write transaction

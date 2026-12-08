@@ -76,6 +76,7 @@ pub struct ControlService {
     installation: InstallationId,
     outbox_delivery: Arc<tokio::sync::Semaphore>,
     outbox_waiters: Arc<tokio::sync::Semaphore>,
+    telemetry_cleanup_cursor: std::sync::atomic::AtomicUsize,
     shutdown: Cancellation,
 }
 impl Drop for ControlService {
@@ -131,6 +132,7 @@ impl ControlService {
             outbox_waiters: Arc::new(tokio::sync::Semaphore::new(
                 outbox::MAX_QUEUED_REVOCATION_WAITERS,
             )),
+            telemetry_cleanup_cursor: std::sync::atomic::AtomicUsize::new(0),
             shutdown: Cancellation::default(),
         };
         service.resume_pending_spaces(&operation).await?;

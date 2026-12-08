@@ -615,7 +615,7 @@ async fn oldest_prefix(
                             let mut depth_ancestors: std::collections::BTreeMap<i32, Option<i64>> =
                                 std::collections::BTreeMap::new();
                             depth_ancestors.insert(leaf_depth, Some(request.leaf.get() as i64));
-                            let mut spine_loaded = false;
+                            let mut spine_cached_floor: Option<i32> = None;
                             let mut candidate_pages = 0usize;
                             let mut fast_aborted = false;
                             loop {
@@ -684,11 +684,13 @@ async fn oldest_prefix(
                                         needed_depths.insert(cand_depth);
                                     }
                                 }
-                                // Load the mod-256 spine once when probing multiple distinct
-                                // depths, then resolve all uncached depths on this page in a
-                                // single batched CTE query (<= 16 hops each, 1 RTT per page).
+                                // Extend the mod-256 spine lazily down to the lowest depth needed
+                                // on this page (O((leaf_depth - min_needed) / 256) hops), then
+                                // resolve all uncached depths in one batched CTE query.
                                 if !needed_depths.is_empty() {
-                                    if !spine_loaded
+                                    let min_needed = needed_depths.first().copied().unwrap_or(0);
+                                    let needed_floor = (min_needed.max(0) / 256) * 256;
+                                    if spine_cached_floor.is_none_or(|f| f > needed_floor)
                                         && (needed_depths.len() > 1 || candidate_pages > 1)
                                     {
                                         deadline.remaining(&budget)?;
@@ -698,8 +700,9 @@ async fn oldest_prefix(
                                             &request.thread,
                                             request.leaf,
                                             leaf_depth,
+                                            min_needed,
                                             &mut depth_ancestors,
-                                            &mut spine_loaded,
+                                            &mut spine_cached_floor,
                                         )
                                         .await?;
                                     }
@@ -867,24 +870,60 @@ async fn oldest_prefix(
                                 loop {
                                     deadline.remaining(&budget)?;
                                     let is_first_band = band_depth == through_depth;
+                                    if !is_first_band && band_depth < leaf_depth {
+                                        let desired_floor = band_depth.max(0);
+                                        let desired_aligned = (desired_floor / 256) * 256;
+                                        if spine_cached_floor.is_none_or(|f| f > desired_aligned) {
+                                            ensure_leaf_spine_cached_tx(
+                                                tx,
+                                                &scope.space_id,
+                                                &request.thread,
+                                                request.leaf,
+                                                leaf_depth,
+                                                desired_floor,
+                                                &mut depth_ancestors,
+                                                &mut spine_cached_floor,
+                                            )
+                                            .await?;
+                                        }
+                                    }
+                                    // Fast-forward past `band_floor` in memory using already-cached
+                                    // spine ancestors (entry_seq increases strictly with branch_depth
+                                    // along any single branch).
+                                    if band_floor > ThreadEntrySeq::ZERO && band_depth < leaf_depth
+                                    {
+                                        let floor_raw = band_floor.get() as i64;
+                                        if let Some(skipped_depth) = depth_ancestors
+                                            .range((band_depth + 1)..=leaf_depth)
+                                            .filter_map(|(&d, seq)| {
+                                                seq.and_then(|s| (s <= floor_raw).then_some(d))
+                                            })
+                                            .next_back()
+                                        {
+                                            band_depth = skipped_depth;
+                                        }
+                                    }
                                     let step = if is_first_band {
                                         ((limit as i32) + 64).min(MAX_PREFIX_SCAN_CHUNK)
                                     } else {
                                         MAX_PREFIX_SCAN_CHUNK
                                     };
-                                    let target_depth =
+                                    let mut target_depth =
                                         band_depth.saturating_add(step).min(leaf_depth);
-                                    if !is_first_band && !spine_loaded && target_depth < leaf_depth {
-                                        ensure_leaf_spine_cached_tx(
-                                            tx,
-                                            &scope.space_id,
-                                            &request.thread,
-                                            request.leaf,
-                                            leaf_depth,
-                                            &mut depth_ancestors,
-                                            &mut spine_loaded,
-                                        )
-                                        .await?;
+                                    // Align subsequent band boundaries onto cached mod-256 spine
+                                    // nodes (step in [257, 512] <= MAX_PREFIX_SCAN_CHUNK) to avoid
+                                    // per-band ancestor jump SQL calls.
+                                    if !is_first_band
+                                        && target_depth < leaf_depth
+                                        && !depth_ancestors.contains_key(&target_depth)
+                                    {
+                                        let snapped = ((band_depth.max(0) / 256) + 2) * 256;
+                                        if snapped > band_depth
+                                            && snapped < leaf_depth
+                                            && depth_ancestors.contains_key(&snapped)
+                                        {
+                                            target_depth = snapped;
+                                        }
                                     }
                                     let anchor = if target_depth >= leaf_depth {
                                         request.leaf
@@ -1209,55 +1248,81 @@ pub(super) async fn hydrated_prefix(
     })
 }
 
-/// Populates `depth_ancestors` with every mod-256 ancestor along `leaf`'s spine
-/// in a single SQL walk (`O(leaf_depth / 256)` hops total) so subsequent depth
-/// probes and band jumps cost at most `<= 16` `anc_16_seq` hops each.
+/// Lazily extends `depth_ancestors` along `leaf`'s mod-256 spine down to
+/// `min_depth` (`O((start_depth - target_floor) / 256)` hops) so deep threads
+/// with recent checkpoints avoid walking all the way to depth 0 while still
+/// guaranteeing `<= 16` `anc_16_seq` hops for every probed depth above `min_depth`.
+#[allow(clippy::too_many_arguments)]
 async fn ensure_leaf_spine_cached_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     thread_id: &ChatThreadId,
     leaf: ThreadEntrySeq,
     leaf_depth: i32,
+    min_depth: i32,
     depth_ancestors: &mut std::collections::BTreeMap<i32, Option<i64>>,
-    spine_loaded: &mut bool,
+    spine_cached_floor: &mut Option<i32>,
 ) -> Result<(), PortError> {
-    if *spine_loaded || leaf_depth < 256 {
-        *spine_loaded = true;
+    if leaf_depth < 256 {
+        *spine_cached_floor = Some(0);
         return Ok(());
     }
-    *spine_loaded = true;
-    let aligned_depth = (leaf_depth / 256) * 256;
-    let aligned_seq = if aligned_depth == leaf_depth {
-        leaf.get() as i64
-    } else if let Some(&cached) = depth_ancestors.get(&aligned_depth) {
-        let Some(seq) = cached else {
-            return Ok(());
-        };
-        seq
+    let target_floor = (min_depth.max(0) / 256) * 256;
+    if spine_cached_floor.is_some_and(|cached| cached <= target_floor) {
+        return Ok(());
+    }
+    let (start_depth, start_seq) = if let Some(prev_floor) = *spine_cached_floor
+        && prev_floor > target_floor
+        && let Some(Some(prev_seq)) = depth_ancestors.get(&prev_floor).copied()
+    {
+        (prev_floor, prev_seq)
     } else {
-        let Some(seq) = super::jump_to_ancestor_at_depth_tx(
-            tx,
-            space_id,
-            thread_id,
-            leaf,
-            aligned_depth as u32,
-        )
-        .await?
-        else {
-            return Ok(());
+        let aligned_depth = (leaf_depth / 256) * 256;
+        let aligned_seq = if aligned_depth == leaf_depth {
+            leaf.get() as i64
+        } else if let Some(&cached) = depth_ancestors.get(&aligned_depth) {
+            let Some(seq) = cached else {
+                return Ok(());
+            };
+            seq
+        } else {
+            let Some(seq) = super::jump_to_ancestor_at_depth_tx(
+                tx,
+                space_id,
+                thread_id,
+                leaf,
+                aligned_depth as u32,
+            )
+            .await?
+            else {
+                return Ok(());
+            };
+            let raw = seq.get() as i64;
+            depth_ancestors.insert(aligned_depth, Some(raw));
+            raw
         };
-        let raw = seq.get() as i64;
-        depth_ancestors.insert(aligned_depth, Some(raw));
-        raw
+        (aligned_depth, aligned_seq)
     };
-    if let Some(spine_edges) =
-        super::walk_anc_256_spine_tx(tx, space_id, thread_id, &[aligned_seq], 0).await?
+    if start_depth <= target_floor {
+        *spine_cached_floor = Some(start_depth);
+        return Ok(());
+    }
+    if let Some(spine_edges) = super::walk_anc_256_spine_tx(
+        tx,
+        space_id,
+        thread_id,
+        &[start_seq],
+        target_floor as u32,
+        None,
+    )
+    .await?
     {
         for (seq, (depth, _)) in spine_edges {
             if let Ok(d_i32) = i32::try_from(depth) {
                 depth_ancestors.entry(d_i32).or_insert(Some(seq));
             }
         }
+        *spine_cached_floor = Some(target_floor);
     }
     Ok(())
 }

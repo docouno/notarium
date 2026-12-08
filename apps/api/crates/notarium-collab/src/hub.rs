@@ -453,7 +453,20 @@ impl CollabHub {
                     error
                 }
             })?;
+            if budget.cancellation.is_cancelled() {
+                return Err(shutdown_cancelled_error(
+                    b"collab_shutdown_recovery",
+                    any_room_started_close,
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(shutdown_deadline_error(
+                    b"collab_shutdown_recovery",
+                    any_room_started_close,
+                ));
+            }
             remaining.remaining = deadline.saturating_duration_since(Instant::now());
+            any_room_started_close = true;
             match await_bounded(
                 &budget.cancellation,
                 deadline,
@@ -461,21 +474,12 @@ impl CollabHub {
                 self.0.recover_unhosted(&remaining, &scope, &note),
             )
             .await
-            .map_err(|error| {
-                if any_room_started_close {
-                    upgrade_effect_unknown(error)
-                } else {
-                    error
-                }
-            })? {
+            .map_err(upgrade_effect_unknown)?
+            {
                 Ok(_) => {}
                 Err(error) if crate::room::scope_has_changed(&error) => {}
                 Err(error) => {
-                    return Err(if any_room_started_close {
-                        upgrade_effect_unknown(error)
-                    } else {
-                        error
-                    });
+                    return Err(upgrade_effect_unknown(error));
                 }
             }
             self.0.clear_unsettled(&scope, &note);
@@ -2282,6 +2286,8 @@ fn upgrade_effect_unknown(error: PortError) -> PortError {
     match error {
         PortError::Cancelled(failure) => PortError::Cancelled(upgrade(failure)),
         PortError::DeadlineExceeded(failure) => PortError::DeadlineExceeded(upgrade(failure)),
+        PortError::Unavailable(failure) => PortError::Unavailable(upgrade(failure)),
+        PortError::Internal(failure) => PortError::Internal(upgrade(failure)),
         other => other,
     }
 }
@@ -2576,11 +2582,30 @@ mod tests {
         let detached = RoomHandle::detached_for_test(scope, note, Arc::clone(&hub.0.owner));
         hub.0.room_started(&detached);
 
+        // Pre-start cancelled shutdown must still report CommitEffect::NotCommitted.
+        let pre_cancelled = hub.0.budget();
+        pre_cancelled.cancellation.cancel();
+        match hub.shutdown(&pre_cancelled).await.unwrap_err() {
+            PortError::Cancelled(failure) => {
+                assert_eq!(
+                    failure.effect(),
+                    CommitEffect::NotCommitted,
+                    "pre-start cancelled shutdown has not initiated any room close"
+                );
+            }
+            other => panic!("expected Cancelled before room close start, got {other:?}"),
+        }
+
         let mut short_budget = hub.0.budget();
         short_budget.remaining = Duration::from_millis(25);
         let err = hub.shutdown(&short_budget).await.unwrap_err();
         match err {
             PortError::DeadlineExceeded(failure) => {
+                assert_eq!(
+                    failure.effect(),
+                    CommitEffect::Unknown,
+                    "timeout after starting room shutdown must report CommitEffect::Unknown"
+                );
                 assert_eq!(
                     failure.diagnostic_ref(),
                     ContentDigest::from_bytes(

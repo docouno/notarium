@@ -1713,6 +1713,9 @@ async fn local_cas_startup_gc_preserves_blobs_committed_after_older_sqlite_snaps
     let (store_a2, runtime_a2) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
         .await
         .unwrap();
+    let note_2_digest = ContentDigest::from_bytes(
+        *blake3::hash(b"# Snap Two\n\nafter-snapshot-must-survive\n").as_bytes(),
+    );
     store_a2
         .create_note(
             owner_ctx.clone(),
@@ -1736,18 +1739,53 @@ async fn local_cas_startup_gc_preserves_blobs_committed_after_older_sqlite_snaps
         )
         .await
         .unwrap();
+    let note_2_pub = store_a2
+        .active_blob_publication_id_for_test(&scope.space_id, note_2_digest)
+        .await
+        .unwrap()
+        .expect("committed note_2 must have an active publication_id");
     runtime_a2.shutdown().await.unwrap();
 
-    // Opening the older SQLite snapshot against the live CAS must NOT unlink note_2's blob.
+    // Simulate a crash right after SQLite COMMIT of note_2, before best-effort
+    // `.inflight` cleanup ran, by restoring note_2's session-scoped `.inflight`
+    // marker with `sql_a`'s recorded `open_session_id`.
+    let live_session_id: String = {
+        let mut raw = sql_a.open_raw_sqlite().await;
+        let sid: String =
+            sqlx::query_scalar("SELECT open_session_id FROM schema_meta WHERE singleton_id = 1")
+                .fetch_one(&mut raw)
+                .await
+                .unwrap();
+        let _ = sqlx::Connection::close(raw).await;
+        sid
+    };
+    let inflight_path = blob_a.data_root().root().join(format!(
+        "blobs/.staging/pub.{}.{note_2_pub}.inflight",
+        scope.space_id.as_str()
+    ));
+    fs::create_dir_all(inflight_path.parent().unwrap()).unwrap();
+    fs::write(&inflight_path, live_session_id.as_bytes()).unwrap();
+
+    // Opening the older SQLite snapshot against the live CAS must NOT unlink
+    // note_2's blob or clear its `.inflight` marker (its open_session_id differs).
     let (_snap_store, snap_rt) = CanonicalRuntime::open(make_pair(&sql_snap, &blob_a))
         .await
         .expect("opening older SQLite snapshot against paired CAS succeeds");
     snap_rt.shutdown().await.unwrap();
+    assert!(
+        inflight_path.is_file(),
+        "older SQLite snapshot open must preserve unresolved foreign-session .inflight marker"
+    );
 
-    // Returning to the up-to-date SQLite DB must still read BOTH note_1 and note_2 cleanly.
+    // Returning to the up-to-date SQLite DB must still read BOTH note_1 and note_2 cleanly,
+    // and resolve note_2's leftover `.inflight` marker now that SQLite confirms commitment.
     let (live_store, live_rt) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
         .await
         .expect("reopening up-to-date SQLite DB after snapshot open succeeds");
+    assert!(
+        !inflight_path.exists(),
+        "reopening live SQLite DB must clear resolved .inflight marker for committed note_2"
+    );
     for (id, expected) in [
         (note_1, "# Snap One\n\nbefore-snapshot\n"),
         (note_2, "# Snap Two\n\nafter-snapshot-must-survive\n"),

@@ -679,22 +679,38 @@ async fn directory(
     if path.is_empty() {
         return Ok(Some(home));
     }
-    // Resolve project-relative paths first so live subfolders inside the
-    // selected project (including a child folder whose slug matches the
-    // project's own path, e.g. `p/p` addressed as `path = "p"`) are never
-    // shadowed by stripping the project prefix or an older Space-relative alias.
+    // Prefer live canonical paths over stale aliases: check live project-relative
+    // first (so `p/p` addressed as `path = "p"` wins over stripping the prefix),
+    // then live Space-relative after stripping the project prefix, and only fall
+    // back to alias matches (project-relative, stripped, then whole-Space) if no
+    // live path matched.
+    let expected_rel = corpus::join_folder_path(&home.path, path);
+    let mut project_alias: Option<FolderSnapshot> = None;
     if let Some(folder) = engine
         .resolve_folder_path(call.refresh_space(scope)?, base.clone(), path.to_owned())
         .await?
     {
-        return Ok(Some(folder));
+        if corpus::same_folder_path(&folder.path, &expected_rel) {
+            return Ok(Some(folder));
+        }
+        project_alias = Some(folder);
     }
 
-    if let Some(relative) = corpus::strip_folder_prefix(path, &home.path)
-        && let Some(folder) = engine
+    let mut stripped_alias: Option<FolderSnapshot> = None;
+    if let Some(relative) = corpus::strip_folder_prefix(path, &home.path) {
+        let expected_stripped = corpus::join_folder_path(&home.path, &relative);
+        if let Some(folder) = engine
             .resolve_folder_path(call.refresh_space(scope)?, base, relative)
             .await?
-    {
+        {
+            if corpus::same_folder_path(&folder.path, &expected_stripped) {
+                return Ok(Some(folder));
+            }
+            stripped_alias = Some(folder);
+        }
+    }
+
+    if let Some(folder) = project_alias.or(stripped_alias) {
         return Ok(Some(folder));
     }
 

@@ -217,18 +217,19 @@ async fn board_continuation_handles_more_than_200_unranked_candidates_without_in
         key,
     };
 
-    // Seed 450 ranked cards + 25 genuinely unranked cards in the same "todo" column:
-    // 1. Create and rank all 450 cards in `todo` FIRST (so `move_board_card` never
+    // Seed 600 ranked cards + 25 genuinely unranked cards in the same "todo" column:
+    // 1. Create and rank all 600 cards in `todo` FIRST (so `move_board_card` never
     //    materializes ranks onto the later unranked cards).
     // 2. Create 25 unranked cards in `todo` AFTER ranking completes (0 rows in `board_ranks`).
-    // 3. Edit the 450 ranked cards' bodies (`edit_note`, preserving `status: todo`) so every
+    // 3. Edit the 600 ranked cards' bodies (`edit_note`, preserving `status: todo`) so every
     //    ranked card has a NEWER `updated_at` than every unranked card.
-    // Paginating at `limit = 20` drives `continued_unranked_window` past `verified_ordinary_window`
-    // and past `while scanned < remaining` with `232 > 200` candidates (207 ranked + 25 unranked),
-    // exercising BOTH multi-batch `UNRANKED_BATCH = 200` fallback chunks (chunk 1 = 200 ranked,
-    // chunk 2 = 7 ranked + 25 unranked) AND ordinary-cursor continuation; paginating at
-    // `limit = 200` also exercises `verified_ordinary_window` at `preview_limit = 402`.
-    const RANKED_COUNT: usize = 450;
+    // Paginating at `limit = 20` hits Page 31 (`after = ranked #600`, `candidates = 625`),
+    // exiting `while scanned < remaining` after `21+42+126+200 = 389` ranks with `236 > 200`
+    // candidates (211 ranked + 25 unranked), exercising 2 fallback `UNRANKED_BATCH = 200`
+    // chunks AND ordinary-cursor continuation; paginating at `limit = 200` hits Page 4
+    // (`after = ranked #600`, `capacity = 201`), exercising BOTH `verified_ordinary_window`
+    // at exact `preview_limit = 402` AND 2 fallback chunks (`225 > 200`).
+    const RANKED_COUNT: usize = 600;
     const UNRANKED_COUNT: usize = 25;
     let runtime = ProjectorRuntime::start_sqlite(
         store.clone(),
@@ -300,7 +301,7 @@ async fn board_continuation_handles_more_than_200_unranked_candidates_without_in
         unranked_ids.insert(card.note);
     }
 
-    // Touch the 450 ranked cards' bodies (never calling `move_board_card`) so all 450
+    // Touch the 600 ranked cards' bodies (never calling `move_board_card`) so all 600
     // ranked cards sort ahead of the 25 unranked cards in `header_window` (`updated_at DESC`),
     // forcing `continued_unranked_window` into its multi-batch (`> 200`) fallback loop.
     for (idx, (note_id, old_carrier)) in ranked_after_move.into_iter().enumerate() {
@@ -341,7 +342,7 @@ async fn board_continuation_handles_more_than_200_unranked_candidates_without_in
         .unwrap();
     assert_eq!(
         ranked_row_count, RANKED_COUNT as i64,
-        "only the 450 explicitly moved cards may have view_rank_overlays rows; unranked cards must stay unranked"
+        "only the 600 explicitly moved cards may have view_rank_overlays rows; unranked cards must stay unranked"
     );
 
     // Paginate at `limit = 20` (hits multi-batch >200 fallback + ordinary-cursor continuation)

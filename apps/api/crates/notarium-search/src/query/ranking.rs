@@ -364,11 +364,11 @@ async fn resolve_recipient_visits<'a>(
         }
     }
     let mut layer_claimed: Vec<HashSet<u32>> = vec![HashSet::new(); seed_count];
-    let mut prefetched: HashMap<NoteId, Option<notarium_core::classes::SearchMetadata>> =
-        HashMap::new();
+    let mut prefetched: HashMap<NoteId, super::hydrate::PrefetchedCandidate> = HashMap::new();
     let mut truncated = false;
     let mut min_prefetch: usize = 0;
     while !pending.is_empty() {
+        admission.clock.remaining()?;
         if *remaining > 0 {
             let mut batch_ids: Vec<NoteId> = Vec::new();
             let mut batch_seen: HashSet<&NoteId> = HashSet::new();
@@ -462,13 +462,13 @@ async fn resolve_recipient_visits<'a>(
                     claimed.insert(idx);
                     out.push((*node, note.clone()));
                 }
-                if checked_this_round >= target_step {
+                if checked_this_round >= target_step && *remaining > 0 {
                     break;
                 }
             }
             let remaining_slots = usize::from(GRAPH_FANOUT).saturating_sub(out.len());
             let rest = &page[consumed..];
-            if !rest.is_empty() && remaining_slots > 0 && *remaining > 0 {
+            if !rest.is_empty() && remaining_slots > 0 {
                 next_pending.push((visit_idx, seed_idx, rest, remaining_slots));
             }
         }

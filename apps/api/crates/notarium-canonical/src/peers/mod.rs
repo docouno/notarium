@@ -1705,39 +1705,125 @@ const PG_JOB_PROGRESS_DIGEST_SQL: &str = "SELECT required_classes_mask, progress
      WHERE space_id = $1
      ORDER BY required_classes_mask ASC";
 
-const SQLITE_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM (
-         SELECT job_id, created_seq FROM (
-             SELECT job_id, created_seq FROM content_jobs
-             WHERE space_id = ?1 AND state = 'queued'
-             ORDER BY created_seq ASC, job_id ASC
-             LIMIT 1
-         )
-         UNION ALL
-         SELECT job_id, created_seq FROM (
-             SELECT job_id, created_seq FROM content_jobs INDEXED BY idx_content_jobs_running_lease
-             WHERE space_id = ?1 AND state = 'running'
-               AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?2
-             ORDER BY created_seq ASC, job_id ASC
-             LIMIT 1
-         )
-     )
+const EXPIRED_LEASE_PROBE_LIMIT: usize = 65;
+
+const SQLITE_CLAIM_QUEUED_SQL: &str = "SELECT job_id, created_seq FROM content_jobs
+     WHERE space_id = ?1 AND state = 'queued'
      ORDER BY created_seq ASC, job_id ASC
      LIMIT 1";
 
-const PG_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM (
-         (SELECT job_id, created_seq FROM content_jobs
-          WHERE space_id = $1 AND state = 'queued'
-          ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
-          LIMIT 1)
-         UNION ALL
-         (SELECT job_id, created_seq FROM content_jobs
-          WHERE space_id = $1 AND state = 'running'
-            AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2
-          ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
-          LIMIT 1)
-     ) AS claim_candidates
+const SQLITE_CLAIM_EXPIRED_PROBE_SQL: &str =
+    "SELECT job_id, created_seq FROM content_jobs INDEXED BY idx_content_jobs_running_lease
+     WHERE space_id = ?1 AND state = 'running'
+       AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?2
+     ORDER BY lease_until_ms ASC, created_seq ASC, job_id ASC
+     LIMIT 65";
+
+const SQLITE_CLAIM_EXPIRED_FIFO_SQL: &str =
+    "SELECT job_id, created_seq FROM content_jobs INDEXED BY idx_content_jobs_running_created
+     WHERE space_id = ?1 AND state = 'running'
+       AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?2
+       AND created_seq <= ?3
+     ORDER BY created_seq ASC, job_id ASC
+     LIMIT 1";
+
+const PG_CLAIM_QUEUED_SQL: &str = "SELECT job_id, created_seq FROM content_jobs
+     WHERE space_id = $1 AND state = 'queued'
      ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
      LIMIT 1";
+
+const PG_CLAIM_EXPIRED_PROBE_SQL: &str = "SELECT job_id, created_seq FROM content_jobs
+     WHERE space_id = $1 AND state = 'running'
+       AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2
+     ORDER BY lease_until_ms ASC, created_seq ASC, job_id COLLATE \"C\" ASC
+     LIMIT 65";
+
+const PG_CLAIM_EXPIRED_FIFO_SQL: &str = "SELECT job_id, created_seq FROM content_jobs
+     WHERE space_id = $1 AND state = 'running'
+       AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2
+       AND created_seq <= $3
+     ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
+     LIMIT 1";
+
+/// Adaptive O(1) FIFO selection across queued jobs and expired running leases:
+/// 1. Seek oldest queued job via `idx_content_jobs_queued`.
+/// 2. Probe up to `EXPIRED_LEASE_PROBE_LIMIT` (65) expired running jobs via
+///    `idx_content_jobs_running_lease` (`O(1)` when 0..64 leases are expired,
+///    regardless of how many live running jobs exist).
+/// 3. Only if an outage backlog produces >= 65 expired running jobs, seek the
+///    oldest expired job in exact `(created_seq, job_id)` FIFO order via
+///    `idx_content_jobs_running_created` (bounded by the queued candidate's
+///    `created_seq` when present).
+async fn select_claim_next_job_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    now_ms: i64,
+    is_read_probe: bool,
+) -> Result<Option<String>, PortError> {
+    let map_pg = |stage: &'static str, err: sqlx::Error| {
+        if is_read_probe {
+            crate::runtime::pg_read_error(stage, err)
+        } else {
+            internal_not_committed(stage, err.to_string())
+        }
+    };
+    let queued: Option<(String, i64)> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(SQLITE_CLAIM_QUEUED_SQL)
+            .bind(space_id.as_str())
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_claim_queued", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_as(PG_CLAIM_QUEUED_SQL)
+            .bind(space_id.as_str())
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| map_pg("pg_claim_queued", err))?,
+    };
+    let expired_probe: Vec<(String, i64)> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(SQLITE_CLAIM_EXPIRED_PROBE_SQL)
+            .bind(space_id.as_str())
+            .bind(now_ms)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_claim_expired_probe", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_as(PG_CLAIM_EXPIRED_PROBE_SQL)
+            .bind(space_id.as_str())
+            .bind(now_ms)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| map_pg("pg_claim_expired_probe", err))?,
+    };
+    let expired: Option<(String, i64)> = if expired_probe.len() < EXPIRED_LEASE_PROBE_LIMIT {
+        expired_probe
+            .into_iter()
+            .min_by(|(ja, sa), (jb, sb)| sa.cmp(sb).then_with(|| ja.cmp(jb)))
+    } else {
+        let max_seq = queued.as_ref().map_or(i64::MAX, |(_, seq)| *seq);
+        match tx {
+            BackendConn::Sqlite(conn) => sqlx::query_as(SQLITE_CLAIM_EXPIRED_FIFO_SQL)
+                .bind(space_id.as_str())
+                .bind(now_ms)
+                .bind(max_seq)
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_claim_expired_fifo", err.to_string())
+                })?,
+            BackendConn::Postgres(conn) => sqlx::query_as(PG_CLAIM_EXPIRED_FIFO_SQL)
+                .bind(space_id.as_str())
+                .bind(now_ms)
+                .bind(max_seq)
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(|err| map_pg("pg_claim_expired_fifo", err))?,
+        }
+    };
+    Ok([queued, expired]
+        .into_iter()
+        .flatten()
+        .min_by(|(ja, sa), (jb, sb)| sa.cmp(sb).then_with(|| ja.cmp(jb)))
+        .map(|(job_id, _)| job_id))
+}
 
 /// Heartbeats can change the visible progress of a running job without a SpaceSeq.
 /// Read the O(1) (at most 32 mask buckets) per-Space progress version table and
@@ -2045,6 +2131,7 @@ fn push_pg_jobs_page_sql(
         qb.push_bind(space_id);
         qb.push(
             " AND cj.job_id = w.job_id
+                  LIMIT 1
               ) cj ON TRUE
               ORDER BY w.created_seq DESC, w.job_id COLLATE \"C\" ASC",
         );
@@ -2203,25 +2290,49 @@ impl CanonicalStore {
             Box::pin(async move {
                 match tx {
                     BackendConn::Sqlite(conn) => {
-                        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("EXPLAIN QUERY PLAN ");
-                        qb.push(SQLITE_CLAIM_NEXT_JOB_SQL);
-                        let rows: Vec<(i64, i64, i64, String)> = qb
-                            .build_query_as()
+                        let mut sections = Vec::with_capacity(3);
+                        let q_rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+                            sqlx::AssertSqlSafe(format!(
+                                "EXPLAIN QUERY PLAN {SQLITE_CLAIM_QUEUED_SQL}"
+                            )),
+                        )
+                        .bind(&space_str)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_explain_claim_queued", err.to_string())
+                        })?;
+                        sections.extend(q_rows.into_iter().map(|(_, _, _, d)| d));
+
+                        let p_rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+                            sqlx::AssertSqlSafe(format!(
+                                "EXPLAIN QUERY PLAN {SQLITE_CLAIM_EXPIRED_PROBE_SQL}"
+                            )),
+                        )
+                        .bind(&space_str)
+                        .bind(now_ms)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_explain_claim_probe", err.to_string())
+                        })?;
+                        sections.extend(p_rows.into_iter().map(|(_, _, _, d)| d));
+
+                        let f_rows: Vec<(i64, i64, i64, String)> =
+                            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                                "EXPLAIN QUERY PLAN {SQLITE_CLAIM_EXPIRED_FIFO_SQL}"
+                            )))
                             .bind(&space_str)
                             .bind(now_ms)
+                            .bind(i64::MAX)
                             .fetch_all(&mut **conn)
                             .await
                             .map_err(|err| {
-                                internal_not_committed(
-                                    "sqlite_explain_claim_next_job",
-                                    err.to_string(),
-                                )
+                                internal_not_committed("sqlite_explain_claim_fifo", err.to_string())
                             })?;
-                        Ok(rows
-                            .into_iter()
-                            .map(|(_, _, _, detail)| detail)
-                            .collect::<Vec<_>>()
-                            .join("\n"))
+                        sections.extend(f_rows.into_iter().map(|(_, _, _, d)| d));
+
+                        Ok(sections.join("\n"))
                     }
                     BackendConn::Postgres(conn) => {
                         sqlx::query("SET LOCAL enable_seqscan = off")
@@ -2230,19 +2341,44 @@ impl CanonicalStore {
                             .map_err(|err| {
                                 crate::runtime::pg_read_error("pg_explain_disable_seqscan", err)
                             })?;
-                        let mut qb =
-                            sqlx::QueryBuilder::<sqlx::Postgres>::new("EXPLAIN (COSTS OFF) ");
-                        qb.push(PG_CLAIM_NEXT_JOB_SQL);
-                        let rows: Vec<String> = qb
-                            .build_query_scalar()
-                            .bind(&space_str)
-                            .bind(now_ms)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                crate::runtime::pg_read_error("pg_explain_claim_next_job", err)
-                            })?;
-                        Ok(rows.join("\n"))
+                        let mut sections = Vec::with_capacity(3);
+                        let q_rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                            "EXPLAIN (COSTS OFF) {PG_CLAIM_QUEUED_SQL}"
+                        )))
+                        .bind(&space_str)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            crate::runtime::pg_read_error("pg_explain_claim_queued", err)
+                        })?;
+                        sections.extend(q_rows);
+
+                        let p_rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                            "EXPLAIN (COSTS OFF) {PG_CLAIM_EXPIRED_PROBE_SQL}"
+                        )))
+                        .bind(&space_str)
+                        .bind(now_ms)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            crate::runtime::pg_read_error("pg_explain_claim_probe", err)
+                        })?;
+                        sections.extend(p_rows);
+
+                        let f_rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                            "EXPLAIN (COSTS OFF) {PG_CLAIM_EXPIRED_FIFO_SQL}"
+                        )))
+                        .bind(&space_str)
+                        .bind(now_ms)
+                        .bind(i64::MAX)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            crate::runtime::pg_read_error("pg_explain_claim_fifo", err)
+                        })?;
+                        sections.extend(f_rows);
+
+                        Ok(sections.join("\n"))
                     }
                 }
             })
@@ -2597,24 +2733,8 @@ async fn claim_next_job_impl(
                 Box::pin(async move {
                     let srec = load_space_record(tx, &scope_read.space_id).await?;
                     srec.scope.check(&scope_read)?;
-                    let raw_opt: Option<String> = match tx {
-                        BackendConn::Sqlite(conn) => sqlx::query_scalar(SQLITE_CLAIM_NEXT_JOB_SQL)
-                            .bind(scope_read.space_id.as_str())
-                            .bind(now_check)
-                            .fetch_optional(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("sqlite_probe_claim_job", err.to_string())
-                            })?,
-                        BackendConn::Postgres(conn) => sqlx::query_scalar(PG_CLAIM_NEXT_JOB_SQL)
-                            .bind(scope_read.space_id.as_str())
-                            .bind(now_check)
-                            .fetch_optional(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                crate::runtime::pg_read_error("pg_probe_claim_job", err)
-                            })?,
-                    };
+                    let raw_opt: Option<String> =
+                        select_claim_next_job_tx(tx, &scope_read.space_id, now_check, true).await?;
                     match raw_opt {
                         Some(s) => Ok(Some(JobId::parse(&s).map_err(|_| {
                             internal_not_committed("corrupt_claim_job_id", "invalid JobId")
@@ -2650,42 +2770,21 @@ async fn claim_next_job_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let now_ms = now_unix_ms()?;
-                let next_id_opt: Option<String> = match tx {
-                    BackendConn::Sqlite(conn) => sqlx::query_scalar(SQLITE_CLAIM_NEXT_JOB_SQL)
-                        .bind(scope_cl.space_id.as_str())
-                        .bind(now_ms)
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_select_claim_job", err.to_string())
-                        })?,
-                    BackendConn::Postgres(conn) => {
-                        let picked: Option<String> = sqlx::query_scalar(PG_CLAIM_NEXT_JOB_SQL)
-                            .bind(scope_cl.space_id.as_str())
-                            .bind(now_ms)
-                            .fetch_optional(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("pg_select_claim_job", err.to_string())
-                            })?;
-                        if let Some(ref jid) = picked {
-                            let locked: Option<String> = sqlx::query_scalar(
-                                "SELECT job_id FROM content_jobs
-                                 WHERE space_id = $1 AND job_id = $2
-                                 FOR UPDATE",
-                            )
-                            .bind(scope_cl.space_id.as_str())
-                            .bind(jid.as_str())
-                            .fetch_optional(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("pg_lock_claim_job", err.to_string())
-                            })?;
-                            locked
-                        } else {
-                            None
-                        }
-                    }
+                let picked =
+                    select_claim_next_job_tx(tx, &scope_cl.space_id, now_ms, false).await?;
+                let next_id_opt: Option<String> = match (&mut *tx, picked) {
+                    (BackendConn::Sqlite(_), picked) => picked,
+                    (BackendConn::Postgres(conn), Some(jid)) => sqlx::query_scalar(
+                        "SELECT job_id FROM content_jobs
+                         WHERE space_id = $1 AND job_id = $2
+                         FOR UPDATE",
+                    )
+                    .bind(scope_cl.space_id.as_str())
+                    .bind(jid.as_str())
+                    .fetch_optional(&mut **conn)
+                    .await
+                    .map_err(|err| internal_not_committed("pg_lock_claim_job", err.to_string()))?,
+                    (BackendConn::Postgres(_), None) => None,
                 };
 
                 let Some(jid_raw) = next_id_opt else {

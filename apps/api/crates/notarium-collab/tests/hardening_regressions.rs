@@ -1305,6 +1305,11 @@ async fn room_error_exit_drains_buffered_intercept_and_shutdown_reports_stop_tim
     match shutdown_err {
         PortError::DeadlineExceeded(failure) => {
             assert_eq!(
+                failure.effect(),
+                notarium_core::error::CommitEffect::Unknown,
+                "shutdown timeout after starting room close must report CommitEffect::Unknown"
+            );
+            assert_eq!(
                 failure.diagnostic_ref(),
                 notarium_core::ids::ContentDigest::from_bytes(
                     *blake3::hash(b"collab_hub_shutdown").as_bytes()

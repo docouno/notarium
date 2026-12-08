@@ -665,6 +665,8 @@ async fn exercise_session_relative_folder_mutations_target_the_listed_folder(pg:
     let project = FolderId::from_bytes([101; 16]);
     let in_project = FolderId::from_bytes([102; 16]);
     let in_root = FolderId::from_bytes([103; 16]);
+    let self_named = FolderId::from_bytes([109; 16]);
+    let self_named_sub = FolderId::from_bytes([110; 16]);
     for (id, parent, name, is_project) in [
         (project.clone(), None, "plans", true),
         (in_project.clone(), Some(project.clone()), "drafts", false),
@@ -673,6 +675,13 @@ async fn exercise_session_relative_folder_mutations_target_the_listed_folder(pg:
             FolderId::from_bytes([108; 16]),
             Some(project.clone()),
             "archive",
+            false,
+        ),
+        (self_named.clone(), Some(project.clone()), "plans", false),
+        (
+            self_named_sub.clone(),
+            Some(self_named.clone()),
+            "sub",
             false,
         ),
     ] {
@@ -714,7 +723,7 @@ async fn exercise_session_relative_folder_mutations_target_the_listed_folder(pg:
                     },
                     project_hint: Some(notarium_core::model::FolderRef {
                         space_id: space.scope().space_id.clone(),
-                        folder_id: project,
+                        folder_id: project.clone(),
                     }),
                     active_role: None,
                     expected_project_hint: Default::default(),
@@ -772,10 +781,90 @@ async fn exercise_session_relative_folder_mutations_target_the_listed_folder(pg:
     assert_eq!(snapshot.path, "plans/archive/published");
     let other = fixture
         .canonical
-        .resolve_folder_path(space, Some(in_root), String::new())
+        .resolve_folder_path(space.clone(), Some(in_root), String::new())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(other.path, "drafts");
+
+    // Live-first project-relative resolution: `plans/plans` (`self_named`) and
+    // `plans/plans/sub` (`self_named_sub`) win over stripping the project prefix
+    // across `list_notes` and `rename_folder`; after renaming `plans/plans` away
+    // (leaving a stale alias `plans/plans -> plans/self-moved`), live `plans`
+    // (project root) wins over the stale alias.
+    let list_self = call(
+        &fixture,
+        human,
+        109,
+        "list_notes",
+        json!({ "path": "plans", "session": episode }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(
+        list_self["folderPage"]["folderId"],
+        self_named.as_str(),
+        "live subfolder plans/plans must win over project root: {list_self}"
+    );
+    let list_self_sub = call(
+        &fixture,
+        human,
+        110,
+        "list_notes",
+        json!({ "path": "plans/plans/sub", "session": episode }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(
+        list_self_sub["folderPage"]["folderId"],
+        self_named_sub.as_str(),
+        "live Space-relative plans/plans/sub must resolve cleanly: {list_self_sub}"
+    );
+    let rename_self = call(
+        &fixture,
+        human,
+        111,
+        "rename_folder",
+        json!({ "folder": "plans", "name": "self-moved", "session": episode }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(rename_self["folderId"], self_named.as_str());
+    let list_root_after_alias = call(
+        &fixture,
+        human,
+        112,
+        "list_notes",
+        json!({ "path": "plans", "session": episode }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(
+        list_root_after_alias["folderPage"]["folderId"],
+        project.as_str(),
+        "live project root must win over stale plans/plans alias: {list_root_after_alias}"
+    );
+    let move_self = call(
+        &fixture,
+        human,
+        113,
+        "move_folder",
+        json!({ "folder": "plans/self-moved", "toFolder": "archive", "session": episode }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(move_self["folderId"], self_named.as_str());
+    let moved_snap = fixture
+        .canonical
+        .resolve_folder_path(space, Some(self_named), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved_snap.path, "plans/archive/self-moved");
     fixture.close().await;
 }

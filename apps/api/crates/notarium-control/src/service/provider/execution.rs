@@ -38,10 +38,11 @@ fn cancelled(effect: CommitEffect) -> PortError {
 impl Runtime {
     pub fn new(mut call: CallBudget) -> Self {
         call.remaining = call.remaining.min(Duration::from_secs(120));
+        let cancelled = call.cancellation.child();
         Self {
             request: call.request.clone(),
             budget: OperationBudget::new(call),
-            cancelled: Cancellation::default(),
+            cancelled,
         }
     }
     pub fn check(&self, effect: CommitEffect) -> Result<(), PortError> {

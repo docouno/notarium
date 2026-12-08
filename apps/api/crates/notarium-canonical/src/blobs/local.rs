@@ -153,6 +153,8 @@ pub struct DeferredLocalTempFile {
     staging_dir: Arc<PinnedDir>,
     shard_dir: Arc<PinnedDir>,
     free_slots: Arc<Mutex<Vec<u32>>>,
+    op_gate: Arc<tokio::sync::RwLock<bool>>,
+    open_session_id: Option<String>,
     slot: Option<u32>,
     tmp_file: Option<cap_std::fs::File>,
     tmp_name: String,
@@ -193,10 +195,22 @@ impl DeferredLocalTempFile {
         let inflight_name = inflight_marker_name(&self.space_id, &self.publication_id);
         let mut opts = cap_std::fs::OpenOptions::new();
         opts.write(true).create_new(true).follow(FollowSymlinks::No);
-        self.staging_dir
+        let mut marker = self
+            .staging_dir
             .dir
             .open_with(&inflight_name, &opts)
             .map_err(|err| internal_not_committed("local_cas_inflight_create", err.to_string()))?;
+        if let Some(session_id) = self.open_session_id.as_deref()
+            && let Err(err) = marker.write_all(session_id.as_bytes())
+        {
+            drop(marker);
+            let _ = self.staging_dir.dir.remove_file(&inflight_name);
+            return Err(internal_not_committed(
+                "local_cas_inflight_write",
+                err.to_string(),
+            ));
+        }
+        drop(marker);
         if let Err(err) =
             self.staging_dir
                 .dir
@@ -213,7 +227,10 @@ impl DeferredLocalTempFile {
 impl Drop for DeferredLocalTempFile {
     fn drop(&mut self) {
         self.tmp_file.take();
-        if !self.published {
+        if !self.published
+            && let Ok(closed) = self.op_gate.try_read()
+            && !*closed
+        {
             let _ = self.staging_dir.dir.remove_file(&self.tmp_name);
         }
         if let Some(slot) = self.slot.take() {
@@ -329,6 +346,8 @@ pub struct LocalBlobStore {
     root_dir: Arc<PinnedDir>,
     free_staging_slots: Arc<Mutex<Vec<u32>>>,
     dir_cache: StdRwLock<HashMap<String, Arc<PinnedDir>>>,
+    open_session_id: StdRwLock<Option<String>>,
+    op_gate: Arc<tokio::sync::RwLock<bool>>,
     next_staging_seq: AtomicU64,
     staging_nonce: String,
 }
@@ -360,9 +379,29 @@ impl LocalBlobStore {
             ),
             free_staging_slots: Arc::new(Mutex::new(Vec::with_capacity(64))),
             dir_cache: StdRwLock::new(HashMap::new()),
+            open_session_id: StdRwLock::new(None),
+            op_gate: Arc::new(tokio::sync::RwLock::new(false)),
             next_staging_seq: AtomicU64::new(0),
             staging_nonce,
         })
+    }
+
+    pub(crate) fn op_gate(&self) -> Arc<tokio::sync::RwLock<bool>> {
+        Arc::clone(&self.op_gate)
+    }
+
+    pub(crate) fn set_open_session_id(&self, session_id: String) {
+        *self
+            .open_session_id
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(session_id);
+    }
+
+    pub(crate) fn current_open_session_id(&self) -> Option<String> {
+        self.open_session_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Sweeps orphan temp files left in `blobs/.staging` by an unrecovered crash,
@@ -388,9 +427,16 @@ impl LocalBlobStore {
                 {
                     continue;
                 }
-                sdir.remove_file(file_name).map_err(|err| {
-                    internal_not_committed("local_cas_clean_staging", err.to_string())
-                })?;
+                match sdir.remove_file(file_name) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(internal_not_committed(
+                            "local_cas_clean_staging",
+                            err.to_string(),
+                        ));
+                    }
+                }
             }
         }
         staging
@@ -400,8 +446,10 @@ impl LocalBlobStore {
     }
 
     /// Lists publications carrying positive crash-intent markers (`pub.<space>.<pub>.inflight`)
-    /// under `blobs/.staging`.
-    pub(crate) fn list_inflight_publications(&self) -> Result<Vec<(SpaceId, String)>, PortError> {
+    /// under `blobs/.staging` along with the optional `open_session_id` recorded in each marker.
+    pub(crate) fn list_inflight_publications(
+        &self,
+    ) -> Result<Vec<(SpaceId, String, Option<String>)>, PortError> {
         let staging = match self.open_dir("blobs/.staging", false) {
             Ok(dir) => dir,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -430,8 +478,37 @@ impl LocalBlobStore {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if let Some(pair) = parse_inflight_marker_name(&name) {
-                out.push(pair);
+            if let Some((space_id, pub_id)) = parse_inflight_marker_name(&name) {
+                let mut opts = cap_std::fs::OpenOptions::new();
+                opts.read(true).follow(FollowSymlinks::No);
+                let session_id = match staging.dir.open_with(&name, &opts) {
+                    Ok(file) => {
+                        let meta = file.metadata().map_err(|err| {
+                            internal_not_committed("local_cas_stat_inflight", err.to_string())
+                        })?;
+                        if !meta.is_file() {
+                            None
+                        } else {
+                            let mut raw = Vec::new();
+                            file.take(128).read_to_end(&mut raw).map_err(|err| {
+                                internal_not_committed("local_cas_read_inflight", err.to_string())
+                            })?;
+                            std::str::from_utf8(&raw)
+                                .ok()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(internal_not_committed(
+                            "local_cas_open_inflight",
+                            err.to_string(),
+                        ));
+                    }
+                };
+                out.push((space_id, pub_id, session_id));
             }
         }
         Ok(out)
@@ -959,6 +1036,8 @@ impl LocalBlobStore {
                 staging_dir,
                 shard_dir,
                 free_slots: Arc::clone(&self.free_staging_slots),
+                op_gate: self.op_gate(),
+                open_session_id: self.current_open_session_id(),
                 slot: Some(slot),
                 tmp_file: Some(tmp_file),
                 tmp_name,

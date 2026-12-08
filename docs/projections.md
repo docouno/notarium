@@ -211,8 +211,12 @@ visibility change journal, readers verify the old cut in short batches and
 release the Space read lock between them. A change to the canonical head
 invalidates that scan. For chat backlinks across owners,
 applications can register a `BacklinkOwnerResolver` with in-process owner
-endpoints. The read holds the source and target owner permits through
-verification and response assembly. Redaction removes source references and invalidated context entries from
+endpoints. To avoid holding owner read permits across canonical database awaits,
+the read captures each source and target owner's `(scope, head)` under short
+permits acquired in deterministic `SpaceId` order, releases them while querying
+canonical storage, then re-acquires permits briefly to verify every checked
+Space stayed at its captured head (retrying up to a bounded limit on concurrent
+advance) and holds those final permits across response assembly. Redaction removes source references and invalidated context entries from
 eligible results. Erasure visibility across both SQLite and PostgreSQL is gated
 through `LiveLifecycleFence`'s O(1) `required_erasure_seq`: when canonical
 storage commits a `Purge`, `MintAndPurge`, or `RedactChatEntry`, it advances

@@ -24,6 +24,8 @@ struct WakerSlab {
     entries: Vec<Option<Waker>>,
     free: Vec<usize>,
     children: Vec<Weak<CancellationState>>,
+    parents: Vec<Arc<CancellationState>>,
+    propagated: bool,
 }
 
 #[derive(Default)]
@@ -38,45 +40,102 @@ impl Cancellation {
     /// Creates a derived token that is cancelled synchronously whenever `self`
     /// is cancelled (or immediately if `self` is already cancelled), without
     /// cancelling `self` when the child is cancelled independently.
+    ///
+    /// Retaining the returned child keeps intermediate parent links alive so
+    /// transitive chains like `root.child().child()` still propagate `root.cancel()`.
     pub fn child(&self) -> Self {
         let child = Self::default();
-        if self.is_cancelled() {
-            child.cancel();
-            return child;
-        }
-        let mut guard = self.0.wakers.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_cancelled() {
-            drop(guard);
-            child.cancel();
-            return child;
-        }
-        guard.children.retain(|weak| weak.strong_count() > 0);
-        guard.children.push(Arc::downgrade(&child.0));
+        self.link_child(&child);
         child
+    }
+
+    /// Synchronously links an existing `child` token so cancelling `self`
+    /// cancels `child` before `self.cancel()` returns, without cancelling
+    /// `self` when `child` is cancelled independently.
+    pub fn link_child(&self, child: &Self) {
+        if Arc::ptr_eq(&self.0, &child.0) {
+            return;
+        }
+        if self.is_cancelled() {
+            child.cancel();
+            return;
+        }
+        {
+            let mut guard = self.0.wakers.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_cancelled() {
+                drop(guard);
+                child.cancel();
+                return;
+            }
+            guard.children.retain(|weak| weak.strong_count() > 0);
+            if !guard
+                .children
+                .iter()
+                .any(|weak| weak.upgrade().is_some_and(|s| Arc::ptr_eq(&s, &child.0)))
+            {
+                guard.children.push(Arc::downgrade(&child.0));
+            }
+        }
+        {
+            let mut cguard = child.0.wakers.lock().unwrap_or_else(|e| e.into_inner());
+            if !child.is_cancelled() && !cguard.parents.iter().any(|p| Arc::ptr_eq(p, &self.0)) {
+                cguard.parents.push(Arc::clone(&self.0));
+            }
+        }
+        // Re-check after wiring parent retention in case `self.cancel()` raced
+        // between the two locks.
+        if self.is_cancelled() {
+            child.cancel();
+        }
     }
 
     pub fn cancel(&self) {
         let mut stack = vec![Arc::clone(&self.0)];
+        let mut wakers: Vec<Waker> = Vec::new();
+        let mut to_finalize: Vec<Arc<CancellationState>> = Vec::new();
+        let mut visited: Vec<usize> = Vec::new();
         while let Some(state) = stack.pop() {
-            let (entries, children) = {
+            let addr = Arc::as_ptr(&state) as usize;
+            if visited.contains(&addr) {
+                continue;
+            }
+            visited.push(addr);
+            let live_children = {
                 let mut guard = state.wakers.lock().unwrap_or_else(|e| e.into_inner());
-                if state.cancelled.swap(true, Ordering::SeqCst) {
+                if guard.propagated {
                     continue;
                 }
+                state.cancelled.store(true, Ordering::SeqCst);
                 guard.free.clear();
-                (
-                    std::mem::take(&mut guard.entries),
-                    std::mem::take(&mut guard.children),
-                )
-            };
-            for waker in entries.into_iter().flatten() {
-                waker.wake();
-            }
-            for weak in children {
-                if let Some(child) = weak.upgrade() {
-                    stack.push(child);
+                wakers.extend(std::mem::take(&mut guard.entries).into_iter().flatten());
+                // Keep `guard.children` intact until every reachable descendant is
+                // marked cancelled so a concurrent parent `cancel()` cannot return
+                // before grandchildren observe `is_cancelled() == true`.
+                let live: Vec<Arc<CancellationState>> =
+                    guard.children.iter().filter_map(Weak::upgrade).collect();
+                if live.is_empty() {
+                    guard.propagated = true;
+                    guard.children.clear();
+                    guard.parents.clear();
                 }
+                live
+            };
+            if !live_children.is_empty() {
+                to_finalize.push(state);
+                stack.extend(live_children);
             }
+        }
+        for state in to_finalize {
+            let mut guard = state.wakers.lock().unwrap_or_else(|e| e.into_inner());
+            guard.propagated = true;
+            guard.children.clear();
+            guard.parents.clear();
+        }
+        // Wake all collected waiters only after every descendant has been marked
+        // cancelled so woken tasks never observe a cancelled parent with an
+        // uncancelled child.
+        for waker in wakers {
+            waker.wake();
         }
     }
     pub fn is_cancelled(&self) -> bool {
@@ -569,5 +628,64 @@ mod tests {
 
         let late_child = root.child();
         assert!(late_child.is_cancelled());
+    }
+
+    #[test]
+    fn child_chain_survives_dropped_intermediate_and_supports_multi_parent_link() {
+        let root = Cancellation::default();
+        let leaf = root.child().child();
+        assert!(!leaf.is_cancelled());
+        root.cancel();
+        assert!(
+            leaf.is_cancelled(),
+            "dropping intermediate token in root.child().child() must not break propagation"
+        );
+
+        let p1 = Cancellation::default();
+        let p2 = Cancellation::default();
+        let shared = p1.child();
+        p2.link_child(&shared);
+        p2.cancel();
+        assert!(shared.is_cancelled());
+        assert!(!p1.is_cancelled());
+    }
+
+    #[test]
+    fn parent_waker_observes_child_already_cancelled() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::task::{Context, Wake, Waker};
+
+        struct CheckWaker {
+            child: Cancellation,
+            saw_child_cancelled: AtomicBool,
+        }
+        impl Wake for CheckWaker {
+            fn wake(self: Arc<Self>) {
+                self.saw_child_cancelled
+                    .store(self.child.is_cancelled(), Ordering::SeqCst);
+            }
+        }
+
+        let root = Cancellation::default();
+        let leaf = root.child().child();
+        let check = Arc::new(CheckWaker {
+            child: leaf.clone(),
+            saw_child_cancelled: AtomicBool::new(false),
+        });
+        let waker = Waker::from(Arc::clone(&check));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = root.cancelled();
+        assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+
+        root.cancel();
+        assert!(
+            check.saw_child_cancelled.load(Ordering::SeqCst),
+            "parent waiter must observe descendants already cancelled when woken"
+        );
     }
 }

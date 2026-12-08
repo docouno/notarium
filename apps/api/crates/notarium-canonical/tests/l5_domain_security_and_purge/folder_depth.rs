@@ -807,8 +807,7 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                      FROM chat_entries
                      WHERE space_id = ?1 AND thread_id = ?2
                        AND redacted_at_seq IS NOT NULL
-                       AND redacted_at_seq >= ?3
-                       AND (redacted_at_seq > ?3 OR entry_seq > ?4)
+                       AND (redacted_at_seq, entry_seq) > (?3, ?4)
                        AND entry_seq < ?5 AND branch_depth < ?6
                      ORDER BY redacted_at_seq ASC, entry_seq ASC
                      LIMIT ?7",
@@ -1239,14 +1238,16 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
          SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
          FROM chat_entries
          WHERE space_id = $1 AND thread_id = $2
-           AND redacted_at_seq IS NOT NULL AND redacted_at_seq > $3
-           AND entry_seq < $4 AND branch_depth < $5
+           AND redacted_at_seq IS NOT NULL
+           AND (redacted_at_seq, entry_seq) > ($3, $4)
+           AND entry_seq < $5 AND branch_depth < $6
          ORDER BY redacted_at_seq ASC, entry_seq ASC
          LIMIT 2",
     ))
     .bind(scope.space_id.as_str())
     .bind("th_plan_0")
     .bind(110i64)
+    .bind(1i64)
     .bind(35i64)
     .bind(35i32)
     .fetch_all(&mut conn)

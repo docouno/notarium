@@ -1885,8 +1885,7 @@ async fn verify_derived_chat_redacted_ancestors_tx(
                          FROM chat_entries
                          WHERE space_id = ?1 AND thread_id = ?2
                            AND redacted_at_seq IS NOT NULL
-                           AND redacted_at_seq >= ?3
-                           AND (redacted_at_seq > ?3 OR entry_seq > ?4)
+                           AND (redacted_at_seq, entry_seq) > (?3, ?4)
                            AND entry_seq < ?5 AND branch_depth < ?6
                          ORDER BY redacted_at_seq ASC, entry_seq ASC
                          LIMIT ?7",
@@ -1931,8 +1930,7 @@ async fn verify_derived_chat_redacted_ancestors_tx(
                          FROM chat_entries
                          WHERE space_id = $1 AND thread_id = $2
                            AND redacted_at_seq IS NOT NULL
-                           AND redacted_at_seq >= $3
-                           AND (redacted_at_seq > $3 OR entry_seq > $4)
+                           AND (redacted_at_seq, entry_seq) > ($3, $4)
                            AND entry_seq < $5 AND branch_depth < $6
                          ORDER BY redacted_at_seq ASC, entry_seq ASC
                          LIMIT $7",

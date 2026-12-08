@@ -1036,7 +1036,7 @@ pub(super) struct NarrowedSpace {
     pub project_only: Option<FolderRef>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum ForeignSpaceWitnessKind {
     Metadata,
     Projects,

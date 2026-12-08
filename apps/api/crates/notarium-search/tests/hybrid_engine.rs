@@ -1127,6 +1127,39 @@ async fn graph_admission_checks_only_neighbors_needed_for_each_visit() {
             16 + 8 * 64 + 32 + 7 + denied.len()
         );
     }
+
+    // Regression: a rejected weak lexical fallback hit (`id(16)`) that is already
+    // recorded as `false` in `NoteAdmission::checked` and linked as a graph
+    // neighbor of admitted seed `id(0)` must never stall `resolve_recipient_visits`
+    // in a non-yielding spin loop.
+    let weak_denied = Recipient {
+        denied: BTreeSet::from([id(16)]),
+        calls: AtomicUsize::new(0),
+    };
+    let weak_req = RecallQuery {
+        query: SearchQuery {
+            top_k: PageLimit::new(200).unwrap(),
+            causal: CausalBasis::Await(AwaitWatermarks::at(scope.clone(), cutoff)),
+            ..query("graphfanoutmarker evidence")
+        },
+        graph_depth: 1,
+        token_budget: 131_072,
+        max_per_source: None,
+    };
+    let weak_found = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.recall_for(ctx.clone(), weak_req, Some(&weak_denied)),
+    )
+    .await
+    .expect("recipient-filtered recall with already-checked rejected neighbor must not spin")
+    .unwrap();
+    let weak_hits: BTreeSet<_> = scores(&weak_found)
+        .into_iter()
+        .map(|(note, _)| note)
+        .collect();
+    assert!(!weak_hits.contains(&id(16)));
+    assert!(weak_hits.contains(&id(0)));
+
     engine.shutdown().await;
     runtime.shutdown().await.unwrap();
 }

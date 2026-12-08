@@ -4340,6 +4340,18 @@ async fn redact_chat_entry_impl(
     let input = request.input;
 
     let cleanup_store = store.clone();
+    #[cfg(feature = "test-support")]
+    let max_spine_rows_override = {
+        let v = store
+            .inner
+            .max_anc256_spine_rows_override
+            .load(Ordering::Acquire);
+        (v > 0).then_some(v)
+    };
+    #[cfg(not(feature = "test-support"))]
+    let max_spine_rows_override: Option<i64> = None;
+    #[cfg(feature = "test-support")]
+    let fallback_hits = Arc::clone(&store.inner.downward_compaction_fallback_hits);
     let (attempted, first_attempt) = tokio::sync::oneshot::channel();
     let committed_in_writer = Arc::new(AtomicBool::new(false));
     let observe_commit = Arc::clone(&committed_in_writer);
@@ -4552,6 +4564,9 @@ async fn redact_chat_entry_impl(
                         target_depth,
                         seq_i64,
                         &mut zero_ref_digests,
+                        max_spine_rows_override,
+                        #[cfg(feature = "test-support")]
+                        Some(&fallback_hits),
                     )
                     .await?
                 };
@@ -5028,8 +5043,12 @@ pub(super) async fn walk_anc_256_spine_tx(
     thread_id: &ChatThreadId,
     start_seqs: &[i64],
     spine_base: u32,
+    max_spine_rows_override: Option<i64>,
 ) -> Result<Option<std::collections::HashMap<i64, (u32, Option<i64>)>>, PortError> {
-    const MAX_SPINE_ROWS: i64 = 100_000;
+    const DEFAULT_MAX_SPINE_ROWS: i64 = 100_000;
+    let max_spine_rows = max_spine_rows_override
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MAX_SPINE_ROWS);
     if start_seqs.is_empty() {
         return Ok(Some(std::collections::HashMap::new()));
     }
@@ -5060,7 +5079,7 @@ pub(super) async fn walk_anc_256_spine_tx(
             .bind(thread_id.as_str())
             .bind(&encoded)
             .bind(i64::from(spine_base))
-            .bind(MAX_SPINE_ROWS + 1)
+            .bind(max_spine_rows + 1)
             .fetch_all(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("sqlite_walk_anc256_spine", err.to_string()))?
@@ -5099,12 +5118,12 @@ pub(super) async fn walk_anc_256_spine_tx(
         .bind(thread_id.as_str())
         .bind(start_seqs)
         .bind(i64::from(spine_base))
-        .bind(MAX_SPINE_ROWS + 1)
+        .bind(max_spine_rows + 1)
         .fetch_all(&mut **conn)
         .await
         .map_err(|err| crate::runtime::pg_read_error("pg_walk_anc256_spine", err))?,
     };
-    if rows.len() > MAX_SPINE_ROWS as usize {
+    if rows.len() > max_spine_rows as usize {
         return Ok(None);
     }
     let mut map = std::collections::HashMap::with_capacity(rows.len());
@@ -5186,6 +5205,7 @@ async fn descendant_compactions_downward_tx(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn mark_descendant_compactions_stale_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
@@ -5194,10 +5214,45 @@ async fn mark_descendant_compactions_stale_tx(
     target_depth: u32,
     redaction_seq: i64,
     zero_refs: &mut Vec<ContentDigest>,
+    max_spine_rows_override: Option<i64>,
+    #[cfg(feature = "test-support")] fallback_hits: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<Vec<ThreadEntrySeq>, PortError> {
     const FAST_PROBE_PAGE: usize = 256;
     let space_id = &scope.space_id;
     let target_raw = target_entry_seq.get() as i64;
+
+    // 0. O(1) leaf short-circuit via `idx_chat_entries_parent`: if the redacted
+    //    entry has no direct children, it cannot have any descendant compactions
+    //    even if sibling branches hold thousands of live checkpoints.
+    let has_child: bool = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM chat_entries
+                 WHERE space_id = ?1 AND thread_id = ?2 AND parent_seq = ?3
+             )",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(target_raw)
+        .fetch_one(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_has_chat_child", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM chat_entries
+                 WHERE space_id = $1 AND thread_id = $2 AND parent_seq = $3
+             )",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(target_raw)
+        .fetch_one(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("pg_has_chat_child", err.to_string()))?,
+    };
+    if !has_child {
+        return Ok(Vec::new());
+    }
 
     // 1. Paged index probe via `idx_chat_entries_compaction` (`WHERE kind = 'compaction'
     //    AND checkpoint_stale = 0`) processed per page via Align-then-Spine with shared
@@ -5320,8 +5375,15 @@ async fn mark_descendant_compactions_stale_tx(
                 std::collections::HashMap::new()
             } else {
                 let spine_starts: Vec<i64> = spine_starts_set.into_iter().collect();
-                match walk_anc_256_spine_tx(tx, space_id, thread_id, &spine_starts, spine_base)
-                    .await?
+                match walk_anc_256_spine_tx(
+                    tx,
+                    space_id,
+                    thread_id,
+                    &spine_starts,
+                    spine_base,
+                    max_spine_rows_override,
+                )
+                .await?
                 {
                     Some(edges) => edges,
                     None => {
@@ -5424,6 +5486,10 @@ async fn mark_descendant_compactions_stale_tx(
     }
 
     let mut raw_seqs: Vec<i64> = if use_downward_cte {
+        #[cfg(feature = "test-support")]
+        if let Some(counter) = fallback_hits {
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
         descendant_compactions_downward_tx(tx, space_id, thread_id, target_raw).await?
     } else {
         matched

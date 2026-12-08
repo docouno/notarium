@@ -556,8 +556,13 @@ yPC8DpksHoMx+2Y=\n\
         .unwrap();
     assert!(
         claim_plan.contains("idx_content_jobs_queued")
-            && claim_plan.contains("idx_content_jobs_running_lease"),
-        "claim_next_job plan must seek both idx_content_jobs_queued and idx_content_jobs_running_lease, got:\n{claim_plan}"
+            && claim_plan.contains("idx_content_jobs_running_lease")
+            && claim_plan.contains("idx_content_jobs_running_created"),
+        "claim_next_job plan must seek idx_content_jobs_queued, idx_content_jobs_running_lease, and idx_content_jobs_running_created, got:\n{claim_plan}"
+    );
+    assert!(
+        !claim_plan.contains("TEMP B-TREE") && !claim_plan.contains("Sort"),
+        "claim_next_job adaptive queries must not perform SQL sort, got:\n{claim_plan}"
     );
     assert!(
         !claim_plan.contains("idx_content_jobs_created_seq"),

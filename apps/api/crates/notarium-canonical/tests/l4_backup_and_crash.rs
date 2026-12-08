@@ -1690,6 +1690,30 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
 
         let mut expected_rows = case.snapshot_rows(&case.config).await;
         assert_eq!(expected_rows.remove("backup_holds").unwrap().len(), 2);
+        let extract_open_session = |rows: &mut BTreeMap<&'static str, Vec<String>>| {
+            let meta = rows.get_mut("schema_meta").expect("schema_meta table");
+            assert_eq!(meta.len(), 1);
+            let mut val: serde_json::Value = serde_json::from_str(&meta[0]).unwrap();
+            let session = match &mut val {
+                serde_json::Value::Array(arr) => std::mem::replace(
+                    arr.last_mut().expect("open_session_id column"),
+                    serde_json::Value::Null,
+                ),
+                serde_json::Value::Object(map) => map
+                    .insert("open_session_id".to_owned(), serde_json::Value::Null)
+                    .expect("open_session_id field"),
+                other => panic!("unexpected schema_meta snapshot JSON: {other}"),
+            };
+            meta[0] = serde_json::to_string(&val).unwrap();
+            session
+        };
+        let live_open_session = extract_open_session(&mut expected_rows);
+        if case.is_sqlite {
+            assert!(
+                live_open_session.is_string(),
+                "[{label}] live SQLite schema_meta must carry an active open_session_id"
+            );
+        }
 
         // Resume BOTH participants BEFORE spooling!
         paused_canon.resume().await.expect("resume canonical");
@@ -1784,6 +1808,17 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
                 .query_row("SELECT count(*) FROM backup_holds", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(holds, 0);
+            let spooled_open_session: Option<String> = ind
+                .query_row(
+                    "SELECT open_session_id FROM schema_meta WHERE singleton_id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                spooled_open_session.is_none(),
+                "[{label}] spooled SQLite backup must clear schema_meta.open_session_id"
+            );
             let post_exists: Option<i64> = ind
                 .query_row(
                     "SELECT 1 FROM note_heads WHERE note_id = ?1",
@@ -1887,6 +1922,11 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
             .await;
         let mut restored_rows = case.snapshot_rows(&config).await;
         assert!(restored_rows.remove("backup_holds").unwrap().is_empty());
+        let restored_open_session = extract_open_session(&mut restored_rows);
+        assert!(
+            restored_open_session.is_null(),
+            "[{label}] portable backup must clear ephemeral open_session_id, got {restored_open_session}"
+        );
         assert_eq!(
             restored_rows, expected_rows,
             "[{label}] portable rows changed during backup"

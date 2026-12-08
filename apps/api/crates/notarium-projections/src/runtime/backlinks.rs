@@ -52,16 +52,21 @@ struct BacklinkOwnerRead {
 }
 
 impl BacklinkOwner {
-    fn admit(
+    async fn admit(
         &self,
         local: &ProjectionEngine,
         scope: &HistoryScope,
+        budget: &CallBudget,
     ) -> Result<BacklinkOwnerRead, PortError> {
         let canonical = match self {
             Self::Local => local.canonical(),
             Self::Peer { endpoint, .. } => &endpoint.canonical,
         };
-        let permit = canonical.live_visibility_fence().space(scope)?.try_read()?;
+        let permit = canonical
+            .live_visibility_fence()
+            .space(scope)?
+            .read(budget)
+            .await?;
         if let Self::Peer { identity, .. } = self {
             let actual = permit.owner_witness();
             if identity.scope() != actual.scope()
@@ -413,7 +418,7 @@ impl ProjectionEngine {
             let mut projection = self.projection_context_for(ctx);
             projection.budget.remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
             let owner = self.backlink_owner(&projection, &scope).await?;
-            let read = owner.admit(self, &scope)?;
+            let read = owner.admit(self, &scope, &projection.budget).await?;
             if matches!(
                 ctx.auth().kind(),
                 notarium_core::auth::PrincipalKind::SearchIndexing
@@ -464,7 +469,9 @@ impl ProjectionEngine {
         // incarnation-validated foreign Spaces.
         for (scope, seq, owner) in validated_foreign {
             let source_required = {
-                let read = owner.admit(self, &scope)?;
+                let mut admit_budget = ctx.budget.clone();
+                admit_budget.remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
+                let read = owner.admit(self, &scope, &admit_budget).await?;
                 if matches!(
                     ctx.auth().kind(),
                     notarium_core::auth::PrincipalKind::SearchIndexing
@@ -527,6 +534,7 @@ impl ProjectionEngine {
         note: &NoteId,
         candidates: &[ProjectedChatRef],
     ) -> Result<VerifiedBacklinks, PortError> {
+        let started = Instant::now();
         let scope = ctx.scope();
         let mut scopes = BTreeMap::from([(scope.space_id.clone(), Some(scope.clone()))]);
         for row in candidates {
@@ -566,11 +574,13 @@ impl ProjectionEngine {
         // Resolve routes before taking any gates. Never hold `LiveReadPermit`
         // across canonical DB `.await` calls so writers and concurrent readers
         // are never stalled while verifying backlinks: capture `(scope, head)`
-        // under short permits, release them, query canonical storage, then
-        // re-acquire permits briefly to verify every checked Space stayed at
-        // its exact verified head before delivering the page.
-        const MAX_VERIFY_ATTEMPTS: usize = 4;
+        // under short permits (acquired in deterministic `SpaceId` order),
+        // release them, query canonical storage, then re-acquire permits
+        // briefly to verify every checked Space stayed at its verified head.
+        const MAX_VERIFY_ATTEMPTS: usize = 8;
         for attempt in 0..MAX_VERIFY_ATTEMPTS {
+            let mut admit_budget = ctx.budget.clone();
+            admit_budget.remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
             let captured: BTreeMap<
                 SpaceId,
                 (
@@ -582,7 +592,8 @@ impl ProjectionEngine {
             > = {
                 let mut permits = BTreeMap::new();
                 for (id, (current, owner)) in &routes {
-                    permits.insert(id.clone(), owner.admit(self, current)?);
+                    admit_budget.remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
+                    permits.insert(id.clone(), owner.admit(self, current, &admit_budget).await?);
                 }
                 let target = &permits
                     .get(&scope.space_id)
@@ -721,7 +732,8 @@ impl ProjectionEngine {
 
             let mut permits = BTreeMap::new();
             for (id, (current, owner)) in &routes {
-                permits.insert(id.clone(), owner.admit(self, current)?);
+                admit_budget.remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
+                permits.insert(id.clone(), owner.admit(self, current, &admit_budget).await?);
             }
             let target = &permits
                 .get(&scope.space_id)
@@ -749,7 +761,29 @@ impl ProjectionEngine {
             if attempt + 1 == MAX_VERIFY_ATTEMPTS {
                 return Err(owner_unavailable());
             }
-            tokio::task::yield_now().await;
+            let left = ctx.budget.remaining.saturating_sub(started.elapsed());
+            if ctx.budget.cancellation.is_cancelled() {
+                return Err(cancelled_not_committed(
+                    "chat_backlinks",
+                    "chat backlink verification cancelled",
+                ));
+            }
+            if left.is_zero() {
+                return Err(deadline_not_committed(
+                    "chat_backlinks",
+                    "chat backlink verification budget expired",
+                ));
+            }
+            tokio::select! {
+                biased;
+                () = ctx.budget.cancellation.cancelled() => {
+                    return Err(cancelled_not_committed(
+                        "chat_backlinks",
+                        "chat backlink verification cancelled",
+                    ));
+                }
+                () = tokio::time::sleep(left.min(Duration::from_millis(2 * (attempt as u64 + 1)))) => {}
+            }
         }
         Err(owner_unavailable())
     }

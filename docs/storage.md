@@ -287,7 +287,10 @@ accessed strictly through capability-confined `cap-std` directory handles
 
 1. Stage compressed frame into same-filesystem `blobs/.staging/*.tmp` and flush
    file data (`fdatasync` / `F_FULLFSYNC`).
-2. Atomically `rename` write-once into `blobs/<space_id>/<shard>/<publication_id>.zst`.
+2. Create a session-scoped crash-intent marker
+   `blobs/.staging/pub.<space_id>.<publication_id>.inflight` recording the
+   opened SQLite database's `schema_meta.open_session_id`, then atomically
+   `rename` write-once into `blobs/<space_id>/<shard>/<publication_id>.zst`.
 3. Coalesce and `fsync` modified shard/staging directories before SQL `COMMIT`.
 
 Because each publication uses a unique immutable path, concurrent staging and
@@ -298,10 +301,19 @@ compressed frame integrity, uncompressed byte length and full `BLAKE3` digest
 (failing closed on corruption or missing active files). Security `Purge` and
 explicit zero-ref retirement immediately unlink retired publication files and
 sync their shard directory; freshly-renamed uncommitted files from rolled-back
-batches or late revocations are unlinked immediately after SQL rollback, and any
-crash-leftover uncatalogued files are swept at startup under
-`DataRootOwnerLock`. A directory enters the shard cache only after its parent
-directory has been synced.
+batches or late revocations are unlinked immediately after SQL rollback, and
+committed publications clear their `.inflight` marker best-effort after commit.
+At startup under `DataRootOwnerLock`, orphan GC inspects only `.inflight`-marked
+publications: committed publications retain their `.zst` blob and clear their
+marker, while an uncatalogued marked publication is unlinked only when its
+recorded `open_session_id` matches the opened SQLite database's
+`schema_meta.open_session_id` (leaving unmarked, empty, backup-snapshot, or
+foreign-session blobs and markers intact fail-closed); startup then rotates
+`schema_meta.open_session_id` before opening writes (and hot SQLite backups
+clear `open_session_id` to `NULL`). A directory enters the shard cache only
+after its parent directory has been synced, and shutdown drains and permanently
+closes the local CAS operation gate before dropping cached descriptors and
+releasing `DataRootOwnerLock`.
 
 ### `S3ChunkedV1`
 
@@ -520,16 +532,19 @@ recoverable.
   [Live collaboration](collab.md#carrier-and-durability)
 - **Job pagination, claiming, and visibility.** `content_jobs` stores a 5-bit
   `required_classes_mask` (including `EncryptedNote` whenever plaintext
-  `Export` touches an encrypted note) backed by six indexes:
+  `Export` touches an encrypted note) backed by seven indexes:
   `idx_content_jobs_created_seq` and `idx_content_jobs_state_created_seq` for
   full-access `list_jobs`,
   `idx_content_jobs_mask_created_seq` and `idx_content_jobs_state_mask_created_seq`
   so restricted callers union covering per-submask key seeks (materialized and
   PK-joined for at most `limit + 1` winners) without scanning hidden rows, plus
-  partial indexes `idx_content_jobs_queued` and
-  `idx_content_jobs_running_lease` (keyed by `(space_id, lease_until_ms, created_seq, job_id)`)
-  so `claim_next_job` range-seeks expired running leases directly without scanning
-  active leases. Compact table `space_job_progress_versions` (at most 32 mask rows
+  partial indexes `idx_content_jobs_queued`,
+  `idx_content_jobs_running_lease` (keyed by `(space_id, lease_until_ms, created_seq, job_id)`),
+  and `idx_content_jobs_running_created` (keyed by `(space_id, created_seq, job_id, lease_until_ms)`)
+  so `claim_next_job` probes up to 65 expired running leases via
+  `idx_content_jobs_running_lease` without scanning live leases and falls back to
+  an exact FIFO seek on `idx_content_jobs_running_created` only on large outage
+  backlogs. Compact table `space_job_progress_versions` (at most 32 mask rows
   per Space, bumped on heartbeat progress changes) backs `job_progress_digest` in
   O(1) without scanning `content_jobs`.
   `list_jobs` filters caller-readable jobs in a single keyset query with no

@@ -844,9 +844,7 @@ impl AgentRunSupervisor {
             refresh_account(&mut account, deadline)?;
             service.authorize_chat_space_write(&account, &scope).await?;
             refresh_account(&mut account, deadline)?;
-            let caller_cancellation = account.budget.cancellation.clone();
-            let ownership_lost = Cancellation::default();
-            let _cancel_bridge = CancelBridge::link(caller_cancellation, ownership_lost.clone());
+            let ownership_lost = account.budget.cancellation.child();
             account.budget = bounded(&account.budget, MAINTENANCE_BUDGET, ownership_lost);
             let op_deadline = deadline_from(account.budget.remaining);
             let route = service
@@ -890,9 +888,10 @@ impl AgentRunSupervisor {
                 }
                 Err(error) => Err(error),
             };
-            if can_change && (result.is_ok() || result.as_ref().is_err_and(queue::unknown_commit)) {
+            if result.is_ok() || (can_change && result.as_ref().is_err_and(queue::unknown_commit)) {
                 if let Ok(committed) = &result {
                     let redaction_seq = committed.receipt.seq();
+                    let redaction_leaf = can_change.then_some(current.thread.head);
                     service.inner.revocations.cancel_thread_runs(
                         &scope,
                         &thread,
@@ -901,7 +900,7 @@ impl AgentRunSupervisor {
                     if let Some(hold) = hold.as_mut() {
                         hold.record_watermark(
                             redaction_seq,
-                            Some(current.thread.head),
+                            redaction_leaf,
                             committed.value.thread_revision.clone(),
                         );
                     }
@@ -911,7 +910,7 @@ impl AgentRunSupervisor {
                     {
                         active.stream.reconcile_redaction(
                             redaction_seq,
-                            Some(current.thread.head),
+                            redaction_leaf,
                             &committed.value.thread_revision,
                         );
                         active.cancellation.cancel();
@@ -2046,23 +2045,15 @@ impl AgentRunSupervisor {
         }
         check_live()?;
         let engine = self.inner.registry.engine();
-        // Reuse `supervisor_cancel` directly so synchronous `shutdown()` /
-        // cluster-owner cancellation cancels in-flight SQL immediately without
-        // waiting on an async bridge task, while also bridging caller and
-        // supervisor shutdown cancellations into it.
-        let _bridge_caller = CancelBridge::link(
-            account.budget.cancellation.clone(),
-            supervisor_cancel.clone(),
-        );
-        let _bridge_shutdown =
-            CancelBridge::link(self.inner.shutdown.clone(), supervisor_cancel.clone());
+        // Link caller, shutdown, and supervisor cancellations synchronously into
+        // a scoped child token so in-flight SQL cancels immediately without
+        // spawning background bridge tasks.
+        let recovery_cancel = supervisor_cancel.child();
+        account.budget.cancellation.link_child(&recovery_cancel);
+        self.inner.shutdown.link_child(&recovery_cancel);
         let mut bounded_account = AccountContext::new(
             account.auth().clone(),
-            bounded(
-                &account.budget,
-                account.budget.remaining,
-                supervisor_cancel.clone(),
-            ),
+            bounded(&account.budget, account.budget.remaining, recovery_cancel),
         );
         refresh_account(&mut bounded_account, op_deadline)?;
         let mut human = self.detached_input_writer(&bounded_account, scope).await?;
@@ -2296,35 +2287,6 @@ async fn detached<T: Send + 'static>(
         let _ = reply.send(work.await);
     });
     receive.await.map_err(|_| owner_unavailable())?
-}
-
-pub(super) struct CancelBridge {
-    disarmed: Arc<AtomicBool>,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-impl CancelBridge {
-    pub(super) fn link(source: Cancellation, target: Cancellation) -> Self {
-        if source.is_cancelled() {
-            target.cancel();
-        }
-        let disarmed = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&disarmed);
-        let handle = tokio::spawn(async move {
-            source.cancelled().await;
-            if !flag.load(Ordering::Acquire) {
-                target.cancel();
-            }
-        });
-        Self { disarmed, handle }
-    }
-}
-
-impl Drop for CancelBridge {
-    fn drop(&mut self) {
-        self.disarmed.store(true, Ordering::Release);
-        self.handle.abort();
-    }
 }
 
 fn bounded(budget: &CallBudget, limit: Duration, cancellation: Cancellation) -> CallBudget {

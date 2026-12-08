@@ -231,36 +231,25 @@ async fn build_ability_scan_plan(
     }
 
     let mut resolved_default_space: Option<SpaceId> = None;
-    let instance_space = if system_only {
-        None
-    } else {
-        let inst = if include_instance {
-            let inst = call.auth.instance_space().cloned();
-            if let Some(ref instance_id) = inst {
-                bound_ids.insert(instance_id.clone());
-            }
-            inst
+    if target_spaces.is_empty() && explicit_space_id.is_none() {
+        let default_space = if !external
+            || call.auth.chat_audience() == Some(ChatAudience::Shared)
+            || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
+        {
+            call.auth.pinned_write_space().cloned()
+        } else if let Some(pin) = call.auth.pinned_write_space() {
+            Some(pin.clone())
         } else {
-            None
+            call.registry
+                .control
+                .whoami(call.account())
+                .await?
+                .personal_space
+                .filter(|id| call.auth.spaces().contains_key(id))
         };
-        if target_spaces.is_empty() && explicit_space_id.is_none() {
-            let default_space = if !external
-                || call.auth.chat_audience() == Some(ChatAudience::Shared)
-                || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
-            {
-                call.auth.pinned_write_space().cloned()
-            } else if let Some(pin) = call.auth.pinned_write_space() {
-                Some(pin.clone())
-            } else {
-                call.registry
-                    .control
-                    .whoami(call.account())
-                    .await?
-                    .personal_space
-                    .filter(|id| call.auth.spaces().contains_key(id))
-            };
-            if let Some(space_id) = default_space {
-                resolved_default_space = Some(space_id.clone());
+        if let Some(space_id) = default_space {
+            resolved_default_space = Some(space_id.clone());
+            if !system_only {
                 let project_root = call
                     .auth
                     .spaces()
@@ -270,7 +259,15 @@ async fn build_ability_scan_plan(
                 bound_ids.insert(space_id);
             }
         }
+    }
+    let instance_space = if !system_only && include_instance {
+        let inst = call.auth.instance_space().cloned();
+        if let Some(ref instance_id) = inst {
+            bound_ids.insert(instance_id.clone());
+        }
         inst
+    } else {
+        None
     };
 
     let mut bound_scopes = Vec::with_capacity(bound_ids.len());
@@ -1174,11 +1171,11 @@ async fn list_with_project(
                 .is_some_and(|prev| prev != space_id)
                 || (saved.target_space.is_none()
                     && saved.default_space.is_none()
-                    && !external
-                    && call
-                        .auth
-                        .pinned_write_space()
-                        .is_some_and(|pin| pin != space_id))
+                    && (external
+                        || call
+                            .auth
+                            .pinned_write_space()
+                            .is_some_and(|pin| pin != space_id)))
         };
         let resolved_explicit_space = if let Some(sp) = args.space.as_deref() {
             let resolved_space = session::resolve_space_raw(call, sp).await?;
@@ -1246,7 +1243,7 @@ async fn list_with_project(
         if resolved_explicit_space != saved.explicit_space_id {
             return Err(invalid(ValidationReason::CursorScopeMismatch));
         }
-        if has_project_target && saved.target_space.is_none() {
+        if has_project_target && saved.resolved_project.is_none() {
             return Err(invalid(ValidationReason::CursorScopeMismatch));
         }
     }

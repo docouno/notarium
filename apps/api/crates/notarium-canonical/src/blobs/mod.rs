@@ -588,6 +588,20 @@ impl BlobBackendDriver {
     }
 }
 
+pub(crate) async fn acquire_local_cas_read_gate(
+    gate: &Arc<tokio::sync::RwLock<bool>>,
+) -> Result<tokio::sync::OwnedRwLockReadGuard<bool>, PortError> {
+    let guard = Arc::clone(gate).read_owned().await;
+    if *guard {
+        return Err(unavailable_retryable(
+            "local_cas_shutting_down",
+            "canonical storage is shutting down",
+            Duration::from_millis(50),
+        ));
+    }
+    Ok(guard)
+}
+
 pub(crate) struct FastLocalBlobReadPlan {
     local: Arc<LocalBlobStore>,
     space_id: SpaceId,
@@ -629,9 +643,11 @@ impl FastLocalBlobReadPlan {
     pub(crate) async fn read_verified_or_not_found_async(
         self,
     ) -> Result<LocalBlobReadOutcome, PortError> {
+        let guard = acquire_local_cas_read_gate(&self.local.op_gate()).await?;
         let plan = Arc::new(self);
         let pending = Arc::downgrade(&plan);
         let read = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             let plan = pending.upgrade().ok_or_else(|| {
                 crate::codec::cancelled_not_committed(
                     "local_cas_read_cancelled",
@@ -700,16 +716,20 @@ impl crate::CanonicalStore {
                 if pending.len() == 1 {
                     let local_cl = Arc::clone(local);
                     let barrier = pending.barriers().next().unwrap();
-                    return tokio::task::spawn_blocking(move || barrier.sync(&local_cl))
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("local_cas_sync_dir_join", err.to_string())
-                        })?;
+                    return self
+                        .run_local_cas_blocking("local_cas_sync_dir_join", move || {
+                            barrier.sync(&local_cl)
+                        })
+                        .await?;
                 }
                 let mut set = tokio::task::JoinSet::new();
                 for barrier in pending.barriers() {
+                    let guard = acquire_local_cas_read_gate(&self.inner.local_cas_op_gate).await?;
                     let local_cl = Arc::clone(local);
-                    set.spawn_blocking(move || barrier.sync(&local_cl));
+                    set.spawn_blocking(move || {
+                        let _guard = guard;
+                        barrier.sync(&local_cl)
+                    });
                 }
                 let mut first_err: Option<PortError> = None;
                 while let Some(res) = set.join_next().await {
@@ -999,11 +1019,14 @@ impl crate::CanonicalStore {
     /// Startup-only lock-free orphan GC for `LocalZstdV1`: inspects only
     /// publications carrying a positive crash-intent marker
     /// (`blobs/.staging/pub.<space>.<pub_id>.inflight`) under the exclusive
-    /// `DataRootOwnerLock`. Any marked publication absent from non-retired
-    /// `blob_publications` is unlinked; committed publications retain their
-    /// physical `.zst` blob and have their resolved marker cleared. Unmarked
-    /// publications are never deleted, so opening an older SQLite snapshot
-    /// against a newer CAS cannot destroy committed blobs.
+    /// `DataRootOwnerLock`. Committed publications retain their physical `.zst`
+    /// blob and have their resolved marker cleared. An uncatalogued marked
+    /// publication is unlinked ONLY when its recorded `open_session_id` matches
+    /// the current `schema_meta.open_session_id` of the opened SQLite database;
+    /// otherwise both `.zst` and `.inflight` are preserved fail-closed so
+    /// opening an older SQLite snapshot or backup copy against a live CAS can
+    /// never destroy committed blobs whose best-effort marker cleanup had not
+    /// yet run.
     pub(crate) async fn sweep_local_cas_orphans_on_startup(&self) -> Result<usize, PortError> {
         let BlobBackendDriver::Local(local) = &self.inner.blobs else {
             return Ok(0);
@@ -1018,17 +1041,41 @@ impl crate::CanonicalStore {
             return Ok(0);
         }
 
-        let mut by_space: HashMap<SpaceId, Vec<String>> = HashMap::new();
-        for (space_id, pub_id) in entries {
-            by_space.entry(space_id).or_default().push(pub_id);
+        let db_open_session_id: Option<String> = self
+            .with_read_tx(|tx| {
+                Box::pin(async move {
+                    let BackendConn::Sqlite(conn) = tx else {
+                        unreachable!("local orphan sweep requires LocalSqlite profile");
+                    };
+                    let val: Option<String> = sqlx::query_scalar(
+                        "SELECT open_session_id FROM schema_meta WHERE singleton_id = 1",
+                    )
+                    .fetch_optional(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_read_open_session_id", err.to_string())
+                    })?
+                    .flatten();
+                    Ok(val)
+                })
+            })
+            .await?;
+
+        let mut by_space: HashMap<SpaceId, Vec<(String, Option<String>)>> = HashMap::new();
+        for (space_id, pub_id, marker_session) in entries {
+            by_space
+                .entry(space_id)
+                .or_default()
+                .push((pub_id, marker_session));
         }
 
         let mut to_delete: Vec<(SpaceId, String)> = Vec::new();
         let mut to_clear_markers: Vec<(SpaceId, String)> = Vec::new();
-        for (space_id, pub_ids) in by_space {
-            for chunk in pub_ids.chunks(512) {
+        for (space_id, pubs) in by_space {
+            for chunk in pubs.chunks(512) {
                 let space_chk = space_id.clone();
-                let chunk_vec: Vec<String> = chunk.to_vec();
+                let chunk_vec: Vec<String> =
+                    chunk.iter().map(|(pub_id, _)| pub_id.clone()).collect();
                 let present: HashSet<String> = self
                     .with_read_tx(|tx| {
                         Box::pin(async move {
@@ -1061,14 +1108,20 @@ impl crate::CanonicalStore {
                         })
                     })
                     .await?;
-                for pub_id in chunk {
-                    if !present.contains(pub_id) {
-                        to_delete.push((space_id.clone(), pub_id.clone()));
-                    } else {
+                for (pub_id, marker_session) in chunk {
+                    if present.contains(pub_id) {
                         to_clear_markers.push((space_id.clone(), pub_id.clone()));
+                    } else if db_open_session_id.is_some()
+                        && marker_session.as_deref() == db_open_session_id.as_deref()
+                    {
+                        to_delete.push((space_id.clone(), pub_id.clone()));
                     }
                 }
             }
+        }
+
+        if to_delete.is_empty() && to_clear_markers.is_empty() {
+            return Ok(0);
         }
 
         let local_del = Arc::clone(local);
@@ -1099,6 +1152,37 @@ impl crate::CanonicalStore {
             })
             .await?;
         Ok(removed)
+    }
+
+    /// Rotates `schema_meta.open_session_id` on `LocalSqlite` startup AFTER
+    /// orphan GC finishes and installs the new session token on `LocalBlobStore`.
+    pub(crate) async fn rotate_local_open_session_id(&self) -> Result<(), PortError> {
+        let BlobBackendDriver::Local(local) = &self.inner.blobs else {
+            return Ok(());
+        };
+        if !self.is_local_sqlite() {
+            return Ok(());
+        }
+        let next_session = new_prefixed_hex_id("ocs_")?;
+        let persist_session = next_session.clone();
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let BackendConn::Sqlite(conn) = tx else {
+                    unreachable!("rotate_local_open_session_id requires SQLite");
+                };
+                sqlx::query("UPDATE schema_meta SET open_session_id = ?1 WHERE singleton_id = 1")
+                    .bind(&persist_session)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_rotate_open_session_id", err.to_string())
+                    })?;
+                Ok(())
+            })
+        })
+        .await?;
+        local.set_open_session_id(next_session);
+        Ok(())
     }
 
     /// Best-effort clears crash-intent markers for local CAS publications whose
@@ -1457,13 +1541,11 @@ impl crate::CanonicalStore {
         let mut entries = if unique_stagings.is_empty() {
             preopened
         } else if unique_stagings.len() <= 8 {
-            let mut opened = tokio::task::spawn_blocking(move || {
-                DeferredLocalStaging::open_and_write_chunk(unique_stagings)
-            })
-            .await
-            .map_err(|err| {
-                internal_not_committed("local_cas_open_batch_join", err.to_string())
-            })??;
+            let mut opened = self
+                .run_local_cas_blocking("local_cas_open_batch_join", move || {
+                    DeferredLocalStaging::open_and_write_chunk(unique_stagings)
+                })
+                .await??;
             opened.extend(preopened);
             opened
         } else {
@@ -1475,7 +1557,11 @@ impl crate::CanonicalStore {
                 if chunk.is_empty() {
                     break;
                 }
-                open_set.spawn_blocking(move || DeferredLocalStaging::open_and_write_chunk(chunk));
+                let guard = acquire_local_cas_read_gate(&self.inner.local_cas_op_gate).await?;
+                open_set.spawn_blocking(move || {
+                    let _guard = guard;
+                    DeferredLocalStaging::open_and_write_chunk(chunk)
+                });
             }
             let mut merged = preopened;
             let mut open_err: Option<PortError> = None;
@@ -1510,16 +1596,19 @@ impl crate::CanonicalStore {
         }
 
         if open_count == 1 {
-            let synced = tokio::task::spawn_blocking(move || -> Result<_, PortError> {
-                for entry in &mut entries {
-                    if let Some(tf) = &mut entry.temp_file {
-                        tf.sync_data_only()?;
-                    }
-                }
-                Ok(entries)
-            })
-            .await
-            .map_err(|err| internal_not_committed("local_cas_publish_join", err.to_string()))??;
+            let synced = self
+                .run_local_cas_blocking(
+                    "local_cas_publish_join",
+                    move || -> Result<_, PortError> {
+                        for entry in &mut entries {
+                            if let Some(tf) = &mut entry.temp_file {
+                                tf.sync_data_only()?;
+                            }
+                        }
+                        Ok(entries)
+                    },
+                )
+                .await??;
             return Ok(synced);
         }
 
@@ -1528,7 +1617,9 @@ impl crate::CanonicalStore {
         let mut join_set = tokio::task::JoinSet::new();
         for mut entry in entries {
             if entry.temp_file.is_some() {
+                let guard = acquire_local_cas_read_gate(&self.inner.local_cas_op_gate).await?;
                 join_set.spawn_blocking(move || {
+                    let _guard = guard;
                     if let Some(tf) = &mut entry.temp_file {
                         tf.sync_data_only()?;
                     }
@@ -1598,24 +1689,18 @@ impl crate::CanonicalStore {
         }
 
         if !to_unlink.is_empty() {
-            tokio::task::spawn_blocking(move || drop(to_unlink))
-                .await
-                .map_err(|err| {
-                    internal_not_committed("local_cas_unlink_batch_join", err.to_string())
-                })?;
+            self.run_local_cas_blocking("local_cas_unlink_batch_join", move || drop(to_unlink))
+                .await?;
         }
         if to_rename.len() <= 8 {
             if !to_rename.is_empty() {
-                tokio::task::spawn_blocking(move || {
+                self.run_local_cas_blocking("local_cas_rename_batch_join", move || {
                     for tf in to_rename {
                         tf.rename_into_place()?;
                     }
                     Ok::<(), PortError>(())
                 })
-                .await
-                .map_err(|err| {
-                    internal_not_committed("local_cas_rename_batch_join", err.to_string())
-                })??;
+                .await??;
             }
         } else {
             let chunk_size = to_rename.len().div_ceil(16);
@@ -1626,7 +1711,9 @@ impl crate::CanonicalStore {
                 if chunk.is_empty() {
                     break;
                 }
+                let guard = acquire_local_cas_read_gate(&self.inner.local_cas_op_gate).await?;
                 ren_set.spawn_blocking(move || {
+                    let _guard = guard;
                     for tf in chunk {
                         tf.rename_into_place()?;
                     }
@@ -1686,11 +1773,8 @@ impl crate::CanonicalStore {
             }
         }
         if !to_discard.is_empty() {
-            tokio::task::spawn_blocking(move || drop(to_discard))
-                .await
-                .map_err(|err| {
-                    internal_not_committed("local_cas_discard_reused_join", err.to_string())
-                })?;
+            self.run_local_cas_blocking("local_cas_discard_reused_join", move || drop(to_discard))
+                .await?;
         }
         if pending_stagings.is_empty() {
             return Ok(PendingDirSyncs::default());
@@ -1877,11 +1961,11 @@ impl crate::CanonicalStore {
         let local_cl = Arc::clone(local);
         let space_id_cl = scope.space_id.clone();
         let pub_id_cl = pub_id.clone();
-        let pending_dirs = tokio::task::spawn_blocking(move || {
-            local_cl.stage_physical_file(&space_id_cl, &pub_id_cl, &frame)
-        })
-        .await
-        .map_err(|err| internal_not_committed("local_cas_stage_join", err.to_string()))??;
+        let pending_dirs = self
+            .run_local_cas_blocking("local_cas_stage_join", move || {
+                local_cl.stage_physical_file(&space_id_cl, &pub_id_cl, &frame)
+            })
+            .await??;
 
         Ok(StagedBlobTicket {
             space_id: scope.space_id.clone(),

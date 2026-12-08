@@ -48,86 +48,105 @@ impl ControlService {
                         has_more: false,
                     };
 
-                    if remaining > 0 {
-                        let deleted = execute!(
-                            tx.inner_mut(),
-                            "DELETE FROM agent_call_details WHERE call_id IN (SELECT d.call_id FROM agent_call_details d WHERE d.expires_at<=$1 AND EXISTS(SELECT 1 FROM agent_calls c WHERE c.call_id=d.call_id AND (c.finished_at IS NOT NULL OR c.started_at<=$2)) ORDER BY d.expires_at,d.call_id LIMIT $3)",
-                            "DELETE FROM v1_control.agent_call_details WHERE call_id IN (SELECT d.call_id FROM v1_control.agent_call_details d WHERE d.expires_at<=$1 AND EXISTS(SELECT 1 FROM v1_control.agent_calls c WHERE c.call_id=d.call_id AND (c.finished_at IS NOT NULL OR c.started_at<=$2)) ORDER BY d.expires_at,d.call_id LIMIT $3 FOR UPDATE OF d SKIP LOCKED)";
-                            now, cutoff_24h, remaining
-                        )? as i64;
-                        result.details += deleted as u16;
-                        remaining -= deleted;
-                    }
-                    if remaining > 0 {
-                        let deleted = execute!(
-                            tx.inner_mut(),
-                            "DELETE FROM agent_call_details WHERE call_id IN (SELECT d.call_id FROM agent_call_details d WHERE d.created_at<=$1 AND EXISTS(SELECT 1 FROM agent_calls c WHERE c.call_id=d.call_id AND (c.finished_at IS NOT NULL OR c.started_at<=$2)) ORDER BY d.created_at,d.call_id LIMIT $3)",
-                            "DELETE FROM v1_control.agent_call_details WHERE call_id IN (SELECT d.call_id FROM v1_control.agent_call_details d WHERE d.created_at<=$1 AND EXISTS(SELECT 1 FROM v1_control.agent_calls c WHERE c.call_id=d.call_id AND (c.finished_at IS NOT NULL OR c.started_at<=$2)) ORDER BY d.created_at,d.call_id LIMIT $3 FOR UPDATE OF d SKIP LOCKED)";
-                            detailed, cutoff_24h, remaining
-                        )? as i64;
-                        result.details += deleted as u16;
-                        remaining -= deleted;
-                    }
+                    // Fair budget distribution across all 5 operational cleanup buckets
+                    // (`details`, `retrievals`, `pending_calls`, `finished_calls`, `commands`)
+                    // with round-robin priority rotation for small limits (`limit < 5`) so
+                    // steady churn in one category never starves another (even at `limit = 1`).
+                    const BUCKETS: usize = 5;
+                    let start = self
+                        .telemetry_cleanup_cursor
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        % BUCKETS;
+                    let total_limit = usize::from(limit);
+                    let base_share = (total_limit / BUCKETS) as i64;
+                    let extra = total_limit % BUCKETS;
+                    let mut hit_cap = [false; BUCKETS];
+                    let mut last_active: Option<usize> = None;
 
-                    if remaining > 0 {
-                        let deleted = execute!(
-                            tx.inner_mut(),
-                            "DELETE FROM agent_retrievals WHERE retrieval_id IN (SELECT r.retrieval_id FROM agent_retrievals r WHERE r.created_at<=$1 AND (r.call_id IS NULL OR EXISTS(SELECT 1 FROM agent_calls c WHERE c.call_id=r.call_id AND (c.finished_at IS NOT NULL OR c.started_at<=$2))) ORDER BY r.created_at,r.retrieval_id LIMIT $3)",
-                            "DELETE FROM v1_control.agent_retrievals WHERE retrieval_id IN (SELECT r.retrieval_id FROM v1_control.agent_retrievals r WHERE r.created_at<=$1 AND (r.call_id IS NULL OR EXISTS(SELECT 1 FROM v1_control.agent_calls c WHERE c.call_id=r.call_id AND (c.finished_at IS NOT NULL OR c.started_at<=$2))) ORDER BY r.created_at,r.retrieval_id LIMIT $3 FOR UPDATE OF r SKIP LOCKED)";
-                            compact, cutoff_24h, remaining
-                        )? as i64;
-                        result.retrievals += deleted as u16;
-                        remaining -= deleted;
-                    }
-
-                    if remaining > 0 {
-                        // Reserve half of the call budget (at least 1 row) for orphaned
-                        // unfinished calls (>24h) before draining terminal calls so steady
-                        // finished-call churn cannot starve orphan cleanup, then spill any
-                        // unused budget into whichever category still has eligible rows.
-                        let pending_budget = (remaining / 2).max(1);
-                        let deleted_pending = execute!(
-                            tx.inner_mut(),
-                            CLEANUP_PENDING_AGENT_CALLS_SQLITE_SQL,
-                            CLEANUP_PENDING_AGENT_CALLS_POSTGRES_SQL;
-                            cutoff_24h, pending_budget
-                        )? as i64;
-                        result.calls += deleted_pending as u16;
-                        remaining -= deleted_pending;
-
-                        if remaining > 0 {
-                            let deleted_finished = execute!(
-                                tx.inner_mut(),
-                                CLEANUP_FINISHED_AGENT_CALLS_SQLITE_SQL,
-                                CLEANUP_FINISHED_AGENT_CALLS_POSTGRES_SQL;
-                                compact, remaining
-                            )? as i64;
-                            result.calls += deleted_finished as u16;
-                            remaining -= deleted_finished;
+                    let cutoffs = CleanupCutoffs {
+                        now,
+                        compact,
+                        detailed,
+                        cutoff_24h,
+                    };
+                    for offset in 0..BUCKETS {
+                        if remaining <= 0 {
+                            break;
                         }
-                        if remaining > 0 && deleted_pending == pending_budget {
-                            let deleted_pending_more = execute!(
-                                tx.inner_mut(),
-                                CLEANUP_PENDING_AGENT_CALLS_SQLITE_SQL,
-                                CLEANUP_PENDING_AGENT_CALLS_POSTGRES_SQL;
-                                cutoff_24h, remaining
-                            )? as i64;
-                            result.calls += deleted_pending_more as u16;
-                            remaining -= deleted_pending_more;
+                        let bucket = (start + offset) % BUCKETS;
+                        let share = base_share + i64::from(offset < extra);
+                        if share <= 0 {
+                            continue;
+                        }
+                        let cap = share.min(remaining);
+                        let deleted = run_telemetry_cleanup_bucket(
+                            tx.inner_mut(),
+                            bucket,
+                            cap,
+                            cutoffs,
+                            &mut result,
+                        )
+                        .await?;
+                        remaining -= deleted;
+                        if deleted > 0 {
+                            last_active = Some(bucket);
+                        }
+                        if deleted == cap {
+                            hit_cap[bucket] = true;
                         }
                     }
 
-                    // Conservatively preserve command receipts while their own canonical
-                    // operation or any contemporaneous revocation obligation is pending.
-                    if remaining > 0 {
-                        let deleted = execute!(
-                            tx.inner_mut(),
-                            "DELETE FROM control_commands WHERE (owner,actor,command_key) IN (SELECT c.owner,c.actor,c.command_key FROM control_commands c WHERE c.state='committed' AND c.expires_at<=$1 AND NOT EXISTS(SELECT 1 FROM revocation_events e WHERE e.delivered_at IS NULL AND e.committed_at<=c.expires_at) AND NOT EXISTS(SELECT 1 FROM control_operations o WHERE o.command_key=c.command_key AND o.state<>'committed') ORDER BY c.expires_at,c.owner,c.actor,c.command_key LIMIT $2)",
-                            "DELETE FROM v1_control.control_commands WHERE (owner,actor,command_key) IN (SELECT c.owner,c.actor,c.command_key FROM v1_control.control_commands c WHERE c.state='committed' AND c.expires_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.revocation_events e WHERE e.delivered_at IS NULL AND e.committed_at<=c.expires_at) AND NOT EXISTS(SELECT 1 FROM v1_control.control_operations o WHERE o.command_key=c.command_key AND o.state<>'committed') ORDER BY c.expires_at,c.owner,c.actor,c.command_key LIMIT $2 FOR UPDATE OF c SKIP LOCKED)";
-                            now, remaining
-                        )? as i64;
-                        result.commands += deleted as u16;
-                        remaining -= deleted;
+                    // Spill unused budget fairly across any buckets that still have work
+                    // (or were skipped with `share == 0` when `limit < BUCKETS`), preserving
+                    // exact `limit` throughput while alternating fairly at `limit = 1`.
+                    for pass in 0..2 {
+                        if remaining <= 0 {
+                            break;
+                        }
+                        let candidates: Vec<usize> = (0..BUCKETS)
+                            .map(|offset| (start + offset) % BUCKETS)
+                            .filter(|&bucket| {
+                                if pass == 0 {
+                                    let offset = (bucket + BUCKETS - start) % BUCKETS;
+                                    let had_share = base_share > 0 || offset < extra;
+                                    !had_share || hit_cap[bucket]
+                                } else {
+                                    hit_cap[bucket]
+                                }
+                            })
+                            .collect();
+                        let mut active_left = candidates.len() as i64;
+                        for bucket in candidates {
+                            if remaining <= 0 {
+                                break;
+                            }
+                            let cap = if pass == 0 && active_left > 1 {
+                                (remaining / active_left).max(1)
+                            } else {
+                                remaining
+                            };
+                            active_left -= 1;
+                            let deleted = run_telemetry_cleanup_bucket(
+                                tx.inner_mut(),
+                                bucket,
+                                cap,
+                                cutoffs,
+                                &mut result,
+                            )
+                            .await?;
+                            remaining -= deleted;
+                            if deleted > 0 {
+                                last_active = Some(bucket);
+                            }
+                            hit_cap[bucket] = deleted == cap;
+                        }
+                    }
+
+                    if let Some(bucket) = last_active {
+                        self.telemetry_cleanup_cursor.store(
+                            (bucket + 1) % BUCKETS,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                     }
 
                     // 24h after expiry: ephemeral tokens, OIDC transactions, MCP dedup, and closed 1-minute provider budget buckets.
@@ -294,5 +313,89 @@ impl ControlService {
             .await?;
         budget.commit_tx(tx).await?;
         Ok(result)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CleanupCutoffs {
+    now: i64,
+    compact: i64,
+    detailed: i64,
+    cutoff_24h: i64,
+}
+
+async fn run_telemetry_cleanup_bucket(
+    tx: &mut crate::store::Transaction,
+    bucket: usize,
+    cap: i64,
+    cutoffs: CleanupCutoffs,
+    result: &mut TelemetryCleanup,
+) -> Result<i64, PortError> {
+    if cap <= 0 {
+        return Ok(0);
+    }
+    match bucket {
+        0 => {
+            let mut deleted = execute!(
+                tx,
+                "DELETE FROM agent_call_details WHERE call_id IN (SELECT d.call_id FROM agent_call_details d WHERE d.expires_at<=$1 AND EXISTS(SELECT 1 FROM agent_calls c WHERE c.call_id=d.call_id AND (c.finished_at IS NOT NULL OR c.started_at<=$2)) ORDER BY d.expires_at,d.call_id LIMIT $3)",
+                "DELETE FROM v1_control.agent_call_details WHERE call_id IN (SELECT d.call_id FROM v1_control.agent_call_details d WHERE d.expires_at<=$1 AND EXISTS(SELECT 1 FROM v1_control.agent_calls c WHERE c.call_id=d.call_id AND (c.finished_at IS NOT NULL OR c.started_at<=$2)) ORDER BY d.expires_at,d.call_id LIMIT $3 FOR UPDATE OF d SKIP LOCKED)";
+                cutoffs.now, cutoffs.cutoff_24h, cap
+            )? as i64;
+            let left = cap - deleted;
+            if left > 0 {
+                deleted += execute!(
+                    tx,
+                    "DELETE FROM agent_call_details WHERE call_id IN (SELECT d.call_id FROM agent_call_details d WHERE d.created_at<=$1 AND EXISTS(SELECT 1 FROM agent_calls c WHERE c.call_id=d.call_id AND (c.finished_at IS NOT NULL OR c.started_at<=$2)) ORDER BY d.created_at,d.call_id LIMIT $3)",
+                    "DELETE FROM v1_control.agent_call_details WHERE call_id IN (SELECT d.call_id FROM v1_control.agent_call_details d WHERE d.created_at<=$1 AND EXISTS(SELECT 1 FROM v1_control.agent_calls c WHERE c.call_id=d.call_id AND (c.finished_at IS NOT NULL OR c.started_at<=$2)) ORDER BY d.created_at,d.call_id LIMIT $3 FOR UPDATE OF d SKIP LOCKED)";
+                    cutoffs.detailed, cutoffs.cutoff_24h, left
+                )? as i64;
+            }
+            result.details += deleted as u16;
+            Ok(deleted)
+        }
+        1 => {
+            let deleted = execute!(
+                tx,
+                "DELETE FROM agent_retrievals WHERE retrieval_id IN (SELECT r.retrieval_id FROM agent_retrievals r WHERE r.created_at<=$1 AND (r.call_id IS NULL OR EXISTS(SELECT 1 FROM agent_calls c WHERE c.call_id=r.call_id AND (c.finished_at IS NOT NULL OR c.started_at<=$2))) ORDER BY r.created_at,r.retrieval_id LIMIT $3)",
+                "DELETE FROM v1_control.agent_retrievals WHERE retrieval_id IN (SELECT r.retrieval_id FROM v1_control.agent_retrievals r WHERE r.created_at<=$1 AND (r.call_id IS NULL OR EXISTS(SELECT 1 FROM v1_control.agent_calls c WHERE c.call_id=r.call_id AND (c.finished_at IS NOT NULL OR c.started_at<=$2))) ORDER BY r.created_at,r.retrieval_id LIMIT $3 FOR UPDATE OF r SKIP LOCKED)";
+                cutoffs.compact, cutoffs.cutoff_24h, cap
+            )? as i64;
+            result.retrievals += deleted as u16;
+            Ok(deleted)
+        }
+        2 => {
+            let deleted = execute!(
+                tx,
+                CLEANUP_PENDING_AGENT_CALLS_SQLITE_SQL,
+                CLEANUP_PENDING_AGENT_CALLS_POSTGRES_SQL;
+                cutoffs.cutoff_24h, cap
+            )? as i64;
+            result.calls += deleted as u16;
+            Ok(deleted)
+        }
+        3 => {
+            let deleted = execute!(
+                tx,
+                CLEANUP_FINISHED_AGENT_CALLS_SQLITE_SQL,
+                CLEANUP_FINISHED_AGENT_CALLS_POSTGRES_SQL;
+                cutoffs.compact, cap
+            )? as i64;
+            result.calls += deleted as u16;
+            Ok(deleted)
+        }
+        4 => {
+            // Conservatively preserve command receipts while their own canonical
+            // operation or any contemporaneous revocation obligation is pending.
+            let deleted = execute!(
+                tx,
+                "DELETE FROM control_commands WHERE (owner,actor,command_key) IN (SELECT c.owner,c.actor,c.command_key FROM control_commands c WHERE c.state='committed' AND c.expires_at<=$1 AND NOT EXISTS(SELECT 1 FROM revocation_events e WHERE e.delivered_at IS NULL AND e.committed_at<=c.expires_at) AND NOT EXISTS(SELECT 1 FROM control_operations o WHERE o.command_key=c.command_key AND o.state<>'committed') ORDER BY c.expires_at,c.owner,c.actor,c.command_key LIMIT $2)",
+                "DELETE FROM v1_control.control_commands WHERE (owner,actor,command_key) IN (SELECT c.owner,c.actor,c.command_key FROM v1_control.control_commands c WHERE c.state='committed' AND c.expires_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.revocation_events e WHERE e.delivered_at IS NULL AND e.committed_at<=c.expires_at) AND NOT EXISTS(SELECT 1 FROM v1_control.control_operations o WHERE o.command_key=c.command_key AND o.state<>'committed') ORDER BY c.expires_at,c.owner,c.actor,c.command_key LIMIT $2 FOR UPDATE OF c SKIP LOCKED)";
+                cutoffs.now, cap
+            )? as i64;
+            result.commands += deleted as u16;
+            Ok(deleted)
+        }
+        _ => Ok(0),
     }
 }

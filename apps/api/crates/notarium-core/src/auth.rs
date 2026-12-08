@@ -2434,7 +2434,11 @@ impl EngineAuthContext {
             .project_root
             .as_ref()
             .is_some_and(|root| project != Some(root))
-            && !(is_pinned && !self.readonly_abilities_in_project_only())
+            && !(matches!(self.kind, PrincipalKind::Keeper(_))
+                && class == DocClass::Skill
+                && project.is_none()
+                && is_pinned
+                && !self.readonly_abilities_in_project_only())
         {
             return Err(DomainError::ResourceNotFound);
         }
@@ -2547,7 +2551,11 @@ impl EngineAuthContext {
             .project_root
             .as_ref()
             .is_some_and(|root| !resource.ancestor_folders.contains(root))
-            && !(is_pinned_ability && !self.readonly_abilities_in_project_only())
+            && !(matches!(self.kind, PrincipalKind::Keeper(_))
+                && resource.class == DocClass::Skill
+                && resource.project.is_none()
+                && is_pinned_ability
+                && !self.readonly_abilities_in_project_only())
         {
             return Err(DomainError::ResourceNotFound);
         }
@@ -3185,6 +3193,61 @@ mod keeper_narrowing_tests {
         ));
         assert!(PendingTaint::commits_on_error(
             &crate::error::PortError::Domain(DomainError::ResourceNotFound)
+        ));
+    }
+
+    #[test]
+    fn keeper_space_root_pinned_ability_cannot_read_after_move_into_sibling_project() {
+        let (space_id, human) = sample_human();
+        let proj_a = FolderId::from_bytes([0x51; 16]);
+        let proj_b = FolderId::from_bytes([0x52; 16]);
+        let skill_note = NoteId::from_bytes([0x53; 16]);
+        let pinned = NoteRef {
+            space_id: space_id.clone(),
+            note_id: skill_note.clone(),
+        };
+        let keeper = human
+            .for_keeper(
+                AgentRunId::from_bytes([0x54; 16]),
+                space_id.clone(),
+                Some(proj_a.clone()),
+                BTreeSet::from([pinned.clone()]),
+            )
+            .expect("project-scoped keeper");
+        let root_folder = FolderId::from_bytes([0x50; 16]);
+        let space = Space {
+            id: space_id.clone(),
+            kind: SpaceKind::Personal,
+            lifecycle: SpaceLifecycle::Active,
+        };
+        // Still at Space root (project: None): visible as approved Space-root skill.
+        let space_root_skill = ResourceFacts {
+            space: space.clone(),
+            class: DocClass::Skill,
+            note: Some(skill_note.clone()),
+            ancestor_folders: vec![root_folder.clone()],
+            project: None,
+            folder_write_locked: false,
+        };
+        assert!(keeper.can_view_resource(&space_root_skill).is_ok());
+        assert!(
+            keeper
+                .can_view_class_in_space(&space, DocClass::Skill, Some(&pinned), None)
+                .is_ok()
+        );
+        // Moved into sibling project B: must be rejected by project_root confinement.
+        let moved_to_sibling = ResourceFacts {
+            ancestor_folders: vec![root_folder, proj_b.clone()],
+            project: Some(proj_b.clone()),
+            ..space_root_skill
+        };
+        assert!(matches!(
+            keeper.can_view_resource(&moved_to_sibling),
+            Err(DomainError::ResourceNotFound)
+        ));
+        assert!(matches!(
+            keeper.can_view_class_in_space(&space, DocClass::Skill, Some(&pinned), Some(&proj_b)),
+            Err(DomainError::ResourceNotFound)
         ));
     }
 }

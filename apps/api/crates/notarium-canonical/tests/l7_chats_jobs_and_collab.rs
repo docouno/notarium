@@ -8703,6 +8703,14 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
             .unwrap()
             .thread
             .revision;
+        let hits_before = store.downward_compaction_fallback_hits_for_test();
+        if raw_total == 4097 {
+            // Exercise the downward CTE fallback deterministically by bounding
+            // the mod-256 spine cap below this 4,096-deep chain's 16 spine nodes.
+            store.set_max_anc256_spine_rows_for_test(Some(8));
+        } else {
+            store.set_max_anc256_spine_rows_for_test(None);
+        }
         let res = store
             .redact_chat_entry(
                 ctx.clone(),
@@ -8718,6 +8726,19 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
             )
             .await
             .unwrap();
+        store.set_max_anc256_spine_rows_for_test(None);
+        let hits_after = store.downward_compaction_fallback_hits_for_test();
+        if raw_total == 4097 {
+            assert!(
+                hits_after > hits_before,
+                "count={count} redaction with spine cap 8 must exercise downward CTE fallback"
+            );
+        } else {
+            assert_eq!(
+                hits_after, hits_before,
+                "count={count} redaction must complete via paged Align-then-Spine without fallback"
+            );
+        }
         assert_eq!(
             res.value.invalidated_contexts.len() as u64,
             count,

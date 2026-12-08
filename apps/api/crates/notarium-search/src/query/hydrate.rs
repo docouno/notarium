@@ -181,20 +181,30 @@ impl NoteAdmission<'_> {
     /// batch of graph notes without invoking `recipient.admit`, allowing recipient-
     /// filtered graph walks to amortize SQL/projection round-trips in O(log fanout)
     /// while still calling `recipient.admit` strictly on the minimal notes needed.
+    ///
+    /// Every requested `id` is guaranteed to receive an entry in `prefetched`:
+    /// - previously denied notes (`self.checked[id] == false`) become `Denied`
+    ///   with zero I/O;
+    /// - previously admitted notes (`self.checked[id] == true`) still re-verify
+    ///   live projection visibility without re-fetching metadata or calling
+    ///   `recipient.admit` again;
+    /// - unchecked notes fetch live visibility + candidate metadata (`Metadata`).
     pub(super) async fn prefetch_graph_candidates(
         &mut self,
         engine: &SearchEngine,
         ids: &[NoteId],
-        prefetched: &mut HashMap<NoteId, Option<notarium_core::classes::SearchMetadata>>,
+        prefetched: &mut HashMap<NoteId, PrefetchedCandidate>,
     ) -> Result<(), PortError> {
         let structural = &engine.services.deps.structural;
         let mut to_check = Vec::new();
         for id in ids {
-            if prefetched.contains_key(id) || self.checked.contains_key(id) {
+            if prefetched.contains_key(id) {
                 continue;
             }
-            if self.overlay.get(id).is_some_and(Option::is_none) {
-                prefetched.insert(id.clone(), None);
+            if self.checked.get(id) == Some(&false)
+                || self.overlay.get(id).is_some_and(Option::is_none)
+            {
+                prefetched.insert(id.clone(), PrefetchedCandidate::Denied);
                 continue;
             }
             to_check.push(id.clone());
@@ -210,7 +220,12 @@ impl NoteAdmission<'_> {
             let mut visible = Vec::new();
             for (id, is_live) in chunk.iter().zip(flags) {
                 if !is_live {
-                    prefetched.insert(id.clone(), None);
+                    self.checked.insert(id.clone(), false);
+                    prefetched.insert(id.clone(), PrefetchedCandidate::Denied);
+                    continue;
+                }
+                if self.checked.get(id) == Some(&true) {
+                    prefetched.insert(id.clone(), PrefetchedCandidate::CachedAdmitted);
                     continue;
                 }
                 if !self.overlay.contains_key(id) {
@@ -238,7 +253,13 @@ impl NoteAdmission<'_> {
                     .ok(),
                     _ => metadata.remove(&id),
                 };
-                prefetched.insert(id, card);
+                prefetched.insert(
+                    id,
+                    match card {
+                        Some(card) => PrefetchedCandidate::Metadata(Box::new(card)),
+                        None => PrefetchedCandidate::Denied,
+                    },
+                );
             }
         }
         Ok(())
@@ -247,20 +268,25 @@ impl NoteAdmission<'_> {
     pub(super) async fn admit_prefetched_note(
         &mut self,
         id: &NoteId,
-        prefetched: &mut HashMap<NoteId, Option<notarium_core::classes::SearchMetadata>>,
+        prefetched: &mut HashMap<NoteId, PrefetchedCandidate>,
     ) -> Result<bool, PortError> {
-        if let Some(&allowed) = self.checked.get(id) {
-            return Ok(allowed);
-        }
-        let card = prefetched.remove(id).flatten();
-        let allowed = match (self.recipient, card) {
-            (Some(recipient), Some(card)) => recipient.admit(card.provenance()).await?,
-            (None, Some(_)) => true,
-            (_, None) => false,
+        let allowed = match prefetched.remove(id) {
+            Some(PrefetchedCandidate::CachedAdmitted) => true,
+            Some(PrefetchedCandidate::Metadata(card)) => match self.recipient {
+                Some(recipient) => recipient.admit(card.provenance()).await?,
+                None => true,
+            },
+            Some(PrefetchedCandidate::Denied) | None => false,
         };
         self.checked.insert(id.clone(), allowed);
         Ok(allowed)
     }
+}
+
+pub(super) enum PrefetchedCandidate {
+    Denied,
+    CachedAdmitted,
+    Metadata(Box<notarium_core::classes::SearchMetadata>),
 }
 
 pub(super) struct Hydration<'a> {

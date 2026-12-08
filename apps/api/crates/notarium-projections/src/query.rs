@@ -1031,40 +1031,123 @@ async fn continued_unranked_window(
             return Ok(window);
         }
     }
-    // Stream candidates in exact `header_window` order strictly after the cursor
-    // in bounded `UNRANKED_BATCH` chunks so pre-cursor rows are never queried in
-    // SQL and scanning stops as soon as `capacity` unranked rows are collected.
+    // Stream post-cursor candidates in exact `header_window` order via a single
+    // O(M) pass + O(M) min-heap heapify, popping `UNRANKED_BATCH` IDs per SQL
+    // call (`O(M + k log M)`) so pre-cursor rows are never queried in SQL and
+    // scanning stops as soon as `capacity` unranked rows are collected.
     const UNRANKED_BATCH: usize = 200;
-    let mut collected = Vec::with_capacity(capacity);
-    let mut chunk_after = input.after.cloned();
-    loop {
-        let chunk_input = WindowInput {
-            after: chunk_after.as_ref(),
-            ..*input
+    let direction = input.sort.keys()[0].direction;
+    let grouped = input.group_by.is_some() || input.board;
+    let stale_cut = || DomainError::validation(ValidationReason::CursorStale);
+    let ordinary_after = if cursor_rank(&cursor.cells)?.is_none() {
+        let offset = if grouped { 4 } else { 0 };
+        let Some(SortCell::Value(ScalarValue::Timestamp(time))) = cursor.cells.get(offset) else {
+            return Err(invalid_query().into());
         };
-        let chunk = header_window(&chunk_input, &candidates, group, UNRANKED_BATCH)?;
-        if chunk.is_empty() {
-            break;
+        let nanos = time.nanosecond();
+        let updated = (
+            time.unix_seconds() * 1_000 + i64::from(nanos / 1_000_000),
+            ((nanos % 1_000_000) / 1_000) as u16,
+        );
+        Some((updated, (nanos % 1_000) as u16, cursor.entity_id.as_str()))
+    } else {
+        None
+    };
+
+    #[derive(Eq, PartialEq)]
+    struct MinHeaderCandidate<'a> {
+        updated: (i64, u16),
+        nanos: u16,
+        note: &'a str,
+        dense_id: u32,
+        desc: bool,
+    }
+    impl Ord for MinHeaderCandidate<'_> {
+        fn cmp(&self, other: &Self) -> Ordering {
+            let mut order = self
+                .updated
+                .cmp(&other.updated)
+                .then_with(|| self.nanos.cmp(&other.nanos));
+            if self.desc {
+                order = order.reverse();
+            }
+            let forward = order.then_with(|| self.note.cmp(other.note));
+            // Reverse for std::collections::BinaryHeap (max-heap -> min-heap).
+            forward.reverse()
         }
-        let exhausted = chunk.len() < UNRANKED_BATCH;
-        chunk_after = chunk.last().map(|row| row.tuple.clone());
-        let ids: Vec<u32> = chunk.iter().map(|row| row.dense_id).collect();
+    }
+    impl PartialOrd for MinHeaderCandidate<'_> {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let index = input.index;
+    let desc = direction == Direction::Desc;
+    let mut heap_items = Vec::with_capacity(candidates.cardinality() as usize);
+    for dense_id in candidates.iter() {
+        let updated = index.updated_at_prefix(dense_id).ok_or_else(stale_cut)?;
+        let header = index.note_header(dense_id).ok_or_else(stale_cut)?;
+        let nanos = header.ns_remainder();
+        let note = index.note_id_str(dense_id).ok_or_else(stale_cut)?;
+        if let Some((after_updated, after_nanos, after_note)) = ordinary_after {
+            let mut order = updated
+                .cmp(&after_updated)
+                .then_with(|| nanos.cmp(&after_nanos));
+            if desc {
+                order = order.reverse();
+            }
+            if order.then_with(|| note.cmp(after_note)) != Ordering::Greater {
+                continue;
+            }
+        }
+        heap_items.push(MinHeaderCandidate {
+            updated,
+            nanos,
+            note,
+            dense_id,
+            desc,
+        });
+    }
+    let mut heap = std::collections::BinaryHeap::from(heap_items);
+    let mut collected = Vec::with_capacity(capacity);
+    let mut batch = Vec::with_capacity(UNRANKED_BATCH);
+    let mut ids = Vec::with_capacity(UNRANKED_BATCH);
+    while !heap.is_empty() {
+        batch.clear();
+        ids.clear();
+        while batch.len() < UNRANKED_BATCH
+            && let Some(item) = heap.pop()
+        {
+            ids.push(item.dense_id);
+            batch.push(item);
+        }
         let found = input
             .store
             .unranked_candidates(input.scope, input.cut, view, group_hex, &ids)
             .await?;
         let mut ordinary = Bitmap::new();
         ordinary.add_many(&found);
-        for row in chunk {
-            if ordinary.contains(row.dense_id) {
-                collected.push(row);
+        for item in &batch {
+            if ordinary.contains(item.dense_id) {
+                let note = NoteId::parse(item.note)?;
+                let updated = index.updated_at(item.dense_id).ok_or_else(stale_cut)?;
+                let mut tuple = sort_tuple(input.sort, &note, updated, &BTreeMap::new());
+                if grouped {
+                    tuple
+                        .cells
+                        .splice(..0, cursor_prefix(input.columns, group, None));
+                }
+                collected.push(SelectedRow {
+                    dense_id: item.dense_id,
+                    tuple,
+                    group: group.clone(),
+                    rank: None,
+                });
                 if collected.len() == capacity {
                     return Ok(collected);
                 }
             }
-        }
-        if exhausted {
-            break;
         }
     }
     Ok(collected)
