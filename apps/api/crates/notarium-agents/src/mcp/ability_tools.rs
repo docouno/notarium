@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use notarium_core::{
     DomainError,
-    auth::{ChatAudience, PrincipalKind, SpaceKind},
+    auth::{ChatAudience, PendingTaint, PrincipalKind},
     classes::{AbilityKind, DocClass},
     document::estimate_conservative_tokens,
     error::{PortError, ValidationReason},
@@ -183,7 +183,6 @@ fn ability_static_fingerprint(
     ))
 }
 
-const MAX_ABILITY_SPACES_SCANNED: usize = 128;
 const MAX_ABILITY_PROJECTS_SCANNED: usize = 512;
 const MAX_ABILITY_CANDIDATES: usize = 4096;
 
@@ -202,7 +201,7 @@ async fn build_ability_scan_plan(
     call: &ToolCallContext<'_>,
     target_scope: AbilityTargetScope,
     system_only: bool,
-    include_all_projects: bool,
+    include_instance: bool,
 ) -> Result<AbilityScanPlan, PortError> {
     let external = matches!(call.target, EgressTarget::ExternalMcp);
     let AbilityTargetScope {
@@ -232,54 +231,39 @@ async fn build_ability_scan_plan(
     let instance_space = if system_only {
         None
     } else {
-        let inst = call.auth.instance_space().cloned();
-        if let Some(ref instance_id) = inst {
-            bound_ids.insert(instance_id.clone());
-        }
+        let inst = if include_instance {
+            let inst = call.auth.instance_space().cloned();
+            if let Some(ref instance_id) = inst {
+                bound_ids.insert(instance_id.clone());
+            }
+            inst
+        } else {
+            None
+        };
         if target_spaces.is_empty() && explicit_space_id.is_none() {
-            if !external
+            let default_space = if !external
                 || call.auth.chat_audience() == Some(ChatAudience::Shared)
                 || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
             {
-                if let Some(pin) = call.auth.pinned_write_space() {
-                    let project_root = call
-                        .auth
-                        .spaces()
-                        .get(pin)
-                        .and_then(|g| g.project_root.clone());
-                    target_spaces.push((pin.clone(), project_root));
-                    bound_ids.insert(pin.clone());
-                }
+                call.auth.pinned_write_space().cloned()
+            } else if let Some(pin) = call.auth.pinned_write_space() {
+                Some(pin.clone())
             } else {
-                let readable = session::readable_spaces(call).await?;
-                for card in readable.into_values() {
-                    if card.space.kind == SpaceKind::Instance {
-                        continue;
-                    }
-                    if target_spaces.len() >= MAX_ABILITY_SPACES_SCANNED {
-                        return Err(invalid(ValidationReason::BudgetExceeded));
-                    }
-                    let space_id = card.space.id.clone();
-                    match call.space(card.history) {
-                        Ok(ctx) => {
-                            space_cache.entry(space_id.clone()).or_insert(Some(ctx));
-                        }
-                        Err(err) if corpus::hidden(&err) => {
-                            space_cache.entry(space_id.clone()).or_insert(None);
-                        }
-                        Err(err) => return Err(err),
-                    }
-                    let project_root = if include_all_projects {
-                        call.auth
-                            .spaces()
-                            .get(&space_id)
-                            .and_then(|g| g.project_root.clone())
-                    } else {
-                        None
-                    };
-                    bound_ids.insert(space_id.clone());
-                    target_spaces.push((space_id, project_root));
-                }
+                call.registry
+                    .control
+                    .whoami(call.account())
+                    .await?
+                    .personal_space
+                    .filter(|id| call.auth.spaces().contains_key(id))
+            };
+            if let Some(space_id) = default_space {
+                let project_root = call
+                    .auth
+                    .spaces()
+                    .get(&space_id)
+                    .and_then(|g| g.project_root.clone());
+                target_spaces.push((space_id.clone(), project_root));
+                bound_ids.insert(space_id);
             }
         }
         inst
@@ -605,35 +589,75 @@ impl AbilityErrorWitnesses {
     }
 }
 
+/// Single in-app `Instance` Space witness gate: resolves the live `Instance`
+/// context (caching it in `space_cache`), checks `DocClass::Skill` provider
+/// policy, and emits `skill_spaces(Instance)` (zero external taint) to both
+/// `call.egress` and optional `err_witnesses`.
 async fn witness_scanned_instance_space(
     call: &ToolCallContext<'_>,
-    space_cache: &std::collections::HashMap<SpaceId, Option<SpaceContext>>,
+    space_cache: &mut std::collections::HashMap<SpaceId, Option<SpaceContext>>,
     inst_id: &SpaceId,
-    err_witnesses: &mut AbilityErrorWitnesses,
+    err_witnesses: Option<&mut AbilityErrorWitnesses>,
 ) -> Result<bool, PortError> {
     if !call.is_in_app() || !call.auth.is_instance_space(inst_id) {
         return Ok(false);
     }
-    let Some(Some(inst_ctx)) = space_cache.get(inst_id) else {
+    let Some(inst_ctx) = cached_space_ctx(call, inst_id, space_cache).await? else {
         return Ok(false);
     };
-    match call
-        .provider_selection(&call.refresh_space(inst_ctx)?)
-        .await
-    {
+    match call.provider_selection(&inst_ctx).await {
         Ok(Some(sel)) if sel.policy.allowed_classes.contains(&DocClass::Skill) => {
-            err_witnesses.record_skill_space(call, inst_id);
+            if let Some(w) = err_witnesses {
+                w.record_skill_space(call, inst_id);
+            }
             call.witness_foreign_space_error(inst_id, super::ForeignSpaceWitnessKind::Skill)?;
             Ok(true)
         }
         Ok(None) => {
-            err_witnesses.record_skill_space(call, inst_id);
+            if let Some(w) = err_witnesses {
+                w.record_skill_space(call, inst_id);
+            }
             call.witness_foreign_space_error(inst_id, super::ForeignSpaceWitnessKind::Skill)?;
             Ok(true)
         }
         Ok(_) => Ok(false),
         Err(err) if corpus::hidden(&err) => Ok(false),
         Err(err) => Err(err),
+    }
+}
+
+/// Scans `Instance` Space abilities and records the `Instance` Space witness
+/// immediately at the catalog read boundary so callers (`list_with_project`,
+/// `resolve_ability`, `resolve_attached_skills_inner`, `BudgetExceeded`,
+/// misses, or `System` fallbacks) can never omit it.
+async fn scan_instance_abilities_with_witness(
+    call: &ToolCallContext<'_>,
+    space_cache: &mut std::collections::HashMap<SpaceId, Option<SpaceContext>>,
+    inst_id: &SpaceId,
+    err_witnesses: Option<&mut AbilityErrorWitnesses>,
+) -> Result<Vec<AbilitySummary>, PortError> {
+    let Some(ctx) = cached_space_ctx(call, inst_id, space_cache).await? else {
+        return Ok(Vec::new());
+    };
+    match call
+        .registry
+        .catalog
+        .list_space_abilities(call.refresh_space(&ctx)?, None)
+        .await
+    {
+        Ok(items) => {
+            let _ =
+                witness_scanned_instance_space(call, space_cache, inst_id, err_witnesses).await?;
+            Ok(items)
+        }
+        Err(err) if corpus::hidden(&err) => Ok(Vec::new()),
+        Err(err) => {
+            if PendingTaint::commits_on_error(&err) {
+                let _ = witness_scanned_instance_space(call, space_cache, inst_id, err_witnesses)
+                    .await?;
+            }
+            Err(err)
+        }
     }
 }
 
@@ -919,6 +943,7 @@ async fn collect_candidates_in_scope(
     plan: AbilityScanPlan,
     system_only: bool,
     include_all_projects: bool,
+    err_witnesses: Option<&mut AbilityErrorWitnesses>,
 ) -> Result<
     (
         Vec<AbilitySummary>,
@@ -949,24 +974,18 @@ async fn collect_candidates_in_scope(
         out.extend(list_system_abilities(&call.account()));
     }
 
-    if let Some(instance_id) = instance_space
-        && let Some(Some(ctx)) = space_cache.get(&instance_id).cloned()
-    {
-        match call
-            .registry
-            .catalog
-            .list_space_abilities(call.refresh_space(&ctx)?, None)
-            .await
-        {
-            Ok(items) => {
-                if out.len().saturating_add(items.len()) > MAX_ABILITY_CANDIDATES {
-                    return Err(invalid(ValidationReason::BudgetExceeded));
-                }
-                out.extend(items);
-            }
-            Err(err) if corpus::hidden(&err) => {}
-            Err(err) => return Err(err),
+    if let Some(instance_id) = instance_space {
+        let items = scan_instance_abilities_with_witness(
+            call,
+            &mut space_cache,
+            &instance_id,
+            err_witnesses,
+        )
+        .await?;
+        if out.len().saturating_add(items.len()) > MAX_ABILITY_CANDIDATES {
+            return Err(invalid(ValidationReason::BudgetExceeded));
         }
+        out.extend(items);
     }
 
     let mut projects_scanned = 0_usize;
@@ -1262,33 +1281,34 @@ async fn list_with_project(
         }
     }
 
-    let plan =
-        build_ability_scan_plan(call, target_scope, system_only, include_all_projects).await?;
+    let include_instance = !system_only
+        && matches!(
+            args.scope,
+            None | Some(ScopeFilter::Instance) | Some(ScopeFilter::System)
+        );
+    let mut plan =
+        build_ability_scan_plan(call, target_scope, system_only, include_instance).await?;
     let bound_scopes = plan.bound_scopes.clone();
-    let scanned_instance_space = plan.instance_space.clone();
 
     // Stage 3b (before scanning catalog or mutes): verify bound Space incarnations.
     let cursor_after = match continuation {
         Some(saved) => {
             if let Err(err) = verify_bound_ability_scopes(&saved.scopes, &bound_scopes) {
                 for s in &bound_scopes {
-                    let incarnation_changed = saved
-                        .scopes
-                        .iter()
-                        .any(|prev| prev.space_id == s.space_id && prev.incarnation != s.incarnation);
-                    if !incarnation_changed {
-                        continue;
-                    }
-                    if is_foreign_non_instance(call, &s.space_id) {
+                    let prev_scope = saved.scopes.iter().find(|prev| prev.space_id == s.space_id);
+                    let incarnation_changed =
+                        prev_scope.is_some_and(|prev| prev.incarnation != s.incarnation);
+                    if is_foreign_non_instance(call, &s.space_id) && incarnation_changed {
                         err_witnesses.skill_spaces.insert(s.space_id.clone());
                         foreign_cursor_incarnation = true;
                     } else if !external
                         && call.auth.is_instance_space(&s.space_id)
+                        && prev_scope.is_none_or(|prev| prev.incarnation != s.incarnation)
                         && witness_scanned_instance_space(
                             call,
-                            &plan.space_cache,
+                            &mut plan.space_cache,
                             &s.space_id,
-                            &mut err_witnesses,
+                            Some(&mut err_witnesses),
                         )
                         .await?
                     {
@@ -1307,19 +1327,14 @@ async fn list_with_project(
         .control
         .list_ability_mutes(call.account())
         .await?;
-    let (candidates, _resolved_project, mut space_cache) =
-        collect_candidates_in_scope(call, plan, system_only, include_all_projects).await?;
-    if !external
-        && !system_only
-        && matches!(
-            args.scope,
-            None | Some(ScopeFilter::Instance) | Some(ScopeFilter::System)
-        )
-        && let Some(inst_id) = scanned_instance_space.as_ref()
-    {
-        let _ =
-            witness_scanned_instance_space(call, &space_cache, inst_id, &mut err_witnesses).await?;
-    }
+    let (candidates, _resolved_project, mut space_cache) = collect_candidates_in_scope(
+        call,
+        plan,
+        system_only,
+        include_all_projects,
+        Some(&mut err_witnesses),
+    )
+    .await?;
 
     let mut best_prec: BTreeMap<(u8, String), u8> = BTreeMap::new();
     let eligible: Vec<(AbilitySummary, bool)> = candidates
@@ -1826,10 +1841,9 @@ async fn resolve_ability(
     }
 
     let wanted = normalize_ability_name(selector)?;
-    let plan = build_ability_scan_plan(call, target_scope, false, false).await?;
-    let scanned_instance_space = plan.instance_space.clone();
+    let plan = build_ability_scan_plan(call, target_scope, false, true).await?;
     let (candidates, project, mut space_cache) =
-        collect_candidates_in_scope(call, plan, false, false).await?;
+        collect_candidates_in_scope(call, plan, false, false, Some(err_witnesses)).await?;
     let matches: Vec<AbilitySummary> = candidates
         .into_iter()
         .filter(|item| {
@@ -1856,12 +1870,6 @@ async fn resolve_ability(
             return Err(DomainError::ResourceNotFound.into());
         }
         return Err(invalid(ValidationReason::InvalidState));
-    }
-    if !external
-        && (best.is_empty() || best[0].reference.scope == AbilityScope::System)
-        && let Some(inst_id) = scanned_instance_space.as_ref()
-    {
-        let _ = witness_scanned_instance_space(call, &space_cache, inst_id, err_witnesses).await?;
     }
     let best = best.pop().ok_or(DomainError::ResourceNotFound)?;
     let muted = mutes.contains(&best.reference.identity);
@@ -2019,7 +2027,7 @@ async fn witness_ambiguous_abilities(
         if !sel.policy.allowed_classes.contains(&DocClass::Skill) {
             return Ok(false);
         }
-        for candidate in space_candidates {
+        for candidate in &space_candidates {
             let Some(meta) = &candidate.metadata else {
                 return Ok(false);
             };
@@ -2045,7 +2053,7 @@ async fn witness_ambiguous_abilities(
                 }
             }
         }
-        verified_spaces.push(space_id);
+        verified_spaces.push((space_id, space_candidates));
     }
     if let Some(sys) = first_system {
         if !record_omitted_skill_metadata(call, sys, space_cache).await? {
@@ -2055,10 +2063,16 @@ async fn witness_ambiguous_abilities(
             w.system_ability = true;
         }
     }
-    for space_id in verified_spaces {
+    for (space_id, space_candidates) in verified_spaces {
         if call.auth.pinned_write_space() == Some(&space_id)
             || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
         {
+            // Primary-Space and Keeper preflight ambiguity rejections intentionally
+            // leave empty error egress (`InvalidState` discloses no bodies/metadata,
+            // avoids overflowing `MAX_TOOL_WITNESSES` on `>64` colliding skills, and
+            // avoids emitting Space-wide `skill_spaces` under project-pinned primary
+            // providers; see `docs/agents.md` error egress rules).
+            let _ = space_candidates;
             continue;
         }
         if !call.auth.is_instance_space(&space_id) {
@@ -2263,10 +2277,21 @@ where
                 for space in spaces {
                     let id = AbilityIdentity::Note {
                         note: NoteRef {
-                            space_id: space,
+                            space_id: space.clone(),
                             note_id: note_id.clone(),
                         },
                     };
+                    if let Some(call) = in_app_call
+                        && call.auth.is_instance_space(&space)
+                    {
+                        let _ = witness_scanned_instance_space(
+                            call,
+                            &mut in_app_space_cache,
+                            &space,
+                            err_witnesses.as_deref_mut(),
+                        )
+                        .await?;
+                    }
                     if mutes.contains(&id) {
                         break;
                     }
@@ -2292,14 +2317,28 @@ where
                         if role.reference.scope.can_attach(&AbilityScope::Instance)
                             && let Some(instance_id) = instance_space
                         {
-                            match space_ctx(instance_id).await {
-                                Ok(ctx) => match catalog.list_space_abilities(ctx, None).await {
-                                    Ok(found) => items.extend(found),
+                            if let Some(call) = in_app_call {
+                                items.extend(
+                                    scan_instance_abilities_with_witness(
+                                        call,
+                                        &mut in_app_space_cache,
+                                        instance_id,
+                                        err_witnesses.as_deref_mut(),
+                                    )
+                                    .await?,
+                                );
+                            } else {
+                                match space_ctx(instance_id).await {
+                                    Ok(ctx) => {
+                                        match catalog.list_space_abilities(ctx, None).await {
+                                            Ok(found) => items.extend(found),
+                                            Err(err) if corpus::hidden(&err) => {}
+                                            Err(err) => return Err(err),
+                                        }
+                                    }
                                     Err(err) if corpus::hidden(&err) => {}
                                     Err(err) => return Err(err),
-                                },
-                                Err(err) if corpus::hidden(&err) => {}
-                                Err(err) => return Err(err),
+                                }
                             }
                         }
                         let role_target = match &role.reference.scope {
@@ -2474,6 +2513,17 @@ async fn pack_attached_skills(
             }
             Err(err) if corpus::hidden(&err) => {
                 call.rollback_egress(checkpoint.clone());
+                if let AbilityIdentity::Note { note } = &skill.reference.identity
+                    && call.auth.is_instance_space(&note.space_id)
+                {
+                    let _ = witness_scanned_instance_space(
+                        call,
+                        &mut space_cache,
+                        &note.space_id,
+                        Some(err_witnesses),
+                    )
+                    .await?;
+                }
                 None
             }
             Err(err) => return Err(err),
@@ -2503,39 +2553,17 @@ async fn pack_attached_skills(
                         "scope": scope_json(&skill.reference.scope),
                     }));
                 } else {
-                    *foreign_observed |= skill_foreign;
-                    err_witnesses.record_skill_metadata(call, &skill);
-                    match &skill.reference.identity {
-                        AbilityIdentity::System { name } => {
-                            call.rollback_egress(meta_checkpoint);
-                            call.record_system_ability(name)?;
-                        }
-                        AbilityIdentity::Note { note } => {
-                            if call.is_in_app()
-                                && (matches!(call.auth.kind(), PrincipalKind::Keeper(_))
-                                    || call.auth.pinned_write_space() == Some(&note.space_id))
-                            {
-                                // Keep the exact `NoteEgressWitness` recorded by
-                                // `record_omitted_skill_metadata` so primary-Space
-                                // and Keeper attached skills dropped for budget remain
-                                // witnessed for class, project, and liveness checks.
-                                if skill_foreign {
-                                    call.auth.taint().mark_external_read();
-                                }
-                            } else if call.is_in_app() {
-                                call.rollback_egress(meta_checkpoint);
-                                call.witness_foreign_space_error(
-                                    &note.space_id,
-                                    super::ForeignSpaceWitnessKind::Skill,
-                                )?;
-                            } else {
-                                call.rollback_egress(meta_checkpoint);
-                                if skill_foreign {
-                                    call.auth.taint().mark_external_read();
-                                }
-                            }
-                        }
-                    }
+                    settle_budget_dropped_skill_egress(
+                        &call.auth,
+                        call.is_in_app(),
+                        &call.egress,
+                        &call.egress_overflowed,
+                        meta_checkpoint,
+                        err_witnesses,
+                        &skill,
+                        skill_foreign,
+                        foreign_observed,
+                    )?;
                 }
             }
         }
@@ -3532,4 +3560,299 @@ pub async fn bind_chat_role(
         )
         .await?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_budget_dropped_skill_egress(
+    auth: &notarium_core::auth::EngineAuthContext,
+    is_in_app: bool,
+    egress: &std::sync::Mutex<notarium_core::ports::BranchEgressScope>,
+    overflowed: &std::sync::atomic::AtomicBool,
+    meta_checkpoint: notarium_core::ports::BranchEgressScope,
+    err_witnesses: &mut AbilityErrorWitnesses,
+    skill: &AbilitySummary,
+    skill_foreign: bool,
+    foreign_observed: &mut bool,
+) -> Result<(), PortError> {
+    *foreign_observed |= skill_foreign;
+    if is_in_app {
+        match &skill.reference.identity {
+            AbilityIdentity::System { .. } => {
+                err_witnesses.system_ability = true;
+            }
+            AbilityIdentity::Note { note } => {
+                if auth.pinned_write_space() == Some(&note.space_id)
+                    || matches!(auth.kind(), PrincipalKind::Keeper(_))
+                {
+                    if let Some(meta) = &skill.metadata {
+                        let mut tmp = notarium_core::ports::BranchEgressScope::default();
+                        tmp.record_note_metadata(meta);
+                        for witness in tmp.notes {
+                            if !err_witnesses.body_notes.contains(&witness) {
+                                err_witnesses.body_notes.push(witness);
+                            }
+                        }
+                    }
+                } else {
+                    err_witnesses.skill_spaces.insert(note.space_id.clone());
+                }
+            }
+        }
+    }
+    match &skill.reference.identity {
+        AbilityIdentity::System { .. } => {
+            *egress.lock().expect("egress scope") = meta_checkpoint;
+            if is_in_app {
+                super::record_egress_in_scope(auth, egress, overflowed, None, |scope| {
+                    scope.system_ability = true;
+                })?;
+            }
+        }
+        AbilityIdentity::Note { note } => {
+            if is_in_app
+                && (matches!(auth.kind(), PrincipalKind::Keeper(_))
+                    || auth.pinned_write_space() == Some(&note.space_id))
+            {
+                // Keep the exact `NoteEgressWitness` recorded by
+                // `record_omitted_skill_metadata` so primary-Space and Keeper
+                // attached skills dropped for budget remain witnessed for
+                // class, project, and liveness checks.
+                if skill_foreign {
+                    auth.taint().mark_external_read();
+                }
+            } else if is_in_app {
+                *egress.lock().expect("egress scope") = meta_checkpoint;
+                if !auth.is_instance_space(&note.space_id) {
+                    auth.taint().mark_external_read();
+                }
+                let space_id = note.space_id.clone();
+                super::record_egress_in_scope(
+                    auth,
+                    egress,
+                    overflowed,
+                    Some(&space_id),
+                    |scope| {
+                        scope.skill_spaces.insert(space_id.clone());
+                    },
+                )?;
+            } else {
+                *egress.lock().expect("egress scope") = meta_checkpoint;
+                if skill_foreign {
+                    auth.taint().mark_external_read();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notarium_core::{
+        auth::{
+            AuthenticatedCredential, ChatAudience, EngineAuthContext, InAppProviderScope,
+            ProviderSpaceGrant, Space, SpaceGrant, SpaceKind, SpaceLifecycle, SpaceRole,
+            VerifiedHuman,
+        },
+        classes::ClassifiedMetadata,
+        ids::{
+            AgentRunId, AuthSessionId, ContentDigest, GrantId, ModelProfileId, NoteId, PrincipalId,
+            ProviderResourceId, RevisionId,
+        },
+        ports::BranchEgressScope,
+    };
+    use std::sync::{Mutex, atomic::AtomicBool};
+
+    #[test]
+    fn budget_dropped_skill_delta_witnesses_foreign_instance_system_and_primary() {
+        let primary = SpaceId::from_bytes([0x11; 16]);
+        let foreign = SpaceId::from_bytes([0x22; 16]);
+        let instance = SpaceId::from_bytes([0x33; 16]);
+        let make_run = || {
+            let mut grants = BTreeMap::new();
+            for sp in [&primary, &foreign, &instance] {
+                grants.insert(
+                    sp.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Owner,
+                        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                        write_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                        project_root: None,
+                    },
+                );
+            }
+            let human = EngineAuthContext::for_human(
+                VerifiedHuman::attest(
+                    PrincipalId::from_bytes([0x44; 16]),
+                    GrantId::from_bytes([0x55; 16]),
+                    grants.clone(),
+                    true,
+                )
+                .with_instance_space(Some(instance.clone()))
+                .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+                    [0x66; 16],
+                ))),
+            );
+            let mut provider_spaces = BTreeMap::new();
+            for sp in [&primary, &foreign, &instance] {
+                provider_spaces.insert(
+                    sp.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                        project_root: None,
+                    },
+                );
+            }
+            human
+                .for_agent_run(
+                    AgentRunId::from_bytes([0x77; 16]),
+                    primary.clone(),
+                    ChatAudience::Personal,
+                    grants,
+                )
+                .unwrap()
+                .for_in_app_provider(
+                    InAppProviderScope {
+                        provider: ProviderResourceId::from_bytes([0x88; 16]),
+                        model: ModelProfileId::from_bytes([0x99; 16]),
+                        primary_space: primary.clone(),
+                        primary_project: None,
+                        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    },
+                    provider_spaces,
+                )
+                .unwrap()
+        };
+
+        let make_note_skill = |space_id: SpaceId, kind: SpaceKind, note_byte: u8| {
+            let note_id = NoteId::from_bytes([note_byte; 16]);
+            let rev = RevisionId::from_bytes([note_byte; 16]);
+            let note_ref = NoteRef {
+                space_id: space_id.clone(),
+                note_id: note_id.clone(),
+            };
+            let facts = notarium_core::auth::ResourceFacts {
+                space: Space {
+                    id: space_id.clone(),
+                    lifecycle: SpaceLifecycle::Active,
+                    kind,
+                },
+                class: DocClass::Skill,
+                project: None,
+                ancestor_folders: Vec::new(),
+                folder_write_locked: false,
+                note: Some(note_id),
+            };
+            let meta = ClassifiedMetadata::from_canonical(
+                note_ref.clone(),
+                rev.clone(),
+                facts,
+                Lifecycle::Active,
+                ContentDigest::from_bytes([note_byte; 32]),
+            )
+            .unwrap();
+            let scope = if kind == SpaceKind::Instance {
+                AbilityScope::Instance
+            } else {
+                AbilityScope::Space(space_id)
+            };
+            AbilitySummary {
+                reference: AbilityRef {
+                    identity: AbilityIdentity::Note { note: note_ref },
+                    scope,
+                    revision: rev,
+                },
+                kind: AbilityKind::Skill,
+                name: format!("skill-{note_byte}"),
+                description: Some("desc".into()),
+                lifecycle: Lifecycle::Active,
+                healthy: true,
+                skill_links: Vec::new(),
+                metadata: Some(meta),
+            }
+        };
+
+        // 1. Foreign non-Instance dropped skill on an untainted empty scope:
+        //    must add `skill_spaces(foreign)`, drop per-note metadata witness, and set taint.
+        let auth = make_run();
+        let foreign_skill = make_note_skill(foreign.clone(), SpaceKind::Shared, 0xA1);
+        let mut starting = BranchEgressScope::default();
+        starting.record_note_metadata(foreign_skill.metadata.as_ref().unwrap());
+        let egress = Mutex::new(starting);
+        let overflowed = AtomicBool::new(false);
+        let mut err_w = AbilityErrorWitnesses::default();
+        let mut foreign_observed = false;
+        assert!(!auth.taint().has_external_read());
+        settle_budget_dropped_skill_egress(
+            &auth,
+            true,
+            &egress,
+            &overflowed,
+            BranchEgressScope::default(),
+            &mut err_w,
+            &foreign_skill,
+            true,
+            &mut foreign_observed,
+        )
+        .unwrap();
+        let after = egress.into_inner().unwrap();
+        assert!(after.notes.is_empty());
+        assert!(after.skill_spaces.contains(&foreign));
+        assert!(err_w.skill_spaces.contains(&foreign));
+        assert!(foreign_observed);
+        assert!(auth.taint().has_external_read());
+
+        // 2. Instance dropped skill: emits `skill_spaces(instance)` with ZERO external taint.
+        let auth = make_run();
+        let inst_skill = make_note_skill(instance.clone(), SpaceKind::Instance, 0xA2);
+        let egress = Mutex::new(BranchEgressScope::default());
+        let overflowed = AtomicBool::new(false);
+        let mut err_w = AbilityErrorWitnesses::default();
+        let mut foreign_observed = false;
+        settle_budget_dropped_skill_egress(
+            &auth,
+            true,
+            &egress,
+            &overflowed,
+            BranchEgressScope::default(),
+            &mut err_w,
+            &inst_skill,
+            false,
+            &mut foreign_observed,
+        )
+        .unwrap();
+        let after = egress.into_inner().unwrap();
+        assert!(after.skill_spaces.contains(&instance));
+        assert!(err_w.skill_spaces.contains(&instance));
+        assert!(!auth.taint().has_external_read());
+
+        // 3. Primary-Space dropped skill: retains exact `NoteEgressWitness`, zero taint.
+        let auth = make_run();
+        let prim_skill = make_note_skill(primary.clone(), SpaceKind::Personal, 0xA3);
+        let mut starting = BranchEgressScope::default();
+        starting.record_note_metadata(prim_skill.metadata.as_ref().unwrap());
+        let expected_notes = starting.notes.clone();
+        let egress = Mutex::new(starting);
+        let overflowed = AtomicBool::new(false);
+        let mut err_w = AbilityErrorWitnesses::default();
+        let mut foreign_observed = false;
+        settle_budget_dropped_skill_egress(
+            &auth,
+            true,
+            &egress,
+            &overflowed,
+            BranchEgressScope::default(),
+            &mut err_w,
+            &prim_skill,
+            false,
+            &mut foreign_observed,
+        )
+        .unwrap();
+        let after = egress.into_inner().unwrap();
+        assert_eq!(after.notes, expected_notes);
+        assert!(after.skill_spaces.is_empty());
+        assert_eq!(err_w.body_notes.len(), 1);
+        assert!(!auth.taint().has_external_read());
+    }
 }

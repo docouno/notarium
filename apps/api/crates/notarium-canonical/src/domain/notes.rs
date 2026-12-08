@@ -699,9 +699,6 @@ pub(crate) async fn create_note_impl(
     {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
-    if request.input.class == DocClass::Skill {
-        ctx.auth().authorize_ability_mutation()?;
-    }
     let slug_fold = super::folder_cover::validate_create(&request.input)?;
 
     let info = analyze_and_prepare_carrier_async(
@@ -1273,9 +1270,6 @@ pub(crate) async fn create_note_at_impl(
                 .is_none_or(|destination| destination.move_source.is_some()))
     {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
-    }
-    if request.input.class == DocClass::Skill {
-        ctx.auth().authorize_ability_mutation()?;
     }
     let slug_fold = super::folder_cover::validate_create_at(&request.input)?;
     let info = analyze_and_prepare_carrier_async(
@@ -4283,9 +4277,6 @@ async fn prepare_batch_intents(
                 }
                 let res: Result<(String, PreparedCarrierInfo), PortError> = async {
                     let slug_fold = super::folder_cover::validate_create(&cr)?;
-                    if cr.class == DocClass::Skill {
-                        ctx.auth().authorize_ability_mutation()?;
-                    }
                     let placement = (cr.parent.clone(), cr.class);
                     let admitted = match placements.entry(placement) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),

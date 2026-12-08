@@ -218,8 +218,18 @@ pub(super) async fn expand(
                 };
                 let degree = nbrs.len();
                 let start = layer_edges.len();
+                let mut seen_neighbors = 0usize;
                 for neighbor in nbrs {
-                    if !filtered && !state.seen.insert(neighbor.index(generation)?) {
+                    let index = neighbor.index(generation)?;
+                    if filtered {
+                        if state.seen.contains(&index) {
+                            // Every node in `state.seen` was already admitted on this
+                            // snapshot cut, so counting it preserves visible degree
+                            // without leaking denied neighbors or consuming fanout.
+                            seen_neighbors += 1;
+                            continue;
+                        }
+                    } else if !state.seen.insert(index) {
                         continue;
                     }
                     let Some(note) =
@@ -250,51 +260,66 @@ pub(super) async fn expand(
                         layer_edges.push((neighbor, note));
                     }
                 }
-                visits.push((seed_idx, degree, start..layer_edges.len()));
+                visits.push((seed_idx, degree, seen_neighbors, start..layer_edges.len()));
             }
         }
         if layer_edges.is_empty() {
             break;
         }
-        truncated |= if filtered {
-            resolve_recipient_visits(
+        let (layer_truncated, mut filtered_admitted) = if filtered {
+            let (layer_truncated, admitted) = resolve_recipient_visits(
                 engine,
                 admission,
                 &mut live_cache,
+                generation,
+                states.len(),
                 visits
                     .iter()
-                    .map(|(_, _, range)| &layer_edges[range.clone()]),
+                    .map(|(seed_idx, _, _, range)| (*seed_idx, &layer_edges[range.clone()])),
                 &mut budget.new_notes_left,
             )
-            .await?
+            .await?;
+            (layer_truncated, Some(admitted.into_iter()))
         } else {
-            resolve_graph_notes(
+            let layer_truncated = resolve_graph_notes(
                 engine,
                 admission,
                 &mut live_cache,
                 layer_edges.iter().map(|(_, note)| note),
                 &mut budget.new_notes_left,
             )
-            .await?
+            .await?;
+            (layer_truncated, None)
         };
-        for (seed_idx, raw_degree, range) in visits {
-            let admitted = layer_edges[range]
-                .iter()
-                .filter(|(_, note)| live_cache.get(note) == Some(&true))
-                .take(usize::from(GRAPH_FANOUT));
+        truncated |= layer_truncated;
+        for (seed_idx, raw_degree, seen_neighbors, range) in visits {
+            let state = &mut states[seed_idx];
+            let (admitted, claimed_skipped): (Vec<(DenseNodeId, NoteId)>, usize) =
+                if let Some(iter) = filtered_admitted.as_mut() {
+                    iter.next().unwrap_or_default()
+                } else {
+                    (
+                        layer_edges[range]
+                            .iter()
+                            .filter(|(_, note)| live_cache.get(note) == Some(&true))
+                            .take(usize::from(GRAPH_FANOUT))
+                            .cloned()
+                            .collect(),
+                        0,
+                    )
+                };
             let degree = if filtered {
-                admitted.clone().count()
+                (seen_neighbors + claimed_skipped + admitted.len()).min(usize::from(GRAPH_FANOUT))
             } else {
                 raw_degree
             };
-            let state = &mut states[seed_idx];
             let delta = state.score * weight / (1.0 + (1.0 + degree as f64).ln());
             for (neighbor, note) in admitted {
                 if filtered && !state.seen.insert(neighbor.index(generation)?) {
                     continue;
                 }
-                *boosts.entry(note.clone()).or_default() += delta;
-                state.frontier.push(*neighbor);
+                *boosts.entry(note).or_default() += delta;
+                state.frontier.push(neighbor);
             }
         }
         if truncated {
@@ -313,44 +338,79 @@ pub(super) async fn expand(
     Ok(truncated)
 }
 
+type RecipientVisitOutcome = (Vec<(DenseNodeId, NoteId)>, usize);
+
 async fn resolve_recipient_visits<'a>(
     engine: &SearchEngine,
     admission: &mut NoteAdmission<'_>,
     cache: &mut HashMap<NoteId, bool>,
-    pages: impl Iterator<Item = &'a [(DenseNodeId, NoteId)]>,
+    generation: notarium_core::ids::ProjectionGeneration,
+    seed_count: usize,
+    visits: impl Iterator<Item = (usize, &'a [(DenseNodeId, NoteId)])>,
     remaining: &mut usize,
-) -> Result<bool, PortError> {
+) -> Result<(bool, Vec<RecipientVisitOutcome>), PortError> {
     // All visits get a first pass before any visit can spend the shared
-    // metadata budget on its second half. Keep the unexamined slice and the
-    // number of admitted neighbors still needed for each visit.
-    let mut pending: Vec<_> = pages
-        .filter(|page| !page.is_empty())
-        .map(|page| (page, usize::from(GRAPH_FANOUT)))
-        .collect();
+    // metadata budget on its second half. Already-claimed nodes for the same
+    // seed do not consume another visit's fanout quota or metadata budget.
+    let mut admitted_by_visit: Vec<RecipientVisitOutcome> = Vec::new();
+    let mut pending = Vec::new();
+    for (visit_idx, (seed_idx, page)) in visits.enumerate() {
+        admitted_by_visit.push((Vec::new(), 0));
+        if !page.is_empty() {
+            pending.push((visit_idx, seed_idx, page, usize::from(GRAPH_FANOUT)));
+        }
+    }
+    let mut layer_claimed: Vec<HashSet<u32>> = vec![HashSet::new(); seed_count];
     let mut truncated = false;
-    fn edge_note(edge: &(DenseNodeId, NoteId)) -> &NoteId {
-        &edge.1
-    }
     while !pending.is_empty() {
-        let notes = pending
-            .iter()
-            .flat_map(|(page, slots)| page.iter().take(*slots).map(edge_note));
-        truncated |= resolve_graph_notes(engine, admission, cache, notes, remaining).await?;
-        pending.retain_mut(|(page, slots)| {
-            let (checked, rest) = page.split_at(page.len().min(*slots));
-            if rest.is_empty() {
-                return false;
+        let mut batch_notes: Vec<&NoteId> = Vec::new();
+        let mut proposed_ends = Vec::with_capacity(pending.len());
+        for &(_, seed_idx, page, slots) in &pending {
+            let claimed = &layer_claimed[seed_idx];
+            let mut proposed = 0usize;
+            let mut end = 0usize;
+            for (node, note) in page {
+                end += 1;
+                if claimed.contains(&node.index(generation)?) {
+                    continue;
+                }
+                batch_notes.push(note);
+                proposed += 1;
+                if proposed == slots {
+                    break;
+                }
             }
-            let accepted = checked
-                .iter()
-                .filter(|(_, id)| cache.get(id) == Some(&true))
-                .count();
-            *slots -= accepted;
-            *page = rest;
-            *slots != 0
-        });
+            proposed_ends.push(end);
+        }
+        truncated |=
+            resolve_graph_notes(engine, admission, cache, batch_notes.into_iter(), remaining)
+                .await?;
+        let mut next_pending = Vec::with_capacity(pending.len());
+        for ((visit_idx, seed_idx, page, _slots), proposed_end) in
+            pending.into_iter().zip(proposed_ends)
+        {
+            let claimed = &mut layer_claimed[seed_idx];
+            let (out, claimed_skipped) = &mut admitted_by_visit[visit_idx];
+            for (node, note) in &page[..proposed_end] {
+                let idx = node.index(generation)?;
+                if claimed.contains(&idx) {
+                    *claimed_skipped += 1;
+                    continue;
+                }
+                if cache.get(note) == Some(&true) {
+                    claimed.insert(idx);
+                    out.push((*node, note.clone()));
+                }
+            }
+            let slots = usize::from(GRAPH_FANOUT).saturating_sub(out.len());
+            let rest = &page[proposed_end..];
+            if !rest.is_empty() && slots > 0 {
+                next_pending.push((visit_idx, seed_idx, rest, slots));
+            }
+        }
+        pending = next_pending;
     }
-    Ok(truncated)
+    Ok((truncated, admitted_by_visit))
 }
 
 async fn resolve_graph_notes<'a>(

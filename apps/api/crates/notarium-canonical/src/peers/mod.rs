@@ -1719,7 +1719,7 @@ const SQLITE_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM (
              SELECT job_id, created_seq FROM content_jobs
              WHERE space_id = ?1 AND state = 'running'
                AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?2
-             ORDER BY lease_until_ms ASC, created_seq ASC, job_id ASC
+             ORDER BY created_seq ASC, job_id ASC
              LIMIT 1
          )
      )
@@ -1735,7 +1735,7 @@ const PG_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM (
          (SELECT job_id, created_seq FROM content_jobs
           WHERE space_id = $1 AND state = 'running'
             AND lease_until_ms IS NOT NULL AND lease_until_ms <= $2
-          ORDER BY lease_until_ms ASC, created_seq ASC, job_id COLLATE \"C\" ASC
+          ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
           LIMIT 1)
      ) AS claim_candidates
      ORDER BY created_seq ASC, job_id COLLATE \"C\" ASC
@@ -1787,12 +1787,57 @@ async fn job_progress_digest(
     Ok(Some(ContentDigest::from_bytes(*hash.finalize().as_bytes())))
 }
 
+const ALL_DOC_CLASSES_MASK: i32 = 31;
+
+/// Enumerate every 5-bit `required_classes_mask` value satisfied by `caller_mask`.
+/// Returns `None` when the caller holds all five document classes so `list_jobs`
+/// can use the mask-free indexes directly without a residual bitmask filter.
+fn compatible_job_masks(caller_mask: i32) -> Option<Vec<i32>> {
+    let effective = caller_mask & ALL_DOC_CLASSES_MASK;
+    if effective == ALL_DOC_CLASSES_MASK {
+        return None;
+    }
+    let mut masks = Vec::with_capacity(1usize << effective.count_ones());
+    let mut sub = effective;
+    loop {
+        masks.push(sub);
+        if sub == 0 {
+            break;
+        }
+        sub = (sub - 1) & effective;
+    }
+    Some(masks)
+}
+
+fn jobs_page_arms(
+    caller_mask: i32,
+    state_strs: &[&'static str],
+) -> Vec<(Option<&'static str>, Option<i32>)> {
+    let states: Vec<Option<&'static str>> =
+        if state_strs.is_empty() || state_strs.len() >= ALL_JOB_STATE_COUNT {
+            vec![None]
+        } else {
+            state_strs.iter().copied().map(Some).collect()
+        };
+    let masks: Vec<Option<i32>> = match compatible_job_masks(caller_mask) {
+        None => vec![None],
+        Some(submasks) => submasks.into_iter().map(Some).collect(),
+    };
+    let mut arms = Vec::with_capacity(states.len() * masks.len());
+    for state in states {
+        for &mask in &masks {
+            arms.push((state, mask));
+        }
+    }
+    arms
+}
+
 fn push_sqlite_jobs_arm_sql(
     qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
     space_id: &str,
     base_cut_i64: i64,
-    caller_mask: i32,
     single_state: Option<&'static str>,
+    exact_mask: Option<i32>,
     after_key: Option<&(i64, String)>,
     fetch_limit: i64,
 ) {
@@ -1806,6 +1851,10 @@ fn push_sqlite_jobs_arm_sql(
     if let Some(state) = single_state {
         qb.push(" AND state = ");
         qb.push_bind(state);
+    }
+    if let Some(mask) = exact_mask {
+        qb.push(" AND required_classes_mask = ");
+        qb.push_bind(mask);
     }
     if let Some((after_seq, after_id)) = after_key {
         let bound_seq = base_cut_i64.min(*after_seq);
@@ -1822,9 +1871,7 @@ fn push_sqlite_jobs_arm_sql(
         qb.push(" AND created_seq <= ");
         qb.push_bind(base_cut_i64);
     }
-    qb.push(" AND (required_classes_mask & ");
-    qb.push_bind(caller_mask);
-    qb.push(") = required_classes_mask ORDER BY created_seq DESC, job_id ASC LIMIT ");
+    qb.push(" ORDER BY created_seq DESC, job_id ASC LIMIT ");
     qb.push_bind(fetch_limit);
 }
 
@@ -1837,23 +1884,15 @@ fn push_sqlite_jobs_page_sql(
     after_key: Option<&(i64, String)>,
     fetch_limit: i64,
 ) {
-    if state_strs.is_empty() || state_strs.len() >= ALL_JOB_STATE_COUNT {
+    let arms = jobs_page_arms(caller_mask, state_strs);
+    if arms.len() == 1 {
+        let (single_state, exact_mask) = arms[0];
         push_sqlite_jobs_arm_sql(
             qb,
             space_id,
             base_cut_i64,
-            caller_mask,
-            None,
-            after_key,
-            fetch_limit,
-        );
-    } else if state_strs.len() == 1 {
-        push_sqlite_jobs_arm_sql(
-            qb,
-            space_id,
-            base_cut_i64,
-            caller_mask,
-            Some(state_strs[0]),
+            single_state,
+            exact_mask,
             after_key,
             fetch_limit,
         );
@@ -1863,7 +1902,7 @@ fn push_sqlite_jobs_page_sql(
                     state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
              FROM (",
         );
-        for (idx, state) in state_strs.iter().enumerate() {
+        for (idx, (single_state, exact_mask)) in arms.into_iter().enumerate() {
             if idx > 0 {
                 qb.push(" UNION ALL ");
             }
@@ -1872,8 +1911,8 @@ fn push_sqlite_jobs_page_sql(
                 qb,
                 space_id,
                 base_cut_i64,
-                caller_mask,
-                Some(*state),
+                single_state,
+                exact_mask,
                 after_key,
                 fetch_limit,
             );
@@ -1888,8 +1927,8 @@ fn push_pg_jobs_arm_sql(
     qb: &mut sqlx::QueryBuilder<sqlx::Postgres>,
     space_id: &str,
     base_cut_i64: i64,
-    caller_mask: i32,
     single_state: Option<&'static str>,
+    exact_mask: Option<i32>,
     after_key: Option<&(i64, String)>,
     fetch_limit: i64,
 ) {
@@ -1903,6 +1942,10 @@ fn push_pg_jobs_arm_sql(
     if let Some(state) = single_state {
         qb.push(" AND state = ");
         qb.push_bind(state);
+    }
+    if let Some(mask) = exact_mask {
+        qb.push(" AND required_classes_mask = ");
+        qb.push_bind(mask);
     }
     if let Some((after_seq, after_id)) = after_key {
         let bound_seq = base_cut_i64.min(*after_seq);
@@ -1919,9 +1962,7 @@ fn push_pg_jobs_arm_sql(
         qb.push(" AND created_seq <= ");
         qb.push_bind(base_cut_i64);
     }
-    qb.push(" AND (required_classes_mask & ");
-    qb.push_bind(caller_mask);
-    qb.push(") = required_classes_mask ORDER BY created_seq DESC, job_id COLLATE \"C\" ASC LIMIT ");
+    qb.push(" ORDER BY created_seq DESC, job_id COLLATE \"C\" ASC LIMIT ");
     qb.push_bind(fetch_limit);
 }
 
@@ -1934,23 +1975,15 @@ fn push_pg_jobs_page_sql(
     after_key: Option<&(i64, String)>,
     fetch_limit: i64,
 ) {
-    if state_strs.is_empty() || state_strs.len() >= ALL_JOB_STATE_COUNT {
+    let arms = jobs_page_arms(caller_mask, state_strs);
+    if arms.len() == 1 {
+        let (single_state, exact_mask) = arms[0];
         push_pg_jobs_arm_sql(
             qb,
             space_id,
             base_cut_i64,
-            caller_mask,
-            None,
-            after_key,
-            fetch_limit,
-        );
-    } else if state_strs.len() == 1 {
-        push_pg_jobs_arm_sql(
-            qb,
-            space_id,
-            base_cut_i64,
-            caller_mask,
-            Some(state_strs[0]),
+            single_state,
+            exact_mask,
             after_key,
             fetch_limit,
         );
@@ -1960,7 +1993,7 @@ fn push_pg_jobs_page_sql(
                     state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
              FROM (",
         );
-        for (idx, state) in state_strs.iter().enumerate() {
+        for (idx, (single_state, exact_mask)) in arms.into_iter().enumerate() {
             if idx > 0 {
                 qb.push(" UNION ALL ");
             }
@@ -1969,8 +2002,8 @@ fn push_pg_jobs_page_sql(
                 qb,
                 space_id,
                 base_cut_i64,
-                caller_mask,
-                Some(*state),
+                single_state,
+                exact_mask,
                 after_key,
                 fetch_limit,
             );

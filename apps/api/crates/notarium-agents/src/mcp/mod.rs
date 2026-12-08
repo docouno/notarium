@@ -776,6 +776,15 @@ impl ToolRegistry {
             Ok(output)
         }
         .await;
+        let egress_overflowed = call.egress_overflowed();
+        if result.is_ok() && egress_overflowed {
+            let err = invalid(ValidationReason::BudgetExceeded);
+            result = Err(if call.has_committed() {
+                note_tools::post_commit_error("notarium.mcp.egress-overflow.v1", err)
+            } else {
+                err
+            });
+        }
         if let Err(ref error) = result
             && should_abort_tentative_plans(error)
         {
@@ -927,17 +936,6 @@ impl ToolRegistry {
                 tracing::warn!(code = error.code(), "agent telemetry completion failed");
             }
         }
-        let egress_overflowed = call.egress_overflowed();
-        let result = if result.is_ok() && egress_overflowed {
-            let err = invalid(ValidationReason::BudgetExceeded);
-            Err(if call.has_committed() {
-                note_tools::post_commit_error("notarium.mcp.egress-overflow.v1", err)
-            } else {
-                err
-            })
-        } else {
-            result
-        };
         if result.is_ok() {
             caller_taint.merge(call.auth.taint());
             let _ = call.take_egress();

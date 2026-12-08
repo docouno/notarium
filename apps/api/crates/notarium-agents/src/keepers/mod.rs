@@ -567,6 +567,7 @@ impl KeeperScheduler {
             turn::run_keeper_turn(
                 &self.inner.registry,
                 &self.inner.revocations,
+                owner,
                 run_lease,
                 schedule,
                 run,

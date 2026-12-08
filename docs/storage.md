@@ -513,14 +513,17 @@ recoverable.
   [Live collaboration](collab.md#carrier-and-durability)
 - **Job pagination, claiming, and visibility.** `content_jobs` stores a 5-bit
   `required_classes_mask` (including `EncryptedNote` whenever plaintext
-  `Export` touches an encrypted note) backed by four indexes:
-  `idx_content_jobs_created_seq` for unfiltered `list_jobs`,
-  `idx_content_jobs_state_created_seq` for state-filtered `list_jobs` and
-  `job_progress_digest`, plus partial indexes `idx_content_jobs_queued` and
-  `idx_content_jobs_running_lease` so `claim_next_job` seeks queued and
-  lease-expired running jobs directly without full-table scans or inner sorts.
+  `Export` touches an encrypted note) backed by six indexes:
+  `idx_content_jobs_created_seq` and `idx_content_jobs_state_created_seq` for
+  full-access `list_jobs` and `job_progress_digest`,
+  `idx_content_jobs_mask_created_seq` and `idx_content_jobs_state_mask_created_seq`
+  so restricted callers union bounded per-submask seeks without scanning hidden
+  rows, plus partial indexes `idx_content_jobs_queued` and
+  `idx_content_jobs_running_lease` (keyed by `(created_seq, job_id)`) so
+  `claim_next_job` seeks the earliest queued or lease-expired running job
+  directly without full-table scans or inner sorts.
   `list_jobs` filters caller-readable jobs in a single keyset query with no
-  temp sort, `job_progress_digest` tracks active-job progress without full-table
+  unbounded scan, `job_progress_digest` tracks active-job progress without full-table
   scans, and cursor continuations fail closed (`CursorStale`) if the cut
   advances, caller `read_classes` changes, or a heartbeat changes progress
   visible to the query. Consumers can open a new read at the current cut.

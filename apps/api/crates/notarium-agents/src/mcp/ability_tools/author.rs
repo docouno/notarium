@@ -206,11 +206,14 @@ async fn resolve_target_scope(
             Ok((ctx, scope, None))
         }
         ScopeTarget::Project { project } => {
-            let info = session::resolve_project(call, project).await?;
-            if call.auth.is_instance_space(&info.folder.space_id) {
+            let (space_slug, _) = session::project_handle(project)?;
+            let space_ctx = session::space_by_slug(call, space_slug).await?;
+            let space_id = space_ctx.scope().space_id.clone();
+            if call.auth.is_instance_space(&space_id) {
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
-            require_skill_write(call, &info.folder.space_id)?;
+            require_skill_write(call, &space_id)?;
+            let info = session::resolve_project(call, project).await?;
             let ctx = session::space(call, &info.folder.space_id).await?;
             let folder_id = info.folder.folder_id.clone();
             corpus::authorize_nearest_folder_write(

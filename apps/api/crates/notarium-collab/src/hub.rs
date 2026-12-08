@@ -322,46 +322,70 @@ impl CollabHub {
                                    deadline: Instant| {
             let hub = Arc::clone(&hub_for_shutdown);
             set.spawn(async move {
-                let remaining = deadline.saturating_duration_since(Instant::now());
+                let cancellation = budget.cancellation.clone();
                 let mut room_budget = budget;
-                room_budget.remaining = remaining;
-                match timeout(remaining, room.shutdown(room_budget)).await {
-                    Ok(Ok(true) | Ok(false)) => {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        if timeout(rem, room.stopped().cancelled()).await.is_err() {
-                            return Err(deadline_error(b"collab_hub_shutdown_stop"));
-                        }
+                room_budget.remaining = deadline.saturating_duration_since(Instant::now());
+                match await_bounded(
+                    &cancellation,
+                    deadline,
+                    b"collab_hub_shutdown",
+                    room.shutdown(room_budget),
+                )
+                .await?
+                {
+                    Ok(true) | Ok(false) => {
+                        await_bounded(
+                            &cancellation,
+                            deadline,
+                            b"collab_hub_shutdown_stop",
+                            room.stopped().cancelled(),
+                        )
+                        .await?;
                         Ok(())
                     }
-                    Ok(Err(error)) => {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        if timeout(rem, room.stopped().cancelled()).await.is_err() {
-                            return Err(deadline_error(b"collab_hub_shutdown_stop"));
-                        }
-                        if matches!(
-                            error,
-                            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-                                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
-                        ) {
-                            hub.unsettled_shutdown_rooms
-                                .lock()
-                                .expect("shutdown rooms")
-                                .remove(&(room.scope().clone(), room.note().clone()));
+                    Err(error) => {
+                        await_bounded(
+                            &cancellation,
+                            deadline,
+                            b"collab_hub_shutdown_stop",
+                            room.stopped().cancelled(),
+                        )
+                        .await?;
+                        if crate::room::scope_has_changed(&error) {
+                            hub.clear_unsettled(room.scope(), room.note());
                             return Ok(());
                         }
                         Err(error)
                     }
-                    Err(_) => Err(deadline_error(b"collab_hub_shutdown")),
                 }
             });
         };
         for _ in 0..LIFECYCLE_DRAIN_CONCURRENCY {
+            if budget.cancellation.is_cancelled() {
+                draining.abort_all();
+                return Err(cancelled_error(b"collab_hub_shutdown"));
+            }
+            if Instant::now() >= deadline {
+                first_error.get_or_insert_with(|| deadline_error(b"collab_hub_shutdown"));
+                break;
+            }
             let Some(room) = pending_rooms.next() else {
                 break;
             };
             spawn_room_shutdown(&mut draining, room, budget.clone(), deadline);
         }
-        while let Some(joined) = draining.join_next().await {
+        loop {
+            let joined = tokio::select! {
+                biased;
+                () = budget.cancellation.cancelled() => {
+                    draining.abort_all();
+                    return Err(cancelled_error(b"collab_hub_shutdown"));
+                }
+                next = draining.join_next() => match next {
+                    Some(joined) => joined,
+                    None => break,
+                }
+            };
             match joined {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
@@ -372,6 +396,12 @@ impl CollabHub {
                         operation_error(b"collab_hub_shutdown_join", CommitEffect::Unknown)
                     });
                 }
+            }
+            if Instant::now() >= deadline {
+                if pending_rooms.next().is_some() {
+                    first_error.get_or_insert_with(|| deadline_error(b"collab_hub_shutdown"));
+                }
+                continue;
             }
             if let Some(room) = pending_rooms.next() {
                 spawn_room_shutdown(&mut draining, room, budget.clone(), deadline);
@@ -396,23 +426,19 @@ impl CollabHub {
             remaining.remaining = deadline.saturating_duration_since(Instant::now());
             let _held = lock_slot(&slot, &remaining).await?;
             remaining.remaining = deadline.saturating_duration_since(Instant::now());
-            match tokio::time::timeout_at(
+            match await_bounded(
+                &budget.cancellation,
                 deadline,
+                b"collab_shutdown_recovery",
                 self.0.recover_unhosted(&remaining, &scope, &note),
             )
-            .await
+            .await?
             {
-                Ok(Ok(_)) => {}
-                Ok(Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })))
-                    if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch => {}
-                Ok(Err(error)) => return Err(error),
-                Err(_) => return Err(deadline_error(b"collab_shutdown_recovery")),
+                Ok(_) => {}
+                Err(error) if crate::room::scope_has_changed(&error) => {}
+                Err(error) => return Err(error),
             }
-            self.0
-                .unsettled_shutdown_rooms
-                .lock()
-                .expect("shutdown rooms")
-                .remove(&(scope, note));
+            self.0.clear_unsettled(&scope, &note);
         }
         self.0.shutdown.cancel();
         Ok(())
@@ -630,15 +656,8 @@ impl CollabHub {
                             room.stopped().cancelled(),
                         )
                         .await?;
-                        if matches!(
-                            error,
-                            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-                                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
-                        ) {
-                            hub.unsettled_shutdown_rooms
-                                .lock()
-                                .expect("shutdown rooms")
-                                .remove(&(room.scope().clone(), room.note().clone()));
+                        if crate::room::scope_has_changed(&error) {
+                            hub.clear_unsettled(room.scope(), room.note());
                             false
                         } else {
                             !room.was_settled()
@@ -668,9 +687,7 @@ impl CollabHub {
                     .await?
                     {
                         Ok(_) => {}
-                        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                            if diagnostic.reason
-                                == ValidationReason::HistoryIncarnationMismatch => {}
+                        Err(error) if crate::room::scope_has_changed(&error) => {}
                         Err(error) => return Err(error),
                     }
                 }
@@ -717,6 +734,12 @@ impl CollabHub {
                         operation_error(b"collab_revocation_join", CommitEffect::Unknown)
                     });
                 }
+            }
+            if Instant::now() >= deadline {
+                if pending_iter.next().is_some() {
+                    first_error.get_or_insert_with(|| deadline_error(b"collab_revocation_settle"));
+                }
+                continue;
             }
             if let Some((room, close, eviction_gen)) = pending_iter.next() {
                 draining.spawn(settle_one_room(
@@ -777,8 +800,7 @@ impl CollabHub {
                 .await?
                 {
                     Ok(_) => {}
-                    Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                        if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch => {}
+                    Err(error) if crate::room::scope_has_changed(&error) => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -804,129 +826,174 @@ impl CollabHub {
         mut budget: CallBudget,
         deadline: Instant,
     ) -> Result<(), PortError> {
-        budget.remaining = deadline.saturating_duration_since(Instant::now());
-        let scope = self
-            .0
-            .store
-            .read_current_history_scope(Some(&budget), space)
-            .await?;
-        loop {
+        let mut scope = {
             budget.remaining = deadline.saturating_duration_since(Instant::now());
-            let owned = self
-                .0
+            self.0
                 .store
-                .list_owned_active_collab_sessions(Some(&budget), &scope, &self.0.owner, 64)
-                .await?;
-            if owned.is_empty() {
-                break;
+                .read_current_history_scope(Some(&budget), space)
+                .await?
+        };
+        loop {
+            if budget.cancellation.is_cancelled() {
+                return Err(cancelled_error(b"collab_revocation_settle"));
             }
-            let mut progressed = false;
-            for note in owned {
+            if Instant::now() >= deadline {
+                return Err(deadline_error(b"collab_revocation_settle"));
+            }
+            let mut scope_rotated = false;
+            loop {
                 budget.remaining = deadline.saturating_duration_since(Instant::now());
-                let slot = self.0.slot(&scope, &note);
-                let held = lock_slot(&slot, &budget).await?;
-                if let Some(live) = held
-                    .as_ref()
-                    .filter(|live| self.0.is_live_replacement(live, &scope))
+                let owned = match self
+                    .0
+                    .store
+                    .list_owned_active_collab_sessions(Some(&budget), &scope, &self.0.owner, 64)
+                    .await
                 {
-                    if live.opening_space_epoch() >= authority_version {
-                        // A room opened after Space reactivation proves this
-                        // SpaceClosed notification is stale; abort archive
-                        // recovery without touching any reactivated rooms.
-                        return Ok(());
+                    Ok(owned) => owned,
+                    Err(error) if crate::room::scope_has_changed(&error) => {
+                        scope_rotated = true;
+                        break;
                     }
-                    let room = live.clone();
-                    drop(held);
-                    match await_bounded(
-                        &budget.cancellation,
-                        deadline,
-                        b"collab_revocation_settle",
-                        room.settle_after_revoke(true),
-                    )
-                    .await?
-                    {
-                        Ok(true) | Ok(false) => {
-                            await_bounded(
-                                &budget.cancellation,
-                                deadline,
-                                b"collab_revocation_stop",
-                                room.stopped().cancelled(),
-                            )
-                            .await?;
-                        }
-                        Err(error) if crate::room::is_fatal_room_metadata_error(&error) => {
-                            await_bounded(
-                                &budget.cancellation,
-                                deadline,
-                                b"collab_revocation_stop",
-                                room.stopped().cancelled(),
-                            )
-                            .await?;
-                            if matches!(
-                                error,
-                                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-                                    if diagnostic.reason
-                                        == ValidationReason::HistoryIncarnationMismatch
-                            ) {
-                                self.0
-                                    .unsettled_shutdown_rooms
-                                    .lock()
-                                    .expect("shutdown rooms")
-                                    .remove(&(room.scope().clone(), room.note().clone()));
-                                progressed = true;
-                                continue;
-                            }
-                        }
-                        Err(error) => return Err(error),
-                    }
-                    if room.was_settled() {
-                        progressed = true;
-                        continue;
-                    }
+                    Err(error) => return Err(error),
+                };
+                if owned.is_empty() {
+                    break;
+                }
+                let mut progressed = false;
+                for note in owned {
                     budget.remaining = deadline.saturating_duration_since(Instant::now());
-                    let reheld = lock_slot(&slot, &budget).await?;
-                    if let Some(live) = reheld
+                    let slot = self.0.slot(&scope, &note);
+                    let held = lock_slot(&slot, &budget).await?;
+                    if let Some(live) = held
                         .as_ref()
                         .filter(|live| self.0.is_live_replacement(live, &scope))
                     {
                         if live.opening_space_epoch() >= authority_version {
+                            // A room opened after Space reactivation proves this
+                            // SpaceClosed notification is stale; abort archive
+                            // recovery without touching any reactivated rooms.
                             return Ok(());
+                        }
+                        let room = live.clone();
+                        drop(held);
+                        match await_bounded(
+                            &budget.cancellation,
+                            deadline,
+                            b"collab_revocation_settle",
+                            room.settle_after_revoke(true),
+                        )
+                        .await?
+                        {
+                            Ok(true) | Ok(false) => {
+                                await_bounded(
+                                    &budget.cancellation,
+                                    deadline,
+                                    b"collab_revocation_stop",
+                                    room.stopped().cancelled(),
+                                )
+                                .await?;
+                            }
+                            Err(error) if crate::room::is_fatal_room_metadata_error(&error) => {
+                                await_bounded(
+                                    &budget.cancellation,
+                                    deadline,
+                                    b"collab_revocation_stop",
+                                    room.stopped().cancelled(),
+                                )
+                                .await?;
+                                if crate::room::scope_has_changed(&error) {
+                                    self.0.clear_unsettled(room.scope(), room.note());
+                                    scope_rotated = true;
+                                    break;
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        }
+                        if room.was_settled() {
+                            progressed = true;
+                            continue;
+                        }
+                        budget.remaining = deadline.saturating_duration_since(Instant::now());
+                        let reheld = lock_slot(&slot, &budget).await?;
+                        if let Some(live) = reheld
+                            .as_ref()
+                            .filter(|live| self.0.is_live_replacement(live, &scope))
+                        {
+                            if live.opening_space_epoch() >= authority_version {
+                                return Ok(());
+                            }
+                            progressed = true;
+                            continue;
+                        }
+                        budget.remaining = deadline.saturating_duration_since(Instant::now());
+                        match await_bounded(
+                            &budget.cancellation,
+                            deadline,
+                            b"collab_revocation_recovery",
+                            self.0.recover_unhosted(&budget, &scope, &note),
+                        )
+                        .await?
+                        {
+                            Ok(_) => {}
+                            Err(error) if crate::room::scope_has_changed(&error) => {
+                                scope_rotated = true;
+                                break;
+                            }
+                            Err(error) => return Err(error),
                         }
                         progressed = true;
                         continue;
                     }
                     budget.remaining = deadline.saturating_duration_since(Instant::now());
-                    await_bounded(
+                    match await_bounded(
                         &budget.cancellation,
                         deadline,
                         b"collab_revocation_recovery",
                         self.0.recover_unhosted(&budget, &scope, &note),
                     )
-                    .await??;
+                    .await?
+                    {
+                        Ok(_) => {}
+                        Err(error) if crate::room::scope_has_changed(&error) => {
+                            scope_rotated = true;
+                            break;
+                        }
+                        Err(error) => return Err(error),
+                    }
                     progressed = true;
+                }
+                if scope_rotated || !progressed {
+                    break;
+                }
+            }
+            if scope_rotated {
+                budget.remaining = deadline.saturating_duration_since(Instant::now());
+                scope = self
+                    .0
+                    .store
+                    .read_current_history_scope(Some(&budget), space)
+                    .await?;
+                continue;
+            }
+            budget.remaining = deadline.saturating_duration_since(Instant::now());
+            let recovery = MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::CollabRecovery),
+                budget: budget.clone(),
+            };
+            match self.recover_fenced_rooms(&recovery, &scope).await {
+                Ok(_) => return Ok(()),
+                Err(error) if crate::room::scope_has_changed(&error) => {
+                    budget.remaining = deadline.saturating_duration_since(Instant::now());
+                    scope = self
+                        .0
+                        .store
+                        .read_current_history_scope(Some(&budget), space)
+                        .await?;
                     continue;
                 }
-                budget.remaining = deadline.saturating_duration_since(Instant::now());
-                await_bounded(
-                    &budget.cancellation,
-                    deadline,
-                    b"collab_revocation_recovery",
-                    self.0.recover_unhosted(&budget, &scope, &note),
-                )
-                .await??;
-                progressed = true;
-            }
-            if !progressed {
-                break;
+                Err(error) => return Err(error),
             }
         }
-        budget.remaining = deadline.saturating_duration_since(Instant::now());
-        let recovery = MaintenanceContext {
-            authority: ServiceAuthority::admit(ServicePurpose::CollabRecovery),
-            budget,
-        };
-        self.recover_fenced_rooms(&recovery, &scope).await?;
-        Ok(())
     }
 }
 
@@ -1293,13 +1360,9 @@ impl HubInner {
             // also returns `Ok(false)` if the durable row is unhosted `Active` (e.g.
             // after a failed `room.fence()`), which still requires `recover_unhosted`.
             Ok(false) => Ok(false),
-            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch =>
-            {
+            Err(error) if crate::room::scope_has_changed(&error) => {
                 self.clear_unsettled(scope, note);
-                Err(PortError::Domain(DomainError::ValidationFailed {
-                    diagnostic,
-                }))
+                Err(error)
             }
             Err(error) => Err(error),
         }
@@ -1343,13 +1406,9 @@ impl HubInner {
                 self.clear_unsettled(scope, note);
                 return Ok(false);
             }
-            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch =>
-            {
+            Err(error) if crate::room::scope_has_changed(&error) => {
                 self.clear_unsettled(scope, note);
-                return Err(PortError::Domain(DomainError::ValidationFailed {
-                    diagnostic,
-                }));
+                return Err(error);
             }
             Err(error) => return Err(error),
         };
@@ -1372,13 +1431,9 @@ impl HubInner {
                     // Finish recovery if it transitioned to `Fenced`.
                     return self.recover_fenced_room(budget, scope, note).await;
                 }
-                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                    if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch =>
-                {
+                Err(error) if crate::room::scope_has_changed(&error) => {
                     self.clear_unsettled(scope, note);
-                    return Err(PortError::Domain(DomainError::ValidationFailed {
-                        diagnostic,
-                    }));
+                    return Err(error);
                 }
                 Err(error) => return Err(error),
             }
@@ -1582,9 +1637,19 @@ impl HubInner {
                     return Ok(Some((room.clone(), role)));
                 }
                 room.storage_changed();
-                tokio::time::timeout_at(deadline, room.stopped().cancelled())
-                    .await
-                    .map_err(|_| deadline_error(b"retire_stale_collab_room"))?;
+                tokio::select! {
+                    biased;
+                    () = self.accept_closed.cancelled() => {
+                        outbound.guard.close(SessionClose::GOING_AWAY);
+                        return Ok(None);
+                    }
+                    () = outbound.guard.stopped().cancelled() => {
+                        return Err(DomainError::AccessDenied.into());
+                    }
+                    stopped = tokio::time::timeout_at(deadline, room.stopped().cancelled()) => {
+                        stopped.map_err(|_| deadline_error(b"retire_stale_collab_room"))?;
+                    }
+                }
                 *held = None;
                 continue;
             }
@@ -1720,13 +1785,15 @@ impl HubInner {
                         .recover_unhosted(&self.budget(), &admission.scope, note)
                         .await
                     {
-                        self.unsettled_shutdown_rooms
-                            .lock()
-                            .expect("shutdown rooms")
-                            .insert(
-                                (admission.scope.clone(), note.clone()),
-                                UnsettledRoomMeta::default(),
-                            );
+                        if !crate::room::scope_has_changed(&rec_err) {
+                            self.unsettled_shutdown_rooms
+                                .lock()
+                                .expect("shutdown rooms")
+                                .insert(
+                                    (admission.scope.clone(), note.clone()),
+                                    UnsettledRoomMeta::default(),
+                                );
+                        }
                         return Err(rec_err);
                     }
                     return Err(error);
@@ -2158,7 +2225,12 @@ where
     if cancellation.is_cancelled() {
         return Err(cancelled_error(operation));
     }
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(deadline_error(operation));
+    };
+    if remaining.is_zero() {
+        return Err(deadline_error(operation));
+    }
     tokio::select! {
         biased;
         () = cancellation.cancelled() => Err(cancelled_error(operation)),
@@ -3482,8 +3554,19 @@ mod tests {
         let (join_tx, join_rx) = tokio::sync::oneshot::channel();
         let (rev_tx, rev_rx) = tokio::sync::oneshot::channel();
         let (shut_tx, shut_rx) = tokio::sync::oneshot::channel();
+        let (permit_shut_tx, permit_shut_rx) = tokio::sync::oneshot::channel();
+        // Hold a reserved Tokio `mpsc` permit across `Room::join`'s fatal exit so
+        // `drain_on_close` must await the permit via `recv().await` instead of
+        // terminating early on `try_recv() == Empty`.
+        let held_permit = room_a
+            .reserve_for_test()
+            .await
+            .expect("room_a must grant permit before closing");
+        // Enqueue `Join`, `Revoked`, and `Shutdown` synchronously with `try_send`
+        // (no `.await` yield between them) so all buffered waiters deterministically
+        // reach `drain_on_close`.
         room_a
-            .send(RoomCommand::Join {
+            .try_send(RoomCommand::Join {
                 id: 9001,
                 ctx: Box::new(ctx_a.clone()),
                 role: PeerRole::Editor,
@@ -3491,38 +3574,50 @@ mod tests {
                 reply: join_tx,
                 deadline: Instant::now() + Duration::from_secs(5),
             })
-            .await
-            .unwrap();
-        // Queue buffered `Revoked` & `Shutdown` right behind the fatal `Join` so they
-        // either hit `drain_on_close` (`RoomClosingNotStarted`) or closed mailbox.
-        let _ = room_a
-            .send(RoomCommand::Revoked {
+            .expect("Join must enqueue synchronously");
+        room_a
+            .try_send(RoomCommand::Revoked {
                 close: true,
                 reply: rev_tx,
             })
-            .await;
-        let _ = room_a
-            .send(RoomCommand::Shutdown {
+            .expect("Revoked must enqueue behind Join");
+        room_a
+            .try_send(RoomCommand::Shutdown {
                 budget: make_budget(),
                 reply: shut_tx,
             })
-            .await;
+            .expect("Shutdown must enqueue behind Join");
         assert_eq!(
             join_rx.await.unwrap(),
             JoinOutcome::RoomClosing,
             "fatal HistoryIncarnationMismatch from Room::join must return JoinOutcome::RoomClosing"
         );
-        for (label, rx) in [("Revoked", rev_rx), ("Shutdown", shut_rx)] {
-            if let Ok(reply) = rx.await {
-                assert!(
-                    matches!(reply, ControlReply::RoomClosingNotStarted),
-                    "buffered {label} behind fatal Room::join must receive RoomClosingNotStarted, got {}",
-                    match reply {
-                        ControlReply::RoomClosingNotStarted => "RoomClosingNotStarted",
-                        ControlReply::Settled(_) => "Settled",
-                    }
-                );
-            }
+        // Yield so the room reaches `drain_on_close` and pauses waiting on `held_permit`.
+        tokio::task::yield_now().await;
+        assert!(
+            !room_a.stopped().is_cancelled(),
+            "drain_on_close must await held mpsc permit before closing room"
+        );
+        held_permit.send(RoomCommand::Shutdown {
+            budget: make_budget(),
+            reply: permit_shut_tx,
+        });
+        for (label, rx) in [
+            ("Revoked", rev_rx),
+            ("Shutdown", shut_rx),
+            ("PermitShutdown", permit_shut_rx),
+        ] {
+            let reply = rx.await.unwrap_or_else(|_| {
+                panic!("buffered {label} must receive ControlReply, not dropped oneshot")
+            });
+            assert!(
+                matches!(reply, ControlReply::RoomClosingNotStarted),
+                "buffered {label} behind fatal Room::join must receive RoomClosingNotStarted, got {}",
+                match reply {
+                    ControlReply::RoomClosingNotStarted => "RoomClosingNotStarted",
+                    ControlReply::Settled(_) => "Settled",
+                }
+            );
         }
         assert_eq!(
             next_close(&mut peer_a).await,
@@ -3717,7 +3812,45 @@ mod tests {
         assert_eq!(hub.active_room_count(), 0);
         assert!(hub.0.unsettled_shutdown_rooms.lock().unwrap().is_empty());
 
-        // 4. `CollabHub::shutdown` on active stale-incarnation room: must await
+        // 4. `CollabHub::settle_unhosted_before_archive` on mid-drain incarnation
+        //    rotation: hold `slot.state` so `list_owned_active_collab_sessions` reads
+        //    `inc_1` and returns `[note_e]`, rotate to `inc_2` before releasing the slot,
+        //    and verify `settle_unhosted_before_archive` refreshes `scope` and converges `Ok(())`.
+        let (scope_e, note_e, _ctx_e, room_e, mut peer_e, _guard_e) =
+            open_live_room(&hub, 0xE6).await;
+        let slot_e = hub.0.slot(&scope_e, &note_e);
+        let held_e = slot_e.state.lock().await;
+        let settle_hub = hub.clone();
+        let settle_space = scope_e.space_id.clone();
+        let settle_task = tokio::spawn(async move {
+            settle_hub
+                .settle_unhosted_before_archive(
+                    &settle_space,
+                    2,
+                    make_budget(),
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .await
+        });
+        // Wait briefly for `settle_unhosted_before_archive` to pass `list_owned_active_collab_sessions`
+        // and block on `lock_slot(&slot_e)`, then rotate incarnation before releasing `held_e`.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        rotate_incarnation(&scope_e, 0xF6).await;
+        drop(held_e);
+        settle_task
+            .await
+            .unwrap()
+            .expect("settle_unhosted_before_archive must converge cleanly on mid-drain incarnation rotation");
+        assert_eq!(
+            next_close(&mut peer_e).await,
+            SessionClose::POLICY,
+            "mid-drain rotation during settle_unhosted_before_archive must close live peer with 1008 POLICY"
+        );
+        assert!(room_e.stopped().is_cancelled());
+        assert_eq!(hub.active_room_count(), 0);
+        assert!(hub.0.unsettled_shutdown_rooms.lock().unwrap().is_empty());
+
+        // 5. `CollabHub::shutdown` on active stale-incarnation room: must await
         //    `room.stopped()`, clear unsettled state, cancel `hub.0.shutdown`, and return `Ok(())`.
         let (scope_d, _note_d, _ctx_d, room_d, mut peer_d, _guard_d) =
             open_live_room(&hub, 0xE4).await;

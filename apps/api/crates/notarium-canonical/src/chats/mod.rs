@@ -1553,6 +1553,14 @@ async fn create_chat_impl(
                     input.project_folder.as_ref(),
                     false,
                 )?;
+                let caller_taint_bits = auth.taint().bits();
+                let tainted = caller_taint_bits != 0;
+                if tainted
+                    && (input.kind == ChatThreadKind::SpaceGroup
+                        || live_space.space.kind == SpaceKind::Shared)
+                {
+                    return Err(DomainError::CrossSpaceTainted.into());
+                }
                 if let Some(existing) =
                     load_thread_head_opt_tx(tx, &scope.space_id, &input.thread).await?
                 {
@@ -1571,15 +1579,6 @@ async fn create_chat_impl(
                     if frow.lifecycle != Lifecycle::Active || frow.is_root || !frow.is_project {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                }
-
-                let caller_taint_bits = auth.taint().bits();
-                let tainted = caller_taint_bits != 0;
-                if tainted
-                    && (input.kind == ChatThreadKind::SpaceGroup
-                        || live_space.space.kind == SpaceKind::Shared)
-                {
-                    return Err(DomainError::CrossSpaceTainted.into());
                 }
 
                 let seq = item_ctx.alloc_next_seq()?;

@@ -773,6 +773,8 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "idx_content_jobs_running_lease",
             "idx_content_jobs_created_seq",
             "idx_content_jobs_state_created_seq",
+            "idx_content_jobs_mask_created_seq",
+            "idx_content_jobs_state_mask_created_seq",
         ],
         history_incarnation: HistoryIncarnationPolicy::None,
     },

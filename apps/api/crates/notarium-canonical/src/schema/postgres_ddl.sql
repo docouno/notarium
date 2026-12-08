@@ -811,7 +811,7 @@ CREATE INDEX IF NOT EXISTS idx_content_jobs_queued
     WHERE state = 'queued';
 
 CREATE INDEX IF NOT EXISTS idx_content_jobs_running_lease
-    ON content_jobs (space_id, lease_until_ms ASC, created_seq ASC, job_id COLLATE "C" ASC)
+    ON content_jobs (space_id, created_seq ASC, job_id COLLATE "C" ASC, lease_until_ms)
     WHERE state = 'running';
 
 CREATE INDEX IF NOT EXISTS idx_content_jobs_created_seq
@@ -819,6 +819,12 @@ CREATE INDEX IF NOT EXISTS idx_content_jobs_created_seq
 
 CREATE INDEX IF NOT EXISTS idx_content_jobs_state_created_seq
     ON content_jobs (space_id, state, created_seq DESC, job_id COLLATE "C" ASC);
+
+CREATE INDEX IF NOT EXISTS idx_content_jobs_mask_created_seq
+    ON content_jobs (space_id, required_classes_mask, created_seq DESC, job_id COLLATE "C" ASC);
+
+CREATE INDEX IF NOT EXISTS idx_content_jobs_state_mask_created_seq
+    ON content_jobs (space_id, state, required_classes_mask, created_seq DESC, job_id COLLATE "C" ASC);
 
 CREATE TABLE IF NOT EXISTS materialized_observations (
     space_id TEXT NOT NULL,

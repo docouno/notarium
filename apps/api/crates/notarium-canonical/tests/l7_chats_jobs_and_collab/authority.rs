@@ -540,7 +540,8 @@ yPC8DpksHoMx+2Y=\n\
         .unwrap();
     assert!(
         digest_plan.contains("idx_content_jobs_running_lease")
-            || digest_plan.contains("idx_content_jobs_state_created_seq"),
+            || digest_plan.contains("idx_content_jobs_state_created_seq")
+            || digest_plan.contains("idx_content_jobs_state_mask_created_seq"),
         "job_progress_digest plan must seek running-only or state index (not PK or queued), got:\n{digest_plan}"
     );
     assert!(
@@ -570,6 +571,182 @@ yPC8DpksHoMx+2Y=\n\
     assert!(
         inner_sort_count <= 1,
         "claim_next_job must not sort inside either UNION ALL arm (at most 1 outer merge sort), got:\n{claim_plan}"
+    );
+
+    // Restricted-mask `list_jobs` EXPLAIN verification (lacking EncryptedNote, mask = 15):
+    // every arm must seek `idx_content_jobs_mask_created_seq` (unfiltered) or
+    // `idx_content_jobs_state_mask_created_seq` (state-filtered) without falling back to
+    // mask-free indexes or residual bitmask scans.
+    let masked_unfiltered_plan = store
+        .explain_list_jobs_plan_for_test(&scope.space_id, head_seq, 15, &[], None, 20)
+        .await
+        .unwrap();
+    assert!(
+        masked_unfiltered_plan.contains("idx_content_jobs_mask_created_seq")
+            && !masked_unfiltered_plan.contains("idx_content_jobs_created_seq"),
+        "restricted-mask unfiltered list_jobs must use idx_content_jobs_mask_created_seq, got:\n{masked_unfiltered_plan}"
+    );
+    let masked_state_plan = store
+        .explain_list_jobs_plan_for_test(
+            &scope.space_id,
+            head_seq,
+            15,
+            &[JobState::Queued, JobState::Running],
+            None,
+            20,
+        )
+        .await
+        .unwrap();
+    assert!(
+        masked_state_plan.contains("idx_content_jobs_state_mask_created_seq")
+            && !masked_state_plan.contains("idx_content_jobs_state_created_seq")
+            && !masked_state_plan.contains("idx_content_jobs_created_seq"),
+        "restricted-mask state-filtered list_jobs must use idx_content_jobs_state_mask_created_seq, got:\n{masked_state_plan}"
+    );
+
+    // `claim_next_job` expired-running priority parity with `v1`:
+    // expired A (created_seq=earliest, later lease) vs queued C (middle) vs expired B
+    // (latest created_seq, earlier lease) MUST claim A by `(created_seq, job_id)`.
+    let claim_order_scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(251),
+            incarnation: sample_incarnation(251),
+            root_folder_id: sample_folder_id(251),
+            slug: "job-claim-order".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let claim_order_ctx = owner_ctx(&claim_order_scope, owner.clone());
+    let job_a = store
+        .create_job(
+            claim_order_ctx.clone(),
+            next_mutation(&claim_order_scope, &owner, ContentJobKind::Reindex),
+        )
+        .await
+        .unwrap()
+        .value;
+    let job_c = store
+        .create_job(
+            claim_order_ctx.clone(),
+            next_mutation(&claim_order_scope, &owner, ContentJobKind::Reindex),
+        )
+        .await
+        .unwrap()
+        .value;
+    let job_b = store
+        .create_job(
+            claim_order_ctx.clone(),
+            next_mutation(&claim_order_scope, &owner, ContentJobKind::Reindex),
+        )
+        .await
+        .unwrap()
+        .value;
+    // Mark A and B as running with B's lease expiring BEFORE A's lease, both in the past,
+    // while C remains queued.
+    store
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE content_jobs SET state='running', lease_owner='w1', lease_epoch=1, lease_until_ms=1000 \
+             WHERE space_id='{}' AND job_id='{}'",
+            claim_order_scope.space_id.as_str(),
+            job_a.id.as_str()
+        ))
+        .await
+        .unwrap();
+    store
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE content_jobs SET state='running', lease_owner='w2', lease_epoch=1, lease_until_ms=500 \
+             WHERE space_id='{}' AND job_id='{}'",
+            claim_order_scope.space_id.as_str(),
+            job_b.id.as_str()
+        ))
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_next_job(
+            &make_budget(),
+            &claim_order_scope,
+            "worker-reclaim",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .expect("expired job A must be claimed");
+    assert_eq!(
+        claimed.job.id, job_a.id,
+        "claim_next_job must prioritize earliest created_seq expired job A over queued C ({}) and earlier-expired B ({})",
+        job_c.id, job_b.id
+    );
+
+    // Tainted caller probing an existing private thread owned by another principal via
+    // `create_chat` must fail `CrossSpaceTainted` before inspecting `chat_threads`.
+    let other_owner = sample_principal_id(252);
+    let private_other_thread = sample_thread_id(252);
+    let other_owner_ctx = {
+        let mut grants = BTreeMap::new();
+        grants.insert(
+            scope.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        );
+        let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+            other_owner.clone(),
+            GrantId::from_bytes([252; 16]),
+            grants,
+            false,
+        ));
+        SpaceContext::new(auth, scope.clone(), make_budget()).unwrap()
+    };
+    store
+        .create_chat(
+            other_owner_ctx,
+            next_mutation(
+                &scope,
+                &other_owner,
+                CreateChat {
+                    thread: private_other_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: other_owner.clone(),
+                    title: "Other User Private Thread".into(),
+                    project_folder: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let tainted_probe_ctx = owner_ctx(&scope, owner.clone());
+    tainted_probe_ctx.auth().taint().mark_external_read();
+    let tainted_create_err = store
+        .create_chat(
+            tainted_probe_ctx,
+            next_mutation(
+                &scope,
+                &owner,
+                CreateChat {
+                    thread: private_other_thread,
+                    kind: ChatThreadKind::Personal,
+                    owner: owner.clone(),
+                    title: "Tainted Probe".into(),
+                    project_folder: None,
+                },
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            tainted_create_err,
+            Err(PortError::Domain(DomainError::CrossSpaceTainted))
+        ),
+        "tainted create_chat on foreign private thread must fail CrossSpaceTainted before thread lookup, got {tainted_create_err:?}"
     );
 
     let thread = sample_thread_id(226);

@@ -32,6 +32,7 @@ use crate::{
 pub(super) async fn run_keeper_turn(
     registry: &ToolRegistry,
     revocations: &RevocationHub,
+    owner: &dyn notarium_core::ports::RevocationLease,
     lease: &RunRevocationLease,
     schedule: &AgentSchedule,
     run: &AgentRunId,
@@ -48,6 +49,7 @@ pub(super) async fn run_keeper_turn(
 
     let turn = KeeperTurn {
         registry,
+        owner,
         lease,
         schedule,
         run,
@@ -243,6 +245,7 @@ pub(super) async fn run_keeper_turn(
 
 struct KeeperTurn<'a> {
     registry: &'a ToolRegistry,
+    owner: &'a dyn notarium_core::ports::RevocationLease,
     lease: &'a RunRevocationLease,
     schedule: &'a AgentSchedule,
     run: &'a AgentRunId,
@@ -252,6 +255,7 @@ struct KeeperTurn<'a> {
 
 impl KeeperTurn<'_> {
     fn context(&self, budget: &CompletionRunBudget) -> Result<SpaceContext, PortError> {
+        self.owner.check()?;
         self.lease.check()?;
         let remaining = budget.remaining();
         if self.context.budget.cancellation.is_cancelled() || remaining.is_zero() {
@@ -517,6 +521,7 @@ impl KeeperTurn<'_> {
         {
             return Err(failure.error.clone());
         }
+        self.owner.check()?;
         self.lease.check()?;
         match result {
             Ok(result) if result.proposal().is_none() => Ok((

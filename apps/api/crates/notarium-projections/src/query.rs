@@ -1031,9 +1031,10 @@ async fn continued_unranked_window(
             return Ok(window);
         }
     }
+    const UNRANKED_BATCH: usize = 200;
     let mut unranked = Bitmap::new();
     let mut iter = candidates.iter();
-    let mut batch = [0; 2048];
+    let mut batch = [0; UNRANKED_BATCH];
     loop {
         let n = iter.next_many(&mut batch);
         if n == 0 {
@@ -1056,6 +1057,7 @@ async fn verified_ordinary_window(
     candidates: &Bitmap,
     capacity: usize,
 ) -> Result<Option<Vec<SelectedRow>>, PortError> {
+    const UNRANKED_BATCH: usize = 200;
     let preview_limit = (2 * capacity).min(201);
     let preview = header_window(input, candidates, group, preview_limit)?;
     if preview.is_empty() {
@@ -1063,11 +1065,14 @@ async fn verified_ordinary_window(
     }
     let exhausted = preview.len() < preview_limit;
     let ids = preview.iter().map(|r| r.dense_id).collect::<Vec<_>>();
-    let ordinary = input
-        .store
-        .unranked_candidates(input.scope, input.cut, view, group_hex, &ids)
-        .await?;
-    let ordinary = Bitmap::from(ordinary.as_slice());
+    let mut ordinary = Bitmap::new();
+    for chunk in ids.chunks(UNRANKED_BATCH) {
+        let found = input
+            .store
+            .unranked_candidates(input.scope, input.cut, view, group_hex, chunk)
+            .await?;
+        ordinary.add_many(&found);
+    }
     let window: Vec<_> = preview
         .into_iter()
         .filter(|r| ordinary.contains(r.dense_id))

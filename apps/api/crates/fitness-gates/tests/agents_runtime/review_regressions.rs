@@ -2218,7 +2218,7 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
             "kind": "role",
             "name": "good-resume-role",
             "instructions": "Compact valid role instructions.",
-            "scope": {"kind": "space", "space": space_a.history.space_id},
+            "scope": {"kind": "space"},
         }),
     )
     .await
@@ -2233,7 +2233,7 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
             "kind": "role",
             "name": "huge-budget-role",
             "instructions": huge_instructions,
-            "scope": {"kind": "space", "space": space_a.history.space_id},
+            "scope": {"kind": "space"},
         }),
     )
     .await
@@ -14046,6 +14046,33 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .await
         .unwrap();
     let shared_only_acc = AccountContext::new(shared_only_auth.clone(), budget());
+    // Narrowed PATs must reject named sessions (`ResourceNotFound`) while still
+    // allowing unnamed project-scoped sessions.
+    let narrowed_named_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: shared_only_acc.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "start_session",
+            json!({
+                "session": { "name": "shared-only-proj-ep" },
+                "project": shared_proj_handle,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            narrowed_named_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "Space-narrowed PAT must reject named start_session with ResourceNotFound, got {:?}",
+        narrowed_named_err.err()
+    );
     let shared_proj_ep_id = EpisodeId::parse(
         local
             .registry
@@ -14059,7 +14086,6 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 },
                 "start_session",
                 json!({
-                    "session": { "name": "shared-only-proj-ep" },
                     "project": shared_proj_handle,
                 }),
             )
@@ -14354,7 +14380,6 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             },
             "start_session",
             json!({
-                "session": { "name": "pinned-cut-omitted" },
                 "project": shared_proj_handle,
             }),
         )
@@ -22374,7 +22399,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .registry
         .call_tool(
             McpInvocationContext {
-                account: ability_owner.clone(),
+                account: human_with_s2.clone(),
                 target: EgressTarget::ExternalMcp,
                 request_key: CommandKey::from_bytes([
                     0xC6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,

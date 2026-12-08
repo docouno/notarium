@@ -1566,7 +1566,7 @@ async fn verify_exact_witnesses_live_tx(
     live_ancestry: &mut FolderAncestryCache,
     taint: &mut notarium_core::auth::TaintScope<'_>,
 ) -> Result<(), PortError> {
-    use notarium_core::{auth::SpaceKind, classes::DocClass};
+    use notarium_core::classes::DocClass;
     let mismatch = || PortError::from(DomainError::validation(ValidationReason::SourceMismatch));
 
     let mut witness_notes_by_space: BTreeMap<&SpaceId, Vec<NoteId>> = BTreeMap::new();
@@ -1628,12 +1628,6 @@ async fn verify_exact_witnesses_live_tx(
             if live_row.lifecycle != Lifecycle::Active {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            if live_row.doc_class == DocClass::EncryptedNote {
-                return Err(DomainError::validation(ValidationReason::ClassEgressForbidden).into());
-            }
-            if record.space.kind == SpaceKind::Instance && live_row.doc_class != DocClass::Skill {
-                return Err(DomainError::AccessDenied.into());
-            }
             let (facts, _) = live_ancestry
                 .build_resource_facts_tx(
                     tx,
@@ -1645,6 +1639,10 @@ async fn verify_exact_witnesses_live_tx(
                 )
                 .await?;
             let read_taint = auth.check_read(&facts)?;
+            if live_row.doc_class == DocClass::EncryptedNote {
+                read_taint.discard();
+                return Err(DomainError::validation(ValidationReason::ClassEgressForbidden).into());
+            }
             if facts.class != witness.class || facts.project != witness.project {
                 read_taint.discard();
                 return Err(mismatch());

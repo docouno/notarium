@@ -885,7 +885,21 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
             context.episode.active_role.as_ref()
         };
         let role = ability_tools::render_session_role(call, &context.episode, role_ref).await?;
-        let abilities = ability_tools::session_ability_summaries(call, &context.episode).await?;
+        let abilities = match ability_tools::session_ability_summaries(call, &context.episode).await
+        {
+            Ok(abilities) => abilities,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+                    && !call.egress_overflowed() =>
+            {
+                ability_tools::SessionAbilities {
+                    items: Vec::new(),
+                    truncated: true,
+                    next_cursor: None,
+                }
+            }
+            Err(error) => return Err(error),
+        };
 
         let mut selection = Vec::new();
         let mut favorites = Vec::new();

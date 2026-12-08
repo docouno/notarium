@@ -2462,6 +2462,7 @@ impl EngineAuthContext {
     /// Memory and ability grants apply to those documents only. Neither grants
     /// authority to change the containing folder or its write lock.
     pub fn folder_mutation_class(&self, space: &SpaceId) -> DomainResult<DocClass> {
+        self.authorize_space_write_static(space)?;
         let grant = self
             .spaces
             .get(space)

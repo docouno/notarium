@@ -48,7 +48,6 @@ pub(crate) async fn move_folder_impl(
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "move_folder");
     validate_mutation_identity(&ctx, &request.identity)?;
     crate::domain::common::require_revision_only(&request.preconditions)?;
-    let target_write_class = folder_mutation_class(ctx.auth(), &ctx.scope().space_id)?;
     let space_rec = deadline
         .prepare(&ctx.budget, || {
             store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
@@ -96,6 +95,7 @@ pub(crate) async fn move_folder_impl(
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
                 auth.authorize_space_write(&live_space.space)?;
+                let target_write_class = folder_mutation_class(&auth, &scope.space_id)?;
                 let folder_row = load_folder_head_row(tx, &scope.space_id, &input.folder).await?;
                 if folder_row.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
@@ -396,7 +396,6 @@ pub(crate) async fn rename_folder_impl(
     validate_mutation_identity(&ctx, &request.identity)?;
     crate::domain::common::require_revision_only(&request.preconditions)?;
     let new_slug_fold = normalize_slug_key(&request.input.name)?;
-    let target_write_class = folder_mutation_class(ctx.auth(), &ctx.scope().space_id)?;
     let space_rec = deadline
         .prepare(&ctx.budget, || {
             store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
@@ -437,6 +436,7 @@ pub(crate) async fn rename_folder_impl(
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
                 auth.authorize_space_write(&live_space.space)?;
+                let target_write_class = folder_mutation_class(&auth, &scope.space_id)?;
                 let folder_row = load_folder_head_row(tx, &scope.space_id, &input.folder).await?;
                 if folder_row.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
@@ -709,10 +709,6 @@ pub(crate) async fn rename_project_impl(
     {
         return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
     }
-    let target_write_class = folder_mutation_class(ctx.auth(), &ctx.scope().space_id)?;
-    if !ctx.auth().can_access_space_wide(&ctx.scope().space_id) {
-        return Err(DomainError::ResourceNotFound.into());
-    }
     let space_rec = deadline
         .prepare(&ctx.budget, || {
             store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
@@ -738,6 +734,7 @@ pub(crate) async fn rename_project_impl(
             .with_policy(
                 ctx.auth(),
                 crate::writer::replay::ReplayPolicy::Documents(vec![
+                    crate::writer::replay::ReplayResource::WriteFolder(None),
                     crate::writer::replay::ReplayResource::WriteFolderSubtree(
                         request.input.folder.clone(),
                     ),
@@ -760,6 +757,7 @@ pub(crate) async fn rename_project_impl(
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
                 auth.authorize_space_write(&live_space.space)?;
+                let target_write_class = folder_mutation_class(&auth, &scope.space_id)?;
                 auth.can_view_folder(
                     &live_space.space,
                     &live_space.root_folder_id,
@@ -1507,7 +1505,6 @@ pub(crate) async fn set_folder_write_lock_impl(
     }
     let deadline =
         crate::domain::common::CommandDeadline::start(&ctx.budget, "set_folder_write_lock");
-    let target_write_class = folder_mutation_class(ctx.auth(), &ctx.scope().space_id)?;
     let space_rec = deadline
         .prepare(&ctx.budget, || {
             store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
@@ -1530,6 +1527,7 @@ pub(crate) async fn set_folder_write_lock_impl(
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
                 auth.authorize_space_write(&live_space.space)?;
+                let target_write_class = folder_mutation_class(&auth, &scope.space_id)?;
                 let folder_row = load_folder_head_row(tx, &scope.space_id, &folder_cl).await?;
                 if folder_row.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());

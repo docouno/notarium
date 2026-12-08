@@ -2890,7 +2890,7 @@ async fn cross_space_same_named_roles_keep_start_session_working(fixture: &Runti
         json!({ "view": "runtime", "limit": 50 }),
     )
     .await
-    .expect("runtime list_abilities must succeed with cross-Space same-named roles");
+    .expect("runtime list_abilities must succeed when Shared Spaces hold same-named roles");
     let reviewer_refs: BTreeSet<&str> = listed.structured_content["items"]
         .as_array()
         .unwrap()
@@ -2898,10 +2898,57 @@ async fn cross_space_same_named_roles_keep_start_session_working(fixture: &Runti
         .filter(|item| item["name"] == "reviewer")
         .filter_map(|item| item["ref"].as_str())
         .collect();
-    assert!(reviewer_refs.contains(ref_a.as_str()));
-    assert!(reviewer_refs.contains(ref_b.as_str()));
+    assert!(
+        !reviewer_refs.contains(ref_a.as_str()) && !reviewer_refs.contains(ref_b.as_str()),
+        "unscoped external list_abilities must stay on Personal + Instance + System (excluding Shared Spaces), got {reviewer_refs:?}"
+    );
+    for (idx, (slug, expected_ref)) in [
+        (space_a.slug.as_str(), ref_a.as_str()),
+        (space_b.slug.as_str(), ref_b.as_str()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let scoped = call_mcp(
+            &fixture.registry,
+            &owner,
+            [
+                0x86,
+                idx as u8 + 1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+            ],
+            "list_abilities",
+            json!({ "view": "runtime", "space": slug, "limit": 50 }),
+        )
+        .await
+        .expect("explicit space-scoped list_abilities must succeed");
+        let refs: BTreeSet<&str> = scoped.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["name"] == "reviewer")
+            .filter_map(|item| item["ref"].as_str())
+            .collect();
+        assert!(
+            refs.contains(expected_ref),
+            "explicit space-scoped list_abilities({slug}) must return {expected_ref}, got {refs:?}"
+        );
+    }
 
-    let ambiguous = call_mcp(
+    let unscoped_use = call_mcp(
         &fixture.registry,
         &owner,
         [0x87; 16],
@@ -2911,12 +2958,11 @@ async fn cross_space_same_named_roles_keep_start_session_working(fixture: &Runti
     .await;
     assert!(
         matches!(
-            ambiguous,
-            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                if diagnostic.reason == ValidationReason::InvalidState
+            unscoped_use,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
-        "ambiguous bare-name use_role must still reject instead of guessing, got {:?}",
-        ambiguous.err()
+        "unscoped bare-name use_role must not resolve Shared-Space roles without space/project/ref, got {:?}",
+        unscoped_use.err()
     );
     let exact = call_mcp(
         &fixture.registry,
@@ -15923,24 +15969,18 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
-    assert!(
-        fixture
-            .control
-            .get_episode_by_name(pat_s1.clone(), "hidden-s2-ep".into())
-            .await
-            .unwrap()
-            .is_none(),
-        "get_episode_by_name must hide excluded-Space sessions as Ok(None) for narrowed callers"
-    );
-    assert!(
-        fixture
-            .control
-            .get_episode_by_name(pat_s1.clone(), "absent-s2-ep-probe".into())
-            .await
-            .unwrap()
-            .is_none(),
-        "get_episode_by_name must return Ok(None) identically for absent names"
-    );
+    for probe in ["hidden-s2-ep", "absent-s2-ep-probe"] {
+        assert!(
+            matches!(
+                fixture
+                    .control
+                    .get_episode_by_name(pat_s1.clone(), probe.into())
+                    .await,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "get_episode_by_name must reject narrowed callers uniformly with ResourceNotFound for {probe}"
+        );
+    }
 
     // (3) Cleartext pagination cursors in list_favorites, list_context_entries (notes),
     //     list_context_sets, and list_schedules must never leak hidden cross-Space/out-of-project IDs,
@@ -17116,14 +17156,37 @@ async fn authority_and_cursor_edge_seams(
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::DuplicateKey
     ));
+    // Space-narrowed PATs must reject named lookup/creation uniformly with
+    // `ResourceNotFound` while still resuming visible sessions by explicit `Id`.
+    assert!(
+        matches!(
+            fixture
+                .control
+                .start_or_resume_episode(
+                    pat_s1.clone(),
+                    AccountMutation {
+                        identity: identity(fixture, owner, 0x54).await,
+                        input: StartEpisode {
+                            selector: EpisodeSelector::Name("dup-vis-hid".into()),
+                            project_hint: Some(s1_p1.clone()),
+                            active_role: None,
+                            expected_project_hint: Default::default(),
+                        },
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "narrowed PAT must reject EpisodeSelector::Name with ResourceNotFound"
+    );
     let dup_res = fixture
         .control
         .start_or_resume_episode(
             pat_s1.clone(),
             AccountMutation {
-                identity: identity(fixture, owner, 0x54).await,
+                identity: identity(fixture, owner, 0x55).await,
                 input: StartEpisode {
-                    selector: EpisodeSelector::Name("dup-vis-hid".into()),
+                    selector: EpisodeSelector::Id(dup_s1_id.clone()),
                     project_hint: Some(s1_p1.clone()),
                     active_role: None,
                     expected_project_hint: Default::default(),
@@ -17131,7 +17194,7 @@ async fn authority_and_cursor_edge_seams(
             },
         )
         .await
-        .expect("narrowed PAT must resume visible named session in place");
+        .expect("narrowed PAT must resume visible session by Id in place");
     match dup_res.value {
         EpisodeStartResult::Resumed(ep) => assert_eq!(ep.id, dup_s1_id),
         other => panic!("expected Resumed of s1 session, got {other:?}"),
@@ -18160,6 +18223,7 @@ async fn oracle_and_link_many_seams(
         json!({
             "view": "authoring",
             "kind": "skill",
+            "space": s2.slug,
             "q": "budget-taint-skill",
             "limit": 10,
         }),
@@ -21002,7 +21066,7 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
         &owner,
         [0xF0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         "list_abilities",
-        json!({ "view": "authoring", "limit": 50 }),
+        json!({ "view": "authoring", "space": s2.slug, "limit": 50 }),
     )
     .await
     .unwrap()
@@ -25785,6 +25849,7 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
     .structured_content;
     let ab_ref = ab_created["ref"].as_str().unwrap().to_owned();
     let stale_ver = ab_created["versionToken"].as_str().unwrap().to_owned();
+    let owner = fresh_owner(&fixture).await;
     let ep_started = call_mcp(
         &fixture.registry,
         &owner,

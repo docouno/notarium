@@ -969,10 +969,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 .or_default()
                 .push(Prepared { ordinal, plan }),
             Err(PortError::Domain(error))
-                if !matches!(
-                    error,
-                    DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                ) =>
+                if !call.egress_overflowed()
+                    && !matches!(
+                        error,
+                        DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
+                    )
+                    && notarium_core::auth::PendingTaint::commits_on_error(&PortError::Domain(
+                        error.clone(),
+                    )) =>
             {
                 call.rollback_egress(item_checkpoint);
                 call.abort_tentative_key(call.command_key(&label, 0)).await;

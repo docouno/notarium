@@ -53,12 +53,15 @@ deterministic domain failure of the link upgrade.
 Confirmed creation proposals persist the title links shown during review.
 
 `start_session` resumes an existing flat session by `session.id`, finds or
-creates a session by unique `(owner, session.name)`, or opens a fresh unnamed
-session when no selector (or only `task`) is supplied, and returns profile,
-project/context pointers, up to 50 visible abilities, `abilitiesTruncated`, and
-an optional opaque server-side `abilitiesNextCursor` when additional abilities
-can be paged through `list_abilities`. Pass the returned `session.id` on
-subsequent calls to reuse the session's bound project and role. Folder listing,
+creates a session by unique `(owner, session.name)` (requiring an unnarrowed
+account-wide credential), or opens a fresh unnamed session when no selector (or
+only `task`) is supplied, and returns profile, project/context pointers, up to
+50 visible abilities, `abilitiesTruncated` (degrading cleanly to an empty list
+with `abilitiesTruncated: true` if inventory bounds are exceeded after session
+commit), and an optional opaque server-side `abilitiesNextCursor` when
+additional abilities can be paged through `list_abilities`. Pass the returned
+`session.id` on subsequent calls to reuse the session's bound project and role.
+Folder listing,
 moves and renames resolve relative paths using the explicit project, then the
 project bound to the session.
 `list_notes` and `list_abilities` share bounded per-instance server-side opaque

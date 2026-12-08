@@ -416,130 +416,119 @@ async fn exercise(pg: bool) {
         amb_ctx.auth().restrict_to_space(&personal).unwrap(),
         budget(),
     );
-    assert!(
-        service
-            .get_episode_by_name(personal_only_ctx.clone(), "shared-only-name".into())
-            .await
-            .unwrap()
-            .is_none(),
-        "get_episode_by_name must map excluded-Space episodes to Ok(None) for narrowed callers"
-    );
-    assert!(
-        service
-            .get_episode_by_name(personal_only_ctx.clone(), "absent-narrowed-probe".into())
-            .await
-            .unwrap()
-            .is_none(),
-        "get_episode_by_name must match Ok(None) parity for absent names"
-    );
+    // Named episode operations share an account-wide unique `(owner_id, name)` namespace
+    // and therefore fail uniformly with `ResourceNotFound` for narrowed credentials
+    // regardless of whether the probed name exists in another Space/project or is free.
     for probe_name in ["shared-only-name", "absent-narrowed-probe"] {
-        let name_err = service
-            .start_or_resume_episode(
-                personal_only_ctx.clone(),
-                AccountMutation {
-                    identity: identity(
-                        &service,
-                        &amb_ctx,
-                        if probe_name == "shared-only-name" {
-                            147
-                        } else {
-                            148
-                        },
-                    )
-                    .await,
-                    input: StartEpisode {
-                        selector: EpisodeSelector::Name(probe_name.into()),
-                        project_hint: None,
-                        active_role: None,
-                        expected_project_hint: ExpectedEpisodeProject::Unavailable,
-                    },
-                },
-            )
-            .await;
-        assert!(
-            matches!(
-                name_err,
-                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                    if diagnostic.reason == ValidationReason::ScopeMismatch
-            ),
-            "start_or_resume_episode(Name={probe_name}) must validate create preconditions before hidden collision: {name_err:?}"
+        not_found(
+            service
+                .get_episode_by_name(personal_only_ctx.clone(), probe_name.into())
+                .await,
         );
-        let new_err = service
-            .start_or_resume_episode(
-                personal_only_ctx.clone(),
-                AccountMutation {
-                    identity: identity(
-                        &service,
-                        &amb_ctx,
-                        if probe_name == "shared-only-name" {
-                            149
-                        } else {
-                            150
+        not_found(
+            service
+                .start_or_resume_episode(
+                    personal_only_ctx.clone(),
+                    AccountMutation {
+                        identity: identity(
+                            &service,
+                            &amb_ctx,
+                            if probe_name == "shared-only-name" {
+                                147
+                            } else {
+                                148
+                            },
+                        )
+                        .await,
+                        input: StartEpisode {
+                            selector: EpisodeSelector::Name(probe_name.into()),
+                            project_hint: None,
+                            active_role: None,
+                            expected_project_hint: Default::default(),
                         },
-                    )
-                    .await,
-                    input: StartEpisode {
-                        selector: EpisodeSelector::New {
-                            requested: EpisodeId::from_bytes(
-                                [if probe_name == "shared-only-name" {
-                                    0xE1
-                                } else {
-                                    0xE2
-                                }; 16],
-                            ),
-                            name: Some(probe_name.into()),
-                        },
-                        project_hint: None,
-                        active_role: None,
-                        expected_project_hint: ExpectedEpisodeProject::Unavailable,
                     },
-                },
-            )
-            .await;
-        assert!(
-            matches!(
-                new_err,
-                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                    if diagnostic.reason == ValidationReason::ScopeMismatch
-            ),
-            "start_or_resume_episode(New={probe_name}) must validate create preconditions before name collision: {new_err:?}"
+                )
+                .await,
+        );
+        not_found(
+            service
+                .start_or_resume_episode(
+                    personal_only_ctx.clone(),
+                    AccountMutation {
+                        identity: identity(
+                            &service,
+                            &amb_ctx,
+                            if probe_name == "shared-only-name" {
+                                149
+                            } else {
+                                150
+                            },
+                        )
+                        .await,
+                        input: StartEpisode {
+                            selector: EpisodeSelector::New {
+                                requested: EpisodeId::from_bytes(
+                                    [if probe_name == "shared-only-name" {
+                                        0xE1
+                                    } else {
+                                        0xE2
+                                    }; 16],
+                                ),
+                                name: Some(probe_name.into()),
+                            },
+                            project_hint: None,
+                            active_role: None,
+                            expected_project_hint: Default::default(),
+                        },
+                    },
+                )
+                .await,
         );
     }
-    not_found(
-        service
-            .start_or_resume_episode(
-                personal_only_ctx.clone(),
-                AccountMutation {
-                    identity: identity(&service, &amb_ctx, 47).await,
-                    input: StartEpisode {
-                        selector: EpisodeSelector::Name("shared-only-name".into()),
-                        project_hint: None,
-                        active_role: None,
-                        expected_project_hint: Default::default(),
+    // Unnamed creation and explicit ID resumption remain available to narrowed credentials.
+    let unnamed_narrowed = service
+        .start_or_resume_episode(
+            personal_only_ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &amb_ctx, 47).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: EpisodeId::parse("ses_AmbPers00001").unwrap(),
+                        name: None,
                     },
+                    project_hint: None,
+                    active_role: None,
+                    expected_project_hint: Default::default(),
                 },
-            )
-            .await,
-    );
-    not_found(
-        service
-            .start_or_resume_episode(
-                personal_only_ctx,
-                AccountMutation {
-                    identity: identity(&service, &amb_ctx, 48).await,
-                    input: StartEpisode {
-                        selector: EpisodeSelector::New {
-                            requested: EpisodeId::parse("ses_AmbPers00001").unwrap(),
-                            name: Some("shared-only-name".into()),
-                        },
-                        project_hint: None,
-                        active_role: None,
-                        expected_project_hint: Default::default(),
-                    },
+            },
+        )
+        .await
+        .expect("narrowed credential must still open unnamed sessions")
+        .value;
+    let unnamed_id = match unnamed_narrowed {
+        EpisodeStartResult::New(ep) => ep.id,
+        EpisodeStartResult::Resumed(_) => panic!("expected New unnamed session"),
+    };
+    let resumed_narrowed = service
+        .start_or_resume_episode(
+            personal_only_ctx,
+            AccountMutation {
+                identity: identity(&service, &amb_ctx, 48).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::Id(unnamed_id.clone()),
+                    project_hint: None,
+                    active_role: None,
+                    expected_project_hint: Default::default(),
                 },
-            )
-            .await,
-    );
+            },
+        )
+        .await
+        .expect("narrowed credential must still resume its own session by ID")
+        .value;
+    assert!(matches!(
+        resumed_narrowed,
+        EpisodeStartResult::Resumed(ep) if ep.id == unnamed_id
+    ));
 
     Box::pin(exercise_shared_isolation_and_revoked_space(
         &service,

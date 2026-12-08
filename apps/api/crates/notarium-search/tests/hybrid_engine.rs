@@ -4917,3 +4917,138 @@ async fn keeper_search_filters_unauthorized_chats_past_max_pages_and_skips_forei
 
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn recall_filtered_seen_neighbors_do_not_evict_new_hop2_neighbor() {
+    use notarium_core::ports::{PortFuture, SearchRecipient};
+    struct AllowAll;
+    impl SearchRecipient for AllowAll {
+        fn admit<'a>(
+            &'a self,
+            _card: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    let _guard = INTEGRATION_LOCK.lock().await;
+    let data = TempDataRoot::new("recall-seen-no-evict");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(98),
+        data.data_root(),
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(store);
+    let owner = sample_principal_id(98);
+    let folder = sample_folder_id(98);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(98),
+            incarnation: sample_incarnation(98),
+            root_folder_id: folder.clone(),
+            slug: "recall-seen-dedup".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+
+    // Layout:
+    // - 0: lexical seed ("seendedupmarker")
+    // - 1..=64: 64 hop-1 neighbors of seed 0
+    // - 65: hop-2 neighbor of node 1; node 1 also links back to 0 and 2..=64
+    //   (64 already-seen lower-index nodes!) so 65 is the 65th neighbor of node 1.
+    // - 66..=129: 64 brand-new hop-2 neighbors linked from both node 2 and node 3
+    // - 130: 65th brand-new hop-2 neighbor linked ONLY from node 3 (intra-layer dup test).
+    let id = |index: u32| NoteId::from_bytes(u128::from(index + 1).to_be_bytes());
+    let mut view = View::new(scope.clone(), folder.clone());
+    let mut live = BTreeSet::new();
+    let mut batch = Vec::new();
+    let mut cutoff = SpaceSeq::ZERO;
+    const TOTAL: u32 = 131;
+    for i in 0..TOTAL {
+        let note_id = id(i);
+        view.index(note_id.clone(), folder.clone());
+        live.insert(note_id.clone());
+        let body = if i == 0 {
+            "seendedupmarker seendedupmarker seed anchor".to_owned()
+        } else {
+            format!("graph neighbor number {i}")
+        };
+        batch.push(note(&note_id, &folder, &format!("Note {i}"), &body));
+        if batch.len() == 64 || i + 1 == TOTAL {
+            let (written, _) = store
+                .commit_synthetic_note_batch_for_test(
+                    &scope,
+                    epoch,
+                    &owner,
+                    std::mem::take(&mut batch),
+                )
+                .await
+                .unwrap();
+            cutoff = written.last_seq;
+            view.advance(cutoff);
+        }
+    }
+    for h1 in 1..=64u32 {
+        view.link(0, h1);
+    }
+    for h1 in 2..=64u32 {
+        view.link(1, h1);
+    }
+    view.link(65, 1);
+    for h2 in 66..=129u32 {
+        view.link(2, h2);
+        view.link(3, h2);
+    }
+    view.link(130, 3);
+
+    let projection = Arc::new(Projection {
+        store: store.clone(),
+        snapshot: RwLock::new(view),
+        live: RwLock::new(live),
+    });
+    let engine = SearchEngine::start(
+        SearchConfig::new(data.data_root(), VectorMode::Disabled),
+        SearchDependencies::new(store.clone(), projection),
+    );
+    let req = RecallQuery {
+        query: SearchQuery {
+            top_k: PageLimit::new(200).unwrap(),
+            causal: CausalBasis::Await(AwaitWatermarks::at(scope.clone(), cutoff)),
+            ..query("seendedupmarker")
+        },
+        graph_depth: 2,
+        token_budget: 131_072,
+        max_per_source: None,
+    };
+    let recalled = engine
+        .recall_for(context(&scope, &owner), req, Some(&AllowAll))
+        .await
+        .expect("filtered recall must succeed");
+    assert!(
+        !recalled.truncated,
+        "131-node hop-2 graph must fit without truncation"
+    );
+    let hit_ids: BTreeSet<_> = recalled
+        .hits
+        .iter()
+        .map(|hit| hit.card.document.provenance().reference().note_id.clone())
+        .collect();
+    assert!(
+        hit_ids.contains(&id(65)),
+        "64 already-seen prior-hop neighbors must not evict 65th new hop-2 neighbor"
+    );
+    assert!(
+        hit_ids.contains(&id(130)),
+        "64 intra-layer duplicate neighbors claimed by sibling visit must not evict 65th new neighbor"
+    );
+    engine.shutdown().await;
+    runtime.shutdown().await.unwrap();
+}

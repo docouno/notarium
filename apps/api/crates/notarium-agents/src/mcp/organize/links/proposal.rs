@@ -224,6 +224,7 @@ pub(in crate::mcp) async fn plan_links(
             }
             Err(PortError::Domain(error))
                 if name == ToolName::LinkMany
+                    && !provider.egress_overflowed()
                     && !matches!(
                         error,
                         DomainError::AuthenticationFailed | DomainError::RateLimited { .. }

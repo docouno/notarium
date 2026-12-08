@@ -373,32 +373,30 @@ async fn scan_abilities_folder_tx(
     out: &mut Vec<AbilitySummary>,
     ignore_keeper_pin_mask: bool,
 ) -> Result<(), PortError> {
-    let sql = "SELECT nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id, nh.content_blake3,
-                nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
-           FROM note_heads nh
-           LEFT JOIN revisions r
-             ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
-          WHERE nh.space_id = $1 AND nh.parent_folder_id = $2
-            AND nh.doc_class = 'skill' AND nh.lifecycle_state = 'active'
-            AND NOT EXISTS (
-                SELECT 1 FROM revision_purge_fences pf
-                WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
-            )
-          ORDER BY nh.note_id
-          LIMIT $3";
-    let sql_pg = "SELECT nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id, nh.content_blake3,
-                nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
-           FROM note_heads nh
-           LEFT JOIN revisions r
-             ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
-          WHERE nh.space_id = $1 AND nh.parent_folder_id = $2
-            AND nh.doc_class = 'skill' AND nh.lifecycle_state = 'active'
-            AND NOT EXISTS (
-                SELECT 1 FROM revision_purge_fences pf
-                WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
-            )
-          ORDER BY nh.note_id COLLATE \"C\"
-          LIMIT $3";
+    if !auth
+        .spaces()
+        .get(&space.scope.space_id)
+        .is_some_and(|g| g.read_classes.contains(&DocClass::Skill))
+    {
+        return Ok(());
+    }
+    let keeper_pins: Option<Vec<&str>> =
+        if matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
+            && !ignore_keeper_pin_mask
+        {
+            let ids: Vec<&str> = auth
+                .readonly_abilities()
+                .iter()
+                .filter(|r| r.space_id == space.scope.space_id)
+                .map(|r| r.note_id.as_str())
+                .collect();
+            if ids.is_empty() {
+                return Ok(());
+            }
+            Some(ids)
+        } else {
+            None
+        };
     let fetch_limit = MAX_ABILITIES_PER_FOLDER + 1;
     #[allow(clippy::type_complexity)]
     let rows: Vec<(
@@ -410,11 +408,67 @@ async fn scan_abilities_folder_tx(
         String,
         i64,
         Option<Vec<u8>>,
-    )> = match tx {
-        BackendConn::Sqlite(c) => sqlx::query(sql)
+    )> = match (&mut *tx, keeper_pins) {
+        (BackendConn::Sqlite(c), None) => sqlx::query(
+            "SELECT nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id, nh.content_blake3,
+                    nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
+               FROM note_heads nh
+               LEFT JOIN revisions r
+                 ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
+              WHERE nh.space_id = $1 AND nh.parent_folder_id = $2
+                AND nh.doc_class = 'skill' AND nh.lifecycle_state = 'active'
+                AND NOT EXISTS (
+                    SELECT 1 FROM revision_purge_fences pf
+                    WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
+                )
+              ORDER BY nh.note_id
+              LIMIT $3",
+        )
+        .bind(space.scope.space_id.as_str())
+        .bind(folder_id.as_str())
+        .bind(fetch_limit)
+        .fetch_all(&mut **c)
+        .await
+        .map_err(|e| internal_not_committed("sqlite_list_space_abilities", e.to_string()))?
+        .into_iter()
+        .map(|r| {
+            (
+                r.get(0),
+                r.get(1),
+                r.get(2),
+                r.get(3),
+                r.get(4),
+                r.get(5),
+                r.get(6),
+                r.get(7),
+            )
+        })
+        .collect(),
+        (BackendConn::Sqlite(c), Some(pins)) => {
+            let encoded = serde_json::to_string(&pins).map_err(|err| {
+                internal_not_committed("encode_keeper_ability_pins", err.to_string())
+            })?;
+            sqlx::query(
+                "SELECT nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id, nh.content_blake3,
+                        nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
+                   FROM json_each(?4) AS kp
+                   CROSS JOIN note_heads nh
+                   LEFT JOIN revisions r
+                     ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
+                  WHERE nh.space_id = ?1 AND nh.parent_folder_id = ?2
+                    AND nh.note_id = kp.value
+                    AND nh.doc_class = 'skill' AND nh.lifecycle_state = 'active'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM revision_purge_fences pf
+                        WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
+                    )
+                  ORDER BY nh.note_id
+                  LIMIT ?3",
+            )
             .bind(space.scope.space_id.as_str())
             .bind(folder_id.as_str())
             .bind(fetch_limit)
+            .bind(encoded)
             .fetch_all(&mut **c)
             .await
             .map_err(|e| internal_not_committed("sqlite_list_space_abilities", e.to_string()))?
@@ -431,28 +485,80 @@ async fn scan_abilities_folder_tx(
                     r.get(7),
                 )
             })
-            .collect(),
-        BackendConn::Postgres(c) => sqlx::query(sql_pg)
-            .bind(space.scope.space_id.as_str())
-            .bind(folder_id.as_str())
-            .bind(fetch_limit)
-            .fetch_all(&mut **c)
-            .await
-            .map_err(|e| pg_read_error("pg_list_space_abilities", e))?
-            .into_iter()
-            .map(|r| {
-                (
-                    r.get(0),
-                    r.get(1),
-                    r.get(2),
-                    r.get(3),
-                    r.get(4),
-                    r.get(5),
-                    r.get(6),
-                    r.get(7),
+            .collect()
+        }
+        (BackendConn::Postgres(c), None) => sqlx::query(
+            "SELECT nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id, nh.content_blake3,
+                    nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
+               FROM note_heads nh
+               LEFT JOIN revisions r
+                 ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
+              WHERE nh.space_id = $1 AND nh.parent_folder_id = $2
+                AND nh.doc_class = 'skill' AND nh.lifecycle_state = 'active'
+                AND NOT EXISTS (
+                    SELECT 1 FROM revision_purge_fences pf
+                    WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
                 )
-            })
-            .collect(),
+              ORDER BY nh.note_id COLLATE \"C\"
+              LIMIT $3",
+        )
+        .bind(space.scope.space_id.as_str())
+        .bind(folder_id.as_str())
+        .bind(fetch_limit)
+        .fetch_all(&mut **c)
+        .await
+        .map_err(|e| pg_read_error("pg_list_space_abilities", e))?
+        .into_iter()
+        .map(|r| {
+            (
+                r.get(0),
+                r.get(1),
+                r.get(2),
+                r.get(3),
+                r.get(4),
+                r.get(5),
+                r.get(6),
+                r.get(7),
+            )
+        })
+        .collect(),
+        (BackendConn::Postgres(c), Some(pins)) => sqlx::query(
+            "SELECT nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id, nh.content_blake3,
+                    nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
+               FROM note_heads nh
+               LEFT JOIN revisions r
+                 ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
+              WHERE nh.space_id = $1 AND nh.parent_folder_id = $2
+                AND nh.note_id = ANY($4::text[])
+                AND nh.doc_class = 'skill' AND nh.lifecycle_state = 'active'
+                AND NOT EXISTS (
+                    SELECT 1 FROM revision_purge_fences pf
+                    WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
+                )
+              ORDER BY nh.note_id COLLATE \"C\"
+              LIMIT $3",
+        )
+        .bind(space.scope.space_id.as_str())
+        .bind(folder_id.as_str())
+        .bind(fetch_limit)
+        .bind(&pins)
+        .fetch_all(&mut **c)
+        .await
+        .map_err(|e| pg_read_error("pg_list_space_abilities", e))?
+        .into_iter()
+        .map(|r| {
+            (
+                r.get(0),
+                r.get(1),
+                r.get(2),
+                r.get(3),
+                r.get(4),
+                r.get(5),
+                r.get(6),
+                r.get(7),
+            )
+        })
+        .collect(),
     };
     if rows.len() > MAX_ABILITIES_PER_FOLDER as usize {
         return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
@@ -506,11 +612,10 @@ pub(super) async fn list_space_abilities(
     store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
-                if auth
-                    .spaces()
-                    .get(&scope.space_id)
-                    .is_none_or(|g| g.read_classes.is_empty())
-                {
+                let Some(grant) = auth.spaces().get(&scope.space_id) else {
+                    return Err(DomainError::ResourceNotFound.into());
+                };
+                if grant.read_classes.is_empty() {
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 let space = load_space_record(tx, &scope.space_id).await?;
@@ -518,14 +623,17 @@ pub(super) async fn list_space_abilities(
                 if space.space.lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
+                let can_read_skills = grant.read_classes.contains(&DocClass::Skill);
                 let mut cache = FolderAncestryCache::default();
                 let mut out = Vec::new();
-                if let Some(root_ab) = find_active_abilities_folder_tx(
-                    tx,
-                    &space.scope.space_id,
-                    &space.root_folder_id,
-                )
-                .await?
+                if can_read_skills
+                    && (space.space.kind == SpaceKind::Instance || grant.project_root.is_none())
+                    && let Some(root_ab) = find_active_abilities_folder_tx(
+                        tx,
+                        &space.scope.space_id,
+                        &space.root_folder_id,
+                    )
+                    .await?
                 {
                     let ab_scope = if space.space.kind == SpaceKind::Instance {
                         AbilityScope::Instance
@@ -551,7 +659,8 @@ pub(super) async fn list_space_abilities(
                             &space.root_folder_id,
                         )
                         .unwrap_or(false);
-                    if is_active_root_project
+                    if can_read_skills
+                        && is_active_root_project
                         && let Some(proj_ab) =
                             find_active_abilities_folder_tx(tx, &space.scope.space_id, &project_id)
                                 .await?
@@ -588,9 +697,29 @@ async fn batch_scan_project_abilities_tx(
     ancestry_cache: &mut FolderAncestryCache,
     out: &mut Vec<AbilitySummary>,
 ) -> Result<(), PortError> {
-    if ab_to_project.is_empty() {
+    if ab_to_project.is_empty()
+        || !auth
+            .spaces()
+            .get(&space.scope.space_id)
+            .is_some_and(|g| g.read_classes.contains(&DocClass::Skill))
+    {
         return Ok(());
     }
+    let keeper_pins: Option<Vec<&str>> =
+        if matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_)) {
+            let ids: Vec<&str> = auth
+                .readonly_abilities()
+                .iter()
+                .filter(|r| r.space_id == space.scope.space_id)
+                .map(|r| r.note_id.as_str())
+                .collect();
+            if ids.is_empty() {
+                return Ok(());
+            }
+            Some(ids)
+        } else {
+            None
+        };
     let ab_ids: Vec<&str> = ab_to_project.keys().map(FolderId::as_str).collect();
     let fetch_limit = MAX_PROJECT_ABILITIES_BATCH + 1;
     #[allow(clippy::type_complexity)]
@@ -604,8 +733,8 @@ async fn batch_scan_project_abilities_tx(
         String,
         i64,
         Option<Vec<u8>>,
-    )> = match tx {
-        BackendConn::Sqlite(c) => {
+    )> = match (&mut *tx, keeper_pins) {
+        (BackendConn::Sqlite(c), None) => {
             let encoded = serde_json::to_string(&ab_ids).map_err(|err| {
                 internal_not_committed("encode_abilities_notes_batch", err.to_string())
             })?;
@@ -648,7 +777,55 @@ async fn batch_scan_project_abilities_tx(
             })
             .collect()
         }
-        BackendConn::Postgres(c) => sqlx::query(
+        (BackendConn::Sqlite(c), Some(pins)) => {
+            let encoded_ab = serde_json::to_string(&ab_ids).map_err(|err| {
+                internal_not_committed("encode_abilities_notes_batch", err.to_string())
+            })?;
+            let encoded_pins = serde_json::to_string(&pins).map_err(|err| {
+                internal_not_committed("encode_keeper_ability_pins", err.to_string())
+            })?;
+            sqlx::query(
+                "SELECT nh.parent_folder_id, nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id,
+                        nh.content_blake3, nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
+                 FROM json_each(?4) AS kp
+                 CROSS JOIN note_heads nh
+                 LEFT JOIN revisions r
+                   ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
+                 WHERE nh.space_id = ?1
+                   AND nh.note_id = kp.value
+                   AND nh.parent_folder_id IN (SELECT value FROM json_each(?2))
+                   AND nh.doc_class = 'skill'
+                   AND nh.lifecycle_state = 'active'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM revision_purge_fences pf
+                       WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
+                   )
+                 LIMIT ?3",
+            )
+            .bind(space.scope.space_id.as_str())
+            .bind(encoded_ab)
+            .bind(fetch_limit)
+            .bind(encoded_pins)
+            .fetch_all(&mut **c)
+            .await
+            .map_err(|e| internal_not_committed("sqlite_list_project_abilities", e.to_string()))?
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get(0),
+                    r.get(1),
+                    r.get(2),
+                    r.get(3),
+                    r.get(4),
+                    r.get(5),
+                    r.get(6),
+                    r.get(7),
+                    r.get(8),
+                )
+            })
+            .collect()
+        }
+        (BackendConn::Postgres(c), None) => sqlx::query(
             "SELECT nh.parent_folder_id, nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id,
                     nh.content_blake3, nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
              FROM note_heads nh
@@ -667,6 +844,45 @@ async fn batch_scan_project_abilities_tx(
         .bind(space.scope.space_id.as_str())
         .bind(&ab_ids)
         .bind(fetch_limit)
+        .fetch_all(&mut **c)
+        .await
+        .map_err(|e| pg_read_error("pg_list_project_abilities", e))?
+        .into_iter()
+        .map(|r| {
+            (
+                r.get(0),
+                r.get(1),
+                r.get(2),
+                r.get(3),
+                r.get(4),
+                r.get(5),
+                r.get(6),
+                r.get(7),
+                r.get(8),
+            )
+        })
+        .collect(),
+        (BackendConn::Postgres(c), Some(pins)) => sqlx::query(
+            "SELECT nh.parent_folder_id, nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id,
+                    nh.content_blake3, nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
+             FROM note_heads nh
+             LEFT JOIN revisions r
+               ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
+             WHERE nh.space_id = $1
+               AND nh.parent_folder_id = ANY($2::text[])
+               AND nh.note_id = ANY($4::text[])
+               AND nh.doc_class = 'skill'
+               AND nh.lifecycle_state = 'active'
+               AND NOT EXISTS (
+                   SELECT 1 FROM revision_purge_fences pf
+                   WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
+               )
+             LIMIT $3",
+        )
+        .bind(space.scope.space_id.as_str())
+        .bind(&ab_ids)
+        .bind(fetch_limit)
+        .bind(&pins)
         .fetch_all(&mut **c)
         .await
         .map_err(|e| pg_read_error("pg_list_project_abilities", e))?
@@ -765,11 +981,10 @@ pub(super) async fn list_project_abilities(
     store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
-                if auth
-                    .spaces()
-                    .get(&scope.space_id)
-                    .is_none_or(|g| g.read_classes.is_empty())
-                {
+                let Some(grant) = auth.spaces().get(&scope.space_id) else {
+                    return Err(DomainError::ResourceNotFound.into());
+                };
+                if grant.read_classes.is_empty() {
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 let space = load_space_record(tx, &scope.space_id).await?;
@@ -777,7 +992,9 @@ pub(super) async fn list_project_abilities(
                 if space.space.lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                if space.space.kind == SpaceKind::Instance {
+                if space.space.kind == SpaceKind::Instance
+                    || !grant.read_classes.contains(&DocClass::Skill)
+                {
                     return Ok(Vec::new());
                 }
                 let mut batch_ids = Vec::with_capacity(unique_projects.len() + 1);

@@ -78,13 +78,17 @@ struct PrefixChainRow {
     egress_anchor_seq: Option<i64>,
 }
 
+const MAX_PREFIX_SCAN_CHUNK: i32 = 512;
+
 struct PrefixScanResult {
     checkpoint_seq: Option<i64>,
     any_tainted: bool,
     oldest_seqs: Vec<i64>,
     has_tail: bool,
+    next_parent_seq: Option<i64>,
 }
 
+#[derive(Clone, Copy)]
 struct PrefixScanQuery<'a> {
     space_id: &'a SpaceId,
     thread_id: &'a ChatThreadId,
@@ -165,6 +169,7 @@ async fn latest_compaction_candidates_tx(
 async fn scan_prefix_chain_tx(
     tx: &mut BackendConn<'_>,
     query: PrefixScanQuery<'_>,
+    max_steps: i32,
 ) -> Result<PrefixScanResult, PortError> {
     let PrefixScanQuery {
         space_id,
@@ -200,6 +205,7 @@ async fn scan_prefix_chain_tx(
               AND c.parent_seq > $4
               AND ($6 = 0 OR c.kind <> 'compaction')
               AND ($5 = '' OR e.agent_run_id = $5)
+              AND c.n < $8
         )
         SELECT 0 AS tag,
                COALESCE(MAX(CASE WHEN kind = 'compaction' THEN entry_seq END), 0) AS val,
@@ -213,7 +219,14 @@ async fn scan_prefix_chain_tx(
             WHERE kind <> 'redacted' AND kind <> 'compaction' AND is_empty_human = 0
             ORDER BY n DESC
             LIMIT $7
-        ) oldest";
+        ) oldest
+        UNION ALL
+        SELECT 2 AS tag, parent_seq AS val, 0 AS extra
+        FROM chain
+        WHERE n = $8
+          AND parent_seq IS NOT NULL
+          AND parent_seq > $4
+          AND ($6 = 0 OR kind <> 'compaction')";
     const PG_SQL: &str = "WITH RECURSIVE chain(
             entry_seq, parent_seq, kind, is_empty_human, ext_space_tainted, n
         ) AS MATERIALIZED (
@@ -243,6 +256,7 @@ async fn scan_prefix_chain_tx(
               AND c.parent_seq > $4
               AND ($6 = 0 OR c.kind <> 'compaction')
               AND ($5 = '' OR e.agent_run_id = $5)
+              AND c.n < $8
         )
         SELECT 0 AS tag,
                COALESCE(MAX(CASE WHEN kind = 'compaction' THEN entry_seq END), 0) AS val,
@@ -256,7 +270,14 @@ async fn scan_prefix_chain_tx(
             WHERE kind <> 'redacted' AND kind <> 'compaction' AND is_empty_human = 0
             ORDER BY n DESC
             LIMIT $7
-        ) oldest";
+        ) oldest
+        UNION ALL
+        SELECT 2 AS tag, parent_seq AS val, 0 AS extra
+        FROM chain
+        WHERE n = $8
+          AND parent_seq IS NOT NULL
+          AND parent_seq > $4
+          AND ($6 = 0 OR kind <> 'compaction')";
     let keeper_str = keeper.map_or("", AgentRunId::as_str);
     let stop_flag: i32 = i32::from(stop_at_compaction);
     let fetch_limit = i64::try_from(limit + 1)
@@ -271,6 +292,7 @@ async fn scan_prefix_chain_tx(
                 .bind(keeper_str)
                 .bind(stop_flag)
                 .bind(fetch_limit)
+                .bind(max_steps)
                 .fetch_all(&mut **conn)
                 .await
         }
@@ -283,6 +305,7 @@ async fn scan_prefix_chain_tx(
                 .bind(keeper_str)
                 .bind(stop_flag)
                 .bind(fetch_limit)
+                .bind(max_steps)
                 .fetch_all(&mut **conn)
                 .await
         }
@@ -291,17 +314,25 @@ async fn scan_prefix_chain_tx(
 
     let mut checkpoint_seq = None;
     let mut any_tainted = false;
+    let mut next_parent_seq = None;
     let mut seqs_with_depth: Vec<(i64, i32)> = Vec::with_capacity(limit + 1);
     for (tag, val, extra) in rows {
-        if tag == 0 {
-            if val > 0 {
-                checkpoint_seq = Some(val);
+        match tag {
+            0 => {
+                if val > 0 {
+                    checkpoint_seq = Some(val);
+                }
+                if extra != 0 {
+                    any_tainted = true;
+                }
             }
-            if extra != 0 {
-                any_tainted = true;
+            1 => {
+                seqs_with_depth.push((val, extra));
             }
-        } else {
-            seqs_with_depth.push((val, extra));
+            2 => {
+                next_parent_seq = Some(val);
+            }
+            _ => {}
         }
     }
     // Sort oldest-first (highest recursion depth `n` first) to keep ordering
@@ -315,6 +346,70 @@ async fn scan_prefix_chain_tx(
         any_tainted,
         oldest_seqs,
         has_tail,
+        next_parent_seq,
+    })
+}
+
+/// Walk a parent chain in bounded `MAX_PREFIX_SCAN_CHUNK`-row CTE segments,
+/// checking the command deadline between segments and keeping O(`limit + 1`)
+/// oldest entries in memory instead of materializing an unbounded branch CTE.
+async fn scan_prefix_chain_chunked_tx(
+    tx: &mut BackendConn<'_>,
+    deadline: &crate::domain::common::CommandDeadline,
+    budget: &notarium_core::ports::CallBudget,
+    query: PrefixScanQuery<'_>,
+) -> Result<PrefixScanResult, PortError> {
+    let mut cursor = Some(query.leaf);
+    let mut checkpoint_seq = None;
+    let mut any_tainted = false;
+    let mut kept: Vec<i64> = Vec::new();
+    let mut has_tail = false;
+    let cap = query.limit + 1;
+    while let Some(leaf) = cursor {
+        deadline.remaining(budget)?;
+        let chunk =
+            scan_prefix_chain_tx(tx, PrefixScanQuery { leaf, ..query }, MAX_PREFIX_SCAN_CHUNK)
+                .await?;
+        if chunk.any_tainted {
+            any_tainted = true;
+        }
+        if chunk.has_tail {
+            has_tail = true;
+        }
+        if !chunk.oldest_seqs.is_empty() {
+            // Every entry in this older chunk precedes all entries already in `kept`.
+            let mut merged = chunk.oldest_seqs;
+            if merged.len() < cap {
+                let take = cap - merged.len();
+                if kept.len() > take {
+                    has_tail = true;
+                }
+                merged.extend(kept.into_iter().take(take));
+            } else if !kept.is_empty() {
+                has_tail = true;
+            }
+            if merged.len() > query.limit {
+                has_tail = true;
+                merged.truncate(query.limit);
+            }
+            kept = merged;
+        }
+        if let Some(cp) = chunk.checkpoint_seq {
+            if checkpoint_seq.is_none() {
+                checkpoint_seq = Some(cp);
+            }
+            if query.stop_at_compaction {
+                break;
+            }
+        }
+        cursor = chunk.next_parent_seq.map(queue::seq_from_db).transpose()?;
+    }
+    Ok(PrefixScanResult {
+        checkpoint_seq,
+        any_tainted,
+        oldest_seqs: kept,
+        has_tail,
+        next_parent_seq: None,
     })
 }
 
@@ -507,20 +602,19 @@ async fn oldest_prefix(
                             None
                         };
 
-                        // Keyset-paged skip-list jump for long non-keeper branches: stays
-                        // O(log_256(depth)) within the 248ms SQLite read snapshot deadline.
+                        // Keyset-paged skip-list jump for long non-keeper branches: batches
+                        // distinct candidate depths per page and scans disjoint fixed bands
+                        // to stay bounded within the read snapshot deadline.
                         let fast_plan = if let Some(leaf_depth) = leaf_depth
                             && leaf_depth > (limit as i32) + 64
                         {
                             const CANDIDATE_PAGE: i64 = 64;
-                            const MAX_FAST_CANDIDATE_PROBES: usize = 32;
-                            const MAX_FAST_CANDIDATE_PAGES: usize = 8;
+                            const MAX_FAST_CANDIDATE_PAGES: usize = 32;
                             let mut matched_cp: Option<(i64, i32)> = None;
                             let mut cursor_max = request.leaf.get() as i64;
                             let mut depth_ancestors: std::collections::BTreeMap<i32, Option<i64>> =
                                 std::collections::BTreeMap::new();
                             depth_ancestors.insert(leaf_depth, Some(request.leaf.get() as i64));
-                            let mut unique_probes = 0usize;
                             let mut candidate_pages = 0usize;
                             let mut fast_aborted = false;
                             loop {
@@ -539,9 +633,80 @@ async fn oldest_prefix(
                                 )
                                 .await?;
                                 let page_len = candidates.len();
+                                // Check the newest live compaction candidate first: when the
+                                // active branch owns a checkpoint, this hits in a single jump
+                                // without probing older candidates on the page.
+                                if let Some(&(first_seq, first_depth)) = candidates.first()
+                                    && first_seq > floor.get() as i64
+                                    && first_depth >= 0
+                                    && first_depth <= leaf_depth
+                                {
+                                    let anc_seq = if let Some(&cached) =
+                                        depth_ancestors.get(&first_depth)
+                                    {
+                                        cached
+                                    } else {
+                                        deadline.remaining(&budget)?;
+                                        let start_seq = depth_ancestors
+                                            .range((first_depth + 1)..)
+                                            .find_map(|(_, seq)| *seq)
+                                            .map(queue::seq_from_db)
+                                            .transpose()?
+                                            .unwrap_or(request.leaf);
+                                        let resolved = super::jump_to_ancestor_at_depth_tx(
+                                            tx,
+                                            &scope.space_id,
+                                            &request.thread,
+                                            start_seq,
+                                            first_depth as u32,
+                                        )
+                                        .await?
+                                        .map(|seq| seq.get() as i64);
+                                        depth_ancestors.insert(first_depth, resolved);
+                                        resolved
+                                    };
+                                    if anc_seq == Some(first_seq) {
+                                        matched_cp = Some((first_seq, first_depth));
+                                        break;
+                                    }
+                                }
+                                let mut needed_depths: std::collections::BTreeSet<i32> =
+                                    std::collections::BTreeSet::new();
+                                for &(cand_seq, cand_depth) in &candidates {
+                                    if cand_seq <= floor.get() as i64 {
+                                        break;
+                                    }
+                                    if cand_depth >= 0
+                                        && cand_depth <= leaf_depth
+                                        && !depth_ancestors.contains_key(&cand_depth)
+                                    {
+                                        needed_depths.insert(cand_depth);
+                                    }
+                                }
+                                // Descend remaining distinct depths monotonically from deepest
+                                // to shallowest so each jump starts from the previously cached
+                                // ancestor (O(leaf_depth / 256 + k) total hops across the page).
+                                for d in needed_depths.into_iter().rev() {
+                                    deadline.remaining(&budget)?;
+                                    let start_seq = depth_ancestors
+                                        .range((d + 1)..)
+                                        .find_map(|(_, seq)| *seq)
+                                        .map(queue::seq_from_db)
+                                        .transpose()?
+                                        .unwrap_or(request.leaf);
+                                    let resolved = super::jump_to_ancestor_at_depth_tx(
+                                        tx,
+                                        &scope.space_id,
+                                        &request.thread,
+                                        start_seq,
+                                        d as u32,
+                                    )
+                                    .await?
+                                    .map(|seq| seq.get() as i64);
+                                    depth_ancestors.insert(d, resolved);
+                                }
                                 let mut last_seq = cursor_max;
                                 for (cand_seq, cand_depth) in candidates {
-                                    deadline.remaining(&budget)?;
                                     last_seq = cand_seq;
                                     if cand_seq <= floor.get() as i64 {
                                         break;
@@ -550,39 +715,13 @@ async fn oldest_prefix(
                                         continue;
                                     }
                                     let anc_seq =
-                                        if let Some(&cached) = depth_ancestors.get(&cand_depth) {
-                                            cached
-                                        } else {
-                                            if unique_probes >= MAX_FAST_CANDIDATE_PROBES {
-                                                fast_aborted = true;
-                                                break;
-                                            }
-                                            unique_probes += 1;
-                                            let start_seq = depth_ancestors
-                                                .range((cand_depth + 1)..)
-                                                .find_map(|(_, seq)| *seq)
-                                                .map(queue::seq_from_db)
-                                                .transpose()?
-                                                .unwrap_or(request.leaf);
-                                            let resolved = super::jump_to_ancestor_at_depth_tx(
-                                                tx,
-                                                &scope.space_id,
-                                                &request.thread,
-                                                start_seq,
-                                                cand_depth as u32,
-                                            )
-                                            .await?
-                                            .map(|seq| seq.get() as i64);
-                                            depth_ancestors.insert(cand_depth, resolved);
-                                            resolved
-                                        };
+                                        depth_ancestors.get(&cand_depth).copied().flatten();
                                     if anc_seq == Some(cand_seq) {
                                         matched_cp = Some((cand_seq, cand_depth));
                                         break;
                                     }
                                 }
-                                if fast_aborted
-                                    || matched_cp.is_some()
+                                if matched_cp.is_some()
                                     || page_len < CANDIDATE_PAGE as usize
                                     || last_seq <= 1
                                     || last_seq <= floor.get() as i64
@@ -606,11 +745,11 @@ async fn oldest_prefix(
                                     )
                                     .await?;
                                     let cp_raw = cp_map.remove(&cp_seq).ok_or_else(|| {
-                                    internal_not_committed(
-                                        "missing_compaction_checkpoint",
-                                        "compaction checkpoint disappeared inside read snapshot",
-                                    )
-                                })?;
+                                        internal_not_committed(
+                                            "missing_compaction_checkpoint",
+                                            "compaction checkpoint disappeared inside read snapshot",
+                                        )
+                                    })?;
                                     let (cp_entry, cp_payload) =
                                         decode_prefix_row(&request.thread, cp_raw)?;
                                     if cp_entry.tainted {
@@ -638,8 +777,26 @@ async fn oldest_prefix(
                                             floor,
                                         )
                                         .await?
-                                        .unwrap_or(through_depth);
-                                        (floor, through_depth.max(floor_depth))
+                                        .filter(|&d| d >= 0 && d <= leaf_depth);
+                                        let floor_on_branch = if let Some(fd) = floor_depth {
+                                            super::jump_to_ancestor_at_depth_tx(
+                                                tx,
+                                                &scope.space_id,
+                                                &request.thread,
+                                                request.leaf,
+                                                fd as u32,
+                                            )
+                                            .await?
+                                                == Some(floor)
+                                        } else {
+                                            false
+                                        };
+                                        let eff_depth = if floor_on_branch {
+                                            through_depth.max(floor_depth.unwrap_or(through_depth))
+                                        } else {
+                                            through_depth
+                                        };
+                                        (floor, eff_depth)
                                     } else {
                                         (through, through_depth)
                                     }
@@ -647,16 +804,44 @@ async fn oldest_prefix(
                                     let floor_depth =
                                         entry_depth_tx(tx, &scope.space_id, &request.thread, floor)
                                             .await?
-                                            .unwrap_or(-1);
-                                    (floor, floor_depth)
+                                            .filter(|&d| d >= 0 && d <= leaf_depth);
+                                    let floor_on_branch = if let Some(fd) = floor_depth {
+                                        super::jump_to_ancestor_at_depth_tx(
+                                            tx,
+                                            &scope.space_id,
+                                            &request.thread,
+                                            request.leaf,
+                                            fd as u32,
+                                        )
+                                        .await?
+                                            == Some(floor)
+                                    } else {
+                                        false
+                                    };
+                                    (
+                                        floor,
+                                        if floor_on_branch {
+                                            floor_depth.unwrap_or(-1)
+                                        } else {
+                                            -1
+                                        },
+                                    )
                                 } else {
                                     (ThreadEntrySeq::ZERO, -1)
                                 };
-                                let mut window: i32 = (limit as i32) + 64;
+                                let mut band_floor = through;
+                                let mut band_depth = through_depth;
+                                let mut collected: Vec<i64> = Vec::with_capacity(limit);
+                                let mut band_has_tail = false;
                                 loop {
                                     deadline.remaining(&budget)?;
+                                    let step = if band_depth == through_depth {
+                                        ((limit as i32) + 64).min(MAX_PREFIX_SCAN_CHUNK)
+                                    } else {
+                                        MAX_PREFIX_SCAN_CHUNK
+                                    };
                                     let target_depth =
-                                        through_depth.saturating_add(window).min(leaf_depth);
+                                        band_depth.saturating_add(step).min(leaf_depth);
                                     let anchor = if target_depth >= leaf_depth {
                                         request.leaf
                                     } else {
@@ -674,28 +859,36 @@ async fn oldest_prefix(
                                         };
                                         seq
                                     };
-                                    let scan = scan_prefix_chain_tx(
+                                    let need = limit.saturating_sub(collected.len());
+                                    let scan = scan_prefix_chain_chunked_tx(
                                         tx,
+                                        &deadline,
+                                        &budget,
                                         PrefixScanQuery {
                                             space_id: &scope.space_id,
                                             thread_id: &request.thread,
                                             leaf: anchor,
-                                            min_exclusive: through,
+                                            min_exclusive: band_floor,
                                             keeper: None,
                                             stop_at_compaction: false,
-                                            limit,
+                                            limit: need,
                                         },
                                     )
                                     .await?;
                                     if scan.any_tainted {
                                         any_tainted = true;
                                     }
-                                    if (scan.oldest_seqs.len() >= limit && scan.has_tail)
+                                    collected.extend(scan.oldest_seqs);
+                                    if scan.has_tail {
+                                        band_has_tail = true;
+                                    }
+                                    if (collected.len() >= limit && band_has_tail)
                                         || target_depth >= leaf_depth
                                     {
-                                        break Some((scan.oldest_seqs, scan.has_tail));
+                                        break Some((collected, band_has_tail));
                                     }
-                                    window = window.saturating_mul(2);
+                                    band_floor = anchor;
+                                    band_depth = target_depth;
                                 }
                             }
                         } else {
@@ -705,8 +898,10 @@ async fn oldest_prefix(
                         let (selected_seqs, mut has_tail) = if let Some(pair) = fast_plan {
                             pair
                         } else {
-                            let first_scan = scan_prefix_chain_tx(
+                            let first_scan = scan_prefix_chain_chunked_tx(
                                 tx,
+                                &deadline,
+                                &budget,
                                 PrefixScanQuery {
                                     space_id: &scope.space_id,
                                     thread_id: &request.thread,
@@ -746,8 +941,10 @@ async fn oldest_prefix(
                                 checkpoint = Some((cp_entry, cp_payload));
                                 if through < cp_entry_seq {
                                     deadline.remaining(&budget)?;
-                                    let second_scan = scan_prefix_chain_tx(
+                                    let second_scan = scan_prefix_chain_chunked_tx(
                                         tx,
+                                        &deadline,
+                                        &budget,
                                         PrefixScanQuery {
                                             space_id: &scope.space_id,
                                             thread_id: &request.thread,

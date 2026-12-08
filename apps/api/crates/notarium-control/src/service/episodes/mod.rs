@@ -144,6 +144,31 @@ pub(super) fn episode_project_admitted(
     }
 }
 
+fn is_episode_scope_narrowed(auth: &notarium_core::auth::EngineAuthContext) -> bool {
+    auth.is_space_narrowed()
+        || auth.is_explicitly_project_pinned()
+        || auth.in_app_provider().is_some()
+        || auth
+            .spaces()
+            .iter()
+            .any(|(id, grant)| !auth.is_instance_space(id) && grant.project_root.is_some())
+        || (matches!(auth.kind(), PrincipalKind::AgentRun(_))
+            && auth.chat_audience() == Some(ChatAudience::Shared))
+}
+
+/// Named sessions share a unique `(owner_id, name)` namespace across the whole
+/// account; restrict lookup/creation by name to account-wide (unnarrowed)
+/// credentials so narrowed callers cannot probe session names outside their
+/// granted Spaces or projects.
+fn named_episode_admitted(auth: &notarium_core::auth::EngineAuthContext) -> bool {
+    !matches!(auth.kind(), PrincipalKind::Keeper(_))
+        && auth
+            .spaces()
+            .iter()
+            .any(|(id, grant)| !auth.is_instance_space(id) && !grant.read_classes.is_empty())
+        && !is_episode_scope_narrowed(auth)
+}
+
 pub(super) fn episode_visible_to_narrowed(
     auth: &notarium_core::auth::EngineAuthContext,
     personal_space: Option<&str>,
@@ -159,16 +184,7 @@ pub(super) fn episode_visible_to_narrowed(
     {
         return false;
     }
-    if auth.is_space_narrowed()
-        || auth.is_explicitly_project_pinned()
-        || auth.in_app_provider().is_some()
-        || auth
-            .spaces()
-            .iter()
-            .any(|(id, grant)| !auth.is_instance_space(id) && grant.project_root.is_some())
-        || (matches!(auth.kind(), PrincipalKind::AgentRun(_))
-            && auth.chat_audience() == Some(ChatAudience::Shared))
-    {
+    if is_episode_scope_narrowed(auth) {
         episode_project_admitted(
             auth,
             personal_space,
@@ -478,14 +494,7 @@ impl ControlService {
             .run(
                 async {
                     let auth = current.auth();
-                    if matches!(auth.kind(), PrincipalKind::Keeper(_))
-                        || (matches!(auth.kind(), PrincipalKind::AgentRun(_))
-                            && (auth.in_app_provider().is_some()
-                                || auth.chat_audience() == Some(ChatAudience::Shared)))
-                        || !auth.spaces().iter().any(|(id, grant)| {
-                            !auth.is_instance_space(id) && !grant.read_classes.is_empty()
-                        })
-                    {
+                    if !named_episode_admitted(auth) {
                         return Err(DomainError::ResourceNotFound.into());
                     }
                     let owner =
@@ -617,19 +626,23 @@ impl ControlService {
                             }
                         }
                         EpisodeSelector::Name(name) => {
-                            let mut rtx = self.store.read(budget.clone()).await?;
-                            let res = budget
-                                .run(
-                                    session_by_name(
-                                        rtx.inner_mut(),
-                                        current_pre.auth().principal().as_str(),
-                                        name,
-                                    ),
-                                    CommitEffect::NotCommitted,
-                                )
-                                .await;
-                            budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-                            res?
+                            if !named_episode_admitted(current_pre.auth()) {
+                                None
+                            } else {
+                                let mut rtx = self.store.read(budget.clone()).await?;
+                                let res = budget
+                                    .run(
+                                        session_by_name(
+                                            rtx.inner_mut(),
+                                            current_pre.auth().principal().as_str(),
+                                            name,
+                                        ),
+                                        CommitEffect::NotCommitted,
+                                    )
+                                    .await;
+                                budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
+                                res?
+                            }
                         }
                         EpisodeSelector::New { .. } => None,
                     };
@@ -714,6 +727,13 @@ impl ControlService {
                             .load_started_db(tx.inner_mut(), &current, saved.value)
                             .await?;
                         return Ok((revision, current, None, Some(loaded)));
+                    }
+                    if matches!(
+                        request.input.selector,
+                        EpisodeSelector::Name(_) | EpisodeSelector::New { name: Some(_), .. }
+                    ) && !named_episode_admitted(current.auth())
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
                     }
                     let now = self.clock.now_ms()?;
                     let validate_create_preconditions = async |tx: &mut Transaction,

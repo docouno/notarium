@@ -475,6 +475,21 @@ impl RoomHandle {
     }
 
     #[cfg(test)]
+    pub(crate) fn try_send(
+        &self,
+        command: RoomCommand,
+    ) -> Result<(), mpsc::error::TrySendError<RoomCommand>> {
+        self.commands.try_send(command)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn reserve_for_test(
+        &self,
+    ) -> Result<mpsc::Permit<'_, RoomCommand>, mpsc::error::SendError<()>> {
+        self.commands.reserve().await
+    }
+
+    #[cfg(test)]
     pub(crate) fn detached_for_test(scope: HistoryScope, note: NoteId, owner: Arc<str>) -> Self {
         let lease = Arc::new(RoomLease {
             scope,
@@ -691,10 +706,11 @@ impl Room {
         )
     }
 
-    /// Close the mailbox before shutting down and reply cleanly to buffered
-    /// commands so intercepted callers fall back to the closed-room path
-    /// instead of receiving `CommitEffect::Unknown`.
-    fn drain_on_close(
+    /// Close the mailbox before shutting down and drain every buffered command
+    /// (including senders that already reserved a Tokio `mpsc` permit before
+    /// `close()`), replying cleanly so unstarted callers fall back to the
+    /// closed-room path instead of receiving `CommitEffect::Unknown`.
+    async fn drain_on_close(
         &mut self,
         commands: &mut mpsc::Receiver<RoomCommand>,
         pending_cmd: Option<RoomCommand>,
@@ -716,7 +732,7 @@ impl Room {
         if let Some(cmd) = pending_cmd {
             handle(cmd);
         }
-        while let Ok(cmd) = commands.try_recv() {
+        while let Some(cmd) = commands.recv().await {
             handle(cmd);
         }
         waiters
@@ -736,7 +752,10 @@ impl Room {
         // error exits) so queued unstarted `Intercept`/`Revoked`/`Shutdown`
         // callers fall back to the closed-room path instead of observing
         // spurious `CommitEffect::Unknown`.
-        for waiter in self.drain_on_close(&mut commands, next_command.take()) {
+        for waiter in self
+            .drain_on_close(&mut commands, next_command.take())
+            .await
+        {
             let _ = waiter.send(ControlReply::RoomClosingNotStarted);
         }
         result
@@ -782,7 +801,7 @@ impl Room {
                         continue;
                     }
                     () = wait_for(unload_at) => {
-                        let waiters = self.drain_on_close(commands, None);
+                        let waiters = self.drain_on_close(commands, None).await;
                         let res = self.close(&self.budget()).await;
                         for waiter in waiters {
                             let _ = waiter.send(ControlReply::Settled(res.clone()));
@@ -880,7 +899,7 @@ impl Room {
                         for peer in self.peers.values() {
                             peer.outbound.guard.close(SessionClose::POLICY);
                         }
-                        self.drain_on_close(commands, next_command.take())
+                        self.drain_on_close(commands, next_command.take()).await
                     } else {
                         Vec::new()
                     };
@@ -908,7 +927,7 @@ impl Room {
                     for peer in self.peers.values() {
                         peer.outbound.guard.close(SessionClose::GOING_AWAY);
                     }
-                    let waiters = self.drain_on_close(commands, next_command.take());
+                    let waiters = self.drain_on_close(commands, next_command.take()).await;
                     let result = self.close(&budget).await;
                     let fatal = result.as_ref().err().cloned();
                     let _ = reply.send(ControlReply::Settled(result));
@@ -1536,7 +1555,7 @@ impl Drop for StopRoom {
     }
 }
 
-fn scope_has_changed(error: &PortError) -> bool {
+pub(crate) fn scope_has_changed(error: &PortError) -> bool {
     matches!(error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
         if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch)
 }

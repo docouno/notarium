@@ -171,6 +171,91 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
         ThreadEntrySeq::new(200).unwrap()
     );
 
+    // 40 live compaction checkpoints on a sibling chain at 40 DISTINCT depths
+    // (exceeding the legacy 32-probe cap) while the 25,600-entry main branch has
+    // NO checkpoint yet must stay on the batched skip-list path instead of falling
+    // back to an unbounded full-branch scan.
+    let distinct_sibling_sql = if pg {
+        format!(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind,
+                tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
+                referenced_notes_json, ext_space_tainted, is_chain_node, branch_depth,
+                anc_16_seq, anc_256_seq, created_space_seq, redacted_at_seq,
+                checkpoint_stale, human_origin, body_format, compacts_through
+            )
+            SELECT '{space}', '{thread}', 26000 + g,
+                   CASE WHEN g = 1 THEN 1 ELSE 26000 + g - 1 END,
+                   'rev_' || lpad(to_hex(26000 + g), 32, '0'), 'compaction',
+                   NULL, '{actor}', NULL, 'distinct sibling cp ' || g::text, NULL,
+                   '[]', 0, 1, g,
+                   CASE WHEN g > 16 THEN 26000 + g - 16 WHEN g = 16 THEN 1 ELSE NULL END,
+                   NULL, 1, NULL, 0, 0, 0, 1
+            FROM generate_series(1, 40) AS g",
+            space = scope.space_id.as_str(),
+            thread = thread.as_str(),
+            actor = actor.as_str(),
+        )
+    } else {
+        format!(
+            "WITH RECURSIVE seq(g) AS (
+                SELECT 1
+                UNION ALL
+                SELECT g + 1 FROM seq WHERE g < 40
+            )
+            INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind,
+                tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
+                referenced_notes_json, ext_space_tainted, is_chain_node, branch_depth,
+                anc_16_seq, anc_256_seq, created_space_seq, redacted_at_seq,
+                checkpoint_stale, human_origin, body_format, compacts_through
+            )
+            SELECT '{space}', '{thread}', 26000 + g,
+                   CASE WHEN g = 1 THEN 1 ELSE 26000 + g - 1 END,
+                   'rev_' || printf('%032x', 26000 + g), 'compaction',
+                   NULL, '{actor}', NULL, 'distinct sibling cp ' || g, NULL,
+                   '[]', 0, 1, g,
+                   CASE WHEN g > 16 THEN 26000 + g - 16 WHEN g = 16 THEN 1 ELSE NULL END,
+                   NULL, 1, NULL, 0, 0, 0, 1
+            FROM seq",
+            space = scope.space_id.as_str(),
+            thread = thread.as_str(),
+            actor = actor.as_str(),
+        )
+    };
+    assert_eq!(
+        fixture
+            .canonical
+            .execute_diagnostic_write_sql_for_test(&distinct_sibling_sql)
+            .await
+            .unwrap(),
+        40
+    );
+    let uncompacted_with_distinct_siblings = fixture
+        .canonical
+        .read_chat_compaction_prefix(
+            personal.clone(),
+            ChatRead {
+                thread: thread.clone(),
+                leaf: ThreadEntrySeq::new(TOTAL).unwrap(),
+                before: None,
+                after: None,
+                max_entries: PageLimit::new(200).unwrap(),
+            },
+        )
+        .await
+        .expect("40 distinct-depth sibling checkpoints must stay on batched fast path");
+    assert!(uncompacted_with_distinct_siblings.has_tail);
+    assert_eq!(uncompacted_with_distinct_siblings.branch.entries.len(), 200);
+    assert_eq!(
+        uncompacted_with_distinct_siblings.branch.entries[0].seq,
+        ThreadEntrySeq::new(1).unwrap()
+    );
+    assert_eq!(
+        uncompacted_with_distinct_siblings.branch.entries[199].seq,
+        ThreadEntrySeq::new(200).unwrap()
+    );
+
     // Place a prefix compaction checkpoint at seq 25,500 covering through seq 200,
     // and verify the second pass resumes accurately at seq 201..=399.
     let updated = fixture
