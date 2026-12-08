@@ -927,13 +927,25 @@ impl ToolRegistry {
                 tracing::warn!(code = error.code(), "agent telemetry completion failed");
             }
         }
+        let egress_overflowed = call.egress_overflowed();
+        let result = if result.is_ok() && egress_overflowed {
+            let err = invalid(ValidationReason::BudgetExceeded);
+            Err(if call.has_committed() {
+                note_tools::post_commit_error("notarium.mcp.egress-overflow.v1", err)
+            } else {
+                err
+            })
+        } else {
+            result
+        };
         if result.is_ok() {
             caller_taint.merge(call.auth.taint());
             let _ = call.take_egress();
         }
         result.map_err(|error| {
             let commit_error = notarium_core::auth::PendingTaint::commits_on_error(&error)
-                || call.preserves_error_egress();
+                || call.preserves_error_egress()
+                || egress_overflowed;
             if commit_error {
                 caller_taint.merge(call.auth.taint());
             }
@@ -943,7 +955,6 @@ impl ToolRegistry {
                 let _ = call.take_egress();
                 BranchEgressScope::default()
             };
-            let egress_overflowed = call.egress_overflowed();
             Box::new(ToolCallFailure {
                 error,
                 egress,
@@ -1870,34 +1881,13 @@ impl<'a> ToolCallContext<'a> {
         if matches!(self.target, EgressTarget::ExternalMcp) {
             return Ok(());
         }
-        let is_foreign = |space: &SpaceId| {
-            self.auth
-                .pinned_write_space()
-                .is_some_and(|pin| space != pin && !self.auth.is_instance_space(space))
-        };
-        let mut guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
-        let has_foreign = self.auth.taint().has_external_read()
-            || space_id.is_some_and(is_foreign)
-            || guard.spaces().iter().any(is_foreign);
-        let mut candidate = guard.clone();
-        apply(&mut candidate);
-        let mut total_spaces = candidate.spaces();
-        if let Some(pin) = self.auth.pinned_write_space() {
-            total_spaces.insert(pin.clone());
-        }
-        if candidate.witness_count() > BranchEgressScope::MAX_TOOL_WITNESSES
-            || total_spaces.len() > MAX_PROVIDER_SOURCE_SPACES
-        {
-            drop(guard);
-            self.egress_overflowed
-                .store(true, std::sync::atomic::Ordering::Release);
-            if has_foreign {
-                self.auth.taint().mark_external_read();
-            }
-            return Err(invalid(ValidationReason::BudgetExceeded));
-        }
-        *guard = candidate;
-        Ok(())
+        record_egress_in_scope(
+            &self.auth,
+            &self.egress,
+            &self.egress_overflowed,
+            space_id,
+            apply,
+        )
     }
 
     fn record_note_metadata(&self, meta: &ClassifiedMetadata) -> Result<(), PortError> {
@@ -2070,6 +2060,41 @@ fn invalid(reason: ValidationReason) -> PortError {
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, PortError> {
     serde_json::from_value(value).map_err(|_| invalid(ValidationReason::InvalidQuery))
+}
+
+fn record_egress_in_scope(
+    auth: &EngineAuthContext,
+    egress: &std::sync::Mutex<BranchEgressScope>,
+    egress_overflowed: &std::sync::atomic::AtomicBool,
+    space_id: Option<&SpaceId>,
+    apply: impl FnOnce(&mut BranchEgressScope),
+) -> Result<(), PortError> {
+    let is_foreign = |space: &SpaceId| {
+        auth.pinned_write_space()
+            .is_some_and(|pin| space != pin && !auth.is_instance_space(space))
+    };
+    let mut guard = egress.lock().unwrap_or_else(|err| err.into_inner());
+    let has_foreign = auth.taint().has_external_read()
+        || space_id.is_some_and(is_foreign)
+        || guard.spaces().iter().any(is_foreign);
+    let mut candidate = guard.clone();
+    apply(&mut candidate);
+    let mut total_spaces = candidate.spaces();
+    if let Some(pin) = auth.pinned_write_space() {
+        total_spaces.insert(pin.clone());
+    }
+    if candidate.witness_count() > BranchEgressScope::MAX_TOOL_WITNESSES
+        || total_spaces.len() > MAX_PROVIDER_SOURCE_SPACES
+    {
+        drop(guard);
+        egress_overflowed.store(true, std::sync::atomic::Ordering::Release);
+        if has_foreign {
+            auth.taint().mark_external_read();
+        }
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
+    *guard = candidate;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2286,25 +2311,52 @@ mod tests {
         )
         .unwrap();
 
-        // Simulate `record_egress_with` arithmetic directly on a `BranchEgressScope`
-        // + `pinned_write_space`: 63 foreign Spaces + 1 primary = 64 fits;
-        // the 64th foreign Space (65 total > MAX_PROVIDER_SOURCE_SPACES) overflows.
-        let mut scope = BranchEgressScope::default();
+        // Exercise the exact production `record_egress_in_scope` helper used by
+        // `ToolCallContext::record_egress_with`:
+        // 63 foreign Spaces + 1 pinned primary = 64 succeeds (`egress_overflowed == false`);
+        // adding the 64th foreign Space (65 > MAX_PROVIDER_SOURCE_SPACES) fails
+        // `BudgetExceeded`, latches `egress_overflowed = true`, and marks external taint.
+        let egress = std::sync::Mutex::new(BranchEgressScope::default());
+        let overflowed = std::sync::atomic::AtomicBool::new(false);
         for sp in foreign_spaces.iter().take(MAX_PROVIDER_SOURCE_SPACES - 1) {
-            scope.space_metadata.insert(sp.clone());
-            let mut total = scope.spaces();
-            if let Some(pin) = run_auth.pinned_write_space() {
-                total.insert(pin.clone());
-            }
-            assert!(total.len() <= MAX_PROVIDER_SOURCE_SPACES);
+            record_egress_in_scope(&run_auth, &egress, &overflowed, Some(sp), |scope| {
+                scope.space_metadata.insert(sp.clone());
+            })
+            .expect("up to 63 foreign Spaces + 1 pinned primary must fit");
+            assert!(!overflowed.load(std::sync::atomic::Ordering::Acquire));
         }
-        scope
-            .space_metadata
-            .insert(foreign_spaces[MAX_PROVIDER_SOURCE_SPACES - 1].clone());
-        let mut total = scope.spaces();
-        if let Some(pin) = run_auth.pinned_write_space() {
-            total.insert(pin.clone());
-        }
-        assert_eq!(total.len(), MAX_PROVIDER_SOURCE_SPACES + 1);
+        assert!(!run_auth.taint().has_external_read());
+        let overflow_sp = &foreign_spaces[MAX_PROVIDER_SOURCE_SPACES - 1];
+        let err = record_egress_in_scope(
+            &run_auth,
+            &egress,
+            &overflowed,
+            Some(overflow_sp),
+            |scope| {
+                scope.space_metadata.insert(overflow_sp.clone());
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::BudgetExceeded
+            ),
+            "64th foreign Space + pinned primary must fail BudgetExceeded, got {err:?}"
+        );
+        assert!(
+            overflowed.load(std::sync::atomic::Ordering::Acquire),
+            "Space-cap overflow must latch egress_overflowed = true"
+        );
+        assert!(
+            run_auth.taint().has_external_read(),
+            "foreign Space-cap overflow must mark TAINT_EXTERNAL_SPACE"
+        );
+        assert_eq!(
+            egress.lock().unwrap().space_metadata.len(),
+            MAX_PROVIDER_SOURCE_SPACES - 1,
+            "overflowing write must not mutate stored BranchEgressScope"
+        );
     }
 }

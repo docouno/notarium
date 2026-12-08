@@ -4762,3 +4762,228 @@ fn in_app_provider_secondary_project_pin_invariants_and_local_restrict_to_projec
         "secondary Space that acquired project_root on refresh must be dropped under InAppProvider"
     );
 }
+
+#[test]
+fn authorize_space_write_and_direct_write_order_and_hidden_class_invariants() {
+    use notarium_core::auth::ResourceFacts;
+
+    let space_a_id = SpaceId::from_bytes([0xE1; 16]);
+    let space_b_id = SpaceId::from_bytes([0xE2; 16]);
+    let ungranted_id = SpaceId::from_bytes([0xE3; 16]);
+    let proj_a = FolderId::from_bytes([0xE4; 16]);
+    let proj_other = FolderId::from_bytes([0xE5; 16]);
+    let owner_id = PrincipalId::from_bytes([0xE6; 16]);
+    let grant_id = GrantId::from_bytes([0xE7; 16]);
+    let make_space = |id: &SpaceId, lifecycle: SpaceLifecycle| Space {
+        id: id.clone(),
+        kind: SpaceKind::Shared,
+        lifecycle,
+    };
+    let active_a = make_space(&space_a_id, SpaceLifecycle::Active);
+    let archived_a = make_space(&space_a_id, SpaceLifecycle::Archived);
+    let ungranted_space = make_space(&ungranted_id, SpaceLifecycle::Active);
+
+    // 1. Tainted `authorize_space_write`: ungranted Space returns `ResourceNotFound`
+    //    (no Space-existence oracle), while granted Active/Archived return `CrossSpaceTainted`.
+    let tainted_owner = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner_id.clone(),
+        grant_id.clone(),
+        BTreeMap::from([(
+            space_a_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: Some(proj_a.clone()),
+            },
+        )]),
+        false,
+    ));
+    tainted_owner.taint().mark_external_read();
+    assert_eq!(
+        tainted_owner.authorize_space_write(&ungranted_space),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        tainted_owner.authorize_space_write(&active_a),
+        Err(DomainError::CrossSpaceTainted)
+    );
+    assert_eq!(
+        tainted_owner.authorize_space_write(&archived_a),
+        Err(DomainError::CrossSpaceTainted)
+    );
+
+    // 2. `authorize_direct_write` checks `authorize_space_write` BEFORE `project_root`
+    //    and Keeper unpinned-Skill checks: tainted / Viewer / Archived / foreign-pinned
+    //    callers targeting out-of-project notes get `CrossSpaceTainted`/`SpaceReadOnly`
+    //    uniformly (never `ResourceNotFound` placement oracle).
+    let out_of_proj = ResourceFacts {
+        space: active_a.clone(),
+        project: Some(proj_other.clone()),
+        note: Some(NoteId::from_bytes([0xE8; 16])),
+        ancestor_folders: vec![proj_other.clone()],
+        class: DocClass::UserDoc,
+        folder_write_locked: false,
+    };
+    let out_of_proj_archived = ResourceFacts {
+        space: archived_a.clone(),
+        ..out_of_proj.clone()
+    };
+    assert_eq!(
+        tainted_owner.authorize_direct_write(&out_of_proj, &out_of_proj),
+        Err(DomainError::CrossSpaceTainted)
+    );
+    let viewer_pinned = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner_id.clone(),
+        grant_id.clone(),
+        BTreeMap::from([(
+            space_a_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Viewer,
+                read_classes: DocClass::all(),
+                write_classes: BTreeSet::new(),
+                project_root: Some(proj_a.clone()),
+            },
+        )]),
+        false,
+    ));
+    assert_eq!(
+        viewer_pinned.authorize_direct_write(&out_of_proj, &out_of_proj),
+        Err(DomainError::SpaceReadOnly)
+    );
+    assert_eq!(
+        viewer_pinned.authorize_direct_write(&out_of_proj_archived, &out_of_proj_archived),
+        Err(DomainError::SpaceReadOnly)
+    );
+    let untainted_proj_owner = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner_id.clone(),
+        grant_id.clone(),
+        BTreeMap::from([(
+            space_a_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: Some(proj_a.clone()),
+            },
+        )]),
+        false,
+    ));
+    assert_eq!(
+        untainted_proj_owner.authorize_direct_write(&out_of_proj, &out_of_proj),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        untainted_proj_owner.authorize_direct_write(&out_of_proj_archived, &out_of_proj_archived),
+        Err(DomainError::SpaceReadOnly)
+    );
+
+    // 3. Untainted writable caller on Active Space targeting a class absent from BOTH
+    //    `read_classes` and `write_classes` gets `ResourceNotFound` (no hidden-class oracle),
+    //    while readable-but-unwritable gets `SpaceReadOnly` and blind-append `AgentMemory`
+    //    (in `write_classes` without `read_classes`) still succeeds.
+    let shared_agent = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner_id.clone(),
+        grant_id.clone(),
+        BTreeMap::from([(
+            space_a_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        )]),
+        false,
+    ))
+    .for_agent_run(
+        AgentRunId::from_bytes([0xE9; 16]),
+        space_a_id.clone(),
+        ChatAudience::Shared,
+        BTreeMap::from([(
+            space_a_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        )]),
+    )
+    .unwrap();
+    let profile_facts = ResourceFacts {
+        space: active_a.clone(),
+        project: None,
+        note: Some(NoteId::from_bytes([0xEA; 16])),
+        ancestor_folders: Vec::new(),
+        class: DocClass::Profile,
+        folder_write_locked: false,
+    };
+    assert_eq!(
+        shared_agent.authorize_direct_write(&profile_facts, &profile_facts),
+        Err(DomainError::ResourceNotFound)
+    );
+
+    let blind_memory_caller = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner_id,
+        grant_id,
+        BTreeMap::from([
+            (
+                space_a_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    write_classes: BTreeSet::from([DocClass::AgentMemory]),
+                    project_root: None,
+                },
+            ),
+            (
+                space_b_id,
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            ),
+        ]),
+        false,
+    ));
+    let encrypted_facts = ResourceFacts {
+        space: active_a.clone(),
+        project: None,
+        note: Some(NoteId::from_bytes([0xEB; 16])),
+        ancestor_folders: Vec::new(),
+        class: DocClass::EncryptedNote,
+        folder_write_locked: false,
+    };
+    let readable_unwritable = ResourceFacts {
+        class: DocClass::UserDoc,
+        ..encrypted_facts.clone()
+    };
+    let blind_memory = ResourceFacts {
+        class: DocClass::AgentMemory,
+        ..encrypted_facts.clone()
+    };
+    let create_encrypted_facts = ResourceFacts {
+        note: None,
+        ..encrypted_facts.clone()
+    };
+    assert_eq!(
+        blind_memory_caller.authorize_direct_write(&encrypted_facts, &encrypted_facts),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        blind_memory_caller
+            .authorize_direct_write(&create_encrypted_facts, &create_encrypted_facts),
+        Err(DomainError::SpaceReadOnly)
+    );
+    assert_eq!(
+        blind_memory_caller.authorize_direct_write(&readable_unwritable, &readable_unwritable),
+        Err(DomainError::SpaceReadOnly)
+    );
+    assert_eq!(
+        blind_memory_caller.authorize_direct_write(&blind_memory, &blind_memory),
+        Ok(())
+    );
+}

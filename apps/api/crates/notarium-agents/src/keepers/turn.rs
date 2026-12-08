@@ -513,7 +513,7 @@ impl KeeperTurn<'_> {
             )
             .await;
         if let Err(failure) = &result
-            && (unknown(&failure.error) || failure.egress_overflowed)
+            && should_abort_tool_failure(failure)
         {
             return Err(failure.error.clone());
         }
@@ -600,6 +600,38 @@ fn conflict(thread: &ChatThread) -> PortError {
     .into()
 }
 
+fn should_abort_tool_failure(failure: &crate::mcp::ToolCallFailure) -> bool {
+    unknown(&failure.error) || failure.egress_overflowed
+}
+
 fn invalid(reason: ValidationReason) -> PortError {
     DomainError::validation(reason).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notarium_core::ports::BranchEgressScope;
+
+    #[test]
+    fn keeper_turn_aborts_on_egress_overflowed_but_feeds_normal_domain_errors_to_model() {
+        let overflow_failure = crate::mcp::ToolCallFailure {
+            error: invalid(ValidationReason::BudgetExceeded),
+            egress: BranchEgressScope::default(),
+            egress_overflowed: true,
+        };
+        assert!(
+            should_abort_tool_failure(&overflow_failure),
+            "egress_overflowed must abort KeeperTurn without returning tool error to model"
+        );
+        let normal_budget_failure = crate::mcp::ToolCallFailure {
+            error: invalid(ValidationReason::BudgetExceeded),
+            egress: BranchEgressScope::default(),
+            egress_overflowed: false,
+        };
+        assert!(
+            !should_abort_tool_failure(&normal_budget_failure),
+            "ordinary non-overflow BudgetExceeded should return bounded tool error to model"
+        );
+    }
 }

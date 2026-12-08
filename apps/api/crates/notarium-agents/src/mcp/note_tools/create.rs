@@ -1191,6 +1191,13 @@ pub(super) async fn create_many(
             }
             Err(error) => {
                 call.rollback_egress(item_checkpoint);
+                if call.egress_overflowed() {
+                    return Err(if call.has_committed() {
+                        post_commit_error(LABEL, error)
+                    } else {
+                        error
+                    });
+                }
                 match batch_operational_error(LABEL, error, call.has_committed()) {
                     PortError::Domain(domain)
                         if !matches!(
@@ -1221,6 +1228,9 @@ pub(super) async fn create_many(
                 Ok(None) => (draft.committed, None),
                 Err(error) => {
                     call.rollback_egress(link_checkpoint);
+                    if call.egress_overflowed() {
+                        return Err(post_commit_error(LABEL, error));
+                    }
                     match batch_operational_error(LABEL, error, true) {
                         PortError::Domain(domain)
                             if !matches!(

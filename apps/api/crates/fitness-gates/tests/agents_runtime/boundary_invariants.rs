@@ -6052,10 +6052,10 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                     );
                     assert!(
                         gn_egress
-                            .space_metadata
-                            .contains(&consented_shared.history.space_id)
-                            && gn_egress.notes.is_empty(),
-                        "pg={pg}: foreign get_note post-body domain error must roll back exact note witness to space_metadata, got {gn_egress:?}"
+                            .notes
+                            .iter()
+                            .any(|w| w.reference.note_id == foreign_note_id),
+                        "pg={pg}: foreign get_note post-body domain error must preserve read target NoteEgressWitness, got {gn_egress:?}"
                     );
                 } else {
                     assert!(
@@ -6077,14 +6077,17 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
             //  1. `render_batch` `Target::Stable` emitting target witness on direct `link_many`;
             //  2. `Instance`-Space `DocClass::Skill` proposals (`edit_note`, `link`) hitting
             //     `ABILITY_WRITE_FORBIDDEN` and emitting `space_metadata(Instance)` with zero taint;
-            //  3. `list_abilities` `limit` cap (`0`, `201` -> `InvalidLimit`), empty `scope: "instance"`
+            //  3. `list_abilities` `limit` cap (`0`, `51` -> `InvalidQuery`/`InvalidLimit`), empty `scope: "instance"`
             //     listing and explicit `get_ability("note:<inst>:<id>")` emitting `skill_spaces(Instance)`;
             //  4. `AbilityErrorWitnesses` preserving `system_ability` and primary-Space `DocClass::Skill`
             //     body `NoteEgressWitness` on `BudgetExceeded`;
-            //  5. `pack_attached_skills` `name_tokens` branch + budget-dropped `else` branch;
+            //  5. `pack_attached_skills` `name_tokens` branch + budget-dropped `else` branch (Instance+System,
+            //     primary-Space exact `NoteEgressWitness`, and foreign-Space `skill_spaces` + taint);
             //  6. `LinkMany` proposal rollback: post-plan `BudgetExceeded` preserving rejected foreign
             //     Space witnesses + transient error clean rollback;
-            //  7. `directory.rs` hidden `record_folder_origin` emitting `space_metadata` witness + taint.
+            //  7. `directory.rs` hidden `record_folder_origin` emitting `space_metadata` witness + taint;
+            //  8. `Instance` Space witness/cursor SSOT (unscoped cursor + `space: <inst>`, `ScopeMismatch`,
+            //     default-scope listing miss, slug lookup miss).
             Box::pin(exercise_ability_and_egress_regressions(
                 pg,
                 &fixture,
@@ -6094,6 +6097,8 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
                 consented_shared.history.space_id.clone(),
                 consented_shared.slug.clone(),
                 inst_space_id.clone(),
+                proj_handle.clone(),
+                proj_id.clone(),
                 witness_auth.clone(),
                 src_id.clone(),
                 emphasis_target.clone(),
@@ -6846,6 +6851,7 @@ struct HookedCatalog {
     inner: Arc<dyn notarium_core::ports::ControlCatalogPort>,
     hide_folder_space: Option<SpaceId>,
     fail_system_skill_budget: bool,
+    fail_locate_note_transient: Option<NoteId>,
 }
 impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
     fn disclosure(
@@ -6965,6 +6971,19 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         ctx: AccountContext,
         note: NoteId,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogNote> {
+        if self.fail_locate_note_transient.as_ref() == Some(&note) {
+            return Box::pin(async {
+                Err(PortError::Unavailable(
+                    notarium_core::error::OperationalFailure::new(
+                        ContentDigest::from_bytes([0xE7; 32]),
+                        notarium_core::error::CommitEffect::NotCommitted,
+                        notarium_core::error::RetryAdvice::After(Duration::from_millis(5)),
+                        true,
+                    )
+                    .unwrap(),
+                ))
+            });
+        }
         self.inner.locate_note(ctx, note)
     }
     fn folder(
@@ -7069,6 +7088,8 @@ async fn exercise_ability_and_egress_regressions(
     consented_shared_space: SpaceId,
     consented_shared_slug: String,
     inst_space_id: SpaceId,
+    proj_handle: String,
+    proj_id: FolderId,
     witness_auth: EngineAuthContext,
     src_id: NoteId,
     emphasis_target: NoteId,
@@ -7116,6 +7137,22 @@ async fn exercise_ability_and_egress_regressions(
         &consented_shared_space,
         &consented_shared_slug,
         &src_id,
+        &foreign_note_id,
+        &inst_prop_run_id,
+        &inst_prop_binding,
+    ))
+    .await;
+    Box::pin(exercise_ability_egress_step_8(
+        pg,
+        fixture,
+        local,
+        personal,
+        &actor,
+        &skill_human,
+        &consented_shared_space,
+        &inst_space_id,
+        &proj_handle,
+        &proj_id,
         &foreign_note_id,
         &inst_prop_run_id,
         &inst_prop_binding,
@@ -7489,6 +7526,7 @@ async fn exercise_ability_egress_step_4(
             ))),
             hide_folder_space: None,
             fail_system_skill_budget: true,
+            fail_locate_note_transient: None,
         }),
         Arc::new(TestEngine(
             fixture.canonical.clone(),
@@ -7853,6 +7891,7 @@ async fn exercise_ability_egress_step_6_to_7(
             ))),
             hide_folder_space: Some(consented_shared_space.clone()),
             fail_system_skill_budget: false,
+            fail_locate_note_transient: None,
         }),
         Arc::new(TestEngine(
             fixture.canonical.clone(),
@@ -7890,4 +7929,856 @@ async fn exercise_ability_egress_step_6_to_7(
         dir_auth.taint().has_external_read(),
         "pg={pg}: hidden record_folder_origin must commit external read taint"
     );
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn exercise_ability_egress_step_8(
+    pg: bool,
+    fixture: &RuntimeFixture,
+    local: &super::runtime_ability_cases::LoopbackProvider,
+    personal: &SpaceContext,
+    actor: &PrincipalId,
+    skill_human: &AccountContext,
+    consented_shared_space: &SpaceId,
+    inst_space_id: &SpaceId,
+    proj_handle: &str,
+    proj_id: &FolderId,
+    foreign_note_id: &NoteId,
+    inst_prop_run_id: &AgentRunId,
+    inst_prop_binding: &notarium_agents::mcp::PersonalToolInvocation,
+) {
+    // 8a. `Instance` Space witness/cursor SSOT:
+    //  - unscoped `list_abilities(limit: 1)` cursor + `space: <inst>` -> `ResourceNotFound`
+    //    (no `CursorScopeMismatch` slug oracle);
+    //  - `space: <inst>` + `project: <primary_proj>` -> `ScopeMismatch` + `skill_spaces(Instance)` + zero taint;
+    //  - default-scope `list_abilities(q: "zzz...")` and `get_ability("zzz...")` -> emit `skill_spaces(Instance)` + zero taint.
+    let page1_auth = ability_skill_run(skill_human, personal, 118);
+    let page1 = local
+        .registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, page1_auth.clone(), 118),
+            "list_abilities",
+            json!({ "limit": 1 }),
+        )
+        .await
+        .expect("unscoped list_abilities(limit: 1) must succeed");
+    let unscoped_cursor = page1.structured_content["nextCursor"]
+        .as_str()
+        .expect("list_abilities(limit: 1) must emit nextCursor");
+    let cur_inst_auth = page1_auth.clone();
+    assert!(
+        !cur_inst_auth.taint().has_external_read(),
+        "pg={pg}: unscoped page1 across primary+Instance must not taint caller"
+    );
+    let (cur_inst_err, cur_inst_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, cur_inst_auth.clone(), 119),
+            "list_abilities",
+            json!({
+                "cursor": unscoped_cursor,
+                "space": inst_space_id.as_str(),
+                "limit": 1,
+            }),
+        )
+        .await
+        .err()
+        .expect("unscoped cursor with explicit Instance space must fail");
+    assert!(
+        matches!(
+            cur_inst_err,
+            PortError::Domain(DomainError::ResourceNotFound)
+        ),
+        "pg={pg}: unscoped cursor + space=<inst> must collapse to ResourceNotFound, got {cur_inst_err:?}"
+    );
+    assert!(cur_inst_egress.is_empty());
+    assert!(!cur_inst_auth.taint().has_external_read());
+
+    let scope_mis_auth = ability_skill_run(skill_human, personal, 120);
+    let (scope_mis_err, scope_mis_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, scope_mis_auth.clone(), 120),
+            "list_abilities",
+            json!({
+                "space": inst_space_id.as_str(),
+                "project": proj_handle,
+            }),
+        )
+        .await
+        .err()
+        .expect("explicit Instance space + primary project must fail ScopeMismatch");
+    assert!(
+        matches!(
+            scope_mis_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::ScopeMismatch
+        ),
+        "pg={pg}: expected ScopeMismatch, got {scope_mis_err:?}"
+    );
+    assert!(
+        scope_mis_egress.skill_spaces.contains(inst_space_id),
+        "pg={pg}: ScopeMismatch with explicit Instance space must emit skill_spaces(Instance), got {scope_mis_egress:?}"
+    );
+    assert!(!scope_mis_auth.taint().has_external_read());
+
+    let def_miss_auth = ability_skill_run(skill_human, personal, 121);
+    let def_miss = local
+        .registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, def_miss_auth.clone(), 121),
+            "list_abilities",
+            json!({ "q": "zzz-nonexistent-default-scope" }),
+        )
+        .await
+        .expect("default-scope empty list_abilities must succeed");
+    assert!(
+        def_miss.egress.skill_spaces.contains(inst_space_id),
+        "pg={pg}: default-scope list_abilities scanning Instance must emit skill_spaces(Instance), got {:?}",
+        def_miss.egress
+    );
+    assert!(!def_miss_auth.taint().has_external_read());
+
+    let slug_miss_auth = ability_skill_run(skill_human, personal, 122);
+    let (slug_miss_err, slug_miss_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, slug_miss_auth.clone(), 122),
+            "get_ability",
+            json!({ "ref": "zzz-nonexistent-slug" }),
+        )
+        .await
+        .err()
+        .expect("missing slug get_ability must fail ResourceNotFound");
+    assert!(matches!(
+        slug_miss_err,
+        PortError::Domain(DomainError::ResourceNotFound)
+    ));
+    assert!(
+        slug_miss_egress.skill_spaces.contains(inst_space_id),
+        "pg={pg}: slug lookup miss scanning Instance must emit skill_spaces(Instance), got {slug_miss_egress:?}"
+    );
+    assert!(!slug_miss_auth.taint().has_external_read());
+
+    // 8b. `pack_attached_skills` budget-dropped `else` branch for:
+    //  (i) primary-Space project-scoped role attaching primary Space-scoped skill ->
+    //      retains exact `NoteEgressWitness` for the Space-scoped skill;
+    //  (ii) foreign-Space role attaching foreign-Space skill ->
+    //       emits `skill_spaces(consented_shared)` + `has_external_read()`.
+    let prim_space_skill_id =
+        NoteId::from_bytes([0xD5, 9, 123, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let long_desc = "D".repeat(400);
+    let long_body = "B".repeat(1200);
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                skill_human.auth().clone(),
+                personal.scope().clone(),
+                budget(),
+            )
+            .unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xD5, 9, 123, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA7; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: prim_space_skill_id.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "primary-space-dropped-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: format!(
+                        "---\nkind: skill\nname: primary-space-dropped-skill\ndescription: {long_desc}\n---\n{long_body}\n"
+                    ),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let prim_proj_role_id =
+        NoteId::from_bytes([0xD5, 9, 124, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let prim_proj_role_body =
+        "Project-scoped primary role body exceeding minimum activation budget. "
+            .repeat(10)
+            .trim_end()
+            .to_owned();
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                skill_human.auth().clone(),
+                personal.scope().clone(),
+                budget(),
+            )
+            .unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xD5, 9, 124, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA8; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: prim_proj_role_id.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: Some(proj_id.clone()),
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "primary-proj-drop-role".into(),
+                    class: DocClass::Skill,
+                    carrier: format!(
+                        "---\nkind: role\nname: primary-proj-drop-role\ndescription: ProjRole\nskills:\n  - note:{}:{}\n---\n{prim_proj_role_body}\n",
+                        personal.scope().space_id,
+                        prim_space_skill_id
+                    ),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let proj_role_tokens =
+        notarium_core::document::estimate_conservative_tokens("primary-proj-drop-role")
+            + notarium_core::document::estimate_conservative_tokens("ProjRole")
+            + notarium_core::document::estimate_conservative_tokens(&prim_proj_role_body);
+    let prim_drop_res = local
+        .registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, ability_skill_run(skill_human, personal, 124), 124),
+            "use_role",
+            json!({
+                "role": "primary-proj-drop-role",
+                "project": proj_handle,
+                "budgetTokens": proj_role_tokens,
+            }),
+        )
+        .await
+        .expect("project-scoped primary role with exact budget must succeed");
+    assert!(
+        prim_drop_res.structured_content["skills"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+            && prim_drop_res.structured_content["omittedSkills"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+    );
+    assert!(
+        prim_drop_res
+            .egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == prim_space_skill_id),
+        "pg={pg}: budget-dropped primary Space skill must retain exact NoteEgressWitness, got {:?}",
+        prim_drop_res.egress
+    );
+
+    let foreign_rec = fixture
+        .canonical
+        .read_space(consented_shared_space)
+        .await
+        .unwrap();
+    let foreign_drop_skill_id =
+        NoteId::from_bytes([0xD5, 9, 125, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                skill_human.auth().clone(),
+                foreign_rec.scope.clone(),
+                budget(),
+            )
+            .unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: foreign_rec.scope.clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xD5, 9, 125, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA9; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: foreign_drop_skill_id.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "foreign-space-dropped-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: format!(
+                        "---\nkind: skill\nname: foreign-space-dropped-skill\ndescription: {long_desc}\n---\n{long_body}\n"
+                    ),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let foreign_drop_role_id =
+        NoteId::from_bytes([0xD5, 9, 126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let foreign_role_body = "Foreign role guidance paragraph for budget drop test. "
+        .repeat(12)
+        .trim_end()
+        .to_owned();
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                skill_human.auth().clone(),
+                foreign_rec.scope.clone(),
+                budget(),
+            )
+            .unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: foreign_rec.scope.clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xD5, 9, 126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xAA; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: foreign_drop_role_id.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "foreign-space-drop-role".into(),
+                    class: DocClass::Skill,
+                    carrier: format!(
+                        "---\nkind: role\nname: foreign-space-drop-role\ndescription: FDrop\nskills:\n  - note:{}:{}\n---\n{foreign_role_body}\n",
+                        consented_shared_space, foreign_drop_skill_id
+                    ),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let foreign_role_tokens =
+        notarium_core::document::estimate_conservative_tokens("foreign-space-drop-role")
+            + notarium_core::document::estimate_conservative_tokens("FDrop")
+            + notarium_core::document::estimate_conservative_tokens(&foreign_role_body);
+    let foreign_drop_auth = ability_skill_run(skill_human, personal, 126);
+    let foreign_drop_res = local
+        .registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, foreign_drop_auth.clone(), 126),
+            "use_role",
+            json!({
+                "role": format!("note:{}:{}", consented_shared_space, foreign_drop_role_id),
+                "budgetTokens": foreign_role_tokens,
+            }),
+        )
+        .await
+        .expect("foreign role with exact budget must succeed");
+    assert!(
+        foreign_drop_res.structured_content["skills"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+            && foreign_drop_res.structured_content["omittedSkills"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+    );
+    assert!(
+        foreign_drop_res
+            .egress
+            .skill_spaces
+            .contains(consented_shared_space),
+        "pg={pg}: budget-dropped foreign skill must witness foreign skill_spaces, got {:?}",
+        foreign_drop_res.egress
+    );
+    assert!(foreign_drop_auth.taint().has_external_read());
+
+    // 8c. `LinkMany` proposal transient error must roll back cleanly (empty egress + zero external taint).
+    let transient_lm_registry = ToolRegistry::new(
+        Arc::new(ControlPlane::new(local.provider.clone())),
+        Arc::new(HookedCatalog {
+            inner: Arc::new(SystemAbilityCatalog::new(Arc::new(
+                fixture.canonical.clone(),
+            ))),
+            hide_folder_space: None,
+            fail_system_skill_budget: false,
+            fail_locate_note_transient: Some(foreign_note_id.clone()),
+        }),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let lm_transient_auth = skill_human
+        .auth()
+        .for_agent_run(
+            inst_prop_run_id.clone(),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            skill_human.auth().spaces().clone(),
+        )
+        .unwrap();
+    lm_transient_auth
+        .taint()
+        .mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
+    let (lm_tr_err, lm_tr_egress) = *transient_lm_registry
+        .call_personal_tool_with_egress_for_test(
+            ability_probe_ctx(local, lm_transient_auth.clone(), 127),
+            inst_prop_binding.clone(),
+            "link_many",
+            json!({
+                "links": [
+                    { "from": foreign_note_id, "relation": "references", "toTitle": "Transient Target" }
+                ]
+            }),
+        )
+        .await
+        .err()
+        .expect("transient locate_note failure in link_many proposal must fail");
+    assert!(
+        matches!(lm_tr_err, PortError::Unavailable(_)),
+        "pg={pg}: expected Unavailable on transient link_many failure, got {lm_tr_err:?}"
+    );
+    assert!(
+        lm_tr_egress.is_empty(),
+        "pg={pg}: transient link_many failure must leave empty egress, got {lm_tr_egress:?}"
+    );
+    assert!(
+        !lm_transient_auth.taint().has_external_read(),
+        "pg={pg}: transient link_many failure must not commit TAINT_EXTERNAL_SPACE"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_egress_overflow_aborts_create_notes_and_chat_turn() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(exercise_egress_overflow_aborts_create_notes_and_chat_turn(
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_egress_overflow_aborts_create_notes_and_chat_turn() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(exercise_egress_overflow_aborts_create_notes_and_chat_turn(
+        true,
+    ))
+    .await;
+}
+
+async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
+    let fixture = RuntimeFixture::open_named(pg, "egress_overflow_abort").await;
+    let human = fresh_human(&fixture).await;
+    let actor = human.auth().principal().clone();
+    let personal = fixture.personal_scope().await;
+    let personal_rec = fixture
+        .canonical
+        .read_space(&personal.scope().space_id)
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = loopback_provider(&fixture, &human, &listener, 0xE8, true).await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        1,
+        ProviderAttachmentTarget::Space(personal.scope().space_id.clone()),
+        BTreeSet::from([DocClass::UserDoc]),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        2,
+        ProviderAttachmentTarget::Personal {
+            owner: actor.clone(),
+            space: personal.scope().space_id.clone(),
+        },
+        BTreeSet::from([DocClass::UserDoc]),
+    )
+    .await;
+
+    let proj_id = FolderId::from_bytes([0xE8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal_rec.scope.clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: proj_id.clone(),
+            parent: Some(personal_rec.root_folder_id.clone()),
+            slug: "overflow-proj".into(),
+            display_name: "Overflow Proj".into(),
+            is_project: true,
+            project_slug: Some("overflow-proj".into()),
+            actor: actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let proj_handle = format!("{}/overflow-proj", personal_rec.slug);
+
+    // Seed 270 distinct target notes (> BranchEgressScope::MAX_TOOL_WITNESSES = 256).
+    let mut target_ids = Vec::with_capacity(270);
+    for idx in 0u16..270 {
+        let mut bytes = [0xE8u8; 16];
+        bytes[14] = (idx >> 8) as u8;
+        bytes[15] = (idx & 0xFF) as u8;
+        let note_id = NoteId::from_bytes(bytes);
+        let mut key_bytes = [0xE9u8; 16];
+        key_bytes[14] = (idx >> 8) as u8;
+        key_bytes[15] = (idx & 0xFF) as u8;
+        fixture
+            .canonical
+            .create_note(
+                personal.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal.scope().clone(),
+                        actor: actor.clone(),
+                        key: CommandKey::from_bytes(key_bytes),
+                        hash: ContentDigest::from_bytes([0xE8; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: note_id.clone(),
+                        parent: Some(proj_id.clone()),
+                        slug: format!("target-{idx:03}"),
+                        class: DocClass::UserDoc,
+                        carrier: format!("# Target {idx}\n"),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        target_ids.push(note_id);
+    }
+
+    let make_overflow_payload = |prefix: &str| {
+        let mut notes = Vec::with_capacity(3);
+        for chunk in 0..3 {
+            let links: Vec<Value> = target_ids[chunk * 90..(chunk + 1) * 90]
+                .iter()
+                .map(|id| json!({ "relation": "references", "to": id }))
+                .collect();
+            notes.push(json!({
+                "title": format!("{prefix}-{chunk}"),
+                "body": "Links triggering MAX_TOOL_WITNESSES overflow.",
+                "links": links,
+            }));
+        }
+        json!({
+            "project": proj_handle,
+            "notes": notes,
+        })
+    };
+
+    // 1. Direct `create_notes` must NOT swallow `egress_overflowed` into `Ok(results)`.
+    let direct_run_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let direct_err = local
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(direct_run_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([0xEA; 16]),
+            },
+            "create_notes",
+            make_overflow_payload("DirectOverflow"),
+        )
+        .await
+        .err()
+        .expect("direct create_notes overflowing MAX_TOOL_WITNESSES must fail closed (never Ok)");
+    assert!(
+        matches!(
+            direct_err.0,
+            PortError::Unavailable(ref op)
+                if op.effect() == notarium_core::error::CommitEffect::Unknown
+        ) || matches!(
+            direct_err.0,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: direct create_notes overflow must fail closed with Unknown/BudgetExceeded, got {:?}",
+        direct_err.0
+    );
+
+    // 2. Proposal `create_notes` must NOT swallow `egress_overflowed` into `Ok(ProposedCreates)`.
+    let prop_thread = ChatThreadId::from_bytes([0xE8, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let prop_run_id = AgentRunId::from_bytes([0xE8, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    fixture
+        .canonical
+        .create_chat(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([0xEB; 16]),
+                    hash: ContentDigest::from_bytes([0xEB; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: prop_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: actor.clone(),
+                    project_folder: None,
+                    title: "Overflow Proposal Thread".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let prop_run_auth = human
+        .auth()
+        .for_agent_run(
+            prop_run_id.clone(),
+            personal.scope().space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    fixture
+        .canonical
+        .claim_active_run(
+            SpaceContext::new(prop_run_auth.clone(), personal.scope().clone(), budget()).unwrap(),
+            notarium_core::ports::ClaimChatRun {
+                thread: prop_thread.clone(),
+                run: prop_run_id,
+                expected_leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    prop_run_auth
+        .taint()
+        .mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
+    let prop_binding = notarium_agents::mcp::PersonalToolInvocation {
+        source: personal.scope().clone(),
+        thread: prop_thread,
+        leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+        owner: human.clone(),
+    };
+    let (prop_err, _) = *local
+        .registry
+        .call_personal_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(prop_run_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([0xEC; 16]),
+            },
+            prop_binding,
+            "create_notes",
+            make_overflow_payload("ProposalOverflow"),
+        )
+        .await
+        .err()
+        .expect("proposal create_notes overflowing MAX_TOOL_WITNESSES must fail closed (never Ok)");
+    assert!(
+        matches!(
+            prop_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: proposal create_notes overflow must fail BudgetExceeded, got {prop_err:?}"
+    );
+
+    // 3. Live `AgentRunSupervisor` chat turn invoking overflowing `create_notes` via
+    //    `tool_calls`: `chats/run.rs` must abort the turn on `failure.egress_overflowed`
+    //    after EXACTLY 1 provider completion request (never feeding tool error back to model).
+    let live_thread = ChatThreadId::from_bytes([0xE8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_chat(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([0xED; 16]),
+                    hash: ContentDigest::from_bytes([0xED; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: live_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: actor.clone(),
+                    project_folder: None,
+                    title: "Live Overflow Abort Thread".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let human_entry = fixture
+        .canonical
+        .append_chat(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([0xEE; 16]),
+                    hash: ContentDigest::from_bytes([0xEE; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: live_thread.clone(),
+                    parent: notarium_core::ids::ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("Create overflowing batch".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let supervisor = AgentRunSupervisor::new_local(
+        local.registry.clone(),
+        fixture.revocations.clone(),
+        ExclusiveDataRoot::attest_open_writer(),
+    );
+    let model_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let model_calls_srv = Arc::clone(&model_calls);
+    let tool_payload = make_overflow_payload("LiveTurnOverflow");
+    let (subscribed_tx, subscribed_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut stream, _body) = read_request(&listener).await;
+        model_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = subscribed_rx.await;
+        send_ollama(
+            &mut stream,
+            json!({
+                "role": "assistant",
+                "tool_calls": [{
+                    "function": {
+                        "index": 0,
+                        "name": "create_notes",
+                        "arguments": tool_payload,
+                    }
+                }]
+            }),
+            "tool_calls",
+        )
+        .await;
+        drop(stream);
+        // Wait briefly to detect any forbidden second completion request.
+        if let Ok((mut second_stream, _)) =
+            tokio::time::timeout(Duration::from_millis(500), read_request(&listener)).await
+        {
+            model_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            send_ollama(
+                &mut second_stream,
+                json!({ "role": "assistant", "content": "FORBIDDEN_SECOND_TURN" }),
+                "stop",
+            )
+            .await;
+        }
+    });
+    let account = AccountContext::new(personal.auth().clone(), budget());
+    let _run_id = supervisor
+        .start(
+            account.clone(),
+            StartChatRun {
+                scope: personal.scope().clone(),
+                thread: live_thread.clone(),
+                expected_leaf: human_entry.seq,
+                options: ChatRunOptions {
+                    provider: Some(local.resource.id.clone()),
+                    model: Some(local.model.clone()),
+                    ..ChatRunOptions::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let mut sub = supervisor
+        .subscribe(account, personal.scope().clone(), live_thread.clone(), None)
+        .await
+        .unwrap()
+        .expect("live chat run must have active stream subscription");
+    let _ = subscribed_tx.send(());
+    use notarium_agents::chats::stream::{RunTerminal, StreamRead};
+    let mut saw_failed = false;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match sub.next().await {
+                StreamRead::Delta(_) => {}
+                StreamRead::Snapshot(cut) => match cut.terminal {
+                    Some(RunTerminal::Failed { .. }) => {
+                        saw_failed = true;
+                        break;
+                    }
+                    Some(RunTerminal::Finished) => {
+                        panic!("pg={pg}: overflowing tool call must fail the live chat turn, not finish");
+                    }
+                    None => {}
+                },
+                StreamRead::Closed => break,
+            }
+        }
+    })
+    .await
+    .expect("chat run subscription must terminate");
+    server.await.unwrap();
+    assert!(
+        saw_failed,
+        "pg={pg}: overflowing tool call must fail the live chat turn"
+    );
+    assert_eq!(
+        model_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "pg={pg}: chats/run.rs must abort on egress_overflowed after 1 completion request (never feeding tool error back to model)"
+    );
+
+    supervisor.shutdown();
+    fixture.close().await;
 }

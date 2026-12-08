@@ -600,10 +600,9 @@ fn commit_pending_taints_on_error(
     let pinned = call.auth.pinned_write_space();
     for taint in pending {
         let space_id = taint.scope.scope().space_id.clone();
-        let foreign = !call.auth.is_instance_space(&space_id)
-            && pinned.is_some_and(|space| space != &space_id);
+        let non_primary = pinned.is_some_and(|space| space != &space_id);
         let _ = taint.commit();
-        if foreign {
+        if non_primary {
             call.witness_foreign_space_error(&space_id, kind)?;
         }
     }
@@ -624,11 +623,10 @@ async fn project_metadata(
         }
     };
     let auth = call.account();
-    let foreign_space = !auth.auth().is_instance_space(&scope.scope().space_id)
-        && auth
-            .auth()
-            .pinned_write_space()
-            .is_some_and(|space| space != &scope.scope().space_id);
+    let foreign_space = auth
+        .auth()
+        .pinned_write_space()
+        .is_some_and(|space| space != &scope.scope().space_id);
     let selection = match call.provider_selection(&scope).await {
         Ok(value) => value,
         Err(PortError::Domain(DomainError::Provider {

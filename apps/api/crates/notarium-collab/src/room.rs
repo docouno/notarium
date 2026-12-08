@@ -67,6 +67,13 @@ pub(crate) enum InterceptReply {
     RoomClosingNotStarted(Box<InterceptedMutation>),
 }
 
+pub(crate) use mutations::is_fatal_room_metadata_error;
+
+pub(crate) enum ControlReply {
+    Settled(Result<(), PortError>),
+    RoomClosingNotStarted,
+}
+
 pub(crate) enum RoomCommand {
     Join {
         id: u64,
@@ -87,11 +94,11 @@ pub(crate) enum RoomCommand {
     },
     Revoked {
         close: bool,
-        reply: oneshot::Sender<Result<(), PortError>>,
+        reply: oneshot::Sender<ControlReply>,
     },
     Shutdown {
         budget: CallBudget,
-        reply: oneshot::Sender<Result<(), PortError>>,
+        reply: oneshot::Sender<ControlReply>,
     },
 }
 
@@ -436,8 +443,9 @@ impl RoomHandle {
             return Ok(false);
         }
         match received.await {
-            Ok(Ok(())) => Ok(true),
-            Ok(Err(error)) => Err(error),
+            Ok(ControlReply::Settled(Ok(()))) => Ok(true),
+            Ok(ControlReply::RoomClosingNotStarted) => Ok(false),
+            Ok(ControlReply::Settled(Err(error))) => Err(error),
             Err(_) => Err(operation_error(
                 b"collab_revocation_room_stopped",
                 CommitEffect::Unknown,
@@ -456,8 +464,9 @@ impl RoomHandle {
             return Ok(false);
         }
         match received.await {
-            Ok(Ok(())) => Ok(true),
-            Ok(Err(error)) => Err(error),
+            Ok(ControlReply::Settled(Ok(()))) => Ok(true),
+            Ok(ControlReply::RoomClosingNotStarted) => Ok(false),
+            Ok(ControlReply::Settled(Err(error))) => Err(error),
             Err(_) => Err(operation_error(
                 b"collab_shutdown_room_stopped",
                 CommitEffect::Unknown,
@@ -629,7 +638,10 @@ impl Room {
             {
                 let mut room = room;
                 let result = room.run(receiver, &lifecycle, shutdown).await;
-                stop.settled = result.is_ok();
+                // A `HistoryIncarnationMismatch` exit proves canonical storage already
+                // rotated this Space to a newer incarnation, so the retired room has no
+                // recoverable unsettled state on the old incarnation.
+                stop.settled = result.is_ok() || result.as_ref().is_err_and(scope_has_changed);
                 let close = match &result {
                     Ok(()) => SessionClose::POLICY,
                     Err(error) => crate::session::close_for_auth_error(error),
@@ -686,7 +698,7 @@ impl Room {
         &mut self,
         commands: &mut mpsc::Receiver<RoomCommand>,
         pending_cmd: Option<RoomCommand>,
-    ) -> Vec<oneshot::Sender<Result<(), PortError>>> {
+    ) -> Vec<oneshot::Sender<ControlReply>> {
         commands.close();
         let mut waiters = Vec::new();
         let mut handle = |cmd: RoomCommand| match cmd {
@@ -721,9 +733,12 @@ impl Room {
             .run_loop(&mut commands, &mut next_command, handle, shutdown)
             .await;
         // Drain any remaining buffered commands on every exit path (including
-        // error exits) so queued unstarted `Intercept` mutations receive
-        // `RoomClosingNotStarted` instead of spurious `CommitEffect::Unknown`.
-        let _ = self.drain_on_close(&mut commands, next_command.take());
+        // error exits) so queued unstarted `Intercept`/`Revoked`/`Shutdown`
+        // callers fall back to the closed-room path instead of observing
+        // spurious `CommitEffect::Unknown`.
+        for waiter in self.drain_on_close(&mut commands, next_command.take()) {
+            let _ = waiter.send(ControlReply::RoomClosingNotStarted);
+        }
         result
     }
 
@@ -770,12 +785,7 @@ impl Room {
                         let waiters = self.drain_on_close(commands, None);
                         let res = self.close(&self.budget()).await;
                         for waiter in waiters {
-                            let _ = waiter.send(res.as_ref().copied().map_err(|_| {
-                                operation_error(
-                                    b"collab_idle_close_failed",
-                                    CommitEffect::Unknown,
-                                )
-                            }));
+                            let _ = waiter.send(ControlReply::Settled(res.clone()));
                         }
                         res?;
                         return Ok(());
@@ -880,16 +890,12 @@ impl Room {
                         self.checkpoint(&self.budget()).await
                     };
                     let fatal = result.as_ref().err().cloned();
-                    let _ = reply.send(result);
+                    let _ = reply.send(ControlReply::Settled(result));
                     for waiter in waiters {
-                        let _ = waiter.send(if fatal.is_some() {
-                            Err(operation_error(
-                                b"collab_revocation_checkpoint",
-                                CommitEffect::Unknown,
-                            ))
-                        } else {
-                            Ok(())
-                        });
+                        let _ = waiter.send(ControlReply::Settled(match &fatal {
+                            Some(error) => Err(error.clone()),
+                            None => Ok(()),
+                        }));
                     }
                     if let Some(error) = fatal {
                         return Err(error);
@@ -905,16 +911,12 @@ impl Room {
                     let waiters = self.drain_on_close(commands, next_command.take());
                     let result = self.close(&budget).await;
                     let fatal = result.as_ref().err().cloned();
-                    let _ = reply.send(result);
+                    let _ = reply.send(ControlReply::Settled(result));
                     for waiter in waiters {
-                        let _ = waiter.send(if fatal.is_some() {
-                            Err(operation_error(
-                                b"collab_shutdown_close",
-                                CommitEffect::Unknown,
-                            ))
-                        } else {
-                            Ok(())
-                        });
+                        let _ = waiter.send(ControlReply::Settled(match &fatal {
+                            Some(error) => Err(error.clone()),
+                            None => Ok(()),
+                        }));
                     }
                     if let Some(error) = fatal {
                         return Err(error);

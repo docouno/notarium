@@ -762,6 +762,7 @@ pub(crate) async fn mint_and_purge_impl(
                     }
                     return Ok(Some(receipt));
                 }
+                preflight.auth().authorize_space_write(&space.space)?;
                 let head = load_note_head_row_tx(tx, &space.scope.space_id, &old_note).await?;
                 if head.lifecycle == Lifecycle::Purged
                     || is_note_purge_fenced_tx(tx, &space.scope.space_id, old_note.as_str()).await?
@@ -878,6 +879,8 @@ pub(crate) async fn mint_and_purge_impl(
         required_semantic_cut: None,
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
+                let live_space = load_space_record(tx, &scope.space_id).await?;
+                auth.authorize_space_write(&live_space.space)?;
                 if is_note_purge_fenced_tx(tx, &scope.space_id, input.old_note.as_str()).await? {
                     return Err(DomainError::ResourceNotFound.into());
                 }
@@ -889,7 +892,6 @@ pub(crate) async fn mint_and_purge_impl(
                 if old_head.lifecycle == Lifecycle::Purged {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let live_space = load_space_record(tx, &scope.space_id).await?;
                 let new_anc =
                     authorize_mint_placement_tx(tx, &live_space, &old_head, &auth).await?;
 

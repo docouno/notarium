@@ -2805,15 +2805,35 @@ impl EngineAuthContext {
         Ok(())
     }
 
-    /// Admission shared by direct document mutations and whole-Space jobs.
-    pub fn authorize_space_write(&self, space: &Space) -> DomainResult<()> {
-        if !self.spaces.contains_key(&space.id) {
-            return Err(DomainError::ResourceNotFound);
-        }
+    /// Static Space-write authorization checks that depend only on caller grants
+    /// and taint (membership -> taint -> role/bearer/indexing/write-space pin).
+    pub fn authorize_space_write_static(&self, space_id: &SpaceId) -> DomainResult<()> {
+        let grant = self
+            .spaces
+            .get(space_id)
+            .ok_or(DomainError::ResourceNotFound)?;
         if self.taint.is_tainted() {
             return Err(DomainError::CrossSpaceTainted);
         }
-        self.authorize_write_space_pin(space)
+        if grant.role == SpaceRole::Viewer
+            || self.bearer_scope == Some(BearerScope::Read)
+            || (matches!(self.kind, PrincipalKind::Pat | PrincipalKind::OAuth { .. })
+                && self.bearer_scope != Some(BearerScope::Write))
+            || self.is_search_indexing()
+            || self.write_space.as_ref().is_some_and(|pin| pin != space_id)
+        {
+            return Err(DomainError::SpaceReadOnly);
+        }
+        Ok(())
+    }
+
+    /// Admission shared by direct document mutations and whole-Space jobs.
+    pub fn authorize_space_write(&self, space: &Space) -> DomainResult<()> {
+        self.authorize_space_write_static(&space.id)?;
+        if space.lifecycle != SpaceLifecycle::Active {
+            return Err(DomainError::SpaceReadOnly);
+        }
+        Ok(())
     }
 
     /// Exhaustive positive allowlist for Space-level content jobs (`Export`,
@@ -3004,6 +3024,7 @@ impl EngineAuthContext {
         after: &ResourceFacts,
     ) -> DomainResult<()> {
         for resource in [before, after] {
+            self.authorize_space_write(&resource.space)?;
             let grant = self
                 .spaces
                 .get(&resource.space.id)
@@ -3014,18 +3035,19 @@ impl EngineAuthContext {
                     note_id: note_id.clone(),
                 })
             });
-            if resource.space.lifecycle == SpaceLifecycle::Active
-                && (grant
-                    .project_root
-                    .as_ref()
-                    .is_some_and(|root| !resource.ancestor_folders.contains(root))
-                    || (matches!(self.kind, PrincipalKind::Keeper(_))
-                        && resource.class == DocClass::Skill
-                        && !is_pinned_ability))
+            if grant
+                .project_root
+                .as_ref()
+                .is_some_and(|root| !resource.ancestor_folders.contains(root))
+                || (matches!(self.kind, PrincipalKind::Keeper(_))
+                    && resource.class == DocClass::Skill
+                    && !is_pinned_ability)
+                || (resource.note.is_some()
+                    && !grant.read_classes.contains(&resource.class)
+                    && !grant.write_classes.contains(&resource.class))
             {
                 return Err(DomainError::ResourceNotFound);
             }
-            self.authorize_space_write(&resource.space)?;
             if resource.folder_write_locked
                 || !grant.write_classes.contains(&resource.class)
                 || (resource.space.kind == SpaceKind::Instance && resource.class != DocClass::Skill)

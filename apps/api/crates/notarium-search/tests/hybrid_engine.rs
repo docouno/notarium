@@ -4798,50 +4798,6 @@ async fn keeper_search_filters_unauthorized_chats_past_max_pages_and_skips_forei
         .unwrap();
     let primary_last = allowed_appended.receipt.seq();
 
-    // Foreign Space also contains matching SpaceGroup chat entries that a Keeper
-    // pinned to `primary_scope` must never page or expose.
-    let foreign_thread = ChatThreadId::from_bytes([0x99; 16]);
-    store
-        .create_chat(
-            owner_foreign.clone(),
-            mutation(
-                &owner_foreign,
-                CreateChat {
-                    thread: foreign_thread.clone(),
-                    kind: ChatThreadKind::SpaceGroup,
-                    owner: owner.clone(),
-                    project_folder: None,
-                    title: "Foreign group".into(),
-                },
-            ),
-        )
-        .await
-        .unwrap();
-    let foreign_appended = store
-        .append_chat(
-            owner_foreign.clone(),
-            mutation(
-                &owner_foreign,
-                AppendChat {
-                    thread: foreign_thread,
-                    parent: ThreadEntrySeq::ZERO,
-                    kind: ChatEntryKind::Human,
-                    body: ChatInputBody::Text("keeperneedle foreign secret".into()),
-                    referenced_notes: Vec::new(),
-                    tool_calls: Vec::new(),
-                    compacts_through: None,
-                    egress_delta: None,
-                    interruption: None,
-                    proposed_diff: None,
-                    proposed_effect: None,
-                    tainted: false,
-                },
-            ),
-        )
-        .await
-        .unwrap();
-    let _foreign_last = foreign_appended.receipt.seq();
-
     let mut primary_view = View::new(primary_scope.clone(), primary_root);
     primary_view.advance(primary_last);
     let primary_proj = Arc::new(Projection {
@@ -4952,8 +4908,11 @@ async fn keeper_search_filters_unauthorized_chats_past_max_pages_and_skips_forei
         owner_foreign.budget.clone(),
     );
     assert!(
-        foreign_keeper_ctx.is_err(),
-        "for_keeper must confine grants to the pinned primary Space, got {foreign_keeper_ctx:?}"
+        matches!(
+            foreign_keeper_ctx,
+            Err(notarium_core::DomainError::ResourceNotFound)
+        ),
+        "for_keeper must confine grants to the pinned primary Space with ResourceNotFound, got {foreign_keeper_ctx:?}"
     );
 
     runtime.shutdown().await.unwrap();

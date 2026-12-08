@@ -432,7 +432,7 @@ impl Room {
     }
 }
 
-pub(super) fn is_fatal_room_metadata_error(error: &PortError) -> bool {
+pub(crate) fn is_fatal_room_metadata_error(error: &PortError) -> bool {
     matches!(
         error,
         PortError::Domain(

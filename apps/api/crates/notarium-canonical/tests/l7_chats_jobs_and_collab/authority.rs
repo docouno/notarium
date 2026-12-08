@@ -1790,6 +1790,89 @@ async fn keeper_log_visibility(store: &CanonicalStore, owner: &SpaceContext) {
             );
             assert_eq!(c.auth().taint().bits(), 0);
 
+            const AGE_FIXTURE: &str = "-----BEGIN AGE ENCRYPTED FILE-----\n\
+YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBURWlGMHlwcXIrYnB2Y3FY\n\
+TnlDVkpwTDdPdXdQZFZ3UEw3S1FFYkZET0NjCmhqYWJHWHdTTFE5YzNTNkx3Mmkr\n\
+UzJUdTJmaXdRSEhzbGJCTjZCNDFGTEUKLS0tIFd5SnA5Ri85Rk9aaDdnSmRoZXEy\n\
+V0lKY3dIZ1ljOE5JVmgzZGR3aHJjTmcK7s9ix86RtDMnTmjU8vkTTLdMW/73vqpS\n\
+yPC8DpksHoMx+2Y=\n\
+-----END AGE ENCRYPTED FILE-----\n";
+            let enc_carrier = format!(
+                "---\nclass: encrypted-note\ntitle: Mint Probe\n---\n# Mint Probe\n\n```age\n{AGE_FIXTURE}```\n"
+            );
+            let dummy_plan = notarium_syntax::patch::plan(
+                "# Probe\n",
+                notarium_core::span::ByteSpan::new(0, 8).unwrap(),
+                vec![(
+                    notarium_core::patch::CarrierEditOrigin::Body,
+                    notarium_core::span::ByteSpan::new(0, 7).unwrap(),
+                    "# Replaced".into(),
+                )],
+            )
+            .unwrap();
+            for (tag, target_note) in [
+                ("existing", existing_note_id.clone()),
+                ("missing", missing_note_id.clone()),
+            ] {
+                let c = make_foreign_run_ctx(&probe_foreign);
+                let mint_err = store
+                    .mint_and_purge(
+                        c.clone(),
+                        next_mutation(
+                            &probe_foreign,
+                            &owner,
+                            notarium_core::ports::MintAndPurge {
+                                old_note: target_note.clone(),
+                                expected_revision: existing_rev.clone(),
+                                new_note: sample_note_id(249),
+                                new_slug: Some("minted-probe".into()),
+                                encrypted_carrier: enc_carrier.clone(),
+                            },
+                        ),
+                    )
+                    .await;
+                assert!(
+                    matches!(mint_err, Err(PortError::Domain(DomainError::SpaceReadOnly))),
+                    "{label}/{tag}: mint_and_purge must fail SpaceReadOnly before note lookup, got {mint_err:?}"
+                );
+                assert_eq!(c.auth().taint().bits(), 0);
+
+                let c = make_foreign_run_ctx(&probe_foreign);
+                let intercept_mut = next_mutation(
+                    &probe_foreign,
+                    &owner,
+                    EditNote {
+                        note: target_note,
+                        plan: dummy_plan.clone(),
+                    },
+                );
+                let intercept_err = store
+                    .commit_intercepted_edit_note(
+                        c.clone(),
+                        intercept_mut.identity,
+                        intercept_mut.preconditions,
+                        intercept_mut.input,
+                        notarium_canonical::RoomCommandSettlement {
+                            owner_id: "collab-probe".into(),
+                            expected_lease: LeaseEpoch::new(1).unwrap(),
+                            expected_lineage: notarium_core::ids::LineageEpoch::new(1).unwrap(),
+                            expected_base_rev: existing_rev.clone(),
+                            final_carrier: "# Replaced\n".into(),
+                            yrs_snapshot: Vec::new(),
+                            compacted_through_update_seq: None,
+                        },
+                    )
+                    .await;
+                assert!(
+                    matches!(
+                        intercept_err,
+                        Err(PortError::Domain(DomainError::SpaceReadOnly))
+                    ),
+                    "{label}/{tag}: commit_intercepted_edit_note must fail SpaceReadOnly before note lookup, got {intercept_err:?}"
+                );
+                assert_eq!(c.auth().taint().bits(), 0);
+            }
+
             let _ = existing_rev;
         }
     };
@@ -1909,19 +1992,24 @@ async fn keeper_log_visibility(store: &CanonicalStore, owner: &SpaceContext) {
         .await;
     assert_validation_err(&over_cap_err, ValidationReason::InvalidLimit);
 
-    let foreign_63: BTreeSet<SpaceId> = foreign_64.into_iter().take(63).collect();
+    let foreign_63: BTreeSet<SpaceId> = foreign_64.iter().take(63).cloned().collect();
+    let foreign_64th = foreign_64
+        .iter()
+        .nth(63)
+        .expect("64th distinct foreign Space")
+        .clone();
     let exact_cap_delta = BranchEgressScope {
         space_metadata: foreign_63,
         ..BranchEgressScope::default()
     };
-    store
+    let exact_cap_committed = store
         .append_chat(
-            cap_run_ctx,
+            cap_run_ctx.clone(),
             next_mutation(
                 &probe_primary,
                 &owner,
                 AppendChat {
-                    thread: cap_thread,
+                    thread: cap_thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Model,
                     body: ChatInputBody::Text("exact cap".into()),
@@ -1938,4 +2026,91 @@ async fn keeper_log_visibility(store: &CanonicalStore, owner: &SpaceContext) {
         )
         .await
         .expect("63 foreign Spaces + 1 primary Space (64 total) must succeed");
+
+    // Cumulative merged cap check (`compute_entry_egress_tx`): appending a child
+    // entry with a single 64th distinct foreign Space passes single-delta validation
+    // (2 <= 64) and must fail merged validation (65 > 64) with `InvalidLimit`.
+    let child_64th_delta = BranchEgressScope {
+        space_metadata: BTreeSet::from([foreign_64th]),
+        ..BranchEgressScope::default()
+    };
+    let merged_over_cap_err = store
+        .append_chat(
+            cap_run_ctx,
+            next_mutation(
+                &probe_primary,
+                &owner,
+                AppendChat {
+                    thread: cap_thread,
+                    parent: exact_cap_committed.value.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("merged over cap".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(child_64th_delta),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: true,
+                },
+            ),
+        )
+        .await;
+    assert_validation_err(&merged_over_cap_err, ValidationReason::InvalidLimit);
+
+    // 4. Hidden-class direct-write isolation: an untainted `Shared`-audience
+    //    `AgentRun` (whose grant excludes `DocClass::Profile` from both read and
+    //    write) targeting an existing `Profile` note on an Active Space must
+    //    receive `ResourceNotFound` (matching non-existent notes, not `SpaceReadOnly`).
+    let profile_note_id = sample_note_id(250);
+    store
+        .create_note(
+            primary_owner_ctx.clone(),
+            next_mutation(
+                &probe_primary,
+                &owner,
+                CreateNote {
+                    note: profile_note_id.clone(),
+                    parent: None,
+                    slug: "hidden-profile-note".into(),
+                    class: DocClass::Profile,
+                    carrier: "# User Profile\n".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let shared_run_auth = primary_owner_ctx
+        .auth()
+        .for_agent_run(
+            sample_run_id(250),
+            probe_primary.space_id.clone(),
+            ChatAudience::Shared,
+            primary_owner_ctx.auth().spaces().clone(),
+        )
+        .unwrap();
+    let shared_run_ctx =
+        SpaceContext::new(shared_run_auth, probe_primary.clone(), make_budget()).unwrap();
+    let hidden_delete_err = store
+        .delete_note(
+            shared_run_ctx,
+            next_mutation(
+                &probe_primary,
+                &owner,
+                DeleteNote {
+                    note: profile_note_id,
+                    disposition: DeleteDisposition::Trash,
+                },
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            hidden_delete_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "Shared AgentRun deleting hidden Profile note must fail ResourceNotFound, got {hidden_delete_err:?}"
+    );
 }

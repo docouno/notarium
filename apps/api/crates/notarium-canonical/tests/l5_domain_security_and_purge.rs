@@ -3008,8 +3008,10 @@ async fn run_purge_and_mint_suite(
     assert_eq!(minted.value, minted_replay.value);
     assert_eq!(minted.receipt, minted_replay.receipt);
 
-    // Calling `mint_and_purge` on an already-purged note with a read-only viewer context
-    // must return `ResourceNotFound` before placement write checks (no purge-existence oracle).
+    // Calling `mint_and_purge` with a read-only viewer context must fail uniformly with
+    // `SpaceReadOnly` across live, already-purged, and nonexistent notes (no purge-existence
+    // oracle), while a writable caller on an Active Space hitting an already-purged note
+    // receives `ResourceNotFound` before placement write checks.
     let viewer_ctx = make_human_ctx(
         &scope,
         owner.clone(),
@@ -3022,9 +3024,50 @@ async fn run_purge_and_mint_suite(
         false,
         false,
     );
+    for (probe_label, probe_note) in [
+        ("live", successor.clone()),
+        ("purged", old_plain.clone()),
+        ("missing", sample_note_id(77)),
+    ] {
+        let viewer_probe = store
+            .mint_and_purge(
+                viewer_ctx.clone(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    MintAndPurge {
+                        old_note: probe_note,
+                        expected_revision: minted.value.new_note.revision.clone(),
+                        new_note: sample_note_id(78),
+                        new_slug: None,
+                        encrypted_carrier: valid_encrypted_carrier("Probe"),
+                    },
+                ),
+            )
+            .await;
+        assert!(
+            matches!(
+                viewer_probe,
+                Err(PortError::Domain(DomainError::SpaceReadOnly))
+            ),
+            "viewer mint_and_purge on {probe_label} note must return uniform SpaceReadOnly, got {viewer_probe:?}"
+        );
+    }
+    let writable_pinned_ctx = make_human_ctx(
+        &scope,
+        owner.clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: [DocClass::UserDoc, DocClass::EncryptedNote].into(),
+            write_classes: [DocClass::UserDoc, DocClass::EncryptedNote].into(),
+            project_root: Some(sample_folder_id(79)),
+        },
+        false,
+        false,
+    );
     let purged_probe = store
         .mint_and_purge(
-            viewer_ctx,
+            writable_pinned_ctx,
             next_mutation(
                 &scope,
                 &owner,
@@ -3043,7 +3086,7 @@ async fn run_purge_and_mint_suite(
             purged_probe,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
-        "mint_and_purge on already-purged note must return ResourceNotFound before placement auth, got {purged_probe:?}"
+        "writable caller mint_and_purge on already-purged note must return ResourceNotFound before placement auth, got {purged_probe:?}"
     );
 
     // Hard-purging the minted successor must invalidate idempotent replay of `mint_mut`

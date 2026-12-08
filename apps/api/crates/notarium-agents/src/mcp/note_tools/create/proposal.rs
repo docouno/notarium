@@ -246,6 +246,10 @@ pub(in crate::mcp::note_tools) async fn prepare(
             Ok(draft) => CreateStep::Ready(Box::new(draft)),
             Err(PortError::Domain(error))
                 if batch
+                    && !provider.egress_overflowed()
+                    && notarium_core::auth::PendingTaint::commits_on_error(&PortError::Domain(
+                        error.clone(),
+                    ))
                     && !matches!(
                         error,
                         notarium_core::DomainError::AuthenticationFailed

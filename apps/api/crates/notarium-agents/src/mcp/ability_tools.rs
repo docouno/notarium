@@ -515,6 +515,34 @@ impl AbilityErrorWitnesses {
         }
     }
 
+    fn record_skill_metadata(&mut self, call: &ToolCallContext<'_>, skill: &AbilitySummary) {
+        if !call.is_in_app() {
+            return;
+        }
+        match &skill.reference.identity {
+            AbilityIdentity::System { .. } => {
+                self.system_ability = true;
+            }
+            AbilityIdentity::Note { note } => {
+                if matches!(call.auth.kind(), PrincipalKind::Keeper(_))
+                    || call.auth.pinned_write_space() == Some(&note.space_id)
+                {
+                    if let Some(meta) = &skill.metadata {
+                        let mut tmp = notarium_core::ports::BranchEgressScope::default();
+                        tmp.record_note_metadata(meta);
+                        for witness in tmp.notes {
+                            if !self.body_notes.contains(&witness) {
+                                self.body_notes.push(witness);
+                            }
+                        }
+                    }
+                } else {
+                    self.record_skill_space(call, &note.space_id);
+                }
+            }
+        }
+    }
+
     fn record_ability_identity(&mut self, call: &ToolCallContext<'_>, identity: &AbilityIdentity) {
         if !call.is_in_app() {
             return;
@@ -574,6 +602,38 @@ impl AbilityErrorWitnesses {
             call.rollback_egress(checkpoint);
         }
         Ok(())
+    }
+}
+
+async fn witness_scanned_instance_space(
+    call: &ToolCallContext<'_>,
+    space_cache: &std::collections::HashMap<SpaceId, Option<SpaceContext>>,
+    inst_id: &SpaceId,
+    err_witnesses: &mut AbilityErrorWitnesses,
+) -> Result<bool, PortError> {
+    if !call.is_in_app() || !call.auth.is_instance_space(inst_id) {
+        return Ok(false);
+    }
+    let Some(Some(inst_ctx)) = space_cache.get(inst_id) else {
+        return Ok(false);
+    };
+    match call
+        .provider_selection(&call.refresh_space(inst_ctx)?)
+        .await
+    {
+        Ok(Some(sel)) if sel.policy.allowed_classes.contains(&DocClass::Skill) => {
+            err_witnesses.record_skill_space(call, inst_id);
+            call.witness_foreign_space_error(inst_id, super::ForeignSpaceWitnessKind::Skill)?;
+            Ok(true)
+        }
+        Ok(None) => {
+            err_witnesses.record_skill_space(call, inst_id);
+            call.witness_foreign_space_error(inst_id, super::ForeignSpaceWitnessKind::Skill)?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(err) if corpus::hidden(&err) => Ok(false),
+        Err(err) => Err(err),
     }
 }
 
@@ -805,6 +865,12 @@ async fn resolve_ability_target_scope(
                         err_witnesses,
                     )
                     .await?;
+                } else if !external && call.auth.is_instance_space(&space_id) {
+                    err_witnesses.record_skill_space(call, &space_id);
+                    call.witness_foreign_space_error(
+                        &space_id,
+                        super::ForeignSpaceWitnessKind::Skill,
+                    )?;
                 }
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
@@ -1082,7 +1148,10 @@ async fn list_with_project(
                 .is_some_and(|prev| prev != space_id)
                 || (saved.target_space.is_none()
                     && !external
-                    && is_foreign_non_instance(call, space_id))
+                    && call
+                        .auth
+                        .pinned_write_space()
+                        .is_some_and(|pin| pin != space_id))
         };
         let resolved_explicit_space = if let Some(sp) = args.space.as_deref() {
             let resolved_space = session::resolve_space_raw(call, sp).await?;
@@ -1203,13 +1272,26 @@ async fn list_with_project(
         Some(saved) => {
             if let Err(err) = verify_bound_ability_scopes(&saved.scopes, &bound_scopes) {
                 for s in &bound_scopes {
-                    if is_foreign_non_instance(call, &s.space_id)
-                        && saved
-                            .scopes
-                            .iter()
-                            .any(|prev| prev.space_id == s.space_id && prev.incarnation != s.incarnation)
-                    {
+                    let incarnation_changed = saved
+                        .scopes
+                        .iter()
+                        .any(|prev| prev.space_id == s.space_id && prev.incarnation != s.incarnation);
+                    if !incarnation_changed {
+                        continue;
+                    }
+                    if is_foreign_non_instance(call, &s.space_id) {
                         err_witnesses.skill_spaces.insert(s.space_id.clone());
+                        foreign_cursor_incarnation = true;
+                    } else if !external
+                        && call.auth.is_instance_space(&s.space_id)
+                        && witness_scanned_instance_space(
+                            call,
+                            &plan.space_cache,
+                            &s.space_id,
+                            &mut err_witnesses,
+                        )
+                        .await?
+                    {
                         foreign_cursor_incarnation = true;
                     }
                 }
@@ -1228,29 +1310,15 @@ async fn list_with_project(
     let (candidates, _resolved_project, mut space_cache) =
         collect_candidates_in_scope(call, plan, system_only, include_all_projects).await?;
     if !external
-        && args.scope == Some(ScopeFilter::Instance)
+        && !system_only
+        && matches!(
+            args.scope,
+            None | Some(ScopeFilter::Instance) | Some(ScopeFilter::System)
+        )
         && let Some(inst_id) = scanned_instance_space.as_ref()
-        && let Some(Some(inst_ctx)) = space_cache.get(inst_id).cloned()
     {
-        match call.provider_selection(&call.refresh_space(&inst_ctx)?).await {
-            Ok(Some(sel)) if sel.policy.allowed_classes.contains(&DocClass::Skill) => {
-                err_witnesses.record_skill_space(call, inst_id);
-                call.witness_foreign_space_error(
-                    inst_id,
-                    super::ForeignSpaceWitnessKind::Skill,
-                )?;
-            }
-            Ok(None) => {
-                err_witnesses.record_skill_space(call, inst_id);
-                call.witness_foreign_space_error(
-                    inst_id,
-                    super::ForeignSpaceWitnessKind::Skill,
-                )?;
-            }
-            Ok(_) => {}
-            Err(err) if corpus::hidden(&err) => {}
-            Err(err) => return Err(err),
-        }
+        let _ =
+            witness_scanned_instance_space(call, &space_cache, inst_id, &mut err_witnesses).await?;
     }
 
     let mut best_prec: BTreeMap<(u8, String), u8> = BTreeMap::new();
@@ -1759,6 +1827,7 @@ async fn resolve_ability(
 
     let wanted = normalize_ability_name(selector)?;
     let plan = build_ability_scan_plan(call, target_scope, false, false).await?;
+    let scanned_instance_space = plan.instance_space.clone();
     let (candidates, project, mut space_cache) =
         collect_candidates_in_scope(call, plan, false, false).await?;
     let matches: Vec<AbilitySummary> = candidates
@@ -1787,6 +1856,12 @@ async fn resolve_ability(
             return Err(DomainError::ResourceNotFound.into());
         }
         return Err(invalid(ValidationReason::InvalidState));
+    }
+    if !external
+        && (best.is_empty() || best[0].reference.scope == AbilityScope::System)
+        && let Some(inst_id) = scanned_instance_space.as_ref()
+    {
+        let _ = witness_scanned_instance_space(call, &space_cache, inst_id, err_witnesses).await?;
     }
     let best = best.pop().ok_or(DomainError::ResourceNotFound)?;
     let muted = mutes.contains(&best.reference.identity);
@@ -2068,7 +2143,9 @@ async fn get(call: &mut ToolCallContext<'_>, args: GetArgs) -> Result<Value, Por
         .await?;
         let summary = resolved.summary;
         let muted = resolved.muted;
-        err_witnesses.record_ability_identity(call, &summary.reference.identity);
+        if let AbilityIdentity::Note { note } = &summary.reference.identity {
+            err_witnesses.record_skill_space(call, &note.space_id);
+        }
         let (instructions, _) = read_ability_body(call, &summary, Some(&mut err_witnesses)).await?;
         let mut payload = json!({
             "ref": summary.reference.identity.mute_key(),
@@ -2373,7 +2450,7 @@ async fn pack_attached_skills(
                 if used_tokens.saturating_add(skill_tokens) <= budget_tokens {
                     *used_tokens = used_tokens.saturating_add(skill_tokens);
                     *foreign_observed |= skill_foreign;
-                    err_witnesses.record_ability_identity(call, &skill.reference.identity);
+                    err_witnesses.record_skill_metadata(call, &skill);
                     loaded_skills.push(json!({
                         "ref": skill.reference.identity.mute_key(),
                         "versionToken": skill.reference.revision,
@@ -2388,7 +2465,8 @@ async fn pack_attached_skills(
                 }
             }
             Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                if diagnostic.reason == ValidationReason::BudgetExceeded =>
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+                    && !call.egress_overflowed() =>
             {
                 // An optional attached skill whose body exceeds the in-app body cap
                 // degrades to `omittedSkills` instead of aborting `use_role`.
@@ -2407,7 +2485,7 @@ async fn pack_attached_skills(
                 if used_tokens.saturating_add(meta_tokens) <= budget_tokens {
                     *used_tokens = used_tokens.saturating_add(meta_tokens);
                     *foreign_observed |= skill_foreign;
-                    err_witnesses.record_ability_identity(call, &skill.reference.identity);
+                    err_witnesses.record_skill_metadata(call, &skill);
                     omitted_skills.push(json!({
                         "ref": skill.reference.identity.mute_key(),
                         "name": skill.name,
@@ -2417,7 +2495,7 @@ async fn pack_attached_skills(
                 } else if used_tokens.saturating_add(name_tokens) <= budget_tokens {
                     *used_tokens = used_tokens.saturating_add(name_tokens);
                     *foreign_observed |= skill_foreign;
-                    err_witnesses.record_ability_identity(call, &skill.reference.identity);
+                    err_witnesses.record_skill_metadata(call, &skill);
                     omitted_skills.push(json!({
                         "ref": skill.reference.identity.mute_key(),
                         "name": skill.name,
@@ -2425,24 +2503,36 @@ async fn pack_attached_skills(
                         "scope": scope_json(&skill.reference.scope),
                     }));
                 } else {
-                    call.rollback_egress(meta_checkpoint);
                     *foreign_observed |= skill_foreign;
-                    err_witnesses.record_ability_identity(call, &skill.reference.identity);
+                    err_witnesses.record_skill_metadata(call, &skill);
                     match &skill.reference.identity {
                         AbilityIdentity::System { name } => {
+                            call.rollback_egress(meta_checkpoint);
                             call.record_system_ability(name)?;
                         }
                         AbilityIdentity::Note { note } => {
                             if call.is_in_app()
-                                && !matches!(call.auth.kind(), PrincipalKind::Keeper(_))
-                                && call.auth.pinned_write_space() != Some(&note.space_id)
+                                && (matches!(call.auth.kind(), PrincipalKind::Keeper(_))
+                                    || call.auth.pinned_write_space() == Some(&note.space_id))
                             {
+                                // Keep the exact `NoteEgressWitness` recorded by
+                                // `record_omitted_skill_metadata` so primary-Space
+                                // and Keeper attached skills dropped for budget remain
+                                // witnessed for class, project, and liveness checks.
+                                if skill_foreign {
+                                    call.auth.taint().mark_external_read();
+                                }
+                            } else if call.is_in_app() {
+                                call.rollback_egress(meta_checkpoint);
                                 call.witness_foreign_space_error(
                                     &note.space_id,
                                     super::ForeignSpaceWitnessKind::Skill,
                                 )?;
-                            } else if skill_foreign {
-                                call.auth.taint().mark_external_read();
+                            } else {
+                                call.rollback_egress(meta_checkpoint);
+                                if skill_foreign {
+                                    call.auth.taint().mark_external_read();
+                                }
                             }
                         }
                     }
@@ -2561,7 +2651,9 @@ async fn use_ability(
         .await?;
         let summary = resolved.summary;
         let project = resolved.project;
-        err_witnesses.record_ability_identity(call, &summary.reference.identity);
+        if let AbilityIdentity::Note { note } = &summary.reference.identity {
+            err_witnesses.record_skill_space(call, &note.space_id);
+        }
         let (instructions, body_foreign) =
             read_ability_body(call, &summary, Some(&mut err_witnesses)).await?;
         foreign_observed |= body_foreign;
@@ -3183,7 +3275,9 @@ pub(super) async fn validate_session_role(
         )
         .await?;
         let summary = resolved.summary;
-        err_witnesses.record_ability_identity(call, &summary.reference.identity);
+        if let AbilityIdentity::Note { note } = &summary.reference.identity {
+            err_witnesses.record_skill_space(call, &note.space_id);
+        }
         let (instructions, _) = read_ability_body(call, &summary, Some(&mut err_witnesses)).await?;
         let used_tokens = estimate_conservative_tokens(&summary.name)
             .saturating_add(

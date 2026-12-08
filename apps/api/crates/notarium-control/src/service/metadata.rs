@@ -194,48 +194,47 @@ impl ControlService {
             MemoryTarget::User { .. } => personal.ok_or(DomainError::ResourceNotFound)?,
             MemoryTarget::Project { folder } => folder.space_id.clone(),
         };
+        current.auth().authorize_space_write_static(&space)?;
         let grant = current
             .auth()
             .spaces()
             .get(&space)
             .ok_or(DomainError::ResourceNotFound)?;
-        if let MemoryTarget::Project { folder } = target
-            && grant
-                .project_root
-                .as_ref()
-                .is_some_and(|root| root != &folder.folder_id)
-        {
-            return Err(DomainError::ResourceNotFound.into());
-        }
         if (matches!(target, MemoryTarget::User { .. }) && grant.project_root.is_some())
-            || current
-                .auth()
-                .pinned_write_space()
-                .is_some_and(|pin| pin != &space)
-            || grant.role == notarium_core::auth::SpaceRole::Viewer
             || !grant
                 .write_classes
                 .contains(&notarium_core::classes::DocClass::AgentMemory)
         {
             return Err(DomainError::SpaceReadOnly.into());
         }
-        if current.auth().taint().is_tainted() {
-            return Err(DomainError::CrossSpaceTainted.into());
+        let catalog = budget
+            .run(
+                self.catalog.space(current.budget.clone(), space.clone()),
+                CommitEffect::NotCommitted,
+            )
+            .await?;
+        if catalog.space.id != space || catalog.history.space_id != space {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        current.auth().authorize_space_write(&catalog.space)?;
+        if catalog.space.kind == SpaceKind::Instance {
+            return Err(DomainError::SpaceReadOnly.into());
         }
         if let MemoryTarget::Project { folder } = target {
+            if grant
+                .project_root
+                .as_ref()
+                .is_some_and(|root| root != &folder.folder_id)
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
             budget
                 .run(
-                    self.catalog_project(&current, folder),
+                    self.catalog_project_at_history(&current, &catalog.history, folder),
                     CommitEffect::NotCommitted,
                 )
                 .await?;
         }
-        let catalog = budget
-            .run(
-                self.catalog_space(&current, &space),
-                CommitEffect::NotCommitted,
-            )
-            .await?;
         Ok((current, catalog))
     }
 

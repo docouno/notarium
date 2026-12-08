@@ -200,6 +200,22 @@ pub struct CollabHub(pub(crate) Arc<HubInner>);
 
 impl CollabHub {
     pub fn new(store: CanonicalStore, config: CollabConfig) -> Result<Self, PortError> {
+        Self::new_inner(store, config, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_without_storage_watcher(
+        store: CanonicalStore,
+        config: CollabConfig,
+    ) -> Result<Self, PortError> {
+        Self::new_inner(store, config, false)
+    }
+
+    fn new_inner(
+        store: CanonicalStore,
+        config: CollabConfig,
+        spawn_watcher: bool,
+    ) -> Result<Self, PortError> {
         if !config.valid() {
             return Err(DomainError::validation(ValidationReason::InvalidRange).into());
         }
@@ -210,7 +226,7 @@ impl CollabHub {
             .map_err(|_| operation_error(b"collab_owner_entropy", CommitEffect::NotCommitted))?;
         let owner: Arc<str> = Arc::from(format!("collab-{:032x}", u128::from_be_bytes(entropy)));
         let entropy = u64::from_be_bytes(entropy[..8].try_into().expect("fixed entropy length"));
-        let signals = store.subscribe_space_signals();
+        let signals = spawn_watcher.then(|| store.subscribe_space_signals());
         let inner = Arc::new(HubInner {
             store,
             room_capacity: Arc::new(Semaphore::new(config.max_active_rooms)),
@@ -229,11 +245,13 @@ impl CollabHub {
             #[cfg(test)]
             admit_error_for_test: Mutex::default(),
         });
-        runtime.spawn(watch_storage(
-            Arc::downgrade(&inner),
-            inner.shutdown.clone(),
-            signals,
-        ));
+        if let Some(signals) = signals {
+            runtime.spawn(watch_storage(
+                Arc::downgrade(&inner),
+                inner.shutdown.clone(),
+                signals,
+            ));
+        }
         Ok(Self(inner))
     }
 
@@ -297,10 +315,12 @@ impl CollabHub {
         let mut first_error = None;
         let mut pending_rooms = self.0.active_rooms().into_iter();
         let mut draining = tokio::task::JoinSet::new();
+        let hub_for_shutdown = Arc::clone(&self.0);
         let spawn_room_shutdown = |set: &mut tokio::task::JoinSet<Result<(), PortError>>,
                                    room: RoomHandle,
                                    budget: CallBudget,
                                    deadline: Instant| {
+            let hub = Arc::clone(&hub_for_shutdown);
             set.spawn(async move {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let mut room_budget = budget;
@@ -313,7 +333,24 @@ impl CollabHub {
                         }
                         Ok(())
                     }
-                    Ok(Err(error)) => Err(error),
+                    Ok(Err(error)) => {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if timeout(rem, room.stopped().cancelled()).await.is_err() {
+                            return Err(deadline_error(b"collab_hub_shutdown_stop"));
+                        }
+                        if matches!(
+                            error,
+                            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+                        ) {
+                            hub.unsettled_shutdown_rooms
+                                .lock()
+                                .expect("shutdown rooms")
+                                .remove(&(room.scope().clone(), room.note().clone()));
+                            return Ok(());
+                        }
+                        Err(error)
+                    }
                     Err(_) => Err(deadline_error(b"collab_hub_shutdown")),
                 }
             });
@@ -585,6 +622,28 @@ impl CollabHub {
                         .await?;
                         !room.was_settled()
                     }
+                    Err(error) if crate::room::is_fatal_room_metadata_error(&error) => {
+                        await_bounded(
+                            &budget.cancellation,
+                            deadline,
+                            b"collab_revocation_stop",
+                            room.stopped().cancelled(),
+                        )
+                        .await?;
+                        if matches!(
+                            error,
+                            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+                        ) {
+                            hub.unsettled_shutdown_rooms
+                                .lock()
+                                .expect("shutdown rooms")
+                                .remove(&(room.scope().clone(), room.note().clone()));
+                            false
+                        } else {
+                            !room.was_settled()
+                        }
+                    }
                     Err(error) => return Err(error),
                 }
             };
@@ -778,20 +837,48 @@ impl CollabHub {
                     }
                     let room = live.clone();
                     drop(held);
-                    await_bounded(
+                    match await_bounded(
                         &budget.cancellation,
                         deadline,
                         b"collab_revocation_settle",
                         room.settle_after_revoke(true),
                     )
-                    .await??;
-                    await_bounded(
-                        &budget.cancellation,
-                        deadline,
-                        b"collab_revocation_stop",
-                        room.stopped().cancelled(),
-                    )
-                    .await?;
+                    .await?
+                    {
+                        Ok(true) | Ok(false) => {
+                            await_bounded(
+                                &budget.cancellation,
+                                deadline,
+                                b"collab_revocation_stop",
+                                room.stopped().cancelled(),
+                            )
+                            .await?;
+                        }
+                        Err(error) if crate::room::is_fatal_room_metadata_error(&error) => {
+                            await_bounded(
+                                &budget.cancellation,
+                                deadline,
+                                b"collab_revocation_stop",
+                                room.stopped().cancelled(),
+                            )
+                            .await?;
+                            if matches!(
+                                error,
+                                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                                    if diagnostic.reason
+                                        == ValidationReason::HistoryIncarnationMismatch
+                            ) {
+                                self.0
+                                    .unsettled_shutdown_rooms
+                                    .lock()
+                                    .expect("shutdown rooms")
+                                    .remove(&(room.scope().clone(), room.note().clone()));
+                                progressed = true;
+                                continue;
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
                     if room.was_settled() {
                         progressed = true;
                         continue;
@@ -3196,5 +3283,460 @@ mod tests {
             Ok(_) => panic!("cancelled lock_slot must fail"),
         }
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn fatal_room_metadata_join_intercept_revoke_shutdown_and_buffered_waiters() {
+        use crate::room::{ControlReply, InterceptReply};
+        use notarium_core::{
+            auth::SpaceKind,
+            ids::{BodyIdentity, CommandKey, ContentDigest, FolderId, LeaseEpoch, SpaceSeq},
+            patch::{BodyPatchPlan, HeaderMutation},
+            ports::{
+                BackupParticipantPort, CreateNote, InterceptedMutation, InterceptedPayload,
+                Mutation, NoteWritePort, Preconditions,
+            },
+            receipt::{ChangeCursor, CommandIdentity},
+        };
+        use yrs::{Text as _, Transact as _};
+
+        let cfg = CollabConfig {
+            idle_checkpoint: Duration::from_secs(60),
+            periodic_checkpoint: Duration::from_secs(60),
+            idle_unload: Duration::from_secs(60),
+            ..CollabConfig::default()
+        };
+        let dir = TestDir::new("fatal-room-no-watcher");
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([0xD1; 16]),
+            notarium_core::epoch::DataRoot::new(&dir.0),
+        ))
+        .await
+        .unwrap();
+        let owner_id = PrincipalId::from_bytes([0xD2; 16]);
+        let make_budget = || CallBudget {
+            request: RequestId::from_bytes([0xD3; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(5),
+        };
+        let maint = |purpose| MaintenanceContext {
+            authority: ServiceAuthority::admit(purpose),
+            budget: make_budget(),
+        };
+
+        async fn next_close(session: &mut CollabPeerSession) -> SessionClose {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match session.recv().await {
+                        Some(SessionEvent::Close(close)) => return close,
+                        Some(_) => {}
+                        None => panic!("peer stream ended without SessionEvent::Close"),
+                    }
+                }
+            })
+            .await
+            .expect("peer must receive SessionEvent::Close")
+        }
+
+        // Helper to create a fresh Shared Space + 1 active UserDoc note + open a live room
+        // on a hub WITHOUT `watch_storage`, ensuring `restore_cursors` never pre-closes peers
+        // or invokes `room.storage_changed()` ahead of our deterministic triggers.
+        let open_live_room = |hub: &CollabHub, seed: u8| {
+            let store = store.clone();
+            let hub = hub.clone();
+            let owner_id = owner_id.clone();
+            async move {
+                let scope = HistoryScope {
+                    space_id: SpaceId::from_bytes([seed; 16]),
+                    incarnation: HistoryIncarnation::from_bytes([seed; 16]),
+                };
+                store
+                    .create_space(notarium_canonical::CreateSpaceSpec {
+                        space_id: scope.space_id.clone(),
+                        incarnation: scope.incarnation,
+                        root_folder_id: FolderId::from_bytes([seed; 16]),
+                        slug: format!("fatal-space-{seed}"),
+                        kind: SpaceKind::Shared,
+                        owner: owner_id.clone(),
+                        active_epoch: LeaseEpoch::new(1).unwrap(),
+                        initial_last_seq: SpaceSeq::ZERO,
+                        created_at: None,
+                    })
+                    .await
+                    .unwrap();
+                let ctx = session_ctx(
+                    &scope,
+                    seed,
+                    owner_id,
+                    AuthSessionId::from_bytes([seed; 16]),
+                );
+                let note = NoteId::from_bytes([seed.wrapping_add(1); 16]);
+                store
+                    .create_note(
+                        ctx.clone(),
+                        Mutation {
+                            identity: CommandIdentity {
+                                scope: scope.clone(),
+                                actor: ctx.auth().principal().clone(),
+                                key: CommandKey::from_bytes([seed.wrapping_add(2); 16]),
+                                hash: ContentDigest::from_bytes([seed; 32]),
+                            },
+                            preconditions: Preconditions::default(),
+                            input: CreateNote {
+                                note: note.clone(),
+                                parent: None,
+                                slug: format!("note-{seed}"),
+                                class: DocClass::UserDoc,
+                                carrier: "Live collab body.\n".into(),
+                                folder_page: false,
+                            },
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let guard = PeerGuard::new(CollabSessionAuth::new(
+                    Box::new(NoopLease),
+                    Cancellation::default(),
+                    None,
+                ));
+                let (session, outbound, _ingress) = CollabPeerSession::pair(
+                    store.clone(),
+                    ctx.clone(),
+                    note.clone(),
+                    Arc::clone(&guard),
+                );
+                hub.0.peers.lock().unwrap().insert(
+                    u64::from(seed),
+                    PeerRegistration {
+                        scope: ctx.scope().clone(),
+                        note: note.clone(),
+                        evicted_scope: EvictedPeerScope::from_context(&ctx),
+                        guard: Arc::downgrade(&guard),
+                        admitted: true,
+                    },
+                );
+                guard.attach_hub_registration(Arc::downgrade(&hub.0), u64::from(seed));
+                let mut pending = PendingPeer {
+                    guard: Arc::clone(&guard),
+                    id: u64::from(seed),
+                    room: None,
+                };
+                let room = attach_peer(
+                    &hub.0,
+                    &mut pending,
+                    ctx.clone(),
+                    &note,
+                    &LineageHello::Fresh,
+                    &outbound,
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .await
+                .expect("initial peer must attach and open live room");
+                (scope, note, ctx, room, session, guard)
+            }
+        };
+
+        let rotate_incarnation = |scope: &HistoryScope, new_seed: u8| {
+            let store = store.clone();
+            let scope = scope.clone();
+            async move {
+                let cut = store.read_space(&scope.space_id).await.unwrap().last_seq;
+                store
+                    .restore_cursors(
+                        maint(ServicePurpose::Restore),
+                        vec![ChangeCursor {
+                            scope: HistoryScope {
+                                space_id: scope.space_id,
+                                incarnation: HistoryIncarnation::from_bytes([new_seed; 16]),
+                            },
+                            after: cut,
+                        }],
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // 1. `Room::join` fatal `HistoryIncarnationMismatch` + buffered `Revoked`/`Shutdown`
+        //    waiters receiving `ControlReply::RoomClosingNotStarted` (`Ok(false)`, not `Unknown`).
+        let hub = CollabHub::new_without_storage_watcher(store.clone(), cfg.clone()).unwrap();
+        let (scope_a, note_a, ctx_a, room_a, mut peer_a, _guard_a) =
+            open_live_room(&hub, 0xE1).await;
+        rotate_incarnation(&scope_a, 0xF1).await;
+        assert_eq!(
+            hub.active_room_count(),
+            1,
+            "without watch_storage, room must remain live until Room::join observes mismatch"
+        );
+        let guard_b = PeerGuard::new(CollabSessionAuth::new(
+            Box::new(NoopLease),
+            Cancellation::default(),
+            None,
+        ));
+        let (_peer_b, outbound_b, _ingress_b) = CollabPeerSession::pair(
+            store.clone(),
+            ctx_a.clone(),
+            note_a.clone(),
+            Arc::clone(&guard_b),
+        );
+        let (join_tx, join_rx) = tokio::sync::oneshot::channel();
+        let (rev_tx, rev_rx) = tokio::sync::oneshot::channel();
+        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel();
+        room_a
+            .send(RoomCommand::Join {
+                id: 9001,
+                ctx: Box::new(ctx_a.clone()),
+                role: PeerRole::Editor,
+                outbound: outbound_b,
+                reply: join_tx,
+                deadline: Instant::now() + Duration::from_secs(5),
+            })
+            .await
+            .unwrap();
+        // Queue buffered `Revoked` & `Shutdown` right behind the fatal `Join` so they
+        // either hit `drain_on_close` (`RoomClosingNotStarted`) or closed mailbox.
+        let _ = room_a
+            .send(RoomCommand::Revoked {
+                close: true,
+                reply: rev_tx,
+            })
+            .await;
+        let _ = room_a
+            .send(RoomCommand::Shutdown {
+                budget: make_budget(),
+                reply: shut_tx,
+            })
+            .await;
+        assert_eq!(
+            join_rx.await.unwrap(),
+            JoinOutcome::RoomClosing,
+            "fatal HistoryIncarnationMismatch from Room::join must return JoinOutcome::RoomClosing"
+        );
+        for (label, rx) in [("Revoked", rev_rx), ("Shutdown", shut_rx)] {
+            if let Ok(reply) = rx.await {
+                assert!(
+                    matches!(reply, ControlReply::RoomClosingNotStarted),
+                    "buffered {label} behind fatal Room::join must receive RoomClosingNotStarted, got {}",
+                    match reply {
+                        ControlReply::RoomClosingNotStarted => "RoomClosingNotStarted",
+                        ControlReply::Settled(_) => "Settled",
+                    }
+                );
+            }
+        }
+        assert_eq!(
+            next_close(&mut peer_a).await,
+            SessionClose::POLICY,
+            "fatal Room::join must exit room and close live peer with 1008 POLICY"
+        );
+        tokio::time::timeout(Duration::from_secs(5), room_a.stopped().cancelled())
+            .await
+            .expect("room_a must stop after fatal Room::join");
+        assert_eq!(hub.active_room_count(), 0);
+        assert!(hub.0.unsettled_shutdown_rooms.lock().unwrap().is_empty());
+
+        // 2. `Room::intercept_command` fatal `HistoryIncarnationMismatch` returns
+        //    `RoomClosingNotStarted` and exits the room with `1008 POLICY`.
+        let (scope_b, note_b, ctx_b, room_b, mut peer_b, _guard_b2) =
+            open_live_room(&hub, 0xE2).await;
+        rotate_incarnation(&scope_b, 0xF2).await;
+        assert_eq!(hub.active_room_count(), 1);
+        let (int_tx, int_rx) = tokio::sync::oneshot::channel();
+        let plan = notarium_syntax::patch::plan(
+            "Live collab body.\n",
+            notarium_core::span::ByteSpan::new(0, 18).unwrap(),
+            vec![(
+                notarium_core::patch::CarrierEditOrigin::Body,
+                notarium_core::span::ByteSpan::new(0, 4).unwrap(),
+                "Dead".into(),
+            )],
+        )
+        .unwrap();
+        room_b
+            .send(RoomCommand::Intercept {
+                request: Box::new(InterceptedMutation {
+                    context: ctx_b.clone(),
+                    identity: CommandIdentity {
+                        scope: scope_b.clone(),
+                        actor: ctx_b.auth().principal().clone(),
+                        key: CommandKey::from_bytes([0xE9; 16]),
+                        hash: ContentDigest::from_bytes([0xE9; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    payload: InterceptedPayload::EditNote {
+                        note: note_b,
+                        plan,
+                        body: BodyPatchPlan {
+                            body_identity: BodyIdentity::from_bytes([0xE9; 16]),
+                            base_body_hash: ContentDigest::from_bytes([0xE9; 32]),
+                            edits: Vec::new(),
+                        },
+                        header: HeaderMutation::Preserve,
+                    },
+                }),
+                reply: int_tx,
+                deadline: Instant::now() + Duration::from_secs(5),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                int_rx.await.unwrap(),
+                InterceptReply::RoomClosingNotStarted(_)
+            ),
+            "fatal Room::intercept_command must return RoomClosingNotStarted"
+        );
+        assert_eq!(
+            next_close(&mut peer_b).await,
+            SessionClose::POLICY,
+            "fatal Room::intercept_command must close live peer with 1008 POLICY"
+        );
+        tokio::time::timeout(Duration::from_secs(5), room_b.stopped().cancelled())
+            .await
+            .expect("room_b must stop after fatal intercept");
+        assert_eq!(hub.active_room_count(), 0);
+        assert!(hub.0.unsettled_shutdown_rooms.lock().unwrap().is_empty());
+
+        // 3. `RoomCommand::Revoked` (`close = false`) + `CollabHub::revoke` on active
+        //    stale-incarnation room: revoking a secondary peer (`Logout`) forces a live
+        //    `checkpoint()` that hits `HistoryIncarnationMismatch`; the un-evicted editor
+        //    must close with `1008 POLICY` (not `1011 UNAVAILABLE`), and `CollabHub::revoke`
+        //    must await `room.stopped()`, clear unsettled state, and return `Ok(())`.
+        let (scope_c, note_c, _ctx_c, room_c, mut peer_c, _guard_c) =
+            open_live_room(&hub, 0xE3).await;
+        let second_sess = AuthSessionId::from_bytes([0xE5; 16]);
+        let second_ctx = session_ctx(
+            &scope_c,
+            0xE5,
+            PrincipalId::from_bytes([0xE5; 16]),
+            second_sess.clone(),
+        );
+        let guard_c2 = PeerGuard::new(CollabSessionAuth::new(
+            Box::new(NoopLease),
+            Cancellation::default(),
+            None,
+        ));
+        let (mut peer_c2, outbound_c2, _ingress_c2) = CollabPeerSession::pair(
+            store.clone(),
+            second_ctx.clone(),
+            note_c.clone(),
+            Arc::clone(&guard_c2),
+        );
+        hub.0.peers.lock().unwrap().insert(
+            0xE5,
+            PeerRegistration {
+                scope: second_ctx.scope().clone(),
+                note: note_c.clone(),
+                evicted_scope: EvictedPeerScope::from_context(&second_ctx),
+                guard: Arc::downgrade(&guard_c2),
+                admitted: true,
+            },
+        );
+        guard_c2.attach_hub_registration(Arc::downgrade(&hub.0), 0xE5);
+        let mut pending_c2 = PendingPeer {
+            guard: Arc::clone(&guard_c2),
+            id: 0xE5,
+            room: None,
+        };
+        let _ = attach_peer(
+            &hub.0,
+            &mut pending_c2,
+            second_ctx,
+            &note_c,
+            &LineageHello::Fresh,
+            &outbound_c2,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("second peer must attach to room_c");
+        // Make `room_c` dirty via a live CRDT update so `RoomCommand::Revoked(close=false)`
+        // triggers a real `checkpoint()` -> `settle(false)` against canonical storage.
+        let doc = yrs::Doc::new();
+        let text = doc.get_or_insert_text("body");
+        let update = {
+            let mut txn = doc.transact_mut();
+            text.insert(&mut txn, 0, "Dirty ");
+            txn.encode_update_v1()
+        };
+        let mut crdt_frame = Vec::new();
+        crate::wire::encode_update_into(&mut crdt_frame, &update);
+        room_c
+            .send(RoomCommand::Frame {
+                id: 0xE5,
+                frame: crdt_frame,
+            })
+            .await
+            .unwrap();
+        // Wait for the server broadcast+ACK compound frame confirming `room_c`
+        // persisted the dirty update to WAL and called `mark_dirty()`.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match peer_c2.recv().await {
+                    Some(SessionEvent::Binary(frame))
+                        if frame.first() == Some(&crate::wire::SERVER_ACK_WATERMARK)
+                            || (frame.starts_with(&[
+                                yrs::sync::protocol::MSG_SYNC,
+                                yrs::sync::protocol::MSG_SYNC_UPDATE,
+                            ]) && frame.contains(&crate::wire::SERVER_ACK_WATERMARK)) =>
+                    {
+                        break;
+                    }
+                    Some(SessionEvent::Binary(frame))
+                        if frame.first() == Some(&crate::wire::POLICY_REJECTED) =>
+                    {
+                        panic!("dirty CRDT update was policy-rejected: {frame:?}");
+                    }
+                    Some(SessionEvent::Binary(_)) => {}
+                    other => panic!("unexpected peer_c2 event while awaiting ACK: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("room_c must ACK dirty CRDT update before incarnation rotation");
+        rotate_incarnation(&scope_c, 0xF3).await;
+        assert_eq!(hub.active_room_count(), 1);
+        hub.revoke(
+            &maint(ServicePurpose::Revocation),
+            &RevocationSelector::Session(second_sess),
+            2,
+            RevocationReason::Logout,
+        )
+        .await
+        .expect("CollabHub::revoke must converge cleanly to Ok(()) on HistoryIncarnationMismatch");
+        assert_eq!(
+            next_close(&mut peer_c2).await,
+            SessionClose::POLICY,
+            "revoked peer_c2 must close with 1008 POLICY"
+        );
+        assert_eq!(
+            next_close(&mut peer_c).await,
+            SessionClose::POLICY,
+            "fatal Revoked checkpoint on stale incarnation must close surviving editor with 1008 POLICY (not 1011 UNAVAILABLE)"
+        );
+        assert!(room_c.stopped().is_cancelled());
+        assert_eq!(hub.active_room_count(), 0);
+        assert!(hub.0.unsettled_shutdown_rooms.lock().unwrap().is_empty());
+
+        // 4. `CollabHub::shutdown` on active stale-incarnation room: must await
+        //    `room.stopped()`, clear unsettled state, cancel `hub.0.shutdown`, and return `Ok(())`.
+        let (scope_d, _note_d, _ctx_d, room_d, mut peer_d, _guard_d) =
+            open_live_room(&hub, 0xE4).await;
+        rotate_incarnation(&scope_d, 0xF4).await;
+        assert_eq!(hub.active_room_count(), 1);
+        hub.shutdown(&make_budget()).await.expect(
+            "CollabHub::shutdown must converge cleanly to Ok(()) on active stale-incarnation room",
+        );
+        let close_d = next_close(&mut peer_d).await;
+        assert!(
+            matches!(close_d, SessionClose::GOING_AWAY | SessionClose::POLICY),
+            "shutdown on stale room must close peer cleanly, got {close_d:?}"
+        );
+        assert!(room_d.stopped().is_cancelled());
+        assert_eq!(hub.active_room_count(), 0);
+        assert!(hub.0.unsettled_shutdown_rooms.lock().unwrap().is_empty());
+        assert!(hub.0.shutdown.is_cancelled());
+
+        drop(hub);
+        runtime.shutdown().await.unwrap();
     }
 }

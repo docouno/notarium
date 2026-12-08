@@ -907,6 +907,89 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
             .is_none(),
         "tentative row must remain abortable (not promoted to shared) after rejected tainted lookup"
     );
+    // `ControlService::memory_authority` ordering parity with `authorize_space_write`:
+    // 1. Tainted foreign-pinned run targeting another project -> `CrossSpaceTainted`
+    //    (before `SpaceReadOnly` and before `project_root` mismatch).
+    // 2. Untainted foreign-pinned run targeting `shared` -> `SpaceReadOnly`.
+    // 3. Untainted member targeting an `Archived` Space -> `SpaceReadOnly` (not `ResourceNotFound`).
+    let other_project = FolderRef {
+        space_id: shared.space.id.clone(),
+        folder_id: FolderId::from_bytes([19; 16]),
+    };
+    let tainted_foreign_mem_auth = ctx
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xCC; 16]),
+            personal_space.id.clone(),
+            ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap();
+    tainted_foreign_mem_auth.taint().mark_external_read();
+    let tainted_mem_err = plane
+        .inspect_memory_target(
+            AccountContext::new(tainted_foreign_mem_auth, budget()),
+            MemoryTarget::Project {
+                folder: other_project.clone(),
+            },
+            "notes".into(),
+        )
+        .await;
+    assert!(
+        matches!(
+            tainted_mem_err,
+            Err(PortError::Domain(DomainError::CrossSpaceTainted))
+        ),
+        "tainted foreign-pinned inspect_memory_target must fail CrossSpaceTainted before SpaceReadOnly, got {tainted_mem_err:?}"
+    );
+    let untainted_foreign_mem_auth = ctx
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xCD; 16]),
+            personal_space.id.clone(),
+            ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap();
+    let untainted_foreign_mem_err = plane
+        .inspect_memory_target(
+            AccountContext::new(untainted_foreign_mem_auth, budget()),
+            MemoryTarget::Project {
+                folder: project.clone(),
+            },
+            "notes".into(),
+        )
+        .await;
+    assert!(
+        matches!(
+            untainted_foreign_mem_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "untainted foreign-pinned inspect_memory_target must fail SpaceReadOnly, got {untainted_foreign_mem_err:?}"
+    );
+    {
+        let mut entries = fixture.catalog.entries.lock().unwrap();
+        if let Some(entry) = entries.get_mut(&shared.space.id) {
+            entry.2.space.lifecycle = SpaceLifecycle::Archived;
+        }
+    }
+    let archived_mem_err = plane
+        .inspect_memory_target(
+            ctx.clone(),
+            MemoryTarget::Project {
+                folder: project.clone(),
+            },
+            "notes".into(),
+        )
+        .await;
+    assert!(
+        matches!(
+            archived_mem_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "inspect_memory_target on Archived Space must fail SpaceReadOnly, got {archived_mem_err:?}"
+    );
+
     control
         .logout(evidence(AuthEvidenceKind::Session, token.expose()))
         .await

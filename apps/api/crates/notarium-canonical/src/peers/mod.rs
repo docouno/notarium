@@ -4189,6 +4189,21 @@ fn validate_settlement_room(
 }
 
 impl CollabSettlementActor {
+    fn authorize_space(&self, space: &Space) -> Result<(), PortError> {
+        match self {
+            Self::Writer(auth) => {
+                auth.authorize_space_write(space)?;
+            }
+            Self::Recovery { authority } => {
+                authority.require(ServicePurpose::CollabRecovery)?;
+                if space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn authorize_resource(&self, facts: &ResourceFacts) -> Result<(), PortError> {
         match self {
             Self::Writer(auth) => {
@@ -4370,6 +4385,7 @@ async fn settle_and_update_collab_session(
         required_semantic_cut: None,
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
+                settlement.actor.authorize_space(&item_ctx.space)?;
                 let head = load_note_head_row_tx(tx, &scope_cl.space_id, &note).await?;
                 if head.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
@@ -4694,6 +4710,7 @@ impl RoomCarrierTransition {
                 Box::pin(async move {
                     let srec = load_space_record(tx, &scope.space_id).await?;
                     srec.scope.check(&scope)?;
+                    actor.authorize_space(&srec.space)?;
                     let head = load_note_head_row_tx(tx, &scope.space_id, &note).await?;
                     if head.lifecycle != Lifecycle::Active
                         || is_note_purge_fenced_tx(tx, &scope.space_id, note.as_str()).await?
