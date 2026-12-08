@@ -1142,7 +1142,7 @@ async fn space_delivery<'engine>(
     );
     let mut head_retries = 0usize;
     while wait_event_publication(engine, generation).await? {
-        let live = engine.live_handle(ctx.scope())?;
+        let live = engine.live_handle_async(ctx.scope(), &ctx.budget).await?;
         let mut permit = live.read(&ctx.budget).await?;
         if lifecycle_closing {
             can_view_lifecycle_entry(ctx, &permit)?;
@@ -1302,7 +1302,11 @@ async fn transport_refresh<'engine>(
     requested: Option<SpaceSeq>,
 ) -> Result<Option<EventDelivery<'engine>>, PortError> {
     while wait_event_publication(engine, generation).await? {
-        let permit = engine.live_handle(ctx.scope())?.read(&ctx.budget).await?;
+        let permit = engine
+            .live_handle_async(ctx.scope(), &ctx.budget)
+            .await?
+            .read(&ctx.budget)
+            .await?;
         can_view_entry(ctx, &permit)?;
         let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation)) else {
             continue;
@@ -1349,7 +1353,11 @@ async fn direct_refresh<'engine>(
                 return Ok(None);
             }
         }
-        let permit = engine.live_handle(ctx.scope())?.read(&ctx.budget).await?;
+        let permit = engine
+            .live_handle_async(ctx.scope(), &ctx.budget)
+            .await?
+            .read(&ctx.budget)
+            .await?;
         can_view_entry(ctx, &permit)?;
         if seq > permit.head() {
             return Ok(None);
@@ -1383,7 +1391,7 @@ async fn command_refresh<'engine>(
     let mut head_retries = 0usize;
     while wait_event_publication(engine, generation).await? {
         if let Some(proof) = &command.proof {
-            let live = engine.live_handle(ctx.scope())?;
+            let live = engine.live_handle_async(ctx.scope(), &ctx.budget).await?;
             let head = {
                 let permit = live.read(&ctx.budget).await?;
                 can_view_entry(ctx, &permit)?;
@@ -1553,7 +1561,7 @@ async fn board_delivery<'engine>(
         if notice.seq <= early_floor {
             resync_only = true;
         }
-        let live = engine.live_handle(&notice.scope)?;
+        let live = engine.live_handle_async(&notice.scope, &ctx.budget).await?;
         let (head, view, source, lazy_compute) = {
             let permit = live.read(&ctx.budget).await?;
             can_view_entry(ctx, &permit)?;

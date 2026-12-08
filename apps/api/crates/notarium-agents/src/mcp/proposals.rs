@@ -178,7 +178,6 @@ async fn admit_proposal_targets(
             note_tools::preflight_proposal(call, planning, call.tool, args).await
         }
         ToolName::CreateNote | ToolName::CreateNotes => {
-            note_tools::preflight_proposal(call, planning, call.tool, args).await?;
             let handle = args["project"]
                 .as_str()
                 .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
@@ -356,9 +355,12 @@ pub(super) async fn prepare(
     binding: &PersonalToolInvocation,
     call_id: &CommandKey,
     args: Value,
+    prebound_exceeded: bool,
 ) -> Result<Draft, PortError> {
     personal_source(call, binding).await?;
-    validate_proposal_size_prebound(call.tool, &args)?;
+    if prebound_exceeded {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
     let owner = call
         .registry
         .control
@@ -899,44 +901,38 @@ pub(super) fn reversible(tool: ToolName) -> bool {
     )
 }
 
-fn validate_reversible_input(tool: ToolName, args: &Value) -> Result<(), PortError> {
+pub(super) enum ProposalDecision {
+    Direct,
+    Proposal { prebound_exceeded: bool },
+}
+
+fn validate_reversible_input(tool: ToolName, args: &Value) -> Result<bool, PortError> {
+    if matches!(
+        tool,
+        ToolName::CreateNote | ToolName::CreateNotes | ToolName::RememberAboutProject
+    ) {
+        let project = args["project"]
+            .as_str()
+            .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
+        let _ = session::project_handle(project)?;
+    }
     match tool {
         ToolName::CreateNote
         | ToolName::CreateNotes
         | ToolName::EditNote
         | ToolName::DeleteNote
         | ToolName::MoveNote
-        | ToolName::RenameNote => {
-            note_tools::validate_proposal_input(tool, args)?;
-            Ok(())
-        }
+        | ToolName::RenameNote => note_tools::validate_proposal_input(tool, args),
         ToolName::Link | ToolName::LinkMany => {
             organize::validate_link_proposal_input(tool, args)?;
-            Ok(())
-        }
-        ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
-            let _ = MemoryArgs::parse(args.clone())?;
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-fn validate_proposal_size_prebound(tool: ToolName, args: &Value) -> Result<(), PortError> {
-    match tool {
-        ToolName::CreateNote | ToolName::CreateNotes => {
-            note_tools::validate_proposal_size_prebound(tool, args)
+            Ok(false)
         }
         ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
             let parsed = MemoryArgs::parse(args.clone())?;
-            if parsed.serialized_payload_len()?
-                > notarium_core::ports::AppendChat::MAX_STRUCTURED_BODY_BYTES - 256
-            {
-                return Err(invalid(ValidationReason::BudgetExceeded));
-            }
-            Ok(())
+            Ok(parsed.serialized_payload_len()?
+                > notarium_core::ports::AppendChat::MAX_STRUCTURED_BODY_BYTES - 256)
         }
-        _ => Ok(()),
+        _ => Ok(false),
     }
 }
 
@@ -944,9 +940,9 @@ pub(super) async fn needs_proposal(
     call: &ToolCallContext<'_>,
     binding: &PersonalToolInvocation,
     args: &Value,
-) -> Result<bool, PortError> {
+) -> Result<ProposalDecision, PortError> {
     if !reversible(call.tool) {
-        return Ok(false);
+        return Ok(ProposalDecision::Direct);
     }
     // Only chats anchored in a Personal Space can emit ProposedDiffs. Checking
     // the source Space kind before resolving any foreign target prevents a
@@ -959,14 +955,14 @@ pub(super) async fn needs_proposal(
         .await?;
     binding.source.check(&source_space.history)?;
     if source_space.space.kind != SpaceKind::Personal {
-        return Ok(false);
+        return Ok(ProposalDecision::Direct);
     }
-    // Validate pure semantic argument syntax before resolving any foreign
-    // note or project handle so invalid calls cannot distinguish missing vs
-    // existing cross-space targets without tainting.
-    validate_reversible_input(call.tool, args)?;
+    // Validate pure semantic argument syntax in a single pass before resolving
+    // any foreign note or project handle so invalid calls cannot distinguish
+    // missing vs existing cross-space targets without tainting.
+    let prebound_exceeded = validate_reversible_input(call.tool, args)?;
     if call.auth.taint().is_tainted() {
-        return Ok(true);
+        return Ok(ProposalDecision::Proposal { prebound_exceeded });
     }
     let pin = call
         .auth
@@ -974,42 +970,27 @@ pub(super) async fn needs_proposal(
         .ok_or_else(|| invalid(ValidationReason::InvalidAuthority))?;
     let external = |space: &SpaceId| pin != space;
     let result = match call.tool {
-        ToolName::CreateNote | ToolName::CreateNotes => {
+        ToolName::CreateNote | ToolName::CreateNotes | ToolName::RememberAboutProject => {
             let project = args["project"]
                 .as_str()
                 .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
-            let (_, is_foreign) = precheck_project_proposal_space(
-                call,
-                project,
-                Some(notarium_core::classes::DocClass::UserDoc),
-            )
-            .await?;
-            if is_foreign {
-                true
+            let (space_slug, _) = session::project_handle(project)?;
+            let pin_slug = if pin == &binding.source.space_id {
+                source_space.slug.clone()
             } else {
-                let project = session::resolve_project(call, project).await?;
-                external(&project.folder.space_id)
-            }
-        }
-        ToolName::RememberAboutProject => {
-            let parsed = MemoryArgs::parse(args.clone())?;
-            let project = args["project"]
-                .as_str()
-                .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
-            let (_, is_foreign) = precheck_project_proposal_space(
-                call,
-                project,
-                parsed
-                    .has_version_token()
-                    .then_some(notarium_core::classes::DocClass::AgentMemory),
-            )
-            .await?;
-            if is_foreign {
-                true
-            } else {
-                let project = session::resolve_project(call, project).await?;
-                external(&project.folder.space_id)
-            }
+                call.registry
+                    .catalog
+                    .space(call.budget(), pin.clone())
+                    .await?
+                    .slug
+            };
+            // Compare strictly against the caller's own primary Space slug so
+            // non-primary slugs enter `proposals::prepare` uniformly without
+            // probing foreign Space existence/consent before `prebound_exceeded`,
+            // while primary-Space direct writes skip `session::resolve_project`
+            // (preserving same-key replay after project rename or trash).
+            notarium_syntax::unicode::lookup_key(&pin_slug)
+                != notarium_syntax::unicode::lookup_key(space_slug)
         }
         ToolName::EditNote
         | ToolName::DeleteNote
@@ -1053,7 +1034,7 @@ pub(super) async fn needs_proposal(
                                                         .contains(&located.facts.class)
                                             });
                                 if writable {
-                                    return Ok(true);
+                                    return Ok(ProposalDecision::Proposal { prebound_exceeded });
                                 }
                             }
                             Err(error) if corpus::hidden(&error) => (),
@@ -1069,7 +1050,11 @@ pub(super) async fn needs_proposal(
         }
         _ => false,
     };
-    Ok(result || call.auth.taint().is_tainted())
+    if result || call.auth.taint().is_tainted() {
+        Ok(ProposalDecision::Proposal { prebound_exceeded })
+    } else {
+        Ok(ProposalDecision::Direct)
+    }
 }
 
 pub(super) async fn personal_source(

@@ -5845,6 +5845,76 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             "pg={pg}: InAppProvider replay must preserve project-root destination even after self-named subfolder creation"
         );
 
+        // (e) Untainted Personal-chat direct primary `create_note` must NOT call
+        //     `session::resolve_project` in `needs_proposal`, so a same-key retry
+        //     after renaming the primary project still succeeds via journaled
+        //     `create_project` identity.
+        let rename_proj_id =
+            FolderId::from_bytes([0xD8, 138, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        fixture
+            .canonical
+            .create_folder(CreateFolderSpec {
+                scope: personal.scope().clone(),
+                active_epoch: personal_rec.active_epoch,
+                folder_id: rename_proj_id.clone(),
+                parent: Some(personal_rec.root_folder_id.clone()),
+                slug: "ephemeral-rename-proj".into(),
+                display_name: "Ephemeral Rename Proj".into(),
+                is_project: true,
+                project_slug: Some("ephemeral-rename-proj".into()),
+                actor: actor.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        let rename_proj_handle = format!("{}/ephemeral-rename-proj", personal_rec.slug);
+        let rename_replay_args = json!({
+            "project": rename_proj_handle,
+            "title": "Primary Replay After Project Rename",
+            "body": "Must succeed via journaled project id even after rename_project",
+        });
+        fixture.projections.fail_next_create_note_not_committed();
+        let rename_attempt1 = local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(witness_auth.clone(), 138),
+                prop_binding_1.clone(),
+                "create_note",
+                rename_replay_args.clone(),
+            )
+            .await;
+        assert!(
+            rename_attempt1.is_err(),
+            "pg={pg}: first personal direct create_note attempt must fail NotCommitted"
+        );
+        local
+            .registry
+            .call_tool_with_egress_for_test(
+                make_w_ctx(witness_auth.clone(), 139),
+                "rename_project",
+                json!({
+                    "project": format!("{}/ephemeral-rename-proj", personal_rec.slug),
+                    "displayName": "Ephemeral Renamed Proj",
+                    "slug": "ephemeral-renamed-proj",
+                }),
+            )
+            .await
+            .expect("rename_project on primary project must succeed");
+        let rename_attempt2 = local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(witness_auth.clone(), 138),
+                prop_binding_1.clone(),
+                "create_note",
+                rename_replay_args,
+            )
+            .await
+            .expect("personal direct create_note same-key retry must succeed after primary project rename");
+        assert_eq!(
+            rename_attempt2.structured_content["outcome"],
+            json!("created")
+        );
+
         // (f2) `project_root`-pinned secondary foreign Space is stripped by
         //      `for_in_app_provider` before catalog access (`ResourceNotFound`,
         //      zero taint, NO `space_projects` witness), whereas an unpinned
@@ -8362,46 +8432,110 @@ async fn exercise_ability_egress_step_6_to_7(
     inst_prop_run_id: &AgentRunId,
     inst_prop_binding: &notarium_agents::mcp::PersonalToolInvocation,
 ) {
-    // 6a. `CreateNote` normalized proposal prebound on an untainted foreign
-    //     target: body > 261_888 bytes fails `BudgetExceeded` before resolving
-    //     the foreign project slug (0 external taint, 0 egress).
-    let foreign_proj_handle = format!("{consented_shared_slug}/nonexistent-project-oracle-check");
-    let cn_prebound_auth = skill_human
-        .auth()
-        .for_agent_run(
-            inst_prop_run_id.clone(),
-            personal.scope().space_id.clone(),
-            ChatAudience::Personal,
-            skill_human.auth().spaces().clone(),
-        )
-        .unwrap();
-    let (cn_prebound_err, cn_prebound_egress) = *local
-        .registry
-        .call_personal_tool_with_egress_for_test(
-            ability_probe_ctx(local, cn_prebound_auth.clone(), 119),
-            inst_prop_binding.clone(),
-            "create_note",
+    // 6a. Proposal size prebound on an untainted Personal chat MUST treat all
+    //     non-primary Space slugs uniformly (consented foreign vs nonexistent Space)
+    //     with `BudgetExceeded` (0 external taint, 0 egress — zero cross-Space
+    //     slug/consent oracle), covering oversized `create_note` body, oversized
+    //     `create_note` `links` (`toTitle`), and oversized `remember_about_project`.
+    let huge_link_title = "\u{4E2D}".repeat(950);
+    let huge_create_links: Vec<Value> = (0..95)
+        .map(|i| {
             json!({
-                "project": foreign_proj_handle,
+                "relation": "mentions",
+                "toTitle": format!("{huge_link_title}-{i}"),
+            })
+        })
+        .collect();
+    for (idx, tool, target_space_slug, args) in [
+        (
+            0u8,
+            "create_note",
+            consented_shared_slug,
+            json!({
+                "project": format!("{consented_shared_slug}/nonexistent-project-oracle-check"),
                 "title": "Oversized Foreign Proposal",
                 "body": "x".repeat(262_000),
             }),
-        )
-        .await
-        .err()
-        .expect("oversized foreign create_note proposal must fail BudgetExceeded prebound");
-    assert!(
-        matches!(
-            cn_prebound_err,
-            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-                if diagnostic.reason == ValidationReason::BudgetExceeded
         ),
-        "pg={pg}: oversized foreign create_note proposal must fail BudgetExceeded prebound, got {cn_prebound_err:?}"
-    );
-    assert!(
-        cn_prebound_egress.is_empty() && !cn_prebound_auth.taint().has_external_read(),
-        "pg={pg}: proposal-prebound BudgetExceeded must leave egress empty and avoid external taint, got {cn_prebound_egress:?}"
-    );
+        (
+            1u8,
+            "create_note",
+            "nonexistent-space-oracle-zzz",
+            json!({
+                "project": "nonexistent-space-oracle-zzz/nonexistent-project-oracle-check",
+                "title": "Oversized Nonexistent Space Proposal",
+                "body": "x".repeat(262_000),
+            }),
+        ),
+        (
+            2u8,
+            "create_note",
+            consented_shared_slug,
+            json!({
+                "project": format!("{consented_shared_slug}/nonexistent-project-oracle-check"),
+                "title": "Oversized Links Foreign Proposal",
+                "body": "ok",
+                "links": huge_create_links,
+            }),
+        ),
+        (
+            3u8,
+            "remember_about_project",
+            consented_shared_slug,
+            json!({
+                "project": format!("{consented_shared_slug}/nonexistent-project-oracle-check"),
+                "observation": "x".repeat(262_000),
+                "versionToken": RevisionId::from_bytes([0xAB; 16]),
+            }),
+        ),
+        (
+            4u8,
+            "remember_about_project",
+            "nonexistent-space-oracle-zzz",
+            json!({
+                "project": "nonexistent-space-oracle-zzz/nonexistent-project-oracle-check",
+                "observation": "x".repeat(262_000),
+                "versionToken": RevisionId::from_bytes([0xAB; 16]),
+            }),
+        ),
+    ]
+    .into_iter()
+    {
+        let cn_prebound_auth = skill_human
+            .auth()
+            .for_agent_run(
+                inst_prop_run_id.clone(),
+                personal.scope().space_id.clone(),
+                ChatAudience::Personal,
+                skill_human.auth().spaces().clone(),
+            )
+            .unwrap();
+        let (cn_prebound_err, cn_prebound_egress) = *local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                ability_probe_ctx(local, cn_prebound_auth.clone(), 119 + idx),
+                inst_prop_binding.clone(),
+                tool,
+                args,
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| {
+                panic!("pg={pg}: oversized {tool} on {target_space_slug} must fail BudgetExceeded")
+            });
+        assert!(
+            matches!(
+                cn_prebound_err,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::BudgetExceeded
+            ),
+            "pg={pg}: oversized {tool} on {target_space_slug} must fail BudgetExceeded prebound, got {cn_prebound_err:?}"
+        );
+        assert!(
+            cn_prebound_egress.is_empty() && !cn_prebound_auth.taint().has_external_read(),
+            "pg={pg}: proposal-prebound BudgetExceeded ({tool} on {target_space_slug}) must leave egress empty and avoid external taint, got {cn_prebound_egress:?}"
+        );
+    }
 
     // 6b. `LinkMany` proposal post-plan `BudgetExceeded`: args JSON stays under
     //     261_888 bytes (~246 KiB), passes input prebound, plans item 0 (a

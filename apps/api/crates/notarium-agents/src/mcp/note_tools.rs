@@ -23,7 +23,7 @@ mod proposal;
 pub(super) use create::{batch_operational_error, post_commit_error};
 pub(super) use proposal::{
     PreparedNoteAction, apply_proposal, describe_proposal, plan_proposal, preflight_proposal,
-    preview_proposal, validate_proposal_input, validate_proposal_size_prebound,
+    preview_proposal, validate_proposal_input,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -751,6 +751,35 @@ pub(super) async fn resolve_create_path_suffix(
     let raw_count = segment_count(raw_path)?;
     let stripped_count = segment_count(&stripped)?;
     let prefix_count = raw_count.saturating_sub(stripped_count);
+    if prefix_count == 0 {
+        return Ok(stripped);
+    }
+    // Fast 1-RPC precheck: live folder existence is prefix-closed under
+    // `project_id`, so `raw_matched >= prefix_count` cannot hold unless the
+    // matched prefix itself exists live under `project_id`.
+    let matched_prefix = raw_path
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .take(usize::from(prefix_count))
+        .collect::<Vec<_>>()
+        .join("/");
+    let expected_prefix = corpus::join_folder_path(live_path, &matched_prefix);
+    let prefix_live = call
+        .registry
+        .engine
+        .resolve_folder_path(
+            call.refresh_space(scope)?,
+            Some(project_id.clone()),
+            matched_prefix,
+        )
+        .await?
+        .is_some_and(|folder| corpus::same_folder_path(&folder.path, &expected_prefix));
+    if !prefix_live {
+        return Ok(stripped);
+    }
+    if stripped.is_empty() {
+        return Ok(raw_path.to_owned());
+    }
     let (_, raw_tail) =
         corpus::resolve_nearest_live_folder(call, scope, Some(project_id.clone()), raw_path)
             .await?;
@@ -758,15 +787,15 @@ pub(super) async fn resolve_create_path_suffix(
     if raw_missing == 0 {
         return Ok(raw_path.to_owned());
     }
-    if stripped.is_empty() {
+    let raw_matched = raw_count.saturating_sub(raw_missing);
+    if raw_matched < prefix_count {
         return Ok(stripped);
     }
     let (_, stripped_tail) =
         corpus::resolve_nearest_live_folder(call, scope, Some(project_id.clone()), &stripped)
             .await?;
     let stripped_missing = segment_count(&stripped_tail)?;
-    let raw_matched = raw_count.saturating_sub(raw_missing);
-    if raw_matched >= prefix_count && raw_missing <= stripped_missing {
+    if raw_missing <= stripped_missing {
         Ok(raw_path.to_owned())
     } else {
         Ok(stripped)

@@ -1229,6 +1229,217 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
     .await
     .unwrap();
 
+    // Project-scoped Keeper under Space-wide provider consent MUST be able to read
+    // its approved Space-scoped `Skill` note via `get_note` and `get_ability`
+    // (`corpus::note_policy` delegates to `ClassifiedMetadata::can_view(scope.auth())`),
+    // while still rejecting unapproved Space-scoped `Skill` notes and out-of-project `UserDoc` notes.
+    let keeper_proj_id = FolderId::from_bytes([210; 16]);
+    let shared_space_rec = fixture
+        .canonical
+        .read_space(&shared.history.space_id)
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: shared.history.clone(),
+            active_epoch: shared_space_rec.active_epoch,
+            folder_id: keeper_proj_id.clone(),
+            parent: Some(shared_space_rec.root_folder_id.clone()),
+            slug: "keeper-scoped-proj".into(),
+            display_name: "Keeper Scoped Proj".into(),
+            is_project: true,
+            project_slug: Some("keeper-scoped-proj".into()),
+            actor: admin_refreshed.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let outside_user_doc = NoteId::from_bytes([211; 16]);
+    fixture
+        .canonical
+        .create_note_at(
+            shared_write_ctx.clone(),
+            notarium_core::ports::Mutation {
+                identity: CommandIdentity {
+                    scope: shared_write_ctx.scope().clone(),
+                    actor: shared_write_ctx.auth().principal().clone(),
+                    key: CommandKey::from_bytes([211; 16]),
+                    hash: ContentDigest::from_bytes([211; 32]),
+                },
+                preconditions: notarium_core::ports::Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: outside_user_doc.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: String::new(),
+                    },
+                    slug: "outside-keeper-project".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "---\ntitle: Outside Project\n---\n\nOut-of-project doc.\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let keeper_proj_ref = FolderRef {
+        space_id: shared.history.space_id.clone(),
+        folder_id: keeper_proj_id,
+    };
+    let proj_approval = fixture
+        .control
+        .schedule_ability_candidate(
+            admin_refreshed.clone(),
+            ScheduleAbilitySelection {
+                space: shared.history.space_id.clone(),
+                project: Some(keeper_proj_ref.clone()),
+                role: AbilityIdentity::Note {
+                    note: NoteRef {
+                        space_id: shared.history.space_id.clone(),
+                        note_id: slug_role_note.clone(),
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let proj_schedule_id = ScheduleId::from_bytes([210; 16]);
+    let created_proj_sched = fixture
+        .control
+        .create_schedule(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &admin_refreshed, 212).await,
+                input: CreateSchedule {
+                    id: proj_schedule_id.clone(),
+                    definition: ScheduleDefinition {
+                        space: shared.history.space_id.clone(),
+                        project: Some(keeper_proj_ref.clone()),
+                        title: "Project-Scoped Space-Skill Keeper".into(),
+                        init_prompt: "Run project review.".into(),
+                        cron: "0 0 * * * *".into(),
+                        timezone: "UTC".into(),
+                        approved_role: proj_approval.approved_role.clone(),
+                        limits: notarium_core::ports::control::RunLimits::default(),
+                    },
+                    approved_skills: proj_approval.approved_skills.clone(),
+                    next_slot: slot1,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let ScheduleClaim::Claimed {
+        context: proj_keeper_ctx,
+        ..
+    } = fixture
+        .control
+        .claim_schedule(
+            sched_maint.clone(),
+            ClaimSchedule {
+                schedule: proj_schedule_id,
+                slot: slot1,
+                current_role: proj_approval.approved_role.clone(),
+                expected: created_proj_sched.value.revision,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected project-scoped keeper claim to succeed with approved Space-scoped role");
+    };
+    let proj_keeper_acc = AccountContext::new(proj_keeper_ctx.auth().clone(), budget());
+    let proj_keeper_target = EgressTarget::InAppProvider {
+        provider: local.resource.id.clone(),
+        model: local.model.clone(),
+        primary_project: Some(keeper_proj_ref),
+    };
+    let keeper_note_read = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: proj_keeper_acc.clone(),
+                target: proj_keeper_target.clone(),
+                request_key: CommandKey::from_bytes([
+                    196, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "get_note",
+            json!({ "ref": slug_role_note }),
+        )
+        .await
+        .expect("project-scoped Keeper must read approved Space-scoped Skill via get_note")
+        .structured_content;
+    assert!(
+        keeper_note_read["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("Slug-linked role.")),
+        "unexpected get_note content for project-scoped Keeper reading approved Space Skill: {keeper_note_read}"
+    );
+    let keeper_ability_read = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: proj_keeper_acc.clone(),
+                target: proj_keeper_target.clone(),
+                request_key: CommandKey::from_bytes([
+                    196, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                ]),
+            },
+            "get_ability",
+            json!({ "ref": format!("note:{}:{}", shared.history.space_id, slug_role_note) }),
+        )
+        .await
+        .expect("project-scoped Keeper must read approved Space-scoped Skill via get_ability")
+        .structured_content;
+    assert_eq!(keeper_ability_read["name"], "slug-reviewer");
+    let unapproved_skill_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: proj_keeper_acc.clone(),
+                target: proj_keeper_target.clone(),
+                request_key: CommandKey::from_bytes([
+                    196, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                ]),
+            },
+            "get_note",
+            json!({ "ref": bare_role_note }),
+        )
+        .await;
+    assert!(
+        matches!(
+            unapproved_skill_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "project-scoped Keeper must not read unapproved Space-scoped Skill: {:?}",
+        unapproved_skill_err.err()
+    );
+    let outside_doc_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: proj_keeper_acc,
+                target: proj_keeper_target,
+                request_key: CommandKey::from_bytes([
+                    196, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,
+                ]),
+            },
+            "get_note",
+            json!({ "ref": outside_user_doc }),
+        )
+        .await;
+    assert!(
+        matches!(
+            outside_doc_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "project-scoped Keeper must not read out-of-project UserDoc: {:?}",
+        outside_doc_err.err()
+    );
+
     // Edit the Instance role note -> Keeper runtime loader fails RoleModifiedReconsent
     // and next claim pauses the schedule with RoleChanged.
     call(

@@ -88,15 +88,17 @@ impl BoardMutationFactsProvider for ProjectionBoardPlanner {
             let (spec, auth_folder) = evaluate_move(&cut, &ctx, &intent, &deadline)?;
             #[cfg(any(test, feature = "test-support"))]
             engine.after_board_facts_for_test(&ctx).await;
-            let _permit = cut.check_live(
-                &engine,
-                &ctx,
-                cutoff,
-                [(&spec.view, spec.groups.as_slice())],
-                std::iter::once(&intent.note),
-                auth_folder.iter(),
-                &deadline,
-            )?;
+            let _permit = cut
+                .check_live(
+                    &engine,
+                    &ctx,
+                    cutoff,
+                    [(&spec.view, spec.groups.as_slice())],
+                    std::iter::once(&intent.note),
+                    auth_folder.iter(),
+                    &deadline,
+                )
+                .await?;
             Ok(BoardMoveFacts::attest(authority, spec))
         })
     }

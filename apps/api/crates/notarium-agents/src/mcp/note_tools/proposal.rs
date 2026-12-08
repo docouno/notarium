@@ -1314,46 +1314,37 @@ impl Destination {
 
 /// Validate pure note-tool proposal argument syntax without touching canonical
 /// or catalog state. Runs before proposal target resolution so malformed inputs
-/// cannot distinguish missing vs existing foreign targets.
+/// cannot distinguish missing vs existing foreign targets. Returns `Ok(true)`
+/// when a `CreateNote` / `CreateNotes` normalized carrier exceeds the chat
+/// proposal envelope lower bound (enforced only if routed to a proposal).
 pub(in crate::mcp) fn validate_proposal_input(
     tool: ToolName,
     args: &Value,
-) -> Result<(), PortError> {
+) -> Result<bool, PortError> {
     match tool {
         ToolName::CreateNote | ToolName::CreateNotes => {
-            create::proposal::preflight_input(tool, args)
+            create::proposal::validate_create_input(tool, args)
         }
         ToolName::EditNote => {
             let input: EditInput = decode(args.clone())?;
-            input.validate()
+            input.validate()?;
+            Ok(false)
         }
         ToolName::DeleteNote => {
             let _: NoteInput = decode(args.clone())?;
-            Ok(())
+            Ok(false)
         }
         ToolName::RenameNote => {
             let input: RenameInput = decode(args.clone())?;
             let _ = validated_title(&input.title)?;
-            Ok(())
+            Ok(false)
         }
         ToolName::MoveNote => {
             let input: MoveInput = decode(args.clone())?;
             let _ = clean_path(&input.to_folder)?;
-            Ok(())
+            Ok(false)
         }
         _ => Err(invalid(ValidationReason::InvalidQuery)),
-    }
-}
-
-pub(in crate::mcp) fn validate_proposal_size_prebound(
-    tool: ToolName,
-    args: &Value,
-) -> Result<(), PortError> {
-    match tool {
-        ToolName::CreateNote | ToolName::CreateNotes => {
-            create::proposal::preflight_proposal_size(tool, args)
-        }
-        _ => Ok(()),
     }
 }
 
@@ -1366,10 +1357,10 @@ pub(in crate::mcp) async fn preflight_proposal(
     tool: ToolName,
     args: &Value,
 ) -> Result<(), PortError> {
-    validate_proposal_input(tool, args)?;
     if tool != ToolName::MoveNote {
         return Ok(());
     }
+    let _ = validate_proposal_input(tool, args)?;
     let input: MoveInput = decode(args.clone())?;
     let raw_path = clean_path(&input.to_folder)?;
     let (provider_scope, note) = corpus::locate_note_preflight(provider, &input.target.note)

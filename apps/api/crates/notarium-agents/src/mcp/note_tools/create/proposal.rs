@@ -3,7 +3,8 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{ContentDigest, NoteId},
     model::HistoryScope,
-    ports::{Mutation, Preconditions},
+    patch::CarrierPatchPlan,
+    ports::{LinkTarget, Mutation, Preconditions},
     receipt::{CausalBasis, ReceiptSet},
 };
 use serde::{Deserialize, Serialize};
@@ -94,59 +95,71 @@ pub(in crate::mcp::note_tools) async fn describe(
     )
 }
 
-fn normalized_carrier_lower_bound(carrier: &str) -> Result<usize, PortError> {
-    serde_json::to_vec(carrier)
-        .map(|bytes| bytes.len())
-        .map_err(|_| invalid(ValidationReason::InvalidState))
+/// Exact JSON-escaped UTF-8 byte count of `text` (excluding surrounding quotes),
+/// matching `serde_json` string serialization without allocating.
+fn json_escaped_str_len(text: &str) -> usize {
+    text.bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2usize,
+            0x00..=0x1f => 6usize,
+            _ => 1usize,
+        })
+        .sum()
 }
 
-/// Validate pure create argument shape without applying proposal-only envelope
-/// size bounds so direct writes on the primary Space are never capped by the
-/// chat proposal envelope limit.
-pub(in crate::mcp::note_tools) fn preflight_input(
-    tool: ToolName,
-    args: &Value,
-) -> Result<(), PortError> {
-    match tool {
-        ToolName::CreateNote => {
-            let input: CreateInput = decode(args.clone())?;
-            let _ = super::validate_draft_syntax(&input.draft, input.folder_page)?;
-            Ok(())
-        }
-        ToolName::CreateNotes => {
-            let input: BatchInput = decode(args.clone())?;
-            let any_ready = input.notes.into_iter().any(|raw| {
-                decode::<super::NoteDraft>(raw)
-                    .and_then(|draft| super::validate_draft_syntax(&draft, false))
-                    .is_ok()
-            });
-            if !any_ready {
-                return Err(invalid(ValidationReason::InvalidQuery));
-            }
-            Ok(())
-        }
-        _ => Err(invalid(ValidationReason::InvalidQuery)),
+/// Zero-allocation lower bound on the JSON-serialized `ProposedDraft.carrier`
+/// bytes produced by applying `plan` to `draft.body` and splicing `draft.links`
+/// (with empty batch bindings, matching `prepare_carrier`).
+fn normalized_carrier_lower_bound(
+    draft: &super::NoteDraft,
+    plan: &CarrierPatchPlan,
+) -> Result<usize, PortError> {
+    let mut bytes = 2usize; // opening and closing JSON quotes
+    let mut cursor = 0usize;
+    for edit in &plan.edits {
+        let start = edit.bytes.0.start();
+        let end = edit.bytes.0.end();
+        let prefix = draft
+            .body
+            .get(cursor..start)
+            .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+        bytes = bytes
+            .saturating_add(json_escaped_str_len(prefix))
+            .saturating_add(json_escaped_str_len(&edit.replacement));
+        cursor = end;
     }
+    let tail = draft
+        .body
+        .get(cursor..)
+        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+    bytes = bytes.saturating_add(json_escaped_str_len(tail));
+    for link in &draft.links {
+        let target = match (link.to.as_deref(), link.to_title.as_deref()) {
+            (Some(raw), None) => LinkTarget::Note(NoteId::parse(raw)?),
+            (None, Some(title)) => LinkTarget::AuthoredName(title.trim().to_owned()),
+            _ => return Err(invalid(ValidationReason::InvalidQuery)),
+        };
+        let line = crate::mcp::organize::format_link_line(&link.relation, &target, None)?;
+        bytes = bytes.saturating_add(json_escaped_str_len(&line));
+    }
+    Ok(bytes)
 }
 
-/// Enforce proposal-only envelope size lower bounds using normalized carriers
-/// (`finalize_document`, deduplicated tags, trimmed titles) before probing any
-/// target. In `CreateNotes`, rejected items shrink to a short error code, so
-/// only fail up-front when every syntax-valid draft individually exceeds the
-/// envelope limit.
-pub(in crate::mcp::note_tools) fn preflight_proposal_size(
+/// Validate pure create argument shape in a single pass and return whether the
+/// normalized carrier (including `draft.links`) exceeds the chat proposal
+/// envelope lower bound. Callers only enforce the returned `bool` when routing
+/// to a proposal, keeping direct primary-Space writes uncapped without double
+/// decoding or double `finalize_document`.
+pub(in crate::mcp::note_tools) fn validate_create_input(
     tool: ToolName,
     args: &Value,
-) -> Result<(), PortError> {
+) -> Result<bool, PortError> {
     let max_body = notarium_core::ports::AppendChat::MAX_STRUCTURED_BODY_BYTES - 256;
     match tool {
         ToolName::CreateNote => {
             let input: CreateInput = decode(args.clone())?;
-            let carrier = super::validate_draft_syntax(&input.draft, input.folder_page)?;
-            if normalized_carrier_lower_bound(&carrier)? > max_body {
-                return Err(invalid(ValidationReason::BudgetExceeded));
-            }
-            Ok(())
+            let plan = super::validate_draft_syntax(&input.draft, input.folder_page)?;
+            Ok(normalized_carrier_lower_bound(&input.draft, &plan)? > max_body)
         }
         ToolName::CreateNotes => {
             let input: BatchInput = decode(args.clone())?;
@@ -154,10 +167,10 @@ pub(in crate::mcp::note_tools) fn preflight_proposal_size(
             let mut any_fits = false;
             for raw in input.notes {
                 if let Ok(draft) = decode::<super::NoteDraft>(raw)
-                    && let Ok(carrier) = super::validate_draft_syntax(&draft, false)
+                    && let Ok(plan) = super::validate_draft_syntax(&draft, false)
                 {
                     any_valid = true;
-                    if normalized_carrier_lower_bound(&carrier)? <= max_body {
+                    if normalized_carrier_lower_bound(&draft, &plan)? <= max_body {
                         any_fits = true;
                         break;
                     }
@@ -166,10 +179,7 @@ pub(in crate::mcp::note_tools) fn preflight_proposal_size(
             if !any_valid {
                 return Err(invalid(ValidationReason::InvalidQuery));
             }
-            if !any_fits {
-                return Err(invalid(ValidationReason::BudgetExceeded));
-            }
-            Ok(())
+            Ok(!any_fits)
         }
         _ => Err(invalid(ValidationReason::InvalidQuery)),
     }

@@ -695,11 +695,19 @@ impl ToolRegistry {
 
         let mut result = async {
             if let Some(binding) = &personal
-                && Box::pin(proposals::needs_proposal(&call, binding, &args)).await?
+                && let proposals::ProposalDecision::Proposal { prebound_exceeded } =
+                    Box::pin(proposals::needs_proposal(&call, binding, &args)).await?
             {
-                let draft =
-                    box_tool(|| proposals::prepare(&mut call, binding, &ctx.request_key, args))
-                        .await?;
+                let draft = box_tool(|| {
+                    proposals::prepare(
+                        &mut call,
+                        binding,
+                        &ctx.request_key,
+                        args,
+                        prebound_exceeded,
+                    )
+                })
+                .await?;
                 let proposed = McpToolResult::proposed(tool, draft, call.clone_egress())?;
                 return Ok(proposed);
             }

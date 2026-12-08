@@ -931,6 +931,44 @@ yPC8DpksHoMx+2Y=\n\
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
+    assert!(matches!(
+        store
+            .close_collab_session(
+                &make_budget(),
+                notarium_canonical::CloseCollabSession {
+                    scope: fallback_scope.clone(),
+                    note: collab_note_id.clone(),
+                    owner_id: Some("collab-archived-check".to_owned()),
+                    expected_lease: collab_session.lease_epoch,
+                    expected_lineage: collab_session.lineage_epoch,
+                    final_yrs_snapshot: Some(vec![4, 5, 6]),
+                    compacted_through_update_seq: Some(1),
+                    carrier_settlement: None,
+                    unchanged_carrier_digest: None,
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        store
+            .close_collab_session(
+                &make_budget(),
+                notarium_canonical::CloseCollabSession {
+                    scope: fallback_scope.clone(),
+                    note: collab_note_id.clone(),
+                    owner_id: Some("collab-archived-check".to_owned()),
+                    expected_lease: collab_session.lease_epoch,
+                    expected_lineage: collab_session.lineage_epoch,
+                    final_yrs_snapshot: None,
+                    compacted_through_update_seq: None,
+                    carrier_settlement: None,
+                    unchanged_carrier_digest: None,
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
     assert_eq!(
         store
             .read_space(&fallback_scope.space_id)
@@ -1072,7 +1110,7 @@ yPC8DpksHoMx+2Y=\n\
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::InvalidRange
     ));
-    store
+    let checkpointed = store
         .checkpoint_collab_session(
             &make_budget(),
             notarium_canonical::CheckpointCollabSession {
@@ -1089,6 +1127,23 @@ yPC8DpksHoMx+2Y=\n\
         )
         .await
         .expect("snapshot-only checkpoint_collab_session must succeed after Space reactivation");
+    store
+        .close_collab_session(
+            &make_budget(),
+            notarium_canonical::CloseCollabSession {
+                scope: fallback_scope.clone(),
+                note: collab_note_id.clone(),
+                owner_id: Some("collab-archived-check".to_owned()),
+                expected_lease: checkpointed.lease_epoch,
+                expected_lineage: checkpointed.lineage_epoch,
+                final_yrs_snapshot: None,
+                compacted_through_update_seq: None,
+                carrier_settlement: None,
+                unchanged_carrier_digest: None,
+            },
+        )
+        .await
+        .expect("close_collab_session must succeed after Space reactivation");
     store
         .heartbeat_job_lease(
             &make_budget(),

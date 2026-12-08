@@ -287,6 +287,9 @@ impl ClassifiedMetadata {
     pub fn in_project(&self, project: &FolderRef) -> bool {
         self.facts.in_project(project)
     }
+    pub fn can_view(&self, auth: &EngineAuthContext) -> DomainResult<()> {
+        self.facts.can_view(auth)
+    }
     pub fn listing(&self, auth: &EngineAuthContext) -> DomainResult<ListedDocument> {
         if self.facts.is_purged(self.lifecycle) {
             return Err(DomainError::ResourceNotFound);

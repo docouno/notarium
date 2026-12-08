@@ -274,22 +274,9 @@ async fn note_policy(
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let Some(grant) = call.auth.spaces().get(&scope.scope().space_id) else {
-        return Err(DomainError::ResourceNotFound.into());
-    };
-    if !grant.read_classes.contains(&metadata.class())
-        || !grant.read_classes.contains(&metadata.current_class())
-    {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    if let Some(root) = &grant.project_root
-        && !metadata.in_project(&FolderRef {
-            space_id: scope.scope().space_id.clone(),
-            folder_id: root.clone(),
-        })
-    {
-        return Err(DomainError::ResourceNotFound.into());
-    }
+    metadata
+        .can_view(scope.auth())
+        .map_err(|err| call.collapse_hidden(err.into()))?;
     let admitted = source_policy(call, scope, |project| metadata.in_project(project))
         .await
         .map_err(|err| call.collapse_hidden(err))?;

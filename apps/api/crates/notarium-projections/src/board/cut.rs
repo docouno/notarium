@@ -840,7 +840,7 @@ impl BoardCut {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn check_live<'a>(
+    pub(super) async fn check_live<'a>(
         &self,
         engine: &ProjectionEngine,
         ctx: &SpaceContext,
@@ -850,9 +850,18 @@ impl BoardCut {
         auth_folders: impl IntoIterator<Item = &'a FolderId>,
         deadline: &PlannerDeadline,
     ) -> Result<LiveReadPermit, PortError> {
-        deadline.check()?;
-        let permit = engine.live_handle(&self.scope)?.try_read()?;
-        let _admission = engine.admit_delivery(crate::runtime::DeliveryAdmission::Current)?;
+        let mut budget = ctx.budget.clone();
+        budget.remaining = deadline.remaining()?;
+        let live = engine.live_handle_async(&self.scope, &budget).await?;
+        budget.remaining = deadline.remaining()?;
+        let (permit, _admission) = engine
+            .finalize_delivery(
+                &live,
+                &budget,
+                crate::runtime::DeliveryAdmission::Current,
+                None,
+            )
+            .await?;
         if permit.space().lifecycle != SpaceLifecycle::Active {
             return Err(DomainError::ResourceNotFound.into());
         }
@@ -1727,7 +1736,8 @@ mod tests {
                 std::iter::once(&moved_id),
                 std::iter::empty(),
                 &deadline,
-            ),
+            )
+            .await,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ));
 
@@ -1760,7 +1770,8 @@ mod tests {
                 std::iter::once(&purged_id),
                 std::iter::empty(),
                 &deadline,
-            ),
+            )
+            .await,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ));
 
@@ -1776,7 +1787,8 @@ mod tests {
                 std::iter::empty(),
                 std::iter::empty(),
                 &deadline,
-            ),
+            )
+            .await,
             Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                 if diagnostic.reason == ValidationReason::NotReady
         ));

@@ -7,7 +7,7 @@ use notarium_core::{
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::{CommandKey, ContentDigest, FolderId, NoteId},
     model::{FolderRef, HistoryScope, Lifecycle, PathTarget},
-    patch::CarrierEditOrigin,
+    patch::{CarrierEditOrigin, CarrierPatchPlan},
     ports::{Committed, EditNote, LinkTarget, Mutation, NoteRevision, Preconditions, SpaceContext},
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
     span::ByteSpan,
@@ -281,7 +281,10 @@ async fn project_placement(
     })
 }
 
-fn validate_draft_syntax(draft: &NoteDraft, folder_page: bool) -> Result<String, PortError> {
+fn validate_draft_syntax(
+    draft: &NoteDraft,
+    folder_page: bool,
+) -> Result<CarrierPatchPlan, PortError> {
     if folder_page && draft.file_name.is_some() {
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
@@ -317,11 +320,10 @@ fn validate_draft_syntax(draft: &NoteDraft, folder_page: bool) -> Result<String,
         &NoteId::from_bytes([1; 16]),
         &fields(draft, &title),
     )?;
-    let carrier = patch::apply(&draft.body, &plan)?;
     for link in &draft.links {
         organize::validate_link_args(link)?;
     }
-    Ok(carrier)
+    Ok(plan)
 }
 
 impl PreparedDraft {

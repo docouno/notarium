@@ -1323,7 +1323,6 @@ mod root_writeability_tests {
                 "flow verbatim tag",
                 "title: old\noptions: { a: !<tag:yaml.org,2002:str>}\n",
             ),
-            ("flow !!str,", "title: old\noptions: { a: !!str, b: 2 }\n"),
         ] {
             let splices = edit_nested_mapping(
                 doc,
@@ -1337,6 +1336,28 @@ mod root_writeability_tests {
             .unwrap_or_else(|err| panic!("{label}: unrelated key edit must succeed, got {err:?}"));
             assert!(!splices.is_empty(), "{label}: expected surgical splice");
         }
+        // Directly edit a sibling key inside `{ a: !!str, b: 2 }` so `cst()` validates
+        // the nested flow mapping and fails with `FmNotWritable` if `,` is swallowed.
+        let flow_comma_doc = "title: old\noptions: { a: !!str, b: 2 }\n";
+        let flow_comma_splices = edit_nested_mapping(
+            flow_comma_doc,
+            &[],
+            &[(
+                "options",
+                &[FieldEdit::Set {
+                    key: "b".into(),
+                    value: YamlValue::String("updated".into()),
+                }],
+            )],
+            "\n",
+        )
+        .unwrap_or_else(|err| {
+            panic!("flow !!str,: nested flow mapping edit must succeed, got {err:?}")
+        });
+        assert!(
+            !flow_comma_splices.is_empty(),
+            "flow !!str,: expected surgical splice on sibling flow key"
+        );
         for (label, note) in [
             ("carrier flow !!str}", "---\nmeta: { a: !!str}\n---\nBody\n"),
             ("carrier flow &anc}", "---\nmeta: { a: &anc}\n---\nBody\n"),
