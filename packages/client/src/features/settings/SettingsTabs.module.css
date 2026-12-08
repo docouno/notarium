@@ -1,0 +1,211 @@
+.formStack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+}
+
+.fieldGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+  gap: var(--space-16);
+}
+
+.inlineControl {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-8);
+}
+
+.selectWidth {
+  inline-size: 220px;
+  max-inline-size: 100%;
+}
+
+.previewBox {
+  margin-block-start: var(--space-12);
+  padding: var(--space-16);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--size-m-radius);
+  background: var(--bg-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.previewProse[data-font='inter'] {
+  font-family: var(--font-family-base);
+}
+
+.previewProse[data-font='system'] {
+  font-family:
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    sans-serif;
+}
+
+.previewProse[data-font='serif'] {
+  font-family: Georgia, 'Times New Roman', serif;
+}
+
+.previewProse[data-font='mono'] {
+  font-family: var(--font-family-mono);
+}
+
+.previewProse[data-size='s'] {
+  font-size: 15.5px;
+  line-height: 1.72;
+}
+
+.previewProse[data-size='m'] {
+  font-size: 17px;
+  line-height: 1.72;
+}
+
+.previewProse[data-size='l'] {
+  font-size: 19px;
+  line-height: 1.72;
+}
+
+.previewProse[data-size='xl'] {
+  font-size: 21px;
+  line-height: 1.72;
+}
+
+.previewHeading {
+  margin: 0;
+  font-size: 1.15em;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.previewBody {
+  margin: 0;
+  color: var(--fg-secondary);
+}
+
+.identityRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-12) var(--space-16);
+}
+
+.identityCopy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 180px;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.keyRow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.keyChip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.shortcutFilterRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-12);
+}
+
+.shortcutSearch {
+  inline-size: min(320px, 100%);
+}
+
+.actionRow {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-8);
+}
+
+.cellMain {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-4);
+  padding-block: var(--space-4);
+  min-inline-size: 0;
+}
+
+.memberCell {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  min-inline-size: 0;
+}
+
+.tableActions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-8);
+}
+
+.disclosure {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: var(--text-size-body-xs);
+  line-height: var(--text-size-body-xs-lh);
+}
+
+.secretBox {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  padding: var(--space-12);
+  border: 1px solid var(--border-default);
+  border-radius: var(--size-s-radius);
+  background: var(--bg-surface-subtle);
+  overflow-x: auto;
+}
+
+.chipList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.stickyStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.dirtyDot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: var(--radius-circular);
+  background: var(--accent-signal);
+  flex: none;
+}
+
+@container settings (max-width: 600px) {
+  .fieldGrid {
+    grid-template-columns: 1fr;
+  }
+
+  .inlineControl {
+    inline-size: 100%;
+  }
+
+  .selectWidth {
+    inline-size: 100%;
+  }
+}

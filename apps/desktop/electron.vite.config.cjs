@@ -13,7 +13,7 @@ module.exports = async () => {
     renderer: {
       plugins: [devkitWorkspaceSource(__dirname), react()],
       cacheDir: resolve(__dirname, 'node_modules/.cache/devkit-electron-vite'),
-      resolve: { dedupe: ['react', 'react-dom'] },
+      resolve: { dedupe: ['react', 'react-dom', '@docouno/unica'] },
       server: { port: 5173, strictPort: true },
       build: { outDir: resolve(__dirname, 'dist/renderer'), minify: true },
     },

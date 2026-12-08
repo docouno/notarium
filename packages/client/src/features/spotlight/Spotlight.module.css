@@ -1,0 +1,11 @@
+.highlight {
+  padding: 0 2px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft-bg);
+  color: var(--accent-soft-fg);
+}
+
+.metaSeparator {
+  margin-inline: 0.35em;
+  color: var(--fg-subtle);
+}

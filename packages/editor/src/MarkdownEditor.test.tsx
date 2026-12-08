@@ -1,0 +1,134 @@
+import { useState, type ReactElement } from 'react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { UnicaProvider } from '@docouno/unica';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  computeDocumentStats,
+  detectSlashTrigger,
+  extractDocumentTitle,
+  MarkdownEditor,
+  wrapTextSelection,
+} from './index.js';
+
+afterEach(() => {
+  cleanup();
+});
+
+function ControlledHarness({
+  initialValue = '# Hello\n\nBody text',
+  onSave,
+  onCancel,
+  preview = false,
+}: {
+  initialValue?: string;
+  onSave?: () => void;
+  onCancel?: () => void;
+  preview?: boolean;
+}): ReactElement {
+  const [value, setValue] = useState(initialValue);
+  return (
+    <UnicaProvider theme="frost-dark" iconAdapter="lucide">
+      <MarkdownEditor
+        value={value}
+        onChange={setValue}
+        preview={preview}
+        autoFocus
+        {...(onSave ? { onSave } : {})}
+        {...(onCancel ? { onCancel } : {})}
+        renderPreview={({ title, body }) => (
+          <div data-testid="custom-preview">
+            <h1>{title ?? 'Untitled'}</h1>
+            <p>{body}</p>
+          </div>
+        )}
+      />
+    </UnicaProvider>
+  );
+}
+
+describe('markdownText utilities', () => {
+  it('extracts H1 title, prose title, and returns null for structural start or bare #', () => {
+    expect(extractDocumentTitle('# Heading\n\nBody')).toEqual({ title: 'Heading', body: 'Body' });
+    expect(extractDocumentTitle('Plain title\n\nParagraph')).toEqual({
+      title: 'Plain title',
+      body: 'Paragraph',
+    });
+    expect(extractDocumentTitle('# ')).toEqual({ title: null, body: '' });
+    expect(extractDocumentTitle('## Subheading\n\nText')).toEqual({
+      title: null,
+      body: '## Subheading\n\nText',
+    });
+  });
+
+  it('only triggers slash commands at the start of a line, never inside inline paths', () => {
+    expect(detectSlashTrigger('/h2', 3, 3)).toEqual({ triggerPos: 0, query: 'h2' });
+    expect(detectSlashTrigger('# Title\n  /cal', 14, 14)).toEqual({ triggerPos: 10, query: 'cal' });
+    expect(detectSlashTrigger('See /s/engineering', 6, 6)).toBeNull();
+    expect(detectSlashTrigger('Flag /t', 7, 7)).toBeNull();
+    expect(detectSlashTrigger('/h2', 0, 3)).toBeNull();
+  });
+
+  it('wraps selection and computes text stats', () => {
+    expect(wrapTextSelection('hello world', 6, 11, '**')).toEqual({
+      content: 'hello **world**',
+      selectionStart: 8,
+      selectionEnd: 13,
+    });
+    expect(computeDocumentStats('one two three')).toEqual({ words: 3, chars: 13, minutes: 1 });
+  });
+});
+
+describe('MarkdownEditor', () => {
+  it('supports slash menu via keyboard and click with valid ARIA listbox semantics', () => {
+    render(<ControlledHarness initialValue="" />);
+    const textarea = screen.getByTestId<HTMLTextAreaElement>('note-editor-textarea');
+    expect(document.activeElement).toBe(textarea);
+
+    fireEvent.change(textarea, { target: { value: '/cal', selectionStart: 4, selectionEnd: 4 } });
+    const menu = screen.getByTestId('editor-slash-menu');
+    expect(menu).toBeTruthy();
+    expect(textarea.hasAttribute('aria-expanded')).toBe(false);
+    const listboxId = textarea.getAttribute('aria-controls');
+    expect(listboxId).toBeTruthy();
+    expect(textarea.getAttribute('aria-activedescendant')).toBe(`${listboxId}-opt-callout`);
+
+    fireEvent.click(screen.getByTestId('editor-slash-callout'));
+    expect(textarea.value).toContain('> [!NOTE] Title');
+    expect(screen.queryByTestId('editor-slash-menu')).toBeNull();
+  });
+
+  it('triggers formatting and save via event.code regardless of keyboard layout', () => {
+    const onSave = vi.fn();
+    render(<ControlledHarness initialValue="привет мир" onSave={onSave} />);
+    const textarea = screen.getByTestId<HTMLTextAreaElement>('note-editor-textarea');
+    textarea.setSelectionRange(0, 6);
+    fireEvent.select(textarea);
+
+    // Russian layout Ctrl+И (physical KeyB) wraps selection in bold.
+    fireEvent.keyDown(textarea, { key: 'и', code: 'KeyB', ctrlKey: true });
+    expect(textarea.value).toBe('**привет** мир');
+
+    // Russian layout Ctrl+Ы (physical KeyS) invokes onSave.
+    fireEvent.keyDown(textarea, { key: 'ы', code: 'KeyS', ctrlKey: true });
+    expect(onSave).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not show missing-title alert on a fresh "# " stub, only on body without title', () => {
+    render(<ControlledHarness initialValue="# " />);
+    expect(screen.queryByTestId('editor-missing-title')).toBeNull();
+
+    const textarea = screen.getByTestId<HTMLTextAreaElement>('note-editor-textarea');
+    fireEvent.change(textarea, {
+      target: { value: '## Subheading\n\nBody', selectionStart: 19, selectionEnd: 19 },
+    });
+    expect(screen.getByTestId('editor-missing-title')).toBeTruthy();
+  });
+
+  it('renders injected preview and handles Mod+S while in preview mode', () => {
+    const onSave = vi.fn();
+    render(<ControlledHarness initialValue="# Preview Title\n\nBody" preview onSave={onSave} />);
+    expect(screen.getByTestId('custom-preview').textContent).toContain('Preview Title');
+    fireEvent.keyDown(window, { key: 's', code: 'KeyS', metaKey: true });
+    expect(onSave).toHaveBeenCalledTimes(1);
+  });
+});

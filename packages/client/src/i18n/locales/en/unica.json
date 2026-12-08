@@ -1,0 +1,67 @@
+{
+  "appShell": {
+    "skipToContent": "Skip to content",
+    "canvas": "Workspace content",
+    "navigation": "Navigation",
+    "inspector": "Inspector",
+    "workspaceSections": "Workspace sections",
+    "showNavigation": "Show navigation",
+    "hideNavigation": "Hide navigation",
+    "showInspector": "Show inspector",
+    "hideInspector": "Hide inspector",
+    "closeNavigation": "Close navigation",
+    "closeInspector": "Close inspector",
+    "resizeNavigation": "Resize navigation sidebar",
+    "resizeInspector": "Resize inspector panel"
+  },
+  "commandPalette": {
+    "dialogLabel": "Quick switcher",
+    "clearSearch": "Clear search",
+    "resultsLabel": "Search results"
+  },
+  "treeView": {
+    "emptyTree": "Nothing here yet",
+    "emptyBranch": "Empty folder"
+  },
+  "dropzone": {
+    "chooseFile": "Choose file",
+    "addFiles": "Add files",
+    "browse": "browse",
+    "dropFile": "Drop a file",
+    "dropFiles": "Drop files",
+    "releaseToAdd": "Release to add",
+    "checking": "Checking…",
+    "readOnly": "Read only",
+    "disabled": "File selection unavailable",
+    "required": "Required",
+    "invitationSingle": "Drop a file or {{browse}}",
+    "invitationMultiple": "Drop files or {{browse}}",
+    "accepted": "Accepted: {{accept}}",
+    "upToSize": "Up to {{size}} each",
+    "maxFiles_one": "{{count}} file max",
+    "maxFiles_other": "{{count}} files max",
+    "noFileSelected": "No file selected",
+    "selected_one": "{{count}} file selected",
+    "selected_other": "{{count}} files selected",
+    "removeFile": "Remove {{name}}"
+  },
+  "fileList": {
+    "removing": "Removing…",
+    "remove": "Remove {{name}}",
+    "retry": "Retry {{name}}",
+    "retryAction": "Retry",
+    "removed": "Removed {{names}}"
+  },
+  "toast": {
+    "regionLabel": "Notifications",
+    "listLabel": "Notification list",
+    "actionsLabel": "Notification actions",
+    "dismissAll": "Clear all",
+    "dismiss": "Dismiss {{title}}",
+    "dismissAllLabel_one": "Dismiss {{count}} notification",
+    "dismissAllLabel_other": "Dismiss {{count}} notifications",
+    "expand_one": "Show {{count}} more notification",
+    "expand_other": "Show {{count}} more notifications",
+    "collapse": "Collapse notifications"
+  }
+}

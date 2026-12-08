@@ -1,0 +1,62 @@
+.outer {
+  inline-size: 100%;
+  container-name: section-layout;
+  container-type: inline-size;
+}
+
+.inner {
+  inline-size: 100%;
+  max-inline-size: 980px;
+  margin-inline: auto;
+  padding: var(--space-32) var(--space-24) var(--space-64);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-24);
+}
+
+.sectionTabs {
+  min-inline-size: 0;
+}
+
+.body {
+  display: grid;
+  grid-template-columns: 188px minmax(0, 1fr);
+  gap: var(--space-32);
+  align-items: start;
+}
+
+.bodyNoRail {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.rail {
+  position: sticky;
+  inset-block-start: var(--space-32);
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+}
+
+.groupSep {
+  padding-block: var(--space-8);
+  padding-inline: var(--space-8);
+}
+
+.panel {
+  min-inline-size: 0;
+}
+
+@container section-layout (max-width: 720px) {
+  .inner {
+    padding: var(--space-24) var(--space-16) var(--space-48);
+  }
+
+  .body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-24);
+  }
+
+  .rail {
+    position: static;
+  }
+}

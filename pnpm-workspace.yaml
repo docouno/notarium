@@ -3,6 +3,7 @@ packages:
 - apps/web
 - packages/api-contract
 - packages/client
+- packages/editor
 nodeLinker: isolated
 packageImportMethod: hardlink
 verifyDepsBeforeRun: false

@@ -1,0 +1,116 @@
+.tabsRoot {
+  flex: 1 1 0%;
+  block-size: 100%;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.headerTabs {
+  min-inline-size: 0;
+  flex: 1 1 auto;
+}
+
+.panes {
+  flex: 1 1 0%;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.topPane {
+  flex: 0 0 auto;
+  min-block-size: 140px;
+  max-block-size: calc(100% - 140px);
+  min-inline-size: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+}
+
+.graphPanel:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  block-size: 100%;
+}
+
+.paneContent:not([hidden]) {
+  padding: var(--space-12) var(--space-16);
+}
+
+.splitter {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  block-size: 9px;
+  margin-block: -4px;
+  cursor: row-resize;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+}
+
+.splitter::before {
+  content: '';
+  inline-size: 100%;
+  block-size: 1px;
+  background: var(--border-subtle);
+  transition:
+    background-color 120ms ease,
+    block-size 120ms ease;
+}
+
+.splitter:hover::before,
+.splitter:focus-visible::before {
+  block-size: 2px;
+  background: var(--border-strong);
+}
+
+.splitter:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -1px;
+}
+
+.bottomPane {
+  flex: 1 1 0%;
+  min-block-size: 120px;
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.bottomTabs {
+  flex: 1 1 0%;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.bottomHeader {
+  flex: none;
+  display: flex;
+  align-items: stretch;
+  min-block-size: 40px;
+  padding: 0 var(--space-16);
+  border-block-end: 1px solid var(--border-subtle);
+  background: var(--bg-aside);
+}
+
+.bottomBody {
+  flex: 1 1 0%;
+  min-block-size: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: var(--space-8);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .splitter::before {
+    transition: none;
+  }
+}

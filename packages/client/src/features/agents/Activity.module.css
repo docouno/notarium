@@ -1,0 +1,499 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+}
+
+.pageHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-16);
+}
+
+.pageHeadCopy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.controlBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-12);
+}
+
+.activeFilters {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.filterPill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  block-size: var(--size-s-height);
+  padding: 0 var(--space-8);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--size-s-radius);
+  background: var(--bg-surface-subtle);
+  color: var(--fg-secondary);
+  font-family: var(--font-family-base);
+  font-size: var(--text-size-caption-l);
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.filterPill:hover {
+  border-color: var(--border-default);
+  color: var(--fg-primary);
+}
+
+.filterPill:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: 2px;
+}
+
+/* Single container with crisp hairline rows for Flat Stream & Episode view */
+.streamFrame {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--surface-s-radius);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.streamRow {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.streamRow:last-child {
+  border-bottom: 0;
+}
+
+.sessionList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.episodeCard {
+  padding: 0;
+}
+
+.episodeHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  flex-wrap: wrap;
+  min-block-size: 42px;
+  padding: var(--space-4) var(--space-12);
+}
+
+/* Indented borderless timeline inside an expanded Session card */
+.episodeTimeline {
+  display: flex;
+  flex-direction: column;
+  margin: 0 var(--space-12) var(--space-8) 20px;
+  padding-inline-start: var(--space-12);
+  border-inline-start: 1px solid var(--border-subtle);
+}
+
+.nestedEventRow {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.nestedEventRow:last-child {
+  border-bottom: 0;
+}
+
+.nestedEventRow .eventHead {
+  padding-inline: var(--space-4);
+}
+
+.activeDot {
+  flex: none;
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: var(--radius-circular);
+  background: var(--status-success-signal);
+  margin-inline: 3px;
+}
+
+.outsideRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  min-block-size: 40px;
+  padding: var(--space-4) var(--space-12);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--surface-s-radius);
+  background: transparent;
+  color: var(--fg-secondary);
+  text-decoration: none;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.outsideRow:hover {
+  background: var(--bg-surface-subtle);
+  border-color: var(--border-default);
+  color: var(--fg-primary);
+}
+
+.outsideRow:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: 2px;
+}
+
+.eventHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  flex-wrap: wrap;
+  min-block-size: 38px;
+  padding: var(--space-4) var(--space-12);
+}
+
+.eventToggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-inline-size: 0;
+  flex: 1 1 220px;
+  padding: var(--space-4) 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--fg-primary);
+  font-family: var(--font-family-base);
+  text-align: start;
+  cursor: pointer;
+}
+
+.eventToggle:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -2px;
+}
+
+.writeMain {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-inline-size: 0;
+  flex: 1 1 220px;
+}
+
+.chevronSpacer {
+  flex: none;
+  inline-size: 16px;
+}
+
+.actionVerb {
+  flex: none;
+  white-space: nowrap;
+}
+
+.chevron {
+  flex: none;
+  color: var(--fg-subtle);
+  transition: transform 140ms ease;
+}
+
+.chevronOpen {
+  flex: none;
+  color: var(--fg-secondary);
+  transform: rotate(90deg);
+  transition: transform 140ms ease;
+}
+
+.eventMeta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  flex: none;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.toolCode {
+  flex: none;
+  white-space: nowrap;
+}
+
+.sessionLink {
+  color: var(--fg-muted);
+  font-size: var(--text-size-caption-l);
+  text-decoration: none;
+  transition: color 120ms ease;
+}
+
+.sessionLink:hover {
+  color: var(--fg-primary);
+  text-decoration: underline;
+}
+
+.hitLink {
+  color: var(--fg-primary);
+  font-size: var(--text-size-body-s);
+  font-weight: 500;
+  text-decoration: none;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hitLink:hover {
+  color: var(--accent-soft-fg);
+  text-decoration: underline;
+}
+
+.traceBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  padding: var(--space-8) var(--space-16) var(--space-12) 36px;
+}
+
+.traceSection {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.tracePre {
+  margin: 0;
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: var(--bg-aside);
+  color: var(--fg-secondary);
+  font-family: var(--font-family-mono);
+  font-size: var(--text-size-caption-l);
+  line-height: 1.45;
+  overflow-x: auto;
+}
+
+.tracePre:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -2px;
+}
+
+.hitList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-16) var(--space-12) 36px;
+}
+
+.hitRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+}
+
+.hitScore {
+  color: var(--fg-subtle);
+  font-family: var(--font-family-mono);
+  font-size: var(--text-size-caption-l);
+  font-variant-numeric: tabular-nums;
+}
+
+.episodeHeaderBlock {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.eyebrow {
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-weight: 600;
+}
+
+.episodeTitleRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex-wrap: wrap;
+}
+
+.episodeSubRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  flex-wrap: wrap;
+}
+
+/* ActivityAside */
+.tabsRoot {
+  flex: 1 1 0%;
+  block-size: 100%;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.headerTabs {
+  min-inline-size: 0;
+  flex: 1 1 auto;
+}
+
+.asideScroll {
+  flex: 1;
+  min-block-size: 0;
+  overflow-y: auto;
+  padding: var(--space-16);
+}
+
+.asideStack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+}
+
+.asideSection {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.asideSectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  block-size: var(--size-s-height);
+}
+
+.asideSectionLabel {
+  font-size: var(--text-size-caption-l);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}
+
+.chipCloud {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.facetList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.facetRow {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  min-block-size: 28px;
+  padding: var(--space-4) var(--space-8);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--fg-secondary);
+  font-family: var(--font-family-base);
+  font-size: var(--text-size-body-s);
+  text-align: start;
+  cursor: pointer;
+}
+
+.facetRow:hover {
+  background: var(--bg-surface-subtle);
+  color: var(--fg-primary);
+}
+
+.facetRow:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -2px;
+}
+
+.facetRow[data-active='true'] {
+  background: var(--neutral-soft-bg);
+  color: var(--fg-primary);
+  font-weight: 500;
+}
+
+.facetName {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.facetCount {
+  flex: none;
+  color: var(--fg-subtle);
+  font-size: var(--text-size-caption-l);
+  font-variant-numeric: tabular-nums;
+}
+
+.diagList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.diagRow {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--fg-primary);
+  font-family: var(--font-family-base);
+  text-align: start;
+  cursor: pointer;
+}
+
+.diagRow:hover {
+  background: var(--bg-surface-subtle);
+  border-color: var(--border-default);
+}
+
+.diagRow:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: 2px;
+}
+
+.diagRowTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+}
+
+.diagSummary {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}

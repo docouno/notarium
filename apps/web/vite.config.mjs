@@ -5,7 +5,7 @@ import { defineConfig } from 'vite';
 export default defineConfig({
   plugins: [devkitWorkspaceSource(), react()],
   cacheDir: 'node_modules/.cache/devkit-vite',
-  resolve: { dedupe: ['react', 'react-dom'] },
+  resolve: { dedupe: ['react', 'react-dom', '@docouno/unica'] },
   server: {
     host: '0.0.0.0',
     port: 5173,

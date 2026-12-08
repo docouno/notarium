@@ -1,0 +1,17 @@
+{
+  "placeholder": "Search notes by title, path, or content…",
+  "defaultPlaceholder": "Search…",
+  "ariaLabel": "Search notes",
+  "defaultAriaLabel": "Quick switcher",
+  "clearSearch": "Clear search",
+  "sectionRecent": "Recent",
+  "sectionNotes": "Notes",
+  "emptyNoMatchesTitle": "No matches",
+  "emptyNoMatchesBody": "Nothing in this space matches “{{query}}”.",
+  "emptyInitialTitle": "Search your notes",
+  "emptyInitialBody": "Type a title, folder path, tag, or phrase to jump to a note.",
+  "hintNavigate": "Navigate",
+  "hintOpen": "Open",
+  "hintNewTab": "New tab",
+  "hintClose": "Close"
+}

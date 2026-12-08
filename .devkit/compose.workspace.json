@@ -111,6 +111,26 @@
             "create_host_path": false,
             "selinux": "z"
           }
+        },
+        {
+          "type": "bind",
+          "source": "${DEVKIT_PROJECT_ROOT:?}/packages/editor/dist",
+          "target": "/workspace/packages/editor/dist",
+          "read_only": false,
+          "bind": {
+            "create_host_path": false,
+            "selinux": "z"
+          }
+        },
+        {
+          "type": "bind",
+          "source": "${DEVKIT_PROJECT_ROOT:?}/packages/editor/node_modules",
+          "target": "/workspace/packages/editor/node_modules",
+          "read_only": false,
+          "bind": {
+            "create_host_path": false,
+            "selinux": "z"
+          }
         }
       ]
     },
@@ -220,6 +240,26 @@
           "type": "bind",
           "source": "${DEVKIT_PROJECT_ROOT:?}/packages/client/node_modules",
           "target": "/workspace/packages/client/node_modules",
+          "read_only": false,
+          "bind": {
+            "create_host_path": false,
+            "selinux": "z"
+          }
+        },
+        {
+          "type": "bind",
+          "source": "${DEVKIT_PROJECT_ROOT:?}/packages/editor/dist",
+          "target": "/workspace/packages/editor/dist",
+          "read_only": false,
+          "bind": {
+            "create_host_path": false,
+            "selinux": "z"
+          }
+        },
+        {
+          "type": "bind",
+          "source": "${DEVKIT_PROJECT_ROOT:?}/packages/editor/node_modules",
+          "target": "/workspace/packages/editor/node_modules",
           "read_only": false,
           "bind": {
             "create_host_path": false,
