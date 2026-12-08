@@ -1,0 +1,75 @@
+{
+  "appShell": {
+    "skipToContent": "Перейти к содержимому",
+    "canvas": "Рабочая область",
+    "navigation": "Навигация",
+    "inspector": "Инспектор",
+    "workspaceSections": "Разделы пространства",
+    "showNavigation": "Показать навигацию",
+    "hideNavigation": "Скрыть навигацию",
+    "showInspector": "Показать инспектор",
+    "hideInspector": "Скрыть инспектор",
+    "closeNavigation": "Закрыть навигацию",
+    "closeInspector": "Закрыть инспектор",
+    "resizeNavigation": "Изменить ширину панели навигации",
+    "resizeInspector": "Изменить ширину инспектора"
+  },
+  "commandPalette": {
+    "dialogLabel": "Быстрый переход",
+    "clearSearch": "Очистить поиск",
+    "resultsLabel": "Результаты поиска"
+  },
+  "treeView": {
+    "emptyTree": "Пока пусто",
+    "emptyBranch": "Пустая папка"
+  },
+  "dropzone": {
+    "chooseFile": "Выбрать файл",
+    "addFiles": "Добавить файлы",
+    "browse": "выберите файлы",
+    "dropFile": "Перетащите файл",
+    "dropFiles": "Перетащите файлы",
+    "releaseToAdd": "Отпустите, чтобы добавить",
+    "checking": "Проверка…",
+    "readOnly": "Только чтение",
+    "disabled": "Выбор файлов недоступен",
+    "required": "Обязательно",
+    "invitationSingle": "Перетащите файл или {{browse}}",
+    "invitationMultiple": "Перетащите файлы или {{browse}}",
+    "accepted": "Форматы: {{accept}}",
+    "upToSize": "До {{size}} каждый",
+    "maxFiles_one": "Не более {{count}} файла",
+    "maxFiles_few": "Не более {{count}} файлов",
+    "maxFiles_many": "Не более {{count}} файлов",
+    "maxFiles_other": "Не более {{count}} файлов",
+    "noFileSelected": "Файлы не выбраны",
+    "selected_one": "Выбран {{count}} файл",
+    "selected_few": "Выбрано {{count}} файла",
+    "selected_many": "Выбрано {{count}} файлов",
+    "selected_other": "Выбрано {{count}} файла",
+    "removeFile": "Удалить {{name}}"
+  },
+  "fileList": {
+    "removing": "Удаление…",
+    "remove": "Удалить {{name}}",
+    "retry": "Повторить {{name}}",
+    "retryAction": "Повторить",
+    "removed": "Удалено: {{names}}"
+  },
+  "toast": {
+    "regionLabel": "Уведомления",
+    "listLabel": "Список уведомлений",
+    "actionsLabel": "Действия уведомлений",
+    "dismissAll": "Очистить все",
+    "dismiss": "Закрыть «{{title}}»",
+    "dismissAllLabel_one": "Закрыть {{count}} уведомление",
+    "dismissAllLabel_few": "Закрыть {{count}} уведомления",
+    "dismissAllLabel_many": "Закрыть {{count}} уведомлений",
+    "dismissAllLabel_other": "Закрыть {{count}} уведомления",
+    "expand_one": "Показать ещё {{count}} уведомление",
+    "expand_few": "Показать ещё {{count}} уведомления",
+    "expand_many": "Показать ещё {{count}} уведомлений",
+    "expand_other": "Показать ещё {{count}} уведомления",
+    "collapse": "Свернуть уведомления"
+  }
+}

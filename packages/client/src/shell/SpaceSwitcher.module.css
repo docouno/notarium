@@ -1,0 +1,45 @@
+.spaceButton {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex: 1;
+  inline-size: calc(100% + var(--space-16));
+  min-inline-size: 0;
+  min-block-size: 32px;
+  margin-inline: calc(-1 * var(--space-8));
+  padding: var(--space-4) var(--space-8);
+  border: 0;
+  border-radius: var(--size-s-radius);
+  background: transparent;
+  color: var(--fg-primary);
+  font-family: var(--font-family-base);
+  text-align: start;
+  cursor: pointer;
+}
+
+.spaceButton:hover,
+.spaceButton[aria-expanded='true'] {
+  background: color-mix(in srgb, var(--fg-primary) 7%, transparent);
+}
+
+.spaceButton:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -2px;
+}
+
+.spaceIcon,
+.spaceCaret {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.spaceName {
+  flex: 1;
+  min-inline-size: 0;
+}
+
+.spaceCaret {
+  color: var(--fg-subtle);
+}

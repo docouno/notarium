@@ -101,8 +101,9 @@ backup and archive coordinator remains a separate integration. See
 `packages/api-contract`. Starter TypeScript interfaces are consumed through that
 package. Product SDK generation and transport APIs come later.
 
-The shared React client has no Electron privileges. Main/preload/renderer belong
-to one desktop app, which packages the Rust sidecar as an external resource.
+The shared React client (`packages/client`) has no Electron privileges and consumes the
+standalone, domain-agnostic Markdown editor package (`packages/editor`). Main/preload/renderer
+belong to one desktop app, which packages the Rust sidecar as an external resource.
 The target desktop separates user Markdown files from private SQLite/CAS/index
 data. Its protected sidecar lifecycle is not implemented yet.
 

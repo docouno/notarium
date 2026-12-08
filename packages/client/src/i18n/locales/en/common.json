@@ -1,0 +1,44 @@
+{
+  "actions": {
+    "cancel": "Cancel",
+    "save": "Save",
+    "discard": "Discard",
+    "remove": "Remove",
+    "edit": "Edit",
+    "configure": "Configure",
+    "open": "Open",
+    "copy": "Copy",
+    "close": "Close",
+    "new": "New",
+    "clear": "Clear",
+    "resetAll": "Reset all"
+  },
+  "fields": {
+    "optional": "Optional",
+    "auto": "Auto"
+  },
+  "status": {
+    "never": "Never",
+    "noExpiry": "No expiry",
+    "enabled": "Enabled",
+    "configured": "Configured",
+    "notSet": "Not set",
+    "admin": "Admin"
+  },
+  "roles": {
+    "owner": "Owner",
+    "ownerYou": "Owner (you)",
+    "editor": "Editor",
+    "reader": "Reader"
+  },
+  "time": {
+    "justNow": "just now",
+    "yesterday": "yesterday",
+    "utcSuffix": "UTC"
+  },
+  "units": {
+    "bytes": "{{value}} B",
+    "kilobytes": "{{value}} KB",
+    "megabytes": "{{value}} MB"
+  }
+}

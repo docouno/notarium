@@ -58,14 +58,16 @@ on the API for the web proxy; the standalone daemon defaults to `PORT=3000`.
 | --- | --- |
 | `apps/api` | Cargo workspace: 12 runtime crates, offline migrator and fitness gates |
 | `packages/api-contract` | `@notarium/package-api-contract`: TypeScript starter contract and OpenAPI 3.1 |
-| `packages/client` | `@notarium/package-client`: shared starter React UI and portable interfaces |
+| `packages/editor` | `@notarium/package-editor`: standalone domain-agnostic Markdown editor package |
+| `packages/client` | `@notarium/package-client`: shared React workspace UI and portable interfaces |
 | `apps/web` | `@notarium/app-web`: browser entry point and HTTP adapter |
 | `apps/desktop` | `@notarium/app-desktop`: Electron main/preload/renderer and platform adapters |
 | `docker/Dockerfile` | Rust-only, non-root server image |
 
-Four Node components share one root `pnpm` workspace (`pnpm-workspace.yaml` and
+Five Node components share one root `pnpm` workspace (`pnpm-workspace.yaml` and
 `pnpm-lock.yaml`) linked via `workspace:*`. Web and desktop consume the client
-library; all three consume api-contract. Each app owns its lifecycle.
+library, client consumes the editor library, and web, desktop and client consume
+api-contract. Each app owns its lifecycle.
 
 The backend targets separate control, canonical and rebuildable derived storage.
 HTTP and agents consume core ports instead of directly importing engine storage

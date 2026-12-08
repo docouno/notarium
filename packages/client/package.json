@@ -14,11 +14,11 @@
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
     "test": "vitest run --config vitest.config.mjs",
     "fix": "pnpm run format && eslint --max-warnings 0 --fix . && pnpm run format",
-    "build": "tsc -p tsconfig.build.json && cp src/style.css dist/style.css"
+    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json && node scripts/copy-css.mjs"
   },
   "devDependencies": {
-    "react-dom": "19.3.1",
     "react": "19.3.1",
+    "react-dom": "19.3.1",
     "@docouno/env": "0.5.1",
     "@testing-library/dom": "10.4.2",
     "@testing-library/react": "16.3.3",
@@ -46,7 +46,8 @@
     }
   },
   "peerDependencies": {
-    "react": "^19.3.1"
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "files": [
     "dist",
@@ -58,6 +59,11 @@
       "development": "./src/index.ts",
       "import": "./dist/index.js"
     },
+    "./mock": {
+      "types": "./dist/mock.d.ts",
+      "development": "./src/mock.ts",
+      "import": "./dist/mock.js"
+    },
     "./style.css": {
       "development": "./src/style.css",
       "default": "./dist/style.css"
@@ -68,6 +74,12 @@
   ],
   "license": "AGPL-3.0-only",
   "dependencies": {
-    "@notarium/package-api-contract": "workspace:*"
+    "@docouno/unica": "file:vendor/docouno-unica-0.1.0-dev.3fb07b1.tgz",
+    "@fontsource-variable/inter": "^5.3.0",
+    "@fontsource-variable/jetbrains-mono": "^5.3.0",
+    "@notarium/package-api-contract": "workspace:*",
+    "@notarium/package-editor": "workspace:*",
+    "lucide-react": "^1.88.0",
+    "react-router": "^8.5.3"
   }
 }

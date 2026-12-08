@@ -1,0 +1,85 @@
+.grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-12);
+}
+
+/* Transparent outline plates: quiet neutral border, active state is a brighter
+   neutral outline with zero accent border or gray card fill. */
+.tile {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  padding: var(--space-12) var(--space-16);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--surface-s-radius);
+  background: transparent;
+  color: var(--fg-primary);
+  text-decoration: none;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease;
+}
+
+.tile:hover {
+  background: color-mix(in srgb, var(--fg-primary) 4%, transparent);
+}
+
+.tile[data-active='true'] {
+  border-color: var(--fg-subtle);
+}
+
+.tile:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: 2px;
+}
+
+.tileIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--fg-subtle);
+}
+
+.tile[data-active='true'] .tileIcon {
+  color: var(--fg-secondary);
+}
+
+.tileCopy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-inline-size: 0;
+  flex: 1;
+}
+
+.tileLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.statusDot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: var(--radius-circular);
+  flex: none;
+  background: var(--fg-subtle);
+}
+
+.statusDot[data-status='danger'] {
+  background: var(--status-danger-signal);
+}
+
+@container dashboard (max-width: 640px) {
+  .grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tile {
+    transition: none;
+  }
+}

@@ -1,0 +1,186 @@
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+}
+
+.statsGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-8);
+}
+
+.statTile {
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-12);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--surface-s-radius, 8px);
+  background: var(--bg-surface-subtle);
+}
+
+.statNumber {
+  color: var(--fg-primary);
+  font-size: var(--text-size-heading-l);
+  line-height: 1.15;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.statOf {
+  color: var(--fg-subtle);
+  font-size: var(--text-size-caption-l);
+  font-weight: 500;
+}
+
+.statLabel {
+  color: var(--fg-muted);
+  font-size: var(--text-size-caption-l);
+  line-height: var(--text-size-caption-l-lh);
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.sectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  block-size: var(--size-s-height);
+}
+
+.sectionLabel {
+  font-size: var(--text-size-caption-l);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}
+
+.folderList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.folderRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-block-size: 28px;
+  padding-inline-end: var(--space-8);
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+}
+
+.folderRow:hover {
+  background: var(--bg-surface-subtle);
+}
+
+.folderExpand {
+  display: inline-grid;
+  place-items: center;
+  inline-size: 18px;
+  block-size: 18px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+
+.folderExpand:hover {
+  color: var(--fg-primary);
+}
+
+.folderExpandSpacer {
+  inline-size: 18px;
+  flex: none;
+}
+
+.folderCheckWrap {
+  flex: 1;
+  min-inline-size: 0;
+  display: flex;
+  align-items: center;
+}
+
+.folderCheckbox {
+  inline-size: 100%;
+  min-block-size: 28px;
+  align-items: center;
+}
+
+.folderCount {
+  margin-inline-start: auto;
+  font-size: var(--text-size-caption-m);
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.chipCloud {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.tagChipWrap {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.chipContent {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.chipCount {
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-size-caption-m);
+}
+
+.tagExpandBtn {
+  display: inline-grid;
+  place-items: center;
+  inline-size: 20px;
+  block-size: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+
+.tagExpandBtn:hover {
+  color: var(--fg-primary);
+  background: var(--bg-surface-subtle);
+}
+
+.tagSubRow {
+  inline-size: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+  padding-inline-start: var(--space-12);
+  padding-block: var(--space-2);
+  border-inline-start: 1px solid var(--border-subtle);
+  margin-inline-start: var(--space-4);
+}
+
+.dateRange {
+  inline-size: 100%;
+}

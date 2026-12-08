@@ -1,0 +1,126 @@
+.subbarStart {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+}
+
+.subbarActions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex-wrap: wrap;
+}
+
+.currentLabel {
+  white-space: nowrap;
+}
+
+.versionBadge {
+  font-family: var(--font-family-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.view {
+  inline-size: 100%;
+  max-inline-size: 860px;
+  margin-inline: auto;
+  padding: var(--space-24) var(--space-24) var(--space-64);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+}
+
+.gapBox {
+  max-inline-size: 740px;
+}
+
+.sourcePre {
+  margin: 0;
+  padding: var(--space-16);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--surface-s-radius, 8px);
+  background: var(--bg-aside);
+  color: var(--fg-secondary);
+  font-family: var(--font-family-mono);
+  font-size: var(--text-size-body-xs);
+  line-height: 1.6;
+  overflow-x: auto;
+}
+
+.sourcePre:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -2px;
+}
+
+.diff {
+  --diff-gutter: 3ch;
+  --diff-font-size: calc(17px * 0.85);
+  display: flex;
+  flex-direction: column;
+  font-family: var(--font-family-mono);
+  font-size: var(--diff-font-size);
+  line-height: 1.65;
+  color: var(--fg-secondary);
+}
+
+.diff[data-reading-size='s'] {
+  --diff-font-size: calc(15.5px * 0.85);
+}
+
+.diff[data-reading-size='m'] {
+  --diff-font-size: calc(17px * 0.85);
+}
+
+.diff[data-reading-size='l'] {
+  --diff-font-size: calc(19px * 0.85);
+}
+
+.diff[data-reading-size='xl'] {
+  --diff-font-size: calc(21px * 0.85);
+}
+
+.line {
+  display: grid;
+  grid-template-columns: var(--diff-gutter) minmax(0, 1fr);
+  column-gap: var(--space-16);
+  padding-inline-start: var(--space-8);
+}
+
+.line[data-changed] {
+  box-shadow: inset 2px 0 0 var(--accent-solid);
+}
+
+.gutter {
+  text-align: end;
+  color: var(--fg-subtle);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.line[data-changed] .gutter {
+  color: var(--accent-soft-fg);
+}
+
+.lineText {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ins {
+  text-decoration: none;
+  background: var(--status-success-soft-bg);
+  color: var(--status-success-soft-fg);
+  border-radius: var(--radius-xs);
+}
+
+.del {
+  background: var(--status-danger-soft-bg);
+  color: var(--status-danger-soft-fg);
+  border-radius: var(--radius-xs);
+}
+
+.rendered {
+  inline-size: 100%;
+  max-inline-size: 740px;
+  margin-inline: auto;
+}

@@ -99,7 +99,7 @@ jobs:
                 .details.receipts.nodeWorkspaceReady == true and
                 .details.receipts.desktopImageReady == true)'
       - name: Check, test and build the Node workspace
-        run: make check-web check-desktop test/packages/api-contract test/packages/client test-web test-desktop build-web build-desktop
+        run: make check-web check-desktop test/packages/api-contract test/packages/editor test/packages/client test-web test-desktop build-web build-desktop
 
   api-check:
     needs: plan

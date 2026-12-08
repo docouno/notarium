@@ -1,0 +1,312 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-24);
+}
+
+.pageHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-16);
+  flex-wrap: wrap;
+}
+
+.pageHeadCopy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-inline-size: 0;
+  flex: 1 1 240px;
+}
+
+.sections {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-24);
+}
+
+.groupSection {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.groupHead {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.groupTitle {
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.groupCount {
+  color: var(--fg-subtle);
+  font-size: var(--text-size-caption-l);
+  font-variant-numeric: tabular-nums;
+}
+
+.cardGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: var(--space-12);
+}
+
+.abilityCard {
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease;
+}
+
+.abilityCard:hover {
+  border-color: var(--border-strong);
+  background: color-mix(in srgb, var(--fg-primary) 2.5%, transparent);
+}
+
+.cardBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.cardHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+}
+
+.cardTitleWrap {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-inline-size: 0;
+  flex: 1;
+}
+
+.cardTitleLink {
+  display: inline-flex;
+  align-items: center;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  border-radius: var(--radius-xs);
+  color: inherit;
+  text-decoration: none;
+}
+
+.cardTitleLink:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: 2px;
+}
+
+.cardActions {
+  flex: none;
+  margin-inline-end: calc(-1 * var(--space-4));
+}
+
+.statusDot {
+  inline-size: 8px;
+  block-size: 8px;
+  border-radius: var(--radius-circular);
+  flex: none;
+  background: var(--fg-subtle);
+}
+
+.statusDot[data-enabled='true'] {
+  background: var(--status-success-signal);
+}
+
+.cardDescription {
+  margin: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.cardFooter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.detailPage {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+}
+
+.docSurface {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+}
+
+.healthStrip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.editorSurface {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+}
+
+.markdownTextarea {
+  font-family: var(--font-family-mono);
+}
+
+/* Aside styles */
+.asideStack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+}
+
+.asideSection {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.asideSectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  block-size: var(--size-s-height);
+}
+
+.asideSectionLabel {
+  font-size: var(--text-size-caption-l);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}
+
+.facetList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.chipCloud {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.chipContent {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.chipCount {
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.facetRow {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  min-block-size: 28px;
+  padding: var(--space-4) var(--space-8);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--fg-secondary);
+  font-family: var(--font-family-base);
+  font-size: var(--text-size-body-s);
+  text-align: start;
+  cursor: pointer;
+}
+
+.facetRow:hover {
+  background: var(--bg-surface-subtle);
+  color: var(--fg-primary);
+}
+
+.facetRow:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -2px;
+}
+
+.facetRow[data-active='true'] {
+  background: var(--neutral-soft-bg);
+  color: var(--fg-primary);
+  font-weight: 500;
+}
+
+.facetName {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.facetCount {
+  flex: none;
+  color: var(--fg-subtle);
+  font-size: var(--text-size-caption-l);
+  font-variant-numeric: tabular-nums;
+}
+
+.propList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.badgeWrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.inlineLink {
+  color: var(--accent-soft-fg);
+  font-size: var(--text-size-caption-l);
+  text-decoration: none;
+}
+
+.inlineLink:hover {
+  text-decoration: underline;
+}
+
+.modalFields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.checkboxGroups {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.checkboxGroup {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.checkboxList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
