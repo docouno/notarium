@@ -81,24 +81,40 @@ impl ControlService {
                     }
 
                     if remaining > 0 {
-                        let deleted = execute!(
-                            tx.inner_mut(),
-                            CLEANUP_FINISHED_AGENT_CALLS_SQLITE_SQL,
-                            CLEANUP_FINISHED_AGENT_CALLS_POSTGRES_SQL;
-                            compact, remaining
-                        )? as i64;
-                        result.calls += deleted as u16;
-                        remaining -= deleted;
-                    }
-                    if remaining > 0 {
-                        let deleted = execute!(
+                        // Reserve half of the call budget (at least 1 row) for orphaned
+                        // unfinished calls (>24h) before draining terminal calls so steady
+                        // finished-call churn cannot starve orphan cleanup, then spill any
+                        // unused budget into whichever category still has eligible rows.
+                        let pending_budget = (remaining / 2).max(1);
+                        let deleted_pending = execute!(
                             tx.inner_mut(),
                             CLEANUP_PENDING_AGENT_CALLS_SQLITE_SQL,
                             CLEANUP_PENDING_AGENT_CALLS_POSTGRES_SQL;
-                            cutoff_24h, remaining
+                            cutoff_24h, pending_budget
                         )? as i64;
-                        result.calls += deleted as u16;
-                        remaining -= deleted;
+                        result.calls += deleted_pending as u16;
+                        remaining -= deleted_pending;
+
+                        if remaining > 0 {
+                            let deleted_finished = execute!(
+                                tx.inner_mut(),
+                                CLEANUP_FINISHED_AGENT_CALLS_SQLITE_SQL,
+                                CLEANUP_FINISHED_AGENT_CALLS_POSTGRES_SQL;
+                                compact, remaining
+                            )? as i64;
+                            result.calls += deleted_finished as u16;
+                            remaining -= deleted_finished;
+                        }
+                        if remaining > 0 && deleted_pending == pending_budget {
+                            let deleted_pending_more = execute!(
+                                tx.inner_mut(),
+                                CLEANUP_PENDING_AGENT_CALLS_SQLITE_SQL,
+                                CLEANUP_PENDING_AGENT_CALLS_POSTGRES_SQL;
+                                cutoff_24h, remaining
+                            )? as i64;
+                            result.calls += deleted_pending_more as u16;
+                            remaining -= deleted_pending_more;
+                        }
                     }
 
                     // Conservatively preserve command receipts while their own canonical

@@ -8185,6 +8185,61 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
         "Align-then-Spine redaction must NOT invalidate off-branch sibling compaction"
     );
 
+    // Off-branch `ChatRead.after` must stay a strict lower bound across multi-band
+    // `read_chat_compaction_prefix` scans even when all main-branch checkpoints are stale
+    // and the first band's anchor falls below `after` (`anchor < sib_msg < after_sib_tip`).
+    let after_sib_tip = store
+        .append_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: tip,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("main-after-sibling".to_owned()),
+                    tainted: false,
+                    referenced_notes: Vec::new(),
+                    compacts_through: None,
+                    tool_calls: Vec::new(),
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value
+        .seq;
+    let off_branch_prefix = store
+        .read_chat_compaction_prefix(
+            ctx.clone(),
+            ChatRead {
+                thread: thread.clone(),
+                leaf: after_sib_tip,
+                before: None,
+                after: Some(sib_msg),
+                max_entries: PageLimit::new(2).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        off_branch_prefix
+            .branch
+            .entries
+            .iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>(),
+        vec![after_sib_tip],
+        "off-branch ChatRead.after must never let compaction band_floor drop below after"
+    );
+    assert!(!off_branch_prefix.has_tail);
+    assert!(off_branch_prefix.branch.next_ancestor.is_none());
+
     // 4. Create a second thread with a root turn, a target branch containing 260 active
     //    compactions (`> 256` downward recursive CTE path), AND an off-branch sibling
     //    compaction forked from `root_msg` that MUST NOT be invalidated when redacting `branch_start`.

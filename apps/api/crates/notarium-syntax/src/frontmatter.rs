@@ -771,17 +771,16 @@ pub(crate) fn edit_nested_mapping(
             continue;
         }
 
-        // Try in-place surgery on an existing non-empty sub-mapping when the
-        // resulting sub-mapping remains non-empty.
+        // Try in-place surgery on an existing non-empty sub-mapping (including
+        // removing its last key while preserving nested YAML comments/trivia).
         let mut patched_in_place = false;
         if let Some(entry) = entries.get(*parent_key).copied()
-            && !child_desired.is_empty()
             && entry.values.len() == 1
             && !entry.values[0].is_empty()
         {
             let val_span = entry.values[0];
-            let range = if source[val_span.start()..].starts_with('{') {
-                Some((val_span.start(), val_span.end()))
+            let (is_flow_sub, range) = if source[val_span.start()..].starts_with('{') {
+                (true, Some((val_span.start(), val_span.end())))
             } else if concrete.flow_close.is_none() && leading(source, val_span.start()).is_some() {
                 let sub_start = line_start(source, val_span.start());
                 let mut sub_end = val_span.end();
@@ -794,13 +793,19 @@ pub(crate) fn edit_nested_mapping(
                         sub_end += line_len;
                     }
                 }
-                Some((sub_start, sub_end))
+                (false, Some((sub_start, sub_end)))
             } else {
-                None
+                (false, None)
             };
             if let Some((sub_start, sub_end)) = range
                 && let Ok(sub_splices) = edit_mapping(&source[sub_start..sub_end], child_edits, eol)
             {
+                if child_desired.is_empty() && !is_flow_sub {
+                    nested_splices.push((
+                        span(entry.prefix.end(), entry.prefix.end())?,
+                        " {}".to_owned(),
+                    ));
+                }
                 for (s, text) in sub_splices {
                     nested_splices.push((span(sub_start + s.start(), sub_start + s.end())?, text));
                 }
@@ -1123,6 +1128,81 @@ mod root_writeability_tests {
                 .iter()
                 .any(|(_, text)| text.contains("\"k0\": \"ok\"")),
             "expected inserted key k0 in flow edits"
+        );
+    }
+
+    #[test]
+    fn removing_last_nested_mapping_key_preserves_inner_yaml_comments() {
+        let block_yaml = "id: v1\noptions:\n  columns:\n    # preserve this comment\n    - title\n";
+        let splices = edit_nested_mapping(
+            block_yaml,
+            &[],
+            &[(
+                "options",
+                &[FieldEdit::Unset {
+                    key: "columns".into(),
+                }],
+            )],
+            "\n",
+        )
+        .expect("removing last nested block key must succeed");
+        let plan = patch::plan(
+            block_yaml,
+            span(0, block_yaml.len()).unwrap(),
+            splices
+                .into_iter()
+                .map(|(s, v)| (CarrierEditOrigin::Body, s, v))
+                .collect(),
+        )
+        .unwrap();
+        let updated = patch::apply(block_yaml, &plan).unwrap();
+        assert!(
+            updated.contains("# preserve this comment"),
+            "inner YAML comment must survive removing last nested key, got:\n{updated}"
+        );
+        let parsed = yaml::parse(&updated).unwrap();
+        let YamlValue::Mapping(root) = parsed else {
+            panic!("expected mapping, got {parsed:?}");
+        };
+        assert_eq!(
+            root.get("options"),
+            Some(&YamlValue::Mapping(BTreeMap::new()))
+        );
+
+        let flow_yaml = "id: v1\noptions: {\n  # preserve flow comment\n  columns: [title]\n  }\n";
+        let flow_splices = edit_nested_mapping(
+            flow_yaml,
+            &[],
+            &[(
+                "options",
+                &[FieldEdit::Unset {
+                    key: "columns".into(),
+                }],
+            )],
+            "\n",
+        )
+        .expect("removing last nested flow key must succeed");
+        let flow_plan = patch::plan(
+            flow_yaml,
+            span(0, flow_yaml.len()).unwrap(),
+            flow_splices
+                .into_iter()
+                .map(|(s, v)| (CarrierEditOrigin::Body, s, v))
+                .collect(),
+        )
+        .unwrap();
+        let flow_updated = patch::apply(flow_yaml, &flow_plan).unwrap();
+        assert!(
+            flow_updated.contains("# preserve flow comment"),
+            "inner flow YAML comment must survive removing last nested key, got:\n{flow_updated}"
+        );
+        let flow_parsed = yaml::parse(&flow_updated).unwrap();
+        let YamlValue::Mapping(flow_root) = flow_parsed else {
+            panic!("expected mapping, got {flow_parsed:?}");
+        };
+        assert_eq!(
+            flow_root.get("options"),
+            Some(&YamlValue::Mapping(BTreeMap::new()))
         );
     }
 }

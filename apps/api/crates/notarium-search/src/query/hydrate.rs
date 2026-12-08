@@ -176,6 +176,91 @@ impl NoteAdmission<'_> {
             }
         }
     }
+
+    /// Prefetches live projection visibility and canonical candidate metadata for a
+    /// batch of graph notes without invoking `recipient.admit`, allowing recipient-
+    /// filtered graph walks to amortize SQL/projection round-trips in O(log fanout)
+    /// while still calling `recipient.admit` strictly on the minimal notes needed.
+    pub(super) async fn prefetch_graph_candidates(
+        &mut self,
+        engine: &SearchEngine,
+        ids: &[NoteId],
+        prefetched: &mut HashMap<NoteId, Option<notarium_core::classes::SearchMetadata>>,
+    ) -> Result<(), PortError> {
+        let structural = &engine.services.deps.structural;
+        let mut to_check = Vec::new();
+        for id in ids {
+            if prefetched.contains_key(id) || self.checked.contains_key(id) {
+                continue;
+            }
+            if self.overlay.get(id).is_some_and(Option::is_none) {
+                prefetched.insert(id.clone(), None);
+                continue;
+            }
+            to_check.push(id.clone());
+        }
+        for chunk in to_check.chunks(200) {
+            let mut check_ctx = self.context.clone();
+            check_ctx.budget = self.clock.remaining()?;
+            let flags = structural.filter_live_visible(&check_ctx, chunk).await?;
+            if flags.len() != chunk.len() {
+                return Err(internal("projection_live_batch"));
+            }
+            let mut projected = Vec::new();
+            let mut visible = Vec::new();
+            for (id, is_live) in chunk.iter().zip(flags) {
+                if !is_live {
+                    prefetched.insert(id.clone(), None);
+                    continue;
+                }
+                if !self.overlay.contains_key(id) {
+                    projected.push(id.clone());
+                }
+                visible.push(id.clone());
+            }
+            let mut metadata = if !projected.is_empty() {
+                check_ctx.budget = self.clock.remaining()?;
+                engine
+                    .services
+                    .deps
+                    .canonical
+                    .read_search_candidate_metadata(&check_ctx, self.cut.projected_seq, projected)
+                    .await?
+            } else {
+                BTreeMap::new()
+            };
+            for id in visible {
+                let card = match self.overlay.get(&id) {
+                    Some(Some(row)) => ClassEgressFence::search_preflight(
+                        row.document.metadata(),
+                        self.context.auth(),
+                    )
+                    .ok(),
+                    _ => metadata.remove(&id),
+                };
+                prefetched.insert(id, card);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn admit_prefetched_note(
+        &mut self,
+        id: &NoteId,
+        prefetched: &mut HashMap<NoteId, Option<notarium_core::classes::SearchMetadata>>,
+    ) -> Result<bool, PortError> {
+        if let Some(&allowed) = self.checked.get(id) {
+            return Ok(allowed);
+        }
+        let card = prefetched.remove(id).flatten();
+        let allowed = match (self.recipient, card) {
+            (Some(recipient), Some(card)) => recipient.admit(card.provenance()).await?,
+            (None, Some(_)) => true,
+            (_, None) => false,
+        };
+        self.checked.insert(id.clone(), allowed);
+        Ok(allowed)
+    }
 }
 
 pub(super) struct Hydration<'a> {

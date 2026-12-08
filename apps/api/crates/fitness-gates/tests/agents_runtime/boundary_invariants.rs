@@ -8223,11 +8223,12 @@ async fn exercise_ability_egress_step_8(
     );
     assert!(!slug_miss_auth.taint().has_external_read());
 
-    // 8b. `pack_attached_skills` budget-dropped `else` branch for:
+    // 8b. `pack_attached_skills` budget-dropped `else` branch and attached-skill Instance witnesses:
     //  (i) primary-Space project-scoped role attaching primary Space-scoped skill ->
     //      retains exact `NoteEgressWitness` for the Space-scoped skill;
-    //  (ii) foreign-Space role attaching foreign-Space skill ->
-    //       emits `skill_spaces(consented_shared)` + `has_external_read()`.
+    //  (ii) primary-Space roles invoked by explicit `note:<primary>:<id>` (so `resolve_ability`
+    //       never pre-witnesses `Instance`), independently verifying `resolve_attached_skills_inner`
+    //       for (a) a `Slug` falling back to `System` and (b) a missing `Instance` `Note` ref.
     let prim_space_skill_id =
         NoteId::from_bytes([0xD5, 9, 123, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let long_desc = "D".repeat(400);
@@ -8350,12 +8351,11 @@ async fn exercise_ability_egress_step_8(
         prim_drop_res.egress
     );
 
-    //  (ii) primary-Space role attaching a `Slug` falling back to `System` and a
-    //       missing `Instance` `Note` link -> emits `skill_spaces(Instance)` + zero taint.
-    let attach_inst_role_id =
+    //  (ii-a) primary-Space role invoked by explicit `note:<primary>:<id>` attaching ONLY
+    //         a `Slug` falling back to `System` -> `resolve_attached_skills_inner` independently
+    //         scans & witnesses `skill_spaces(Instance)` + `system_ability` with zero taint.
+    let attach_sys_role_id =
         NoteId::from_bytes([0xD5, 9, 125, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-    let missing_inst_skill_id =
-        NoteId::from_bytes([0xD5, 9, 125, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
     fixture
         .canonical
         .create_note_at(
@@ -8376,6 +8376,74 @@ async fn exercise_ability_egress_step_8(
                 },
                 preconditions: Preconditions::default(),
                 input: notarium_core::ports::CreateNoteAt {
+                    note: attach_sys_role_id.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "primary-attach-sys-slug-role".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: role\nname: primary-attach-sys-slug-role\ndescription: SysSlugProbe\nskills:\n  - research-evidence\n---\nRole checking Instance scan on Slug fallback to System.\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let attach_sys_auth = ability_skill_run(skill_human, personal, 125);
+    let attach_sys_res = local
+        .registry
+        .call_tool_with_egress_for_test(
+            ability_probe_ctx(local, attach_sys_auth.clone(), 125),
+            "use_role",
+            json!({
+                "role": format!("note:{}:{}", personal.scope().space_id, attach_sys_role_id),
+                "budgetTokens": 4000,
+            }),
+        )
+        .await
+        .expect("explicit-ref primary role with attached System slug must succeed");
+    assert!(
+        attach_sys_res.egress.skill_spaces.contains(inst_space_id),
+        "pg={pg}: attached Slug fallback to System must witness skill_spaces(Instance), got {:?}",
+        attach_sys_res.egress
+    );
+    assert!(
+        attach_sys_res.egress.system_ability,
+        "pg={pg}: attached Slug fallback to System must set system_ability witness"
+    );
+    assert!(
+        !attach_sys_auth.taint().has_external_read(),
+        "pg={pg}: scanning Instance for attached Slug must not mark external read taint"
+    );
+
+    //  (ii-b) primary-Space role invoked by explicit `note:<primary>:<id>` attaching ONLY
+    //         a missing `Instance` `Note` link -> `resolve_attached_skills_inner` independently
+    //         witnesses `skill_spaces(Instance)` with zero external taint.
+    let attach_inst_role_id =
+        NoteId::from_bytes([0xD5, 9, 126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let missing_inst_skill_id =
+        NoteId::from_bytes([0xD5, 9, 126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                skill_human.auth().clone(),
+                personal.scope().clone(),
+                budget(),
+            )
+            .unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xD5, 9, 126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xAA; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
                     note: attach_inst_role_id.clone(),
                     destination: notarium_core::ports::NoteDestination::EnsureSuffix {
                         base: None,
@@ -8384,7 +8452,7 @@ async fn exercise_ability_egress_step_8(
                     slug: "primary-attach-inst-miss-role".into(),
                     class: DocClass::Skill,
                     carrier: format!(
-                        "---\nkind: role\nname: primary-attach-inst-miss-role\ndescription: InstProbe\nskills:\n  - research-evidence\n  - note:{}:{}\n---\nRole checking Instance scan on attached links.\n",
+                        "---\nkind: role\nname: primary-attach-inst-miss-role\ndescription: InstMissProbe\nskills:\n  - note:{}:{}\n---\nRole checking Instance witness on missing Instance Note ref.\n",
                         inst_space_id, missing_inst_skill_id
                     ),
                     folder_page: false,
@@ -8393,27 +8461,27 @@ async fn exercise_ability_egress_step_8(
         )
         .await
         .unwrap();
-    let attach_inst_auth = ability_skill_run(skill_human, personal, 125);
+    let attach_inst_auth = ability_skill_run(skill_human, personal, 126);
     let attach_inst_res = local
         .registry
         .call_tool_with_egress_for_test(
-            ability_probe_ctx(local, attach_inst_auth.clone(), 125),
+            ability_probe_ctx(local, attach_inst_auth.clone(), 126),
             "use_role",
             json!({
-                "role": "primary-attach-inst-miss-role",
+                "role": format!("note:{}:{}", personal.scope().space_id, attach_inst_role_id),
                 "budgetTokens": 4000,
             }),
         )
         .await
-        .expect("primary role with attached System fallback + missing Instance note must succeed");
+        .expect("explicit-ref primary role with missing Instance note link must succeed");
     assert!(
         attach_inst_res.egress.skill_spaces.contains(inst_space_id),
-        "pg={pg}: use_role scanning Instance for attached skills must witness skill_spaces(Instance), got {:?}",
+        "pg={pg}: missing Instance attached Note link must witness skill_spaces(Instance), got {:?}",
         attach_inst_res.egress
     );
     assert!(
         !attach_inst_auth.taint().has_external_read(),
-        "pg={pg}: scanning Instance for attached skills must not mark external read taint"
+        "pg={pg}: missing Instance attached Note link must not mark external read taint"
     );
 
     // 8c. `LinkMany` proposal transient error must roll back cleanly (empty egress + zero external taint).

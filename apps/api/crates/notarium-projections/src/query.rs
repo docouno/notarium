@@ -1031,22 +1031,43 @@ async fn continued_unranked_window(
             return Ok(window);
         }
     }
+    // Stream candidates in exact `header_window` order strictly after the cursor
+    // in bounded `UNRANKED_BATCH` chunks so pre-cursor rows are never queried in
+    // SQL and scanning stops as soon as `capacity` unranked rows are collected.
     const UNRANKED_BATCH: usize = 200;
-    let mut unranked = Bitmap::new();
-    let mut iter = candidates.iter();
-    let mut batch = [0; UNRANKED_BATCH];
+    let mut collected = Vec::with_capacity(capacity);
+    let mut chunk_after = input.after.cloned();
     loop {
-        let n = iter.next_many(&mut batch);
-        if n == 0 {
+        let chunk_input = WindowInput {
+            after: chunk_after.as_ref(),
+            ..*input
+        };
+        let chunk = header_window(&chunk_input, &candidates, group, UNRANKED_BATCH)?;
+        if chunk.is_empty() {
             break;
         }
+        let exhausted = chunk.len() < UNRANKED_BATCH;
+        chunk_after = chunk.last().map(|row| row.tuple.clone());
+        let ids: Vec<u32> = chunk.iter().map(|row| row.dense_id).collect();
         let found = input
             .store
-            .unranked_candidates(input.scope, input.cut, view, group_hex, &batch[..n])
+            .unranked_candidates(input.scope, input.cut, view, group_hex, &ids)
             .await?;
-        unranked.add_many(&found);
+        let mut ordinary = Bitmap::new();
+        ordinary.add_many(&found);
+        for row in chunk {
+            if ordinary.contains(row.dense_id) {
+                collected.push(row);
+                if collected.len() == capacity {
+                    return Ok(collected);
+                }
+            }
+        }
+        if exhausted {
+            break;
+        }
     }
-    header_window(input, &unranked, group, capacity)
+    Ok(collected)
 }
 
 async fn verified_ordinary_window(
@@ -1058,7 +1079,7 @@ async fn verified_ordinary_window(
     capacity: usize,
 ) -> Result<Option<Vec<SelectedRow>>, PortError> {
     const UNRANKED_BATCH: usize = 200;
-    let preview_limit = (2 * capacity).min(201);
+    let preview_limit = (2 * capacity).min(402);
     let preview = header_window(input, candidates, group, preview_limit)?;
     if preview.is_empty() {
         return Ok(Some(preview));

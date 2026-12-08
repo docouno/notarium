@@ -40,10 +40,13 @@ combinations such as PostgreSQL with local CAS or SQLite with S3):
 local storage is used, verifies local SQLite/CAS pairing (`blobs/.pairing.json`)
 before bootstrapping or running orphan cleanup, verifies or bootstraps the
 schema transactionally and reconciles interrupted collaboration room fences.
-SQLite resumes pending blob retirements and sweeps uncommitted local CAS orphan
-files on open. Shutdown
+SQLite resumes pending blob retirements and sweeps only local CAS publications
+carrying positive crash-intent markers (`blobs/.staging/pub.<space>.<pub>.inflight`)
+before removing leftover `.tmp` staging files (leaving unmarked committed blobs
+untouched). Shutdown
 drains in three phases (stop writers, drain active backup/retirement cleanups,
-stop WAL background checkpoints, close SQL pools and release `DataRootOwnerLock`),
+stop WAL background checkpoints, close SQL pools, wait for any in-flight local
+CAS blocking operations, and release `DataRootOwnerLock`),
 so retained staging tickets never deadlock shutdown. Erasure visibility in
 projections is gated through `LiveLifecycleFence`'s O(1) `required_erasure_seq`
 rather than blocking canonical purge on synchronous derived cleanup callbacks.
@@ -150,13 +153,15 @@ Key schema invariants enforced directly in the v1 baseline:
   `(space_id, note_id, payload_kind, payload_id)` with a partial job index for
   job-to-note lookups.
 - `chat_entries` and `chat_pending_inputs` store payloads up to `32 KiB` inline
-  and enforce the `64 MiB` verified CAS decode cap (with `16 MiB` aggregate
-  hydration bounds for chat content and search reads); `chat_entries` also stores
-  `compacts_through` for compaction cuts, `branch_egress_json` and
-  `egress_anchor_seq` for branch disclosure proofs (decoded under a shared
-  `8 MiB` cross-Space aggregate anchor cap in `acquire_egress`),
-  `idx_chat_entries_thread_compaction_created` for branch compaction lookup,
-  and `redacted_at_seq` (indexed per-thread by
+  in SQL (while the CAS runtime enforces the `64 MiB` verified decode cap and
+  `16 MiB` aggregate hydration bounds for chat content and search reads);
+  `chat_entries` also stores `compacts_through` for compaction cuts,
+  `branch_egress_json` and `egress_anchor_seq` for branch disclosure proofs
+  (decoded under a shared `8 MiB` cross-Space aggregate anchor cap in
+  `acquire_egress`), partial index `idx_chat_entries_compaction`
+  (`WHERE kind = 'compaction' AND checkpoint_stale = 0`) for branch compaction
+  lookup by `entry_seq` alongside `idx_chat_entries_thread_compaction_created`
+  for creation-sequence scans, and `redacted_at_seq` (indexed per-thread by
   `idx_chat_entries_thread_redacted` and Space-wide by
   `idx_chat_entries_redacted_change`) for temporal redaction checks;
   `chat_pending_inputs` records `cancelled_by_run_id` (indexed by
@@ -171,7 +176,9 @@ Key schema invariants enforced directly in the v1 baseline:
   `collab_sessions`, and `backup_holds` carries `owner_generation` fencing.
 - Singleton `SpaceKind::Instance` uniqueness is enforced in the schema;
   abilities live as ordinary `DocClass::Skill` Markdown notes under
-  `.abilities/<slug>.md` rather than dedicated ability-package tables.
+  `.abilities/<slug>.md` (indexed by partial index `idx_note_heads_active_skills`
+  for O(active skills) counts and catalog scans) rather than dedicated
+  ability-package tables.
 - When opening a local SQLite database during schema bootstrap, the runtime uses
   file-backed temporary storage and switches the serving writer back to
   in-memory temporary storage once bootstrap commits.
@@ -515,16 +522,18 @@ recoverable.
   `required_classes_mask` (including `EncryptedNote` whenever plaintext
   `Export` touches an encrypted note) backed by six indexes:
   `idx_content_jobs_created_seq` and `idx_content_jobs_state_created_seq` for
-  full-access `list_jobs` and `job_progress_digest`,
+  full-access `list_jobs`,
   `idx_content_jobs_mask_created_seq` and `idx_content_jobs_state_mask_created_seq`
-  so restricted callers union bounded per-submask seeks without scanning hidden
-  rows, plus partial indexes `idx_content_jobs_queued` and
-  `idx_content_jobs_running_lease` (keyed by `(created_seq, job_id)`) so
-  `claim_next_job` seeks the earliest queued or lease-expired running job
-  directly without full-table scans or inner sorts.
+  so restricted callers union covering per-submask key seeks (materialized and
+  PK-joined for at most `limit + 1` winners) without scanning hidden rows, plus
+  partial indexes `idx_content_jobs_queued` and
+  `idx_content_jobs_running_lease` (keyed by `(space_id, lease_until_ms, created_seq, job_id)`)
+  so `claim_next_job` range-seeks expired running leases directly without scanning
+  active leases. Compact table `space_job_progress_versions` (at most 32 mask rows
+  per Space, bumped on heartbeat progress changes) backs `job_progress_digest` in
+  O(1) without scanning `content_jobs`.
   `list_jobs` filters caller-readable jobs in a single keyset query with no
-  unbounded scan, `job_progress_digest` tracks active-job progress without full-table
-  scans, and cursor continuations fail closed (`CursorStale`) if the cut
+  unbounded scan, and cursor continuations fail closed (`CursorStale`) if the cut
   advances, caller `read_classes` changes, or a heartbeat changes progress
   visible to the query. Consumers can open a new read at the current cut.
 - **Chat DAG and pending queue:** `chat_entries` enforces a `256 KiB` UTF-8

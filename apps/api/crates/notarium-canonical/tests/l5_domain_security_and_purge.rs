@@ -1677,6 +1677,187 @@ async fn check_ability_notes_and_instance_space(
     assert_eq!(lease.abilities()[0].reference, expected_ref);
     drop(lease);
 
+    // Space-root approved ability pinned for a project-scoped Keeper:
+    // - When Space-wide approved pins are permitted (`!readonly_abilities_in_project_only()`),
+    //   `list_space_abilities` surfaces the pinned Space-root ability alongside project abilities
+    //   and `pin_schedule_abilities` checks `<root>/.abilities/` for shadowing.
+    // - When narrowed to project-only (`restrict_to_project`), `<root>/.abilities/` is neither
+    //   listed nor scanned for shadowing.
+    let space_root_skill = sample_note_id(0xD6);
+    let space_root_skill_created = store
+        .create_note_at(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNoteAt {
+                    folder_page: false,
+                    note: space_root_skill.clone(),
+                    destination: NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".to_owned(),
+                    },
+                    slug: "space-wide-skill".to_owned(),
+                    class: DocClass::Skill,
+                    carrier: "---\nclass: skill\nkind: skill\nname: space-wide-skill\ndescription: Space wide approved skill\n---\n# Space Wide Skill\n".to_owned(),
+                },
+            ),
+        )
+        .await
+        .expect("create Space-root DocClass::Skill note in .abilities/");
+    let space_root_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: scope.space_id.clone(),
+                note_id: space_root_skill.clone(),
+            },
+        },
+        scope: AbilityScope::Space(scope.space_id.clone()),
+        revision: space_root_skill_created.value.revision.clone(),
+    };
+    let proj_role_note = sample_note_id(0xD7);
+    let proj_role_created = store
+        .create_note_at(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNoteAt {
+                    folder_page: false,
+                    note: proj_role_note.clone(),
+                    destination: NoteDestination::EnsureSuffix {
+                        base: Some(proj_a.clone()),
+                        suffix: ".abilities".to_owned(),
+                    },
+                    slug: "proj-shadow-role".to_owned(),
+                    class: DocClass::Skill,
+                    carrier: "---\nclass: skill\nkind: role\nname: proj-shadow-role\ndescription: Role with slug link\nskills:\n  - space-wide-skill\n---\n# Role\n".to_owned(),
+                },
+            ),
+        )
+        .await
+        .expect("create project-scoped Role note in .abilities/");
+    let proj_role_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: scope.space_id.clone(),
+                note_id: proj_role_note.clone(),
+            },
+        },
+        scope: AbilityScope::Project(FolderRef {
+            space_id: scope.space_id.clone(),
+            folder_id: proj_a.clone(),
+        }),
+        revision: proj_role_created.value.revision.clone(),
+    };
+    let space_pin_keeper_auth = ctx
+        .auth()
+        .for_keeper(
+            AgentRunId::from_bytes([0x42; 16]),
+            scope.space_id.clone(),
+            Some(proj_a.clone()),
+            BTreeSet::from([
+                NoteRef {
+                    space_id: scope.space_id.clone(),
+                    note_id: skill_entry_note.clone(),
+                },
+                NoteRef {
+                    space_id: scope.space_id.clone(),
+                    note_id: space_root_skill.clone(),
+                },
+                NoteRef {
+                    space_id: scope.space_id.clone(),
+                    note_id: proj_role_note.clone(),
+                },
+            ]),
+        )
+        .expect("space-pin keeper auth");
+    let space_pin_keeper_ctx =
+        SpaceContext::new(space_pin_keeper_auth.clone(), scope.clone(), make_budget())
+            .expect("space-pin keeper space ctx");
+    let keeper_listed = store
+        .list_space_abilities(space_pin_keeper_ctx, Some(proj_a.clone()))
+        .await
+        .expect("project-scoped keeper with space-wide pin must list approved space-root skill");
+    assert!(
+        keeper_listed
+            .iter()
+            .any(|item| item.reference == expected_ref)
+            && keeper_listed
+                .iter()
+                .any(|item| item.reference == space_root_ref),
+        "project-scoped keeper with space-wide pins must see both project and approved space-root abilities, got: {keeper_listed:?}"
+    );
+    match store
+        .pin_schedule_abilities_checked(
+            notarium_core::ports::AccountContext::new(space_pin_keeper_auth.clone(), make_budget()),
+            vec![proj_role_ref.clone()],
+            BTreeSet::new(),
+        )
+        .await
+        .expect("space-pin keeper pin_schedule_abilities_checked")
+    {
+        notarium_core::ports::ScheduleAbilityPin::Mismatched(mut lease) => {
+            lease.close().await.unwrap();
+        }
+        notarium_core::ports::ScheduleAbilityPin::Ready(mut lease) => {
+            lease.close().await.unwrap();
+            panic!(
+                "visible Space-root ability must shadow matching slug during pin_schedule_abilities_checked"
+            );
+        }
+        notarium_core::ports::ScheduleAbilityPin::ProjectUnavailable(mut lease) => {
+            lease.close().await.unwrap();
+            panic!("unexpected ProjectUnavailable");
+        }
+    }
+    let project_only_keeper_auth = space_pin_keeper_auth
+        .restrict_to_project(&FolderRef {
+            space_id: scope.space_id.clone(),
+            folder_id: proj_a.clone(),
+        })
+        .expect("restrict keeper to project");
+    let project_only_keeper_ctx = SpaceContext::new(
+        project_only_keeper_auth.clone(),
+        scope.clone(),
+        make_budget(),
+    )
+    .expect("project-only keeper space ctx");
+    let restricted_listed = store
+        .list_space_abilities(project_only_keeper_ctx, Some(proj_a.clone()))
+        .await
+        .expect("project-only keeper list_space_abilities");
+    assert!(
+        restricted_listed
+            .iter()
+            .any(|item| item.reference == expected_ref)
+            && restricted_listed
+                .iter()
+                .all(|item| item.reference != space_root_ref),
+        "project-only keeper must exclude Space-root abilities, got: {restricted_listed:?}"
+    );
+    match store
+        .pin_schedule_abilities_checked(
+            notarium_core::ports::AccountContext::new(project_only_keeper_auth, make_budget()),
+            vec![proj_role_ref],
+            BTreeSet::new(),
+        )
+        .await
+        .expect("project-only keeper pin_schedule_abilities_checked")
+    {
+        notarium_core::ports::ScheduleAbilityPin::Ready(mut lease) => {
+            lease.close().await.unwrap();
+        }
+        notarium_core::ports::ScheduleAbilityPin::Mismatched(mut lease) => {
+            lease.close().await.unwrap();
+            panic!("project-only keeper shadowing check must skip hidden Space-root .abilities");
+        }
+        notarium_core::ports::ScheduleAbilityPin::ProjectUnavailable(mut lease) => {
+            lease.close().await.unwrap();
+            panic!("unexpected ProjectUnavailable");
+        }
+    }
+
     // Instance Space enforces DocClass::Skill-only writes and exposes Instance-scoped abilities.
     let instance_space_id = sample_space_id(99);
     let instance_scope = HistoryScope {

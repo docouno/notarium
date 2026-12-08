@@ -139,7 +139,10 @@ pub(super) async fn run_keeper_turn(
             request,
             CompletionActor { run, episode: None },
             &mut budget,
-            |_| Ok(()),
+            |_| {
+                turn.owner.check()?;
+                turn.lease.check()
+            },
         )
         .await?;
         if compacting {
@@ -346,14 +349,18 @@ impl KeeperTurn<'_> {
 
     async fn fenced_writer(&self, budget: &CompletionRunBudget) -> Result<SpaceContext, PortError> {
         let context = self.live_context(budget).await?;
-        self.registry
+        let fenced = self
+            .registry
             .control()
             .fence_canonical_effect(
                 context.auth().clone(),
                 context,
                 CanonicalEffect::AgentRuntimeWrite,
             )
-            .await
+            .await?;
+        self.owner.check()?;
+        self.lease.check()?;
+        Ok(fenced)
     }
 
     async fn read_log(&self, context: SpaceContext) -> Result<ChatThread, PortError> {

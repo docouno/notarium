@@ -595,7 +595,7 @@ async fn cleanup_operational_tables(pg: bool) {
     // Backdate an in-flight call beyond 24h so cleanup treats it as orphaned.
     control
         .begin_agent_call(
-            ctx,
+            ctx.clone(),
             BeginAgentCall {
                 call: RequestId::from_bytes([61; 16]),
                 request: RequestId::from_bytes([61; 16]),
@@ -930,6 +930,82 @@ async fn cleanup_operational_tables(pg: bool) {
             "unpruned row in: {sql}"
         );
     }
+
+    // Orphaned pending calls (>24h) must not be starved when `>= limit` expired
+    // terminal calls exist in the same cleanup batch.
+    for seed in 81u8..=84u8 {
+        let id = RequestId::from_bytes([seed; 16]);
+        control
+            .begin_agent_call(
+                ctx.clone(),
+                BeginAgentCall {
+                    call: id.clone(),
+                    request: id.clone(),
+                    episode: None,
+                    operation: AgentOperation::Search,
+                    transport: AgentTransport::Mcp,
+                    effect: AgentEffect::Read,
+                    input_bytes: 10,
+                },
+            )
+            .await
+            .unwrap();
+        control
+            .finish_agent_call(
+                maintenance(),
+                FinishAgentCall {
+                    call: id,
+                    outcome: AgentOutcome::Succeeded,
+                    failure: None,
+                    output_bytes: 10,
+                    detail: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    for seed in 85u8..=86u8 {
+        let id = RequestId::from_bytes([seed; 16]);
+        control
+            .begin_agent_call(
+                ctx.clone(),
+                BeginAgentCall {
+                    call: id.clone(),
+                    request: id,
+                    episode: None,
+                    operation: AgentOperation::Search,
+                    transport: AgentTransport::Mcp,
+                    effect: AgentEffect::Read,
+                    input_bytes: 10,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    fixture
+        .observer
+        .execute(
+            "UPDATE agent_calls SET started_at = 1000, finished_at = CASE WHEN finished_at IS NOT NULL THEN 1000 ELSE NULL END",
+        )
+        .await;
+    let fair_batch = control.cleanup_telemetry(maintenance(), 4).await.unwrap();
+    assert_eq!(fair_batch.calls, 4);
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM agent_calls WHERE finished_at IS NULL")
+            .await,
+        0,
+        "orphaned pending calls must be pruned instead of starved by terminal calls"
+    );
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM agent_calls WHERE finished_at IS NOT NULL")
+            .await,
+        2,
+        "remaining half of batch budget must prune terminal calls in the same cycle"
+    );
 
     drop(control);
     fixture.close().await;

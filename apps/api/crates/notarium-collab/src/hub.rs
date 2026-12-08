@@ -124,6 +124,8 @@ pub(crate) struct RoomSlot {
     key: RoomKey,
     hub: Weak<HubInner>,
     state: AsyncMutex<Option<RoomHandle>>,
+    #[cfg(test)]
+    lock_entered: tokio::sync::Notify,
 }
 
 impl Drop for RoomSlot {
@@ -315,6 +317,7 @@ impl CollabHub {
         let mut first_error = None;
         let mut pending_rooms = self.0.active_rooms().into_iter();
         let mut draining = tokio::task::JoinSet::new();
+        let mut any_room_started_close = false;
         let hub_for_shutdown = Arc::clone(&self.0);
         let spawn_room_shutdown = |set: &mut tokio::task::JoinSet<Result<(), PortError>>,
                                    room: RoomHandle,
@@ -331,7 +334,8 @@ impl CollabHub {
                     b"collab_hub_shutdown",
                     room.shutdown(room_budget),
                 )
-                .await?
+                .await
+                .map_err(upgrade_effect_unknown)?
                 {
                     Ok(true) | Ok(false) => {
                         await_bounded(
@@ -340,7 +344,8 @@ impl CollabHub {
                             b"collab_hub_shutdown_stop",
                             room.stopped().cancelled(),
                         )
-                        .await?;
+                        .await
+                        .map_err(upgrade_effect_unknown)?;
                         Ok(())
                     }
                     Err(error) => {
@@ -350,7 +355,8 @@ impl CollabHub {
                             b"collab_hub_shutdown_stop",
                             room.stopped().cancelled(),
                         )
-                        .await?;
+                        .await
+                        .map_err(upgrade_effect_unknown)?;
                         if crate::room::scope_has_changed(&error) {
                             hub.clear_unsettled(room.scope(), room.note());
                             return Ok(());
@@ -363,15 +369,21 @@ impl CollabHub {
         for _ in 0..LIFECYCLE_DRAIN_CONCURRENCY {
             if budget.cancellation.is_cancelled() {
                 draining.abort_all();
-                return Err(cancelled_error(b"collab_hub_shutdown"));
-            }
-            if Instant::now() >= deadline {
-                first_error.get_or_insert_with(|| deadline_error(b"collab_hub_shutdown"));
-                break;
+                return Err(shutdown_cancelled_error(
+                    b"collab_hub_shutdown",
+                    any_room_started_close,
+                ));
             }
             let Some(room) = pending_rooms.next() else {
                 break;
             };
+            if Instant::now() >= deadline {
+                first_error.get_or_insert_with(|| {
+                    shutdown_deadline_error(b"collab_hub_shutdown", any_room_started_close)
+                });
+                break;
+            }
+            any_room_started_close = true;
             spawn_room_shutdown(&mut draining, room, budget.clone(), deadline);
         }
         loop {
@@ -379,7 +391,10 @@ impl CollabHub {
                 biased;
                 () = budget.cancellation.cancelled() => {
                     draining.abort_all();
-                    return Err(cancelled_error(b"collab_hub_shutdown"));
+                    return Err(shutdown_cancelled_error(
+                        b"collab_hub_shutdown",
+                        any_room_started_close,
+                    ));
                 }
                 next = draining.join_next() => match next {
                     Some(joined) => joined,
@@ -399,16 +414,23 @@ impl CollabHub {
             }
             if Instant::now() >= deadline {
                 if pending_rooms.next().is_some() {
-                    first_error.get_or_insert_with(|| deadline_error(b"collab_hub_shutdown"));
+                    first_error.get_or_insert_with(|| {
+                        shutdown_deadline_error(b"collab_hub_shutdown", any_room_started_close)
+                    });
                 }
                 continue;
             }
             if let Some(room) = pending_rooms.next() {
+                any_room_started_close = true;
                 spawn_room_shutdown(&mut draining, room, budget.clone(), deadline);
             }
         }
         if let Some(error) = first_error {
-            return Err(error);
+            return Err(if any_room_started_close {
+                upgrade_effect_unknown(error)
+            } else {
+                error
+            });
         }
         // A failed close or unresolved open can outlive its actor. Confirm its
         // durable outcome before a later shutdown call reports success.
@@ -424,7 +446,13 @@ impl CollabHub {
             let slot = self.0.slot(&scope, &note);
             let mut remaining = budget.clone();
             remaining.remaining = deadline.saturating_duration_since(Instant::now());
-            let _held = lock_slot(&slot, &remaining).await?;
+            let _held = lock_slot(&slot, &remaining).await.map_err(|error| {
+                if any_room_started_close {
+                    upgrade_effect_unknown(error)
+                } else {
+                    error
+                }
+            })?;
             remaining.remaining = deadline.saturating_duration_since(Instant::now());
             match await_bounded(
                 &budget.cancellation,
@@ -432,11 +460,23 @@ impl CollabHub {
                 b"collab_shutdown_recovery",
                 self.0.recover_unhosted(&remaining, &scope, &note),
             )
-            .await?
-            {
+            .await
+            .map_err(|error| {
+                if any_room_started_close {
+                    upgrade_effect_unknown(error)
+                } else {
+                    error
+                }
+            })? {
                 Ok(_) => {}
                 Err(error) if crate::room::scope_has_changed(&error) => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(if any_room_started_close {
+                        upgrade_effect_unknown(error)
+                    } else {
+                        error
+                    });
+                }
             }
             self.0.clear_unsettled(&scope, &note);
         }
@@ -1141,6 +1181,8 @@ impl HubInner {
             key: key.clone(),
             hub: Arc::downgrade(self),
             state: AsyncMutex::new(None),
+            #[cfg(test)]
+            lock_entered: tokio::sync::Notify::new(),
         });
         slots.insert(key, Arc::downgrade(&slot));
         slot
@@ -1837,6 +1879,8 @@ pub(crate) async fn lock_slot<'a>(
     slot: &'a RoomSlot,
     budget: &CallBudget,
 ) -> Result<tokio::sync::MutexGuard<'a, Option<RoomHandle>>, PortError> {
+    #[cfg(test)]
+    slot.lock_entered.notify_waiters();
     tokio::select! {
         biased;
         () = budget.cancellation.cancelled() => Err(cancelled_error(b"collab_slot")),
@@ -2188,29 +2232,58 @@ pub(crate) fn operation_error(operation: &[u8], effect: CommitEffect) -> PortErr
 }
 
 fn deadline_error(operation: &[u8]) -> PortError {
+    shutdown_deadline_error(operation, false)
+}
+
+fn shutdown_deadline_error(operation: &[u8], started_close: bool) -> PortError {
     let digest = ContentDigest::from_bytes(*blake3::hash(operation).as_bytes());
+    let effect = if started_close {
+        CommitEffect::Unknown
+    } else {
+        CommitEffect::NotCommitted
+    };
     PortError::DeadlineExceeded(
-        OperationalFailure::new(
-            digest,
-            CommitEffect::NotCommitted,
-            RetryAdvice::Never,
-            false,
-        )
-        .expect("valid non-retryable operational failure"),
+        OperationalFailure::new(digest, effect, RetryAdvice::Never, false)
+            .expect("valid non-retryable operational failure"),
     )
 }
 
 fn cancelled_error(operation: &[u8]) -> PortError {
+    shutdown_cancelled_error(operation, false)
+}
+
+fn shutdown_cancelled_error(operation: &[u8], started_close: bool) -> PortError {
     let digest = ContentDigest::from_bytes(*blake3::hash(operation).as_bytes());
+    let effect = if started_close {
+        CommitEffect::Unknown
+    } else {
+        CommitEffect::NotCommitted
+    };
     PortError::Cancelled(
-        OperationalFailure::new(
-            digest,
-            CommitEffect::NotCommitted,
-            RetryAdvice::Never,
-            false,
-        )
-        .expect("valid non-retryable operational failure"),
+        OperationalFailure::new(digest, effect, RetryAdvice::Never, false)
+            .expect("valid non-retryable operational failure"),
     )
+}
+
+fn upgrade_effect_unknown(error: PortError) -> PortError {
+    let upgrade = |failure: OperationalFailure| {
+        if failure.effect() == CommitEffect::NotCommitted {
+            OperationalFailure::new(
+                failure.diagnostic_ref(),
+                CommitEffect::Unknown,
+                failure.retry(),
+                failure.retry() != RetryAdvice::Never,
+            )
+            .unwrap_or(failure)
+        } else {
+            failure
+        }
+    };
+    match error {
+        PortError::Cancelled(failure) => PortError::Cancelled(upgrade(failure)),
+        PortError::DeadlineExceeded(failure) => PortError::DeadlineExceeded(upgrade(failure)),
+        other => other,
+    }
 }
 
 async fn await_bounded<F, T>(
@@ -3338,6 +3411,7 @@ mod tests {
             ),
             hub: Weak::new(),
             state: tokio::sync::Mutex::new(None),
+            lock_entered: tokio::sync::Notify::new(),
         };
         let held = slot.state.lock().await;
         let cancellation = Cancellation::default();
@@ -3504,7 +3578,7 @@ mod tests {
                 )
                 .await
                 .expect("initial peer must attach and open live room");
-                (scope, note, ctx, room, session, guard)
+                (scope, note, ctx, room, session, guard, pending)
             }
         };
 
@@ -3532,8 +3606,9 @@ mod tests {
         // 1. `Room::join` fatal `HistoryIncarnationMismatch` + buffered `Revoked`/`Shutdown`
         //    waiters receiving `ControlReply::RoomClosingNotStarted` (`Ok(false)`, not `Unknown`).
         let hub = CollabHub::new_without_storage_watcher(store.clone(), cfg.clone()).unwrap();
-        let (scope_a, note_a, ctx_a, room_a, mut peer_a, _guard_a) =
+        let (scope_a, note_a, ctx_a, room_a, mut peer_a, guard_a, _pending_a) =
             open_live_room(&hub, 0xE1).await;
+        assert!(!guard_a.stopped().is_cancelled());
         rotate_incarnation(&scope_a, 0xF1).await;
         assert_eq!(
             hub.active_room_count(),
@@ -3632,8 +3707,9 @@ mod tests {
 
         // 2. `Room::intercept_command` fatal `HistoryIncarnationMismatch` returns
         //    `RoomClosingNotStarted` and exits the room with `1008 POLICY`.
-        let (scope_b, note_b, ctx_b, room_b, mut peer_b, _guard_b2) =
+        let (scope_b, note_b, ctx_b, room_b, mut peer_b, guard_b2, _pending_b) =
             open_live_room(&hub, 0xE2).await;
+        assert!(!guard_b2.stopped().is_cancelled());
         rotate_incarnation(&scope_b, 0xF2).await;
         assert_eq!(hub.active_room_count(), 1);
         let (int_tx, int_rx) = tokio::sync::oneshot::channel();
@@ -3697,8 +3773,9 @@ mod tests {
         //    `checkpoint()` that hits `HistoryIncarnationMismatch`; the un-evicted editor
         //    must close with `1008 POLICY` (not `1011 UNAVAILABLE`), and `CollabHub::revoke`
         //    must await `room.stopped()`, clear unsettled state, and return `Ok(())`.
-        let (scope_c, note_c, _ctx_c, room_c, mut peer_c, _guard_c) =
+        let (scope_c, note_c, _ctx_c, room_c, mut peer_c, guard_c, _pending_c) =
             open_live_room(&hub, 0xE3).await;
+        assert!(!guard_c.stopped().is_cancelled());
         let second_sess = AuthSessionId::from_bytes([0xE5; 16]);
         let second_ctx = session_ctx(
             &scope_c,
@@ -3816,10 +3893,14 @@ mod tests {
         //    rotation: hold `slot.state` so `list_owned_active_collab_sessions` reads
         //    `inc_1` and returns `[note_e]`, rotate to `inc_2` before releasing the slot,
         //    and verify `settle_unhosted_before_archive` refreshes `scope` and converges `Ok(())`.
-        let (scope_e, note_e, _ctx_e, room_e, mut peer_e, _guard_e) =
+        let (scope_e, note_e, _ctx_e, room_e, mut peer_e, guard_e, _pending_e) =
             open_live_room(&hub, 0xE6).await;
+        assert!(!guard_e.stopped().is_cancelled());
         let slot_e = hub.0.slot(&scope_e, &note_e);
         let held_e = slot_e.state.lock().await;
+        let lock_entered = slot_e.lock_entered.notified();
+        tokio::pin!(lock_entered);
+        lock_entered.as_mut().enable();
         let settle_hub = hub.clone();
         let settle_space = scope_e.space_id.clone();
         let settle_task = tokio::spawn(async move {
@@ -3832,9 +3913,11 @@ mod tests {
                 )
                 .await
         });
-        // Wait briefly for `settle_unhosted_before_archive` to pass `list_owned_active_collab_sessions`
-        // and block on `lock_slot(&slot_e)`, then rotate incarnation before releasing `held_e`.
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        // Wait deterministically until `settle_unhosted_before_archive` has read `inc_1`
+        // from `list_owned_active_collab_sessions` and reached `lock_slot(&slot_e)`.
+        tokio::time::timeout(Duration::from_secs(5), lock_entered)
+            .await
+            .expect("settle_unhosted_before_archive must reach lock_slot(&slot_e)");
         rotate_incarnation(&scope_e, 0xF6).await;
         drop(held_e);
         settle_task
@@ -3852,8 +3935,9 @@ mod tests {
 
         // 5. `CollabHub::shutdown` on active stale-incarnation room: must await
         //    `room.stopped()`, clear unsettled state, cancel `hub.0.shutdown`, and return `Ok(())`.
-        let (scope_d, _note_d, _ctx_d, room_d, mut peer_d, _guard_d) =
+        let (scope_d, _note_d, _ctx_d, room_d, mut peer_d, guard_d, _pending_d) =
             open_live_room(&hub, 0xE4).await;
+        assert!(!guard_d.stopped().is_cancelled());
         rotate_incarnation(&scope_d, 0xF4).await;
         assert_eq!(hub.active_room_count(), 1);
         hub.shutdown(&make_budget()).await.expect(

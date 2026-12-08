@@ -185,6 +185,7 @@ pub(crate) struct CanonicalInner {
     /// also advanced `sqlite_auth_commit_gen`.
     pub sqlite_auth_commit_drain_needed: AtomicBool,
     pub shutting_down: AtomicBool,
+    pub local_cas_op_gate: Arc<tokio::sync::RwLock<()>>,
     pub owner_locks: Mutex<Vec<DataRootOwnerLock>>,
 }
 
@@ -613,6 +614,7 @@ impl CanonicalRuntime {
             sqlite_commit_drain_needed: AtomicBool::new(false),
             sqlite_auth_commit_drain_needed: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            local_cas_op_gate: Arc::new(tokio::sync::RwLock::new(())),
             owner_locks: Mutex::new(locks),
         });
 
@@ -653,18 +655,18 @@ impl CanonicalRuntime {
                     .verify_or_bind_local_cas_pairing(&pairing, freshly)
                     .await?;
             }
-            if let BlobBackendDriver::Local(local) = &store.inner.blobs {
-                let local = Arc::clone(local);
-                tokio::task::spawn_blocking(move || local.clean_staging_orphans())
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("local_cas_clean_staging_join", err.to_string())
-                    })??;
-            }
             crate::backup::recover_backup_state(&store).await?;
             crate::peers::reconcile_collab_fences_on_startup(&store).await?;
             crate::domain::purge::resume_pending_purges_on_startup(&store).await?;
             let _ = store.sweep_local_cas_orphans_on_startup().await?;
+            if let BlobBackendDriver::Local(local) = &store.inner.blobs {
+                let local = Arc::clone(local);
+                store
+                    .run_local_cas_blocking("local_cas_clean_staging_join", move || {
+                        local.clean_staging_orphans()
+                    })
+                    .await??;
+            }
             Ok::<(), PortError>(())
         }
         .await;
@@ -767,6 +769,10 @@ impl CanonicalRuntime {
                 pool.close().await;
             }
         }
+        // Drain any in-flight local CAS blocking operations (including startup
+        // staging/orphan sweeps if `open` was cancelled) before releasing the
+        // exclusive `DataRootOwnerLock`.
+        let _cas_drain = self.inner.local_cas_op_gate.write().await;
         let mut locks = self.inner.owner_locks.lock().await;
         locks.clear();
         if let BlobBackendDriver::Local(local) = &self.inner.blobs {
@@ -779,6 +785,24 @@ impl CanonicalRuntime {
 impl CanonicalStore {
     pub fn installation_id(&self) -> &InstallationId {
         &self.inner.config.installation_id
+    }
+
+    pub(crate) async fn run_local_cas_blocking<T, F>(
+        &self,
+        join_tag: &'static str,
+        f: F,
+    ) -> Result<T, PortError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let guard = Arc::clone(&self.inner.local_cas_op_gate).read_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            f()
+        })
+        .await
+        .map_err(|err| internal_not_committed(join_tag, err.to_string()))
     }
 
     pub(crate) fn is_sqlite_local(&self) -> bool {

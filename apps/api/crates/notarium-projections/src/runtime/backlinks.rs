@@ -152,7 +152,7 @@ impl ProjectionEngine {
             return Err(DomainError::ResourceNotFound.into());
         }
         let staged = ctx.with_staged_taint();
-        let target_cut = {
+        {
             let permit = self
                 .canonical
                 .live_visibility_fence()
@@ -184,7 +184,12 @@ impl ProjectionEngine {
                     }
                 }
             }
-            drop(permit);
+        }
+        enum BacklinkAttempt {
+            Done(Result<ChatBacklinkPage, PortError>),
+            RetryAfterErasure,
+        }
+        let result = loop {
             // Validate all causal watermarks (Phase 0 validates every non-target
             // incarnation with zero taint; Phase 1 stages boundary taint and checks
             // target/foreign causal heads and awaits required cuts BEFORE checking
@@ -201,50 +206,89 @@ impl ProjectionEngine {
                     result.map_err(|_| deadline_not_committed("chat_backlinks", "causal cut unavailable"))?
                 }
             };
-            match cut_res {
+            let target_cut = match cut_res {
                 Ok(cut) => cut,
-                Err(err) => {
-                    return super::read::finish_staged_boundary(&ctx, &staged, Err(err));
+                Err(err) => break Err(err),
+            };
+            let generation = target_cut.cut.generation;
+            // Hide raw pagination state, including pages containing only private
+            // threads. No source permit is held while scanning derived pages.
+            let remaining = ctx
+                .budget
+                .remaining
+                .saturating_sub(started.elapsed())
+                .min(Duration::from_millis(240));
+            let attempt = tokio::select! {
+                biased;
+                _ = ctx.budget.cancellation.cancelled() => {
+                    BacklinkAttempt::Done(Err(cancelled_not_committed("chat_backlinks", "caller cancelled")))
                 }
-            }
-        };
-        let generation = target_cut.cut.generation;
-        // Hide raw pagination state, including pages containing only private
-        // threads. No source permit is held while scanning derived pages.
-        let remaining = ctx
-            .budget
-            .remaining
-            .saturating_sub(started.elapsed())
-            .min(Duration::from_millis(240));
-        let result = tokio::select! {
-            biased;
-            _ = ctx.budget.cancellation.cancelled() => {
-                Err(cancelled_not_committed("chat_backlinks", "caller cancelled"))
-            }
-            result = tokio::time::timeout(remaining, async {
-                let (mut verified, has_more) =
-                    self.visible_backlinks(&staged, note, &target_cut, after, limit).await?;
-                #[cfg(any(test, feature = "test-support"))]
-                super::read::pause_after_read_payload(&target_cut, &staged).await;
-                let _admission = self.admit_delivery(if after.is_none() {
-                    super::DeliveryAdmission::Generation(generation)
-                } else {
-                    super::DeliveryAdmission::Continuation
-                })?;
-                // Commit target-Space and delivered source-Space taint strictly
-                // after final admission succeeds right before delivery.
-                let target = &verified
-                    .permits
-                    .get(&scope.space_id)
-                    .ok_or(DomainError::ResourceNotFound)?
-                    .permit;
-                authorize_entry(&staged, target)?;
-                super::read::ensure_active(target, &staged, note)?;
-                apply_delivered_taint(&staged, &verified);
-                verified.visible.truncate(usize::from(limit.get()));
-                Ok(visible_page(scope, generation, note, has_more, verified))
-            }) => {
-                result.map_err(|_| deadline_not_committed("chat_backlinks", "source authority verification exceeded deadline"))?
+                result = tokio::time::timeout(remaining, async {
+                    let (mut verified, has_more) = match self
+                        .visible_backlinks(&staged, note, &target_cut, after, limit)
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(err) => return BacklinkAttempt::Done(Err(err)),
+                    };
+                    #[cfg(any(test, feature = "test-support"))]
+                    super::read::pause_after_read_payload(&target_cut, &staged).await;
+                    let _admission = match self.admit_delivery(if after.is_none() {
+                        super::DeliveryAdmission::Generation(generation)
+                    } else {
+                        super::DeliveryAdmission::Continuation
+                    }) {
+                        Ok(a) => a,
+                        Err(err) => return BacklinkAttempt::Done(Err(err)),
+                    };
+                    // Commit target-Space and delivered source-Space taint strictly
+                    // after final admission succeeds right before delivery.
+                    let target = match verified
+                        .permits
+                        .get(&scope.space_id)
+                        .ok_or(DomainError::ResourceNotFound)
+                    {
+                        Ok(entry) => &entry.permit,
+                        Err(err) => return BacklinkAttempt::Done(Err(err.into())),
+                    };
+                    if let Err(err) = authorize_entry(&staged, target) {
+                        return BacklinkAttempt::Done(Err(err));
+                    }
+                    if let Err(err) = super::read::ensure_active(target, &staged, note) {
+                        return BacklinkAttempt::Done(Err(err));
+                    }
+                    // Never deliver a derived cut that predates an erasure floor raised
+                    // in the target Space after `target_cut` was chosen.
+                    if target_cut.cut.projected_seq < target.required_erasure_seq() {
+                        if after.is_some() {
+                            return BacklinkAttempt::Done(Err(
+                                DomainError::validation(ValidationReason::CursorStale).into(),
+                            ));
+                        }
+                        return BacklinkAttempt::RetryAfterErasure;
+                    }
+                    apply_delivered_taint(&staged, &verified);
+                    verified.visible.truncate(usize::from(limit.get()));
+                    BacklinkAttempt::Done(Ok(visible_page(
+                        scope,
+                        generation,
+                        note,
+                        has_more,
+                        verified,
+                    )))
+                }) => {
+                    match result {
+                        Ok(outcome) => outcome,
+                        Err(_) => BacklinkAttempt::Done(Err(deadline_not_committed(
+                            "chat_backlinks",
+                            "source authority verification exceeded deadline",
+                        ))),
+                    }
+                }
+            };
+            match attempt {
+                BacklinkAttempt::Done(res) => break res,
+                BacklinkAttempt::RetryAfterErasure => continue,
             }
         };
         super::read::finish_staged_boundary(&ctx, &staged, result)

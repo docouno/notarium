@@ -504,11 +504,8 @@ impl ControlService {
                     else {
                         return Ok(None);
                     };
-                    match self.finish_loaded_row(&current, &owner, row, None) {
-                        Ok(loaded) => Ok(Some(loaded)),
-                        Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(None),
-                        Err(error) => Err(error),
-                    }
+                    self.finish_loaded_row(&current, &owner, row, None)
+                        .map(Some)
                 },
                 CommitEffect::NotCommitted,
             )
@@ -796,19 +793,10 @@ impl ControlService {
                             .await?;
                             validated_create_role = Some(active_role_id);
                             if let Some(name_str) = name.as_deref()
-                                && let Some(conflict) =
-                                    session_by_name(tx.inner_mut(), &owner.user_id, name_str)
-                                        .await?
+                                && session_by_name(tx.inner_mut(), &owner.user_id, name_str)
+                                    .await?
+                                    .is_some()
                             {
-                                if !episode_visible_to_narrowed(
-                                    current.auth(),
-                                    owner.personal_space_id.as_deref(),
-                                    stored_project_ref(&conflict)?.as_ref(),
-                                    conflict.name.as_deref(),
-                                    None,
-                                ) {
-                                    return Err(DomainError::ResourceNotFound.into());
-                                }
                                 return Err(invalid(ValidationReason::DuplicateKey));
                             }
                             (None, requested.clone(), name.clone())
@@ -834,15 +822,6 @@ impl ControlService {
                             old.name.as_deref(),
                             None,
                         ) {
-                            if matches!(&request.input.selector, EpisodeSelector::Name(_)) {
-                                let _ = validate_create_preconditions(
-                                    tx.inner_mut(),
-                                    chosen_name.as_deref(),
-                                    prechecked_project.take().expect("project precheck"),
-                                    prechecked_role.take().expect("role precheck"),
-                                )
-                                .await?;
-                            }
                             return Err(DomainError::ResourceNotFound.into());
                         }
                         if let Some(project) = &request.input.project_hint
@@ -1187,6 +1166,10 @@ impl ControlService {
                         }
                         return Ok((revision, current, saved.value));
                     }
+                    if matches!(full_name, Some(Some(_))) && !named_episode_admitted(current.auth())
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
                     prechecked_project?;
                     let prechecked_role = prechecked_role?;
                     if full_name.is_some() {
@@ -1246,18 +1229,10 @@ impl ControlService {
                     }
                     if let Some(new_name) = next_name.as_deref()
                         && old.name.as_deref() != Some(new_name)
-                        && let Some(conflict) =
-                            session_by_name(tx.inner_mut(), &owner.user_id, new_name).await?
+                        && session_by_name(tx.inner_mut(), &owner.user_id, new_name)
+                            .await?
+                            .is_some()
                     {
-                        if !episode_visible_to_narrowed(
-                            current.auth(),
-                            owner.personal_space_id.as_deref(),
-                            stored_project_ref(&conflict)?.as_ref(),
-                            conflict.name.as_deref(),
-                            None,
-                        ) {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
                         return Err(invalid(ValidationReason::DuplicateKey));
                     }
                     if let Some(summary) = prechecked_role

@@ -159,6 +159,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_note_heads_active_sibling
 CREATE INDEX IF NOT EXISTS idx_note_heads_parent_lifecycle
     ON note_heads (space_id, parent_folder_id, lifecycle_state, note_id);
 
+CREATE INDEX IF NOT EXISTS idx_note_heads_active_skills
+    ON note_heads (space_id, parent_folder_id, note_id)
+    WHERE doc_class = 'skill' AND lifecycle_state = 'active';
+
 CREATE INDEX IF NOT EXISTS idx_note_heads_created_seq
     ON note_heads (space_id, created_seq, note_id);
 
@@ -653,7 +657,7 @@ CREATE INDEX IF NOT EXISTS idx_chat_entries_parent
 
 CREATE INDEX IF NOT EXISTS idx_chat_entries_compaction
     ON chat_entries (space_id, thread_id, entry_seq)
-    WHERE kind = 'compaction';
+    WHERE kind = 'compaction' AND checkpoint_stale = 0;
 
 CREATE INDEX IF NOT EXISTS idx_chat_entries_projection
     ON chat_entries (space_id, thread_id, entry_seq, revision_id, created_space_seq,
@@ -813,8 +817,8 @@ CREATE INDEX IF NOT EXISTS idx_content_jobs_queued
     WHERE state = 'queued';
 
 CREATE INDEX IF NOT EXISTS idx_content_jobs_running_lease
-    ON content_jobs (space_id, created_seq ASC, job_id ASC, lease_until_ms)
-    WHERE state = 'running';
+    ON content_jobs (space_id, lease_until_ms ASC, created_seq ASC, job_id ASC)
+    WHERE state = 'running' AND lease_until_ms IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_content_jobs_created_seq
     ON content_jobs (space_id, created_seq DESC, job_id ASC);
@@ -827,6 +831,14 @@ CREATE INDEX IF NOT EXISTS idx_content_jobs_mask_created_seq
 
 CREATE INDEX IF NOT EXISTS idx_content_jobs_state_mask_created_seq
     ON content_jobs (space_id, state, required_classes_mask, created_seq DESC, job_id ASC);
+
+CREATE TABLE IF NOT EXISTS space_job_progress_versions (
+    space_id TEXT NOT NULL,
+    required_classes_mask INTEGER NOT NULL CHECK (required_classes_mask >= 0 AND required_classes_mask <= 31),
+    progress_version INTEGER NOT NULL DEFAULT 0 CHECK (progress_version >= 0),
+    PRIMARY KEY (space_id, required_classes_mask),
+    FOREIGN KEY (space_id) REFERENCES spaces (space_id)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS materialized_observations (
     space_id TEXT NOT NULL,

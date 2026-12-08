@@ -753,9 +753,11 @@ impl crate::CanonicalStore {
             return Ok(());
         };
         let local_read = Arc::clone(local);
-        let existing = tokio::task::spawn_blocking(move || local_read.read_pairing_identity())
-            .await
-            .map_err(|err| internal_not_committed("local_cas_pairing_join", err.to_string()))??;
+        let existing = self
+            .run_local_cas_blocking("local_cas_pairing_join", move || {
+                local_read.read_pairing_identity()
+            })
+            .await??;
         if let Some(stored) = existing {
             if &stored != pairing {
                 return Err(internal_not_committed(
@@ -767,11 +769,11 @@ impl crate::CanonicalStore {
         }
 
         let local_probe = Arc::clone(local);
-        let has_pubs = tokio::task::spawn_blocking(move || local_probe.has_any_publications())
-            .await
-            .map_err(|err| {
-                internal_not_committed("local_cas_pairing_probe_join", err.to_string())
-            })??;
+        let has_pubs = self
+            .run_local_cas_blocking("local_cas_pairing_probe_join", move || {
+                local_probe.has_any_publications()
+            })
+            .await??;
         if !has_pubs {
             let has_active_db_pubs: bool = self
                 .with_read_tx(|tx| {
@@ -800,11 +802,10 @@ impl crate::CanonicalStore {
             }
             let local_write = Arc::clone(local);
             let pairing_owned = pairing.clone();
-            tokio::task::spawn_blocking(move || local_write.write_pairing_identity(&pairing_owned))
-                .await
-                .map_err(|err| {
-                    internal_not_committed("local_cas_pairing_write_join", err.to_string())
-                })??;
+            self.run_local_cas_blocking("local_cas_pairing_write_join", move || {
+                local_write.write_pairing_identity(&pairing_owned)
+            })
+            .await??;
             return Ok(());
         }
 
@@ -908,13 +909,11 @@ impl crate::CanonicalStore {
                 }
                 let batch_len = batch.len();
                 let local_check = Arc::clone(local);
-                let all_present = tokio::task::spawn_blocking(move || {
-                    local_check.verify_publications_on_disk(&batch)
-                })
-                .await
-                .map_err(|err| {
-                    internal_not_committed("local_cas_pairing_verify_join", err.to_string())
-                })??;
+                let all_present = self
+                    .run_local_cas_blocking("local_cas_pairing_verify_join", move || {
+                        local_check.verify_publications_on_disk(&batch)
+                    })
+                    .await??;
                 if !all_present {
                     return Err(internal_not_committed(
                         "local_cas_pairing_mismatch",
@@ -927,11 +926,11 @@ impl crate::CanonicalStore {
             }
         } else {
             let local_scan = Arc::clone(local);
-            let entries = tokio::task::spawn_blocking(move || local_scan.list_all_publications())
-                .await
-                .map_err(|err| {
-                    internal_not_committed("local_cas_pairing_scan_join", err.to_string())
-                })??;
+            let entries = self
+                .run_local_cas_blocking("local_cas_pairing_scan_join", move || {
+                    local_scan.list_all_publications()
+                })
+                .await??;
             let mut by_space: HashMap<SpaceId, Vec<String>> = HashMap::new();
             for (space_id, pub_id) in entries {
                 by_space.entry(space_id).or_default().push(pub_id);
@@ -990,28 +989,31 @@ impl crate::CanonicalStore {
 
         let local_write = Arc::clone(local);
         let pairing_owned = pairing.clone();
-        tokio::task::spawn_blocking(move || local_write.write_pairing_identity(&pairing_owned))
-            .await
-            .map_err(|err| {
-                internal_not_committed("local_cas_pairing_write_join", err.to_string())
-            })??;
+        self.run_local_cas_blocking("local_cas_pairing_write_join", move || {
+            local_write.write_pairing_identity(&pairing_owned)
+        })
+        .await??;
         Ok(())
     }
 
-    /// Startup-only lock-free orphan GC for `LocalZstdV1`: scans
-    /// `blobs/<space>/<shard>/<pub_id>.zst` under the exclusive `DataRootOwnerLock`
-    /// (before any writers or backup holds exist) and unlinks files that have no
-    /// non-retired `blob_publications` row.
+    /// Startup-only lock-free orphan GC for `LocalZstdV1`: inspects only
+    /// publications carrying a positive crash-intent marker
+    /// (`blobs/.staging/pub.<space>.<pub_id>.inflight`) under the exclusive
+    /// `DataRootOwnerLock`. Any marked publication absent from non-retired
+    /// `blob_publications` is unlinked; committed publications retain their
+    /// physical `.zst` blob and have their resolved marker cleared. Unmarked
+    /// publications are never deleted, so opening an older SQLite snapshot
+    /// against a newer CAS cannot destroy committed blobs.
     pub(crate) async fn sweep_local_cas_orphans_on_startup(&self) -> Result<usize, PortError> {
         let BlobBackendDriver::Local(local) = &self.inner.blobs else {
             return Ok(0);
         };
         let local_scan = Arc::clone(local);
-        let entries = tokio::task::spawn_blocking(move || local_scan.list_all_publications())
-            .await
-            .map_err(|err| {
-                internal_not_committed("local_cas_orphan_scan_join", err.to_string())
-            })??;
+        let entries = self
+            .run_local_cas_blocking("local_cas_orphan_scan_join", move || {
+                local_scan.list_inflight_publications()
+            })
+            .await??;
         if entries.is_empty() {
             return Ok(0);
         }
@@ -1022,6 +1024,7 @@ impl crate::CanonicalStore {
         }
 
         let mut to_delete: Vec<(SpaceId, String)> = Vec::new();
+        let mut to_clear_markers: Vec<(SpaceId, String)> = Vec::new();
         for (space_id, pub_ids) in by_space {
             for chunk in pub_ids.chunks(512) {
                 let space_chk = space_id.clone();
@@ -1061,35 +1064,63 @@ impl crate::CanonicalStore {
                 for pub_id in chunk {
                     if !present.contains(pub_id) {
                         to_delete.push((space_id.clone(), pub_id.clone()));
+                    } else {
+                        to_clear_markers.push((space_id.clone(), pub_id.clone()));
                     }
                 }
             }
         }
 
-        if to_delete.is_empty() {
-            return Ok(0);
-        }
         let local_del = Arc::clone(local);
-        let removed = tokio::task::spawn_blocking(move || {
-            let mut count = 0usize;
-            for (space_id, pub_id) in to_delete {
-                match local_del.delete_physical_file(&space_id, &pub_id) {
-                    Ok(()) => count += 1,
-                    Err(err) => {
-                        tracing::warn!(
-                            space_id = space_id.as_str(),
-                            publication_id = pub_id.as_str(),
-                            ?err,
-                            "local CAS orphan unlink skipped"
-                        );
+        let removed = self
+            .run_local_cas_blocking("local_cas_orphan_delete_join", move || {
+                let mut count = 0usize;
+                let mut resolved_markers = to_clear_markers;
+                for (space_id, pub_id) in to_delete {
+                    match local_del.delete_physical_file(&space_id, &pub_id) {
+                        Ok(()) => {
+                            count += 1;
+                            resolved_markers.push((space_id, pub_id));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                space_id = space_id.as_str(),
+                                publication_id = pub_id.as_str(),
+                                ?err,
+                                "local CAS orphan unlink skipped"
+                            );
+                        }
                     }
                 }
-            }
-            count
-        })
-        .await
-        .map_err(|err| internal_not_committed("local_cas_orphan_delete_join", err.to_string()))?;
+                if let Err(err) = local_del.clear_inflight_markers(&resolved_markers, true) {
+                    tracing::warn!(?err, "local CAS startup inflight marker cleanup skipped");
+                }
+                count
+            })
+            .await?;
         Ok(removed)
+    }
+
+    /// Best-effort clears crash-intent markers for local CAS publications whose
+    /// SQLite transaction committed cleanly.
+    pub(crate) async fn clear_local_inflight_markers_async(
+        &self,
+        publications: Vec<(SpaceId, String)>,
+    ) {
+        if publications.is_empty() {
+            return;
+        }
+        let BlobBackendDriver::Local(local) = &self.inner.blobs else {
+            return;
+        };
+        let local_clear = Arc::clone(local);
+        let _ = self
+            .run_local_cas_blocking("local_cas_clear_inflight_join", move || {
+                if let Err(err) = local_clear.clear_inflight_markers(&publications, false) {
+                    tracing::warn!(?err, "local CAS inflight marker cleanup skipped");
+                }
+            })
+            .await;
     }
 
     /// Immediately unlinks freshly-renamed local CAS `<pub_id>.zst` files after a
@@ -1107,19 +1138,30 @@ impl crate::CanonicalStore {
             return;
         };
         let local_del = Arc::clone(local);
-        let _ = tokio::task::spawn_blocking(move || {
-            for (space_id, pub_id) in publications {
-                if let Err(err) = local_del.delete_physical_file(&space_id, &pub_id) {
+        let _ = self
+            .run_local_cas_blocking("local_cas_rollback_unlink_join", move || {
+                let mut cleared = Vec::with_capacity(publications.len());
+                for (space_id, pub_id) in publications {
+                    match local_del.delete_physical_file(&space_id, &pub_id) {
+                        Ok(()) => cleared.push((space_id, pub_id)),
+                        Err(err) => {
+                            tracing::warn!(
+                                space_id = space_id.as_str(),
+                                publication_id = pub_id.as_str(),
+                                ?err,
+                                "uncommitted local CAS rollback unlink skipped"
+                            );
+                        }
+                    }
+                }
+                if let Err(err) = local_del.clear_inflight_markers(&cleared, false) {
                     tracing::warn!(
-                        space_id = space_id.as_str(),
-                        publication_id = pub_id.as_str(),
                         ?err,
-                        "uncommitted local CAS rollback unlink skipped"
+                        "uncommitted local CAS inflight marker cleanup skipped"
                     );
                 }
-            }
-        })
-        .await;
+            })
+            .await;
     }
 
     #[cfg(feature = "test-support")]
@@ -1753,13 +1795,11 @@ impl crate::CanonicalStore {
                     let space_cl = scope.space_id.clone();
                     let pub_cl = pub_id.clone();
                     let frame_cl = Arc::clone(&frame);
-                    let (item_dirs, temp_file) = tokio::task::spawn_blocking(move || {
-                        local_cl.stage_physical_file_deferred(&space_cl, &pub_cl, &frame_cl)
-                    })
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("local_presync_join", err.to_string())
-                    })??;
+                    let (item_dirs, temp_file) = self
+                        .run_local_cas_blocking("local_presync_join", move || {
+                            local_cl.stage_physical_file_deferred(&space_cl, &pub_cl, &frame_cl)
+                        })
+                        .await??;
                     DeferredLocalStaging::new_presynced(
                         Arc::clone(local),
                         scope.space_id.clone(),
@@ -2436,13 +2476,10 @@ impl crate::CanonicalStore {
                     let local_cl = Arc::clone(local);
                     let space_del = scope.space_id.clone();
                     let pub_del = target.publication_id.clone();
-                    tokio::task::spawn_blocking(move || {
+                    self.run_local_cas_blocking("local_cas_delete_join", move || {
                         local_cl.delete_physical_file(&space_del, &pub_del)
                     })
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("local_cas_delete_join", err.to_string())
-                    })??;
+                    .await??;
 
                     let scope_done = scope.clone();
                     let ret_done = retirement_id.to_owned();

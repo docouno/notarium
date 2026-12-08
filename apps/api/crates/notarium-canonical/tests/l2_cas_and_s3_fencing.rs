@@ -1600,3 +1600,173 @@ async fn local_cas_pairing_rejects_empty_cas_unreadable_dir_and_partial_unmarked
     }
     reopened_rt.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn local_cas_startup_gc_preserves_blobs_committed_after_older_sqlite_snapshot() {
+    use notarium_canonical::BlobBackendConfig;
+    use notarium_core::{
+        auth::{EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
+        classes::DocClass,
+        ids::{CommandKey, ContentDigest, GrantId, RequestId},
+        ports::{
+            CallBudget, Cancellation, CreateNote, GetNote, Mutation, NoteWritePort, Preconditions,
+            SpaceContext,
+        },
+        receipt::{CausalBasis, CommandIdentity},
+    };
+    use std::{collections::BTreeMap, time::Duration};
+
+    let sql_a = TempDataRoot::new("l2-snap-sql-a");
+    let sql_snap = TempDataRoot::new("l2-snap-sql-older");
+    let blob_a = TempDataRoot::new("l2-snap-blob-a");
+
+    let installation = sample_installation_id(0x98);
+    let make_pair = |sql_root: &TempDataRoot, blob_root: &TempDataRoot| {
+        let mut cfg = CanonicalConfig::local_default(installation.clone(), sql_root.data_root());
+        cfg.blobs = BlobBackendConfig::Local {
+            data_root: blob_root.data_root(),
+        };
+        cfg
+    };
+
+    let (store_a, runtime_a) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+        .await
+        .unwrap();
+    let scope = HistoryScope {
+        space_id: sample_space_id(0x98),
+        incarnation: sample_incarnation(0x98),
+    };
+    let owner = sample_principal_id(0x98);
+    store_a
+        .create_space(CreateSpaceSpec {
+            space_id: scope.space_id.clone(),
+            incarnation: scope.incarnation,
+            root_folder_id: sample_folder_id(0x98),
+            slug: "snapshot-pair-space".to_owned(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let owner_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([0x98; 16]),
+            BTreeMap::from([(
+                scope.space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            )]),
+            true,
+        )),
+        scope.clone(),
+        CallBudget {
+            request: RequestId::from_bytes([0x98; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    let note_1 = NoteId::from_bytes([0x98; 16]);
+    let note_2 = NoteId::from_bytes([0x99; 16]);
+    store_a
+        .create_note(
+            owner_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: scope.clone(),
+                    actor: owner.clone(),
+                    key: CommandKey::from_bytes([0x98; 16]),
+                    hash: ContentDigest::from_bytes([0x98; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: note_1.clone(),
+                    parent: None,
+                    slug: "snap-note-one".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Snap One\n\nbefore-snapshot\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    runtime_a.shutdown().await.unwrap();
+
+    // Snapshot canonical.sqlite BEFORE note_2 is written (same installation_id + initialized_at).
+    fs::create_dir_all(sql_snap.data_root().canonical().parent().unwrap()).unwrap();
+    fs::copy(
+        sql_a.data_root().canonical(),
+        sql_snap.data_root().canonical(),
+    )
+    .unwrap();
+
+    // Reopen live DB and commit note_2 into the shared CAS directory.
+    let (store_a2, runtime_a2) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+        .await
+        .unwrap();
+    store_a2
+        .create_note(
+            owner_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: scope.clone(),
+                    actor: owner.clone(),
+                    key: CommandKey::from_bytes([0x99; 16]),
+                    hash: ContentDigest::from_bytes([0x99; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: note_2.clone(),
+                    parent: None,
+                    slug: "snap-note-two".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Snap Two\n\nafter-snapshot-must-survive\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    runtime_a2.shutdown().await.unwrap();
+
+    // Opening the older SQLite snapshot against the live CAS must NOT unlink note_2's blob.
+    let (_snap_store, snap_rt) = CanonicalRuntime::open(make_pair(&sql_snap, &blob_a))
+        .await
+        .expect("opening older SQLite snapshot against paired CAS succeeds");
+    snap_rt.shutdown().await.unwrap();
+
+    // Returning to the up-to-date SQLite DB must still read BOTH note_1 and note_2 cleanly.
+    let (live_store, live_rt) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+        .await
+        .expect("reopening up-to-date SQLite DB after snapshot open succeeds");
+    for (id, expected) in [
+        (note_1, "# Snap One\n\nbefore-snapshot\n"),
+        (note_2, "# Snap Two\n\nafter-snapshot-must-survive\n"),
+    ] {
+        let snap = live_store
+            .get_note(
+                owner_ctx.clone(),
+                GetNote {
+                    note: id,
+                    revision: None,
+                    causal: CausalBasis::Await(Default::default()),
+                },
+            )
+            .await
+            .expect("committed blob after older snapshot must remain intact");
+        assert_eq!(
+            snap.document.explicit_read(owner_ctx.auth()).unwrap(),
+            expected
+        );
+    }
+    live_rt.shutdown().await.unwrap();
+}

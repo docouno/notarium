@@ -96,6 +96,7 @@ type AbilitySortKey = (u8, String, String);
 pub(super) struct AbilityContinuation {
     static_fingerprint: ContentDigest,
     target_space: Option<SpaceId>,
+    default_space: Option<SpaceId>,
     explicit_space_id: Option<SpaceId>,
     resolved_project: Option<FolderRef>,
     scopes: Vec<HistoryScope>,
@@ -188,6 +189,7 @@ const MAX_ABILITY_CANDIDATES: usize = 4096;
 
 struct AbilityScanPlan {
     instance_space: Option<SpaceId>,
+    default_space: Option<SpaceId>,
     target_spaces: Vec<(SpaceId, Option<FolderId>)>,
     bound_scopes: Vec<HistoryScope>,
     space_cache: std::collections::HashMap<SpaceId, Option<SpaceContext>>,
@@ -228,6 +230,7 @@ async fn build_ability_scan_plan(
         bound_ids.insert(proj.space_id.clone());
     }
 
+    let mut resolved_default_space: Option<SpaceId> = None;
     let instance_space = if system_only {
         None
     } else {
@@ -257,6 +260,7 @@ async fn build_ability_scan_plan(
                     .filter(|id| call.auth.spaces().contains_key(id))
             };
             if let Some(space_id) = default_space {
+                resolved_default_space = Some(space_id.clone());
                 let project_root = call
                     .auth
                     .spaces()
@@ -293,6 +297,7 @@ async fn build_ability_scan_plan(
     bound_scopes.sort_by(|a, b| a.space_id.cmp(&b.space_id));
     Ok(AbilityScanPlan {
         instance_space,
+        default_space: resolved_default_space,
         target_spaces,
         bound_scopes,
         space_cache,
@@ -955,6 +960,7 @@ async fn collect_candidates_in_scope(
     let external = matches!(call.target, EgressTarget::ExternalMcp);
     let AbilityScanPlan {
         instance_space,
+        default_space: _,
         target_spaces,
         bound_scopes: _,
         mut space_cache,
@@ -1164,8 +1170,10 @@ async fn list_with_project(
             saved
                 .target_space
                 .as_ref()
+                .or(saved.default_space.as_ref())
                 .is_some_and(|prev| prev != space_id)
                 || (saved.target_space.is_none()
+                    && saved.default_space.is_none()
                     && !external
                     && call
                         .auth
@@ -1243,8 +1251,10 @@ async fn list_with_project(
         }
     }
     let system_only = args.scope == Some(ScopeFilter::System) && view == View::Authoring;
-    let include_all_projects =
+    let ignore_session_project_hint =
         view == View::Authoring && args.project.is_none() && project_ref.is_none();
+    let enumerate_space_projects =
+        ignore_session_project_hint && matches!(args.scope, None | Some(ScopeFilter::Project));
 
     let target_scope = resolve_ability_target_scope(
         call,
@@ -1253,7 +1263,7 @@ async fn list_with_project(
         project_ref,
         args.session.as_ref(),
         preloaded_episode.as_ref(),
-        include_all_projects,
+        ignore_session_project_hint,
         &mut err_witnesses,
     )
     .await?;
@@ -1288,6 +1298,7 @@ async fn list_with_project(
         );
     let mut plan =
         build_ability_scan_plan(call, target_scope, system_only, include_instance).await?;
+    let current_default_space = plan.default_space.clone();
     let bound_scopes = plan.bound_scopes.clone();
 
     // Stage 3b (before scanning catalog or mutes): verify bound Space incarnations.
@@ -1331,7 +1342,7 @@ async fn list_with_project(
         call,
         plan,
         system_only,
-        include_all_projects,
+        enumerate_space_projects,
         Some(&mut err_witnesses),
     )
     .await?;
@@ -1569,6 +1580,7 @@ async fn list_with_project(
             AbilityContinuation {
                 static_fingerprint,
                 target_space: current_target_space,
+                default_space: current_default_space,
                 explicit_space_id: current_explicit_space_id,
                 resolved_project: current_resolved_project,
                 scopes: bound_scopes,
@@ -3803,10 +3815,13 @@ mod tests {
         assert!(foreign_observed);
         assert!(auth.taint().has_external_read());
 
-        // 2. Instance dropped skill: emits `skill_spaces(instance)` with ZERO external taint.
+        // 2. Instance dropped skill: drops per-note metadata witness and emits
+        //    `skill_spaces(instance)` with ZERO external taint.
         let auth = make_run();
         let inst_skill = make_note_skill(instance.clone(), SpaceKind::Instance, 0xA2);
-        let egress = Mutex::new(BranchEgressScope::default());
+        let mut starting = BranchEgressScope::default();
+        starting.record_note_metadata(inst_skill.metadata.as_ref().unwrap());
+        let egress = Mutex::new(starting);
         let overflowed = AtomicBool::new(false);
         let mut err_w = AbilityErrorWitnesses::default();
         let mut foreign_observed = false;
@@ -3823,6 +3838,7 @@ mod tests {
         )
         .unwrap();
         let after = egress.into_inner().unwrap();
+        assert!(after.notes.is_empty());
         assert!(after.skill_spaces.contains(&instance));
         assert!(err_w.skill_spaces.contains(&instance));
         assert!(!auth.taint().has_external_read());
@@ -3853,6 +3869,52 @@ mod tests {
         assert_eq!(after.notes, expected_notes);
         assert!(after.skill_spaces.is_empty());
         assert_eq!(err_w.body_notes.len(), 1);
+        assert!(!auth.taint().has_external_read());
+
+        // 4. System dropped skill: records `system_ability` in egress & error witnesses,
+        //    preserves prior note witnesses, and adds zero external taint.
+        let auth = make_run();
+        let sys_skill = AbilitySummary {
+            reference: AbilityRef {
+                identity: AbilityIdentity::System {
+                    name: "research-evidence".into(),
+                },
+                scope: AbilityScope::System,
+                revision: RevisionId::from_bytes([0xA4; 16]),
+            },
+            kind: AbilityKind::Skill,
+            name: "research-evidence".into(),
+            description: Some("System skill".into()),
+            lifecycle: Lifecycle::Active,
+            healthy: true,
+            skill_links: Vec::new(),
+            metadata: None,
+        };
+        let mut starting = BranchEgressScope::default();
+        starting.record_note_metadata(prim_skill.metadata.as_ref().unwrap());
+        let expected_notes = starting.notes.clone();
+        let egress = Mutex::new(starting.clone());
+        let overflowed = AtomicBool::new(false);
+        let mut err_w = AbilityErrorWitnesses::default();
+        let mut foreign_observed = false;
+        settle_budget_dropped_skill_egress(
+            &auth,
+            true,
+            &egress,
+            &overflowed,
+            starting,
+            &mut err_w,
+            &sys_skill,
+            false,
+            &mut foreign_observed,
+        )
+        .unwrap();
+        let after = egress.into_inner().unwrap();
+        assert!(after.system_ability);
+        assert!(err_w.system_ability);
+        assert_eq!(after.notes, expected_notes);
+        assert!(after.skill_spaces.is_empty());
+        assert!(!foreign_observed);
         assert!(!auth.taint().has_external_read());
     }
 }

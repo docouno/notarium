@@ -646,15 +646,16 @@ updated_at)` with a partial unique index `session_owner_name` on
 (`EpisodeSelector::Id`) resumes an existing row (failing with
 `ResourceNotFound` if absent); starting by unique `name` finds or creates the
 row in place without forking, idle timeouts, or closed lifecycle states; unnamed
-starts (`name = NULL`) open a fresh session per command key. `get_episode_by_name`
-rejects callers categorically barred from named sessions (`Keeper`, `InAppProvider`
-and `Shared` `AgentRun`s, and zero-non-Instance-Space narrowed contexts) with
-uniform `ResourceNotFound` before querying `agent_sessions`, and otherwise
-performs an indexed O(1) lookup by `(owner_id, name)` that maps sessions outside
-a Space-narrowed or project-pinned caller's visibility to `Ok(None)`
-(indistinguishable from absent names). `StartEpisode` validates create
-preconditions before checking hidden `(owner_id, name)` collisions and binds an
-explicit `active_role` atomically inside the same episode write transaction
+starts (`name = NULL`) open a fresh session per command key. Named sessions
+share a unique account-wide `(owner_id, name)` namespace, so `get_episode_by_name`,
+named `StartEpisode` (`EpisodeSelector::Name` / `EpisodeSelector::New { name: Some(_) }`),
+and `update_episode(EpisodeMutation::Full { name: Some(_), .. })` require an
+unnarrowed account-wide credential with at least one readable non-Instance Space
+(rejecting Space-narrowed, project-pinned, `Keeper`, `InAppProvider`, and `Shared`
+`AgentRun` callers uniformly with `ResourceNotFound` before querying `agent_sessions`).
+For admitted account-wide callers, `get_episode_by_name` performs an indexed O(1)
+lookup by `(owner_id, name)` returning `Ok(None)` when absent, and `StartEpisode`
+binds an explicit `active_role` atomically inside the same episode write transaction
 (read-scoped bearer tokens are denied persisted role bindings). Management updates and MCP starts serialize under the
 owner lock, and reads project saved references through current authority:
 unavailable project or role selections surface diagnostics instead of disclosing
@@ -687,10 +688,11 @@ and stores per-user suppression in `ability_mutes`. Effective
 precedence is project, Space, Instance, then System. A muted or wrong-kind
 candidate yields to visible candidates per scope rules. For bare-name resolution
 (`use_role`, `use_skill`), equal-precedence ambiguity fails rather than choosing
-arbitrary tie-breaking; under stateless external MCP, runtime discovery
-(`list_abilities` with stable `cursor`/`nextCursor` pagination, and `start_session`) returns all distinct-identity
-equal-precedence winners across accessible Spaces so callers can address them
-by exact `ref`, and owners may clear (`muted: false`) an existing mute entry for a deleted or purged ability by exact `ref` without requiring the note to remain active. Under in-app provider execution, unscoped `list_abilities` and
+arbitrary tie-breaking; under stateless external MCP, unscoped runtime discovery
+(`list_abilities` with stable `cursor`/`nextCursor` pagination, and `start_session`)
+defaults to the caller's Personal Space (or pinned write Space when set), `Instance`,
+and `System` (while explicit `space`/`project` selectors inspect that target plus
+`Instance`/`System`), and owners may clear (`muted: false`) an existing mute entry for a deleted or purged ability by exact `ref` without requiring the note to remain active. Under in-app provider execution, unscoped `list_abilities` and
 bare-name or bare-ID lookups stay within the primary Space (and primary project
 when pinned), `Instance`, and `System`; explicit foreign `space`, `project`, or
 `note:<space>:<id>` targets require Space-wide `Skill` consent and stage branch

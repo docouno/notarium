@@ -12,7 +12,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Waker},
@@ -23,6 +23,7 @@ use std::{
 struct WakerSlab {
     entries: Vec<Option<Waker>>,
     free: Vec<usize>,
+    children: Vec<Weak<CancellationState>>,
 }
 
 #[derive(Default)]
@@ -34,17 +35,48 @@ struct CancellationState {
 #[derive(Clone, Default)]
 pub struct Cancellation(Arc<CancellationState>);
 impl Cancellation {
+    /// Creates a derived token that is cancelled synchronously whenever `self`
+    /// is cancelled (or immediately if `self` is already cancelled), without
+    /// cancelling `self` when the child is cancelled independently.
+    pub fn child(&self) -> Self {
+        let child = Self::default();
+        if self.is_cancelled() {
+            child.cancel();
+            return child;
+        }
+        let mut guard = self.0.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled() {
+            drop(guard);
+            child.cancel();
+            return child;
+        }
+        guard.children.retain(|weak| weak.strong_count() > 0);
+        guard.children.push(Arc::downgrade(&child.0));
+        child
+    }
+
     pub fn cancel(&self) {
-        let entries = {
-            let mut guard = self.0.wakers.lock().unwrap_or_else(|e| e.into_inner());
-            if self.0.cancelled.swap(true, Ordering::SeqCst) {
-                return;
+        let mut stack = vec![Arc::clone(&self.0)];
+        while let Some(state) = stack.pop() {
+            let (entries, children) = {
+                let mut guard = state.wakers.lock().unwrap_or_else(|e| e.into_inner());
+                if state.cancelled.swap(true, Ordering::SeqCst) {
+                    continue;
+                }
+                guard.free.clear();
+                (
+                    std::mem::take(&mut guard.entries),
+                    std::mem::take(&mut guard.children),
+                )
+            };
+            for waker in entries.into_iter().flatten() {
+                waker.wake();
             }
-            guard.free.clear();
-            std::mem::take(&mut guard.entries)
-        };
-        for waker in entries.into_iter().flatten() {
-            waker.wake();
+            for weak in children {
+                if let Some(child) = weak.upgrade() {
+                    stack.push(child);
+                }
+            }
         }
     }
     pub fn is_cancelled(&self) -> bool {
@@ -511,4 +543,31 @@ impl ServiceAuthority {
 pub struct MaintenanceContext {
     pub authority: ServiceAuthority,
     pub budget: CallBudget,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cancellation;
+
+    #[test]
+    fn child_cancellation_propagates_synchronously_without_cancelling_parent() {
+        let root = Cancellation::default();
+        let mid = root.child();
+        let leaf = mid.child();
+        let sibling = root.child();
+
+        sibling.cancel();
+        assert!(sibling.is_cancelled());
+        assert!(!root.is_cancelled());
+        assert!(!mid.is_cancelled());
+        assert!(!leaf.is_cancelled());
+
+        root.cancel();
+        assert!(root.is_cancelled());
+        assert!(mid.is_cancelled());
+        assert!(leaf.is_cancelled());
+
+        let late_child = root.child();
+        assert!(late_child.is_cancelled());
+    }
 }

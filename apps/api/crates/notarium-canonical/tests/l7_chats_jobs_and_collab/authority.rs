@@ -539,15 +539,12 @@ yPC8DpksHoMx+2Y=\n\
         .await
         .unwrap();
     assert!(
-        digest_plan.contains("idx_content_jobs_running_lease")
-            || digest_plan.contains("idx_content_jobs_state_created_seq")
-            || digest_plan.contains("idx_content_jobs_state_mask_created_seq"),
-        "job_progress_digest plan must seek running-only or state index (not PK or queued), got:\n{digest_plan}"
+        digest_plan.contains("space_job_progress_versions"),
+        "job_progress_digest plan must seek O(1) space_job_progress_versions table, got:\n{digest_plan}"
     );
     assert!(
-        !digest_plan.contains("idx_content_jobs_queued")
-            && !digest_plan.contains("idx_content_jobs_created_seq"),
-        "job_progress_digest plan must not scan queued or full history, got:\n{digest_plan}"
+        !digest_plan.contains("content_jobs"),
+        "job_progress_digest plan must not scan content_jobs, got:\n{digest_plan}"
     );
     assert!(
         !digest_plan.contains("TEMP B-TREE") && !digest_plan.contains("Sort"),
@@ -566,11 +563,11 @@ yPC8DpksHoMx+2Y=\n\
         !claim_plan.contains("idx_content_jobs_created_seq"),
         "claim_next_job plan must not scan full history via idx_content_jobs_created_seq, got:\n{claim_plan}"
     );
-    let inner_sort_count =
-        claim_plan.matches("TEMP B-TREE").count() + claim_plan.matches("->  Sort").count();
     assert!(
-        inner_sort_count <= 1,
-        "claim_next_job must not sort inside either UNION ALL arm (at most 1 outer merge sort), got:\n{claim_plan}"
+        claim_plan.contains("lease_until_ms<?")
+            || claim_plan.contains("lease_until_ms<=")
+            || claim_plan.contains("lease_until_ms <="),
+        "claim_next_job plan must range-seek expired leases on lease_until_ms <= now, got:\n{claim_plan}"
     );
 
     // Restricted-mask `list_jobs` EXPLAIN verification (lacking EncryptedNote, mask = 15):

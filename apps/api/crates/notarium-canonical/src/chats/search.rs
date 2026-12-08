@@ -1373,8 +1373,14 @@ pub(crate) async fn jump_to_ancestors_at_depth_batch_tx(
                      SELECT r.thread_id, r.start_seq, r.target_depth,
                             e.entry_seq, e.branch_depth::BIGINT, e.parent_seq, e.anc_16_seq, e.anc_256_seq, 0::BIGINT
                      FROM reqs r
-                     JOIN chat_entries e
-                       ON e.space_id = $1 AND e.thread_id = r.thread_id AND e.entry_seq = r.start_seq
+                     CROSS JOIN LATERAL (
+                         SELECT entry_seq, branch_depth, parent_seq, anc_16_seq, anc_256_seq
+                         FROM chat_entries ce
+                         WHERE ce.space_id = $1
+                           AND ce.thread_id = r.thread_id
+                           AND ce.entry_seq = r.start_seq
+                         LIMIT 1
+                     ) e
                      UNION ALL
                      SELECT j.thread_id, j.start_seq, j.target_depth,
                             e.entry_seq, e.branch_depth::BIGINT, e.parent_seq, e.anc_16_seq, e.anc_256_seq, j.hops + 1
@@ -1402,6 +1408,10 @@ pub(crate) async fn jump_to_ancestors_at_depth_batch_tx(
                 let starts: Vec<i64> = chunk.iter().map(|(_, s, _)| s.get() as i64).collect();
                 let targets: Vec<i64> = chunk.iter().map(|(_, _, d)| i64::from(*d)).collect();
                 let part = sqlx::query_as::<_, (String, i64, i64, i64)>(SQL)
+                    // Use an unnamed statement so PostgreSQL never reuses a cached small-table
+                    // `Seq Scan` generic plan prepared under default `enable_seqscan = on` on
+                    // earlier tiny-thread callers when a large branch runs under `enable_seqscan = off`.
+                    .persistent(false)
                     .bind(space_id.as_str())
                     .bind(&threads)
                     .bind(&starts)

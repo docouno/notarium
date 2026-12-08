@@ -302,21 +302,22 @@ impl PendingTaint {
 
     /// Returns `true` when `error` is a post-boundary `DomainError` that may
     /// reflect live Space state (and therefore requires committing staged taint),
-    /// and `false` for transient operational, concurrency, or resync errors.
+    /// and `false` for transient operational, backpressure, concurrency, or resync errors.
     pub fn commits_on_error(error: &crate::error::PortError) -> bool {
         matches!(
             error,
             crate::error::PortError::Domain(err)
                 if !matches!(
                     err,
-                    DomainError::ValidationFailed {
-                        diagnostic: crate::error::Diagnostic {
-                            reason: ValidationReason::HistoryIncarnationMismatch
-                                | ValidationReason::NotReady
-                                | ValidationReason::GenerationMismatch,
-                            ..
+                    DomainError::RateLimited { .. }
+                        | DomainError::ValidationFailed {
+                            diagnostic: crate::error::Diagnostic {
+                                reason: ValidationReason::HistoryIncarnationMismatch
+                                    | ValidationReason::NotReady
+                                    | ValidationReason::GenerationMismatch,
+                                ..
+                            }
                         }
-                    }
                 )
         )
     }
@@ -3172,5 +3173,18 @@ mod keeper_narrowing_tests {
         };
         let pinned = human.restrict_to_project(&project).expect("project pin");
         assert!(pinned.is_space_narrowed());
+    }
+
+    #[test]
+    fn pending_taint_does_not_commit_on_rate_limited_backpressure() {
+        assert!(!PendingTaint::commits_on_error(
+            &crate::error::PortError::Domain(DomainError::RateLimited {
+                retry_after_ms: 100,
+                budget: crate::error::BudgetKind::Concurrency,
+            })
+        ));
+        assert!(PendingTaint::commits_on_error(
+            &crate::error::PortError::Domain(DomainError::ResourceNotFound)
+        ));
     }
 }

@@ -382,8 +382,8 @@ impl KeeperScheduler {
         schedule: AgentSchedule,
         shutdown: Cancellation,
     ) -> Result<SlotAttempt, PortError> {
-        let cancellation = Cancellation::default();
         let ownership_lost = Cancellation::default();
+        let cancellation = ownership_lost.child();
         let work = self.claim_and_run(schedule, &cancellation, &ownership_lost);
         tokio::pin!(work);
         tokio::select! {
@@ -457,10 +457,11 @@ impl KeeperScheduler {
                     bind_local_run(slots, &schedule.id, &run);
                 }
                 let mut context = *context;
-                let turn_cancellation = Cancellation::default();
-                if cancellation.is_cancelled() {
-                    turn_cancellation.cancel();
-                }
+                // Child of `cancellation` (itself a child of `ownership_lost`) so
+                // losing the writer lease synchronously cancels `turn_cancellation`
+                // before `ownership_lost.cancel()` even returns, while revoking the
+                // run still cancels only `turn_cancellation` so `record_result` runs.
+                let turn_cancellation = cancellation.child();
                 context.budget.cancellation = turn_cancellation.clone();
                 let run_lease = validate_claim(&schedule, &run, lease, &context)
                     .and_then(|()| {
@@ -514,6 +515,7 @@ impl KeeperScheduler {
                         .record_result(
                             request,
                             ownership_lost.clone(),
+                            owner.as_ref(),
                             ScheduleResult {
                                 schedule: schedule.id.clone(),
                                 run,
@@ -663,6 +665,7 @@ impl KeeperScheduler {
         self.record_result(
             request,
             cancellation.clone(),
+            fence.as_ref(),
             ScheduleResult {
                 schedule: receipt.schedule,
                 run: receipt.run,
@@ -678,8 +681,10 @@ impl KeeperScheduler {
         &self,
         request: RequestId,
         cancellation: Cancellation,
+        owner: &dyn notarium_core::ports::RevocationLease,
         result: ScheduleResult,
     ) -> Result<ScheduleRunReceipt, PortError> {
+        owner.check()?;
         let control = self.inner.registry.control();
         let first = control
             .record_schedule_result(
@@ -693,6 +698,7 @@ impl KeeperScheduler {
             .await;
         match first {
             Err(error) if unknown_effect(&error) && !cancellation.is_cancelled() => {
+                owner.check()?;
                 // Exact terminal replay can finish delivery of the revocation outbox
                 // after an ambiguous commit. It never executes the turn again.
                 let retry = control

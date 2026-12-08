@@ -254,7 +254,8 @@ token and empty result lists.
 Each active run publishes canonical progress through a `tokio::sync::watch`
 channel backed by `StreamSnapshot` (`run`, `committed_leaf`, `revision`,
 `redacted`, `incomplete_step`, `terminal`) and a bounded `EphemeralStep` buffer
-(`256 KiB` per step, chunked into `16 KiB` `EphemeralStepEvent` deltas).
+(`256 KiB` per step, with `TextDelta` chunks capped at `16 KiB` and each
+`ToolCall` buffered whole within the `256 KiB` step budget).
 Viewers resume with `StreamCursor { run, committed_leaf, revision }`. When a
 viewer lags behind, reconnects, or observes a thread redaction via the
 `ThreadRedactionState` watch channel, the stream emits a `StreamRead::Snapshot`

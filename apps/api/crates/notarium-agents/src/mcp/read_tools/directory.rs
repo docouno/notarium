@@ -679,19 +679,21 @@ async fn directory(
     if path.is_empty() {
         return Ok(Some(home));
     }
-    if let Some(relative) = corpus::strip_folder_prefix(path, &home.path)
-        && let Some(folder) = engine
-            .resolve_folder_path(call.refresh_space(scope)?, base.clone(), relative)
-            .await?
+    // Resolve project-relative paths first so live subfolders inside the
+    // selected project (including a child folder whose slug matches the
+    // project's own path, e.g. `p/p` addressed as `path = "p"`) are never
+    // shadowed by stripping the project prefix or an older Space-relative alias.
+    if let Some(folder) = engine
+        .resolve_folder_path(call.refresh_space(scope)?, base.clone(), path.to_owned())
+        .await?
     {
         return Ok(Some(folder));
     }
 
-    // Resolve project-relative paths first so live subfolders inside the
-    // selected project are never shadowed by an older Space-relative alias.
-    if let Some(folder) = engine
-        .resolve_folder_path(call.refresh_space(scope)?, base, path.to_owned())
-        .await?
+    if let Some(relative) = corpus::strip_folder_prefix(path, &home.path)
+        && let Some(folder) = engine
+            .resolve_folder_path(call.refresh_space(scope)?, base, relative)
+            .await?
     {
         return Ok(Some(folder));
     }

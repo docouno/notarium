@@ -626,8 +626,13 @@ pub(super) async fn list_space_abilities(
                 let can_read_skills = grant.read_classes.contains(&DocClass::Skill);
                 let mut cache = FolderAncestryCache::default();
                 let mut out = Vec::new();
+                let can_read_root_abilities = space.space.kind == SpaceKind::Instance
+                    || grant.project_root.is_none()
+                    || (matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
+                        && !auth.readonly_abilities_in_project_only()
+                        && auth.has_readonly_abilities_in_space(&space.scope.space_id));
                 if can_read_skills
-                    && (space.space.kind == SpaceKind::Instance || grant.project_root.is_none())
+                    && can_read_root_abilities
                     && let Some(root_ab) = find_active_abilities_folder_tx(
                         tx,
                         &space.scope.space_id,
@@ -793,7 +798,7 @@ async fn batch_scan_project_abilities_tx(
                    ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
                  WHERE nh.space_id = ?1
                    AND nh.note_id = kp.value
-                   AND nh.parent_folder_id IN (SELECT value FROM json_each(?2))
+                   AND +nh.parent_folder_id IN (SELECT value FROM json_each(?2))
                    AND nh.doc_class = 'skill'
                    AND nh.lifecycle_state = 'active'
                    AND NOT EXISTS (
@@ -1688,12 +1693,20 @@ pub(super) async fn verify_schedule_shadowing_tx(
     if needs_slug_check {
         let mut live_catalog = Vec::new();
         for space_rec in spaces.values() {
-            if let Some(root_ab) = find_active_abilities_folder_tx(
-                tx,
-                &space_rec.scope.space_id,
-                &space_rec.root_folder_id,
-            )
-            .await?
+            let root_visible = space_rec.space.kind == SpaceKind::Instance
+                || auth
+                    .spaces()
+                    .get(&space_rec.scope.space_id)
+                    .is_some_and(|g| g.project_root.is_none())
+                || (matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
+                    && !auth.readonly_abilities_in_project_only());
+            if root_visible
+                && let Some(root_ab) = find_active_abilities_folder_tx(
+                    tx,
+                    &space_rec.scope.space_id,
+                    &space_rec.root_folder_id,
+                )
+                .await?
             {
                 let ab_scope = if space_rec.space.kind == SpaceKind::Instance {
                     AbilityScope::Instance

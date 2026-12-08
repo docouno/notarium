@@ -231,13 +231,52 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
             .unwrap(),
         40
     );
+    // Append a new main-branch leaf AFTER `26040` (child of `25600`, depth `25600`)
+    // so all 40 sibling checkpoints (`26001..=26040`) satisfy `entry_seq <= leaf`
+    // and are genuinely probed by the batched skip-list path instead of filtered out.
+    const EXTENDED_LEAF: u64 = 26_041;
+    let leaf_sql = format!(
+        "INSERT INTO chat_entries(
+            space_id, thread_id, entry_seq, parent_seq, revision_id, kind,
+            tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
+            referenced_notes_json, ext_space_tainted, is_chain_node, branch_depth,
+            anc_16_seq, anc_256_seq, created_space_seq, redacted_at_seq,
+            checkpoint_stale, human_origin, body_format, compacts_through
+        ) VALUES (
+            '{space}', '{thread}', {EXTENDED_LEAF}, {TOTAL},
+            'rev_000000000000000000000000000065b9', 'human',
+            NULL, '{actor}', NULL, 'msg-26041', NULL,
+            '[]', 0, 1, {TOTAL},
+            25585, 25345, 1, NULL, 0, 1, 0, NULL
+        )",
+        space = scope.space_id.as_str(),
+        thread = thread.as_str(),
+        actor = actor.as_str(),
+    );
+    assert_eq!(
+        fixture
+            .canonical
+            .execute_diagnostic_write_sql_for_test(&leaf_sql)
+            .await
+            .unwrap(),
+        1
+    );
+    fixture
+        .canonical
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE chat_threads SET head_leaf_seq={EXTENDED_LEAF} WHERE space_id='{}' AND thread_id='{}'",
+            scope.space_id.as_str(),
+            thread.as_str(),
+        ))
+        .await
+        .unwrap();
     let uncompacted_with_distinct_siblings = fixture
         .canonical
         .read_chat_compaction_prefix(
             personal.clone(),
             ChatRead {
                 thread: thread.clone(),
-                leaf: ThreadEntrySeq::new(TOTAL).unwrap(),
+                leaf: ThreadEntrySeq::new(EXTENDED_LEAF).unwrap(),
                 before: None,
                 after: None,
                 max_entries: PageLimit::new(200).unwrap(),
@@ -275,7 +314,7 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
             personal.clone(),
             ChatRead {
                 thread: thread.clone(),
-                leaf: ThreadEntrySeq::new(TOTAL).unwrap(),
+                leaf: ThreadEntrySeq::new(EXTENDED_LEAF).unwrap(),
                 before: None,
                 after: None,
                 max_entries: PageLimit::new(200).unwrap(),
@@ -331,7 +370,7 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
             personal.clone(),
             ChatRead {
                 thread: thread.clone(),
-                leaf: ThreadEntrySeq::new(TOTAL).unwrap(),
+                leaf: ThreadEntrySeq::new(EXTENDED_LEAF).unwrap(),
                 before: None,
                 after: None,
                 max_entries: PageLimit::new(200).unwrap(),

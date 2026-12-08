@@ -3006,8 +3006,16 @@ async fn execute_batch_on_conn(
     }
 
     let mut newly_published_local: Vec<(SpaceId, String)> = Vec::new();
+    let mut committed_local_markers: Vec<(SpaceId, String)> = Vec::new();
     let mut seen_pubs = std::collections::HashSet::new();
+    let mut seen_markers = std::collections::HashSet::new();
     for ticket in &batch_retained_tickets {
+        if !ticket.is_local_reused()
+            && ticket.codec == crate::blobs::BlobCodecTag::LocalZstdV1
+            && seen_markers.insert((ticket.space_id.clone(), ticket.publication_id.clone()))
+        {
+            committed_local_markers.push((ticket.space_id.clone(), ticket.publication_id.clone()));
+        }
         if !ticket.is_local_reused()
             && ticket.deferred_local_key.is_some()
             && seen_pubs.insert((ticket.space_id.clone(), ticket.publication_id.clone()))
@@ -3114,6 +3122,9 @@ async fn execute_batch_on_conn(
     }
     match commit_res {
         Ok(()) => {
+            store
+                .clear_local_inflight_markers_async(committed_local_markers)
+                .await;
             for action in after_commit {
                 action.settle(true);
             }

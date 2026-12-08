@@ -156,6 +156,8 @@ pub struct DeferredLocalTempFile {
     slot: Option<u32>,
     tmp_file: Option<cap_std::fs::File>,
     tmp_name: String,
+    space_id: String,
+    publication_id: String,
     file_name: String,
     published: bool,
 }
@@ -180,16 +182,29 @@ impl DeferredLocalTempFile {
         Ok(())
     }
 
-    /// Wave A2: atomically renames the already-synced `.staging/*.tmp` file into `blobs/`.
+    /// Wave A2: records a positive crash-intent marker in `blobs/.staging` and
+    /// atomically renames the already-synced `.staging/*.tmp` file into `blobs/`.
+    /// Startup orphan GC only unlinks publications carrying an unresolved marker.
     pub fn rename_into_place(mut self) -> Result<(), PortError> {
         if let Some(file) = self.tmp_file.take() {
             sync_blob_file(&file)?;
             drop(file);
         }
+        let inflight_name = inflight_marker_name(&self.space_id, &self.publication_id);
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.write(true).create_new(true).follow(FollowSymlinks::No);
         self.staging_dir
             .dir
-            .rename(&self.tmp_name, &self.shard_dir.dir, &self.file_name)
-            .map_err(|err| internal_not_committed("local_cas_rename", err.to_string()))?;
+            .open_with(&inflight_name, &opts)
+            .map_err(|err| internal_not_committed("local_cas_inflight_create", err.to_string()))?;
+        if let Err(err) =
+            self.staging_dir
+                .dir
+                .rename(&self.tmp_name, &self.shard_dir.dir, &self.file_name)
+        {
+            let _ = self.staging_dir.dir.remove_file(&inflight_name);
+            return Err(internal_not_committed("local_cas_rename", err.to_string()));
+        }
         self.published = true;
         Ok(())
     }
@@ -350,8 +365,9 @@ impl LocalBlobStore {
         })
     }
 
-    /// Sweeps any orphan temp files left in `blobs/.staging` by an unrecovered crash.
-    /// Invoked by `CanonicalRuntime` only AFTER SQLite/CAS pairing succeeds.
+    /// Sweeps orphan temp files left in `blobs/.staging` by an unrecovered crash,
+    /// leaving `*.inflight` crash-intent markers intact for startup orphan GC.
+    /// Invoked by `CanonicalRuntime` only AFTER SQLite/CAS pairing and orphan GC.
     pub(crate) fn clean_staging_orphans(&self) -> Result<(), PortError> {
         let staging = self.resolve_dir("blobs/.staging", true)?;
         let sdir = &staging.dir;
@@ -365,7 +381,14 @@ impl LocalBlobStore {
                 .file_type()
                 .map_err(|err| internal_not_committed("local_cas_stat_staging", err.to_string()))?;
             if kind.is_file() {
-                sdir.remove_file(entry.file_name()).map_err(|err| {
+                let file_name = entry.file_name();
+                if file_name
+                    .to_str()
+                    .is_some_and(|name| name.ends_with(".inflight"))
+                {
+                    continue;
+                }
+                sdir.remove_file(file_name).map_err(|err| {
                     internal_not_committed("local_cas_clean_staging", err.to_string())
                 })?;
             }
@@ -373,6 +396,84 @@ impl LocalBlobStore {
         staging
             .sync()
             .map_err(|e| internal_not_committed("local_cas_sync_staging", e.to_string()))?;
+        Ok(())
+    }
+
+    /// Lists publications carrying positive crash-intent markers (`pub.<space>.<pub>.inflight`)
+    /// under `blobs/.staging`.
+    pub(crate) fn list_inflight_publications(&self) -> Result<Vec<(SpaceId, String)>, PortError> {
+        let staging = match self.open_dir("blobs/.staging", false) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(internal_not_committed(
+                    "local_cas_read_inflight_dir",
+                    err.to_string(),
+                ));
+            }
+        };
+        let mut out = Vec::new();
+        for entry in staging
+            .dir
+            .entries()
+            .map_err(|err| internal_not_committed("local_cas_read_inflight", err.to_string()))?
+        {
+            let entry = entry.map_err(|err| {
+                internal_not_committed("local_cas_read_inflight", err.to_string())
+            })?;
+            let kind = entry.file_type().map_err(|err| {
+                internal_not_committed("local_cas_stat_inflight", err.to_string())
+            })?;
+            if !kind.is_file() {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if let Some(pair) = parse_inflight_marker_name(&name) {
+                out.push(pair);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Removes resolved crash-intent markers from `blobs/.staging`.
+    pub(crate) fn clear_inflight_markers(
+        &self,
+        publications: &[(SpaceId, String)],
+        sync_dir: bool,
+    ) -> Result<(), PortError> {
+        if publications.is_empty() {
+            return Ok(());
+        }
+        let staging = match self.open_dir("blobs/.staging", false) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(internal_not_committed(
+                    "local_cas_clear_inflight_dir",
+                    err.to_string(),
+                ));
+            }
+        };
+        for (space_id, pub_id) in publications {
+            let name = inflight_marker_name(space_id.as_str(), pub_id);
+            match staging.dir.remove_file(&name) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(internal_not_committed(
+                        "local_cas_clear_inflight",
+                        err.to_string(),
+                    ));
+                }
+            }
+        }
+        if sync_dir {
+            staging.sync().map_err(|err| {
+                internal_not_committed("local_cas_sync_inflight_dir", err.to_string())
+            })?;
+        }
         Ok(())
     }
 
@@ -861,6 +962,8 @@ impl LocalBlobStore {
                 slot: Some(slot),
                 tmp_file: Some(tmp_file),
                 tmp_name,
+                space_id: space_id.as_str().to_owned(),
+                publication_id: publication_id.to_owned(),
                 file_name,
                 published: false,
             }),
@@ -1146,6 +1249,20 @@ fn collect_publications_in_dir(
         }
     }
     Ok(out)
+}
+
+fn inflight_marker_name(space_id: &str, publication_id: &str) -> String {
+    format!("pub.{space_id}.{publication_id}.inflight")
+}
+
+fn parse_inflight_marker_name(name: &str) -> Option<(SpaceId, String)> {
+    let rest = name.strip_prefix("pub.")?.strip_suffix(".inflight")?;
+    let (space_str, pub_id) = rest.split_once('.')?;
+    if pub_id.contains('.') || !safe_component(space_str) || !safe_component(pub_id) {
+        return None;
+    }
+    let space_id = SpaceId::parse(space_str).ok()?;
+    Some((space_id, pub_id.to_owned()))
 }
 
 fn safe_component(comp: &str) -> bool {

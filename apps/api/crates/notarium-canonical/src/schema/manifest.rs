@@ -184,6 +184,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         indexes: &[
             "uq_note_heads_active_sibling",
             "idx_note_heads_parent_lifecycle",
+            "idx_note_heads_active_skills",
             "idx_note_heads_created_seq",
             "idx_note_heads_keyset",
             "idx_note_heads_space_title_fold",
@@ -776,6 +777,17 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "idx_content_jobs_mask_created_seq",
             "idx_content_jobs_state_mask_created_seq",
         ],
+        history_incarnation: HistoryIncarnationPolicy::None,
+    },
+    TableSpec {
+        name: "space_job_progress_versions",
+        primary_key: &["space_id", "required_classes_mask"],
+        columns: &[
+            col("space_id", Text, false),
+            col("required_classes_mask", Int, false),
+            col("progress_version", Int, false),
+        ],
+        indexes: &[],
         history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {

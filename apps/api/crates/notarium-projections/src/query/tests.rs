@@ -842,7 +842,9 @@ async fn retained_board_pages_match_ordered_sql_ranks_and_exact_overlay() {
             .is_some_and(|last| last.entity_id == id(ordinal(newest[0])))
         {
             assert_eq!(positions, mixed.cardinality() as usize);
-            assert_eq!(targets, mixed.cardinality() as usize + 4);
+            // 4 preview probes + the (mixed.cardinality() - 1) candidates
+            // strictly after `newest[0]`; pre-cursor rows are never queried.
+            assert_eq!(targets, mixed.cardinality() as usize - 1 + 4);
             saw_target_lookup = true;
         }
         cursor = Some(result.rows[0].tuple.clone());

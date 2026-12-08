@@ -1145,6 +1145,37 @@ async fn exercise_shared_isolation_and_revoked_space(
                 .await,
         );
     }
+
+    // Narrowed write callers must never assign or rename an episode's global name via
+    // `EpisodeMutation::Full` (both colliding hidden names and unused names fail closed
+    // uniformly with `ResourceNotFound`).
+    let narrowed_write_auth = amb_ctx
+        .auth()
+        .restrict_to_spaces(&std::collections::BTreeSet::from([amb_space_history
+            .space_id
+            .clone()]));
+    let narrowed_write_ctx = AccountContext::new(narrowed_write_auth, budget());
+    for (idx, probe) in ["concurrent-name-proj-role", "narrowed-fresh-global-name"]
+        .into_iter()
+        .enumerate()
+    {
+        not_found(
+            service
+                .update_episode(
+                    narrowed_write_ctx.clone(),
+                    AccountMutation {
+                        identity: identity(service, amb_ctx, 0xA8 + idx as u8).await,
+                        input: EpisodeMutation::Full(EpisodeUpdate {
+                            episode: ep_a.id.clone(),
+                            name: Some(probe.into()),
+                            active_role: None,
+                            project_hint: Some(amb_proj.clone()),
+                        }),
+                    },
+                )
+                .await,
+        );
+    }
 }
 #[tokio::test]
 async fn sqlite_episode_state_and_authority() {

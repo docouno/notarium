@@ -1695,17 +1695,15 @@ fn unique_job_state_strs(states: &[JobState]) -> Vec<&'static str> {
     out
 }
 
-const SQLITE_JOB_PROGRESS_DIGEST_SQL: &str = "SELECT job_id, completed_units, total_units
-     FROM content_jobs
+const SQLITE_JOB_PROGRESS_DIGEST_SQL: &str = "SELECT required_classes_mask, progress_version
+     FROM space_job_progress_versions
      WHERE space_id = ?1
-       AND state = 'running'
-       AND (required_classes_mask & ?2) = required_classes_mask";
+     ORDER BY required_classes_mask ASC";
 
-const PG_JOB_PROGRESS_DIGEST_SQL: &str = "SELECT job_id, completed_units, total_units
-     FROM content_jobs
+const PG_JOB_PROGRESS_DIGEST_SQL: &str = "SELECT required_classes_mask, progress_version
+     FROM space_job_progress_versions
      WHERE space_id = $1
-       AND state = 'running'
-       AND (required_classes_mask & $2) = required_classes_mask";
+     ORDER BY required_classes_mask ASC";
 
 const SQLITE_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM (
          SELECT job_id, created_seq FROM (
@@ -1716,7 +1714,7 @@ const SQLITE_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM (
          )
          UNION ALL
          SELECT job_id, created_seq FROM (
-             SELECT job_id, created_seq FROM content_jobs
+             SELECT job_id, created_seq FROM content_jobs INDEXED BY idx_content_jobs_running_lease
              WHERE space_id = ?1 AND state = 'running'
                AND lease_until_ms IS NOT NULL AND lease_until_ms <= ?2
              ORDER BY created_seq ASC, job_id ASC
@@ -1742,8 +1740,9 @@ const PG_CLAIM_NEXT_JOB_SQL: &str = "SELECT job_id FROM (
      LIMIT 1";
 
 /// Heartbeats can change the visible progress of a running job without a SpaceSeq.
-/// Hash only jobs whose `required_classes_mask` is satisfied by `caller_mask`
-/// so hidden exports never trigger spurious `CursorStale`.
+/// Read the O(1) (at most 32 mask buckets) per-Space progress version table and
+/// hash only masks satisfied by `caller_mask`, so hidden running jobs never
+/// trigger spurious `CursorStale` or linear scans of `content_jobs`.
 async fn job_progress_digest(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
@@ -1753,36 +1752,31 @@ async fn job_progress_digest(
     if !states.is_empty() && !states.contains(&JobState::Running) {
         return Ok(None);
     }
-    type ProgressRow = (String, i64, Option<i64>);
-    // Omit SQL `ORDER BY job_id` so both SQLite and PostgreSQL seek
-    // `idx_content_jobs_state_created_seq` / `idx_content_jobs_running_lease`
-    // instead of scanning all historical jobs in `(space_id, job_id)` PK order,
-    // then sort in Rust using byte-wise `str::cmp` (identical to SQLite BINARY /
-    // PostgreSQL COLLATE "C").
-    let mut rows: Vec<ProgressRow> = match tx {
+    type ProgressVersionRow = (i32, i64);
+    let rows: Vec<ProgressVersionRow> = match tx {
         BackendConn::Sqlite(conn) => {
-            sqlx::query_as::<_, ProgressRow>(SQLITE_JOB_PROGRESS_DIGEST_SQL)
+            sqlx::query_as::<_, ProgressVersionRow>(SQLITE_JOB_PROGRESS_DIGEST_SQL)
                 .bind(space_id.as_str())
-                .bind(caller_mask)
                 .fetch_all(&mut **conn)
                 .await
                 .map_err(|err| {
                     internal_not_committed("sqlite_job_progress_digest", err.to_string())
                 })?
         }
-        BackendConn::Postgres(conn) => sqlx::query_as::<_, ProgressRow>(PG_JOB_PROGRESS_DIGEST_SQL)
-            .bind(space_id.as_str())
-            .bind(caller_mask)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| crate::runtime::pg_read_error("job_progress_digest", err))?,
+        BackendConn::Postgres(conn) => {
+            sqlx::query_as::<_, ProgressVersionRow>(PG_JOB_PROGRESS_DIGEST_SQL)
+                .bind(space_id.as_str())
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("job_progress_digest", err))?
+        }
     };
-    rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut hash = blake3::Hasher::new();
-    for (job_id, done, total) in rows {
-        hash.update(job_id.as_bytes());
-        hash.update(&done.to_be_bytes());
-        hash.update(&total.unwrap_or(-1).to_be_bytes());
+    for (mask, version) in rows {
+        if (mask & caller_mask) == mask {
+            hash.update(&mask.to_be_bytes());
+            hash.update(&version.to_be_bytes());
+        }
     }
     Ok(Some(ContentDigest::from_bytes(*hash.finalize().as_bytes())))
 }
@@ -1836,17 +1830,22 @@ fn push_sqlite_jobs_arm_sql(
     qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
     space_id: &str,
     base_cut_i64: i64,
-    single_state: Option<&'static str>,
-    exact_mask: Option<i32>,
+    arm: (Option<&'static str>, Option<i32>),
     after_key: Option<&(i64, String)>,
     fetch_limit: i64,
+    keys_only: bool,
 ) {
-    qb.push(
-        "SELECT job_id, job_kind, payload_msgpack, payload_erased_by_purge,
-                state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
-         FROM content_jobs
-         WHERE space_id = ",
-    );
+    let (single_state, exact_mask) = arm;
+    if keys_only {
+        qb.push("SELECT job_id, created_seq FROM content_jobs WHERE space_id = ");
+    } else {
+        qb.push(
+            "SELECT job_id, job_kind, payload_msgpack, payload_erased_by_purge,
+                    state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
+             FROM content_jobs
+             WHERE space_id = ",
+        );
+    }
     qb.push_bind(space_id);
     if let Some(state) = single_state {
         qb.push(" AND state = ");
@@ -1883,26 +1882,31 @@ fn push_sqlite_jobs_page_sql(
     state_strs: &[&'static str],
     after_key: Option<&(i64, String)>,
     fetch_limit: i64,
-) {
+) -> bool {
     let arms = jobs_page_arms(caller_mask, state_strs);
     if arms.len() == 1 {
-        let (single_state, exact_mask) = arms[0];
         push_sqlite_jobs_arm_sql(
             qb,
             space_id,
             base_cut_i64,
-            single_state,
-            exact_mask,
+            arms[0],
             after_key,
             fetch_limit,
+            false,
         );
+        true
     } else {
+        // Project only covering `(job_id, created_seq)` inside each UNION ALL arm so
+        // SQLite never copies `payload_msgpack` BLOBs into temp B-trees, then fetch
+        // full rows by PK for at most `fetch_limit` winners.
         qb.push(
-            "SELECT job_id, job_kind, payload_msgpack, payload_erased_by_purge,
-                    state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
-             FROM (",
+            "SELECT cj.job_id, cj.job_kind, cj.payload_msgpack, cj.payload_erased_by_purge,
+                    cj.state, cj.completed_units, cj.total_units, cj.lease_epoch,
+                    cj.artifacts_json, cj.created_seq
+             FROM (
+                 SELECT job_id, created_seq FROM (",
         );
-        for (idx, (single_state, exact_mask)) in arms.into_iter().enumerate() {
+        for (idx, arm) in arms.into_iter().enumerate() {
             if idx > 0 {
                 qb.push(" UNION ALL ");
             }
@@ -1911,15 +1915,21 @@ fn push_sqlite_jobs_page_sql(
                 qb,
                 space_id,
                 base_cut_i64,
-                single_state,
-                exact_mask,
+                arm,
                 after_key,
                 fetch_limit,
+                true,
             );
             qb.push(")");
         }
         qb.push(") ORDER BY created_seq DESC, job_id ASC LIMIT ");
         qb.push_bind(fetch_limit);
+        qb.push(") AS winners CROSS JOIN content_jobs cj ON cj.space_id = ");
+        qb.push_bind(space_id);
+        qb.push(
+            " AND cj.job_id = winners.job_id ORDER BY winners.created_seq DESC, winners.job_id ASC",
+        );
+        false
     }
 }
 
@@ -1927,17 +1937,22 @@ fn push_pg_jobs_arm_sql(
     qb: &mut sqlx::QueryBuilder<sqlx::Postgres>,
     space_id: &str,
     base_cut_i64: i64,
-    single_state: Option<&'static str>,
-    exact_mask: Option<i32>,
+    arm: (Option<&'static str>, Option<i32>),
     after_key: Option<&(i64, String)>,
     fetch_limit: i64,
+    keys_only: bool,
 ) {
-    qb.push(
-        "SELECT job_id, job_kind, payload_msgpack, payload_erased_by_purge::BIGINT AS pe,
-                state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
-         FROM content_jobs
-         WHERE space_id = ",
-    );
+    let (single_state, exact_mask) = arm;
+    if keys_only {
+        qb.push("SELECT job_id, created_seq FROM content_jobs WHERE space_id = ");
+    } else {
+        qb.push(
+            "SELECT job_id, job_kind, payload_msgpack, payload_erased_by_purge::BIGINT AS pe,
+                    state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
+             FROM content_jobs
+             WHERE space_id = ",
+        );
+    }
     qb.push_bind(space_id);
     if let Some(state) = single_state {
         qb.push(" AND state = ");
@@ -1974,26 +1989,29 @@ fn push_pg_jobs_page_sql(
     state_strs: &[&'static str],
     after_key: Option<&(i64, String)>,
     fetch_limit: i64,
-) {
+) -> bool {
     let arms = jobs_page_arms(caller_mask, state_strs);
     if arms.len() == 1 {
-        let (single_state, exact_mask) = arms[0];
         push_pg_jobs_arm_sql(
             qb,
             space_id,
             base_cut_i64,
-            single_state,
-            exact_mask,
+            arms[0],
             after_key,
             fetch_limit,
+            false,
         );
+        true
     } else {
+        // Project only covering `(job_id, created_seq)` inside each UNION ALL arm so
+        // PostgreSQL uses Index Only Scans without fetching heap/TOAST BLOBs for
+        // discarded rows, materialize the `<= fetch_limit` winners, and drive a
+        // LATERAL PK lookup per winner so PG never swaps `content_jobs` to the outer side.
         qb.push(
-            "SELECT job_id, job_kind, payload_msgpack, pe,
-                    state, completed_units, total_units, lease_epoch, artifacts_json, created_seq
-             FROM (",
+            "WITH winners AS MATERIALIZED (
+                 SELECT job_id, created_seq FROM (",
         );
-        for (idx, (single_state, exact_mask)) in arms.into_iter().enumerate() {
+        for (idx, arm) in arms.into_iter().enumerate() {
             if idx > 0 {
                 qb.push(" UNION ALL ");
             }
@@ -2002,15 +2020,35 @@ fn push_pg_jobs_page_sql(
                 qb,
                 space_id,
                 base_cut_i64,
-                single_state,
-                exact_mask,
+                arm,
                 after_key,
                 fetch_limit,
+                true,
             );
             qb.push(")");
         }
         qb.push(") AS filtered_jobs ORDER BY created_seq DESC, job_id COLLATE \"C\" ASC LIMIT ");
         qb.push_bind(fetch_limit);
+        qb.push(
+            ") SELECT cj.job_id, cj.job_kind, cj.payload_msgpack,
+                     cj.payload_erased_by_purge::BIGINT AS pe,
+                     cj.state, cj.completed_units, cj.total_units, cj.lease_epoch,
+                     cj.artifacts_json, cj.created_seq
+              FROM winners w
+              JOIN LATERAL (
+                  SELECT cj.job_id, cj.job_kind, cj.payload_msgpack,
+                         cj.payload_erased_by_purge, cj.state, cj.completed_units,
+                         cj.total_units, cj.lease_epoch, cj.artifacts_json, cj.created_seq
+                  FROM content_jobs cj
+                  WHERE cj.space_id = ",
+        );
+        qb.push_bind(space_id);
+        qb.push(
+            " AND cj.job_id = w.job_id
+              ) cj ON TRUE
+              ORDER BY w.created_seq DESC, w.job_id COLLATE \"C\" ASC",
+        );
+        false
     }
 }
 
@@ -2100,7 +2138,7 @@ impl CanonicalStore {
     pub async fn explain_job_progress_digest_plan_for_test(
         &self,
         space_id: &SpaceId,
-        caller_mask: i32,
+        _caller_mask: i32,
     ) -> Result<String, PortError> {
         let space_str = space_id.as_str().to_owned();
         self.with_read_tx(|tx| {
@@ -2112,7 +2150,6 @@ impl CanonicalStore {
                         let rows: Vec<(i64, i64, i64, String)> = qb
                             .build_query_as()
                             .bind(&space_str)
-                            .bind(caller_mask)
                             .fetch_all(&mut **conn)
                             .await
                             .map_err(|err| {
@@ -2140,7 +2177,6 @@ impl CanonicalStore {
                         let rows: Vec<String> = qb
                             .build_query_scalar()
                             .bind(&space_str)
-                            .bind(caller_mask)
                             .fetch_all(&mut **conn)
                             .await
                             .map_err(|err| {
@@ -2241,7 +2277,7 @@ async fn query_jobs_page_tx(
     )> = match tx {
         BackendConn::Sqlite(conn) => {
             let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("");
-            push_sqlite_jobs_page_sql(
+            let persistent = push_sqlite_jobs_page_sql(
                 &mut qb,
                 space_id.as_str(),
                 base_cut_i64,
@@ -2252,6 +2288,7 @@ async fn query_jobs_page_tx(
             );
             let rows = qb
                 .build()
+                .persistent(persistent)
                 .fetch_all(&mut **conn)
                 .await
                 .map_err(|err| internal_not_committed("sqlite_list_jobs", err.to_string()))?;
@@ -2275,7 +2312,7 @@ async fn query_jobs_page_tx(
         }
         BackendConn::Postgres(conn) => {
             let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new("");
-            push_pg_jobs_page_sql(
+            let persistent = push_pg_jobs_page_sql(
                 &mut qb,
                 space_id.as_str(),
                 base_cut_i64,
@@ -2286,6 +2323,7 @@ async fn query_jobs_page_tx(
             );
             let rows = qb
                 .build()
+                .persistent(persistent)
                 .fetch_all(&mut **conn)
                 .await
                 .map_err(|err| crate::runtime::pg_read_error("pg_list_jobs", err))?;
@@ -2803,6 +2841,7 @@ async fn heartbeat_job_lease_impl(
                 let Some(LoadedJobRow {
                     job: mut cur_job,
                     lease_owner: cur_owner,
+                    required_classes_mask,
                     ..
                 }) = load_job_row_opt_tx(tx, &scope_cl.space_id, &jid).await?
                 else {
@@ -2819,6 +2858,8 @@ async fn heartbeat_job_lease_impl(
                 let new_until = now_ms.saturating_add(dur_ms);
                 let comp_i64 = completed_units as i64;
                 let tot_i64 = total_units.map(|u| u as i64);
+                let progress_changed = completed_units != cur_job.completed_units
+                    || total_units != cur_job.total_units;
 
                 match tx {
                     BackendConn::Sqlite(conn) => {
@@ -2838,6 +2879,25 @@ async fn heartbeat_job_lease_impl(
                         .map_err(|err| {
                             internal_not_committed("sqlite_heartbeat_job", err.to_string())
                         })?;
+                        if progress_changed {
+                            sqlx::query(
+                                "INSERT INTO space_job_progress_versions
+                                     (space_id, required_classes_mask, progress_version)
+                                 VALUES (?1, ?2, 1)
+                                 ON CONFLICT (space_id, required_classes_mask)
+                                 DO UPDATE SET progress_version = progress_version + 1",
+                            )
+                            .bind(scope_cl.space_id.as_str())
+                            .bind(required_classes_mask)
+                            .execute(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed(
+                                    "sqlite_bump_job_progress_version",
+                                    err.to_string(),
+                                )
+                            })?;
+                        }
                     }
                     BackendConn::Postgres(conn) => {
                         sqlx::query(
@@ -2856,6 +2916,26 @@ async fn heartbeat_job_lease_impl(
                         .map_err(|err| {
                             internal_not_committed("pg_heartbeat_job", err.to_string())
                         })?;
+                        if progress_changed {
+                            sqlx::query(
+                                "INSERT INTO space_job_progress_versions
+                                     (space_id, required_classes_mask, progress_version)
+                                 VALUES ($1, $2, 1)
+                                 ON CONFLICT (space_id, required_classes_mask)
+                                 DO UPDATE SET progress_version =
+                                     space_job_progress_versions.progress_version + 1",
+                            )
+                            .bind(scope_cl.space_id.as_str())
+                            .bind(required_classes_mask)
+                            .execute(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed(
+                                    "pg_bump_job_progress_version",
+                                    err.to_string(),
+                                )
+                            })?;
+                        }
                     }
                 }
 

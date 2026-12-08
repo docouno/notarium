@@ -615,6 +615,7 @@ async fn oldest_prefix(
                             let mut depth_ancestors: std::collections::BTreeMap<i32, Option<i64>> =
                                 std::collections::BTreeMap::new();
                             depth_ancestors.insert(leaf_depth, Some(request.leaf.get() as i64));
+                            let mut spine_loaded = false;
                             let mut candidate_pages = 0usize;
                             let mut fast_aborted = false;
                             loop {
@@ -683,27 +684,57 @@ async fn oldest_prefix(
                                         needed_depths.insert(cand_depth);
                                     }
                                 }
-                                // Descend remaining distinct depths monotonically from deepest
-                                // to shallowest so each jump starts from the previously cached
-                                // ancestor (O(leaf_depth / 256 + k) total hops across the page).
-                                for d in needed_depths.into_iter().rev() {
-                                    deadline.remaining(&budget)?;
-                                    let start_seq = depth_ancestors
-                                        .range((d + 1)..)
-                                        .find_map(|(_, seq)| *seq)
-                                        .map(queue::seq_from_db)
-                                        .transpose()?
-                                        .unwrap_or(request.leaf);
-                                    let resolved = super::jump_to_ancestor_at_depth_tx(
-                                        tx,
-                                        &scope.space_id,
-                                        &request.thread,
-                                        start_seq,
-                                        d as u32,
-                                    )
-                                    .await?
-                                    .map(|seq| seq.get() as i64);
-                                    depth_ancestors.insert(d, resolved);
+                                // Load the mod-256 spine once when probing multiple distinct
+                                // depths, then resolve all uncached depths on this page in a
+                                // single batched CTE query (<= 16 hops each, 1 RTT per page).
+                                if !needed_depths.is_empty() {
+                                    if !spine_loaded
+                                        && (needed_depths.len() > 1 || candidate_pages > 1)
+                                    {
+                                        deadline.remaining(&budget)?;
+                                        ensure_leaf_spine_cached_tx(
+                                            tx,
+                                            &scope.space_id,
+                                            &request.thread,
+                                            request.leaf,
+                                            leaf_depth,
+                                            &mut depth_ancestors,
+                                            &mut spine_loaded,
+                                        )
+                                        .await?;
+                                    }
+                                    let mut batch_reqs: Vec<(ChatThreadId, ThreadEntrySeq, u32)> =
+                                        Vec::new();
+                                    let mut batch_depths: Vec<(i32, ThreadEntrySeq)> = Vec::new();
+                                    for d in needed_depths {
+                                        if depth_ancestors.contains_key(&d) {
+                                            continue;
+                                        }
+                                        let start_seq = depth_ancestors
+                                            .range((d + 1)..)
+                                            .find_map(|(_, seq)| *seq)
+                                            .map(queue::seq_from_db)
+                                            .transpose()?
+                                            .unwrap_or(request.leaf);
+                                        batch_reqs.push((request.thread.clone(), start_seq, d as u32));
+                                        batch_depths.push((d, start_seq));
+                                    }
+                                    if !batch_reqs.is_empty() {
+                                        deadline.remaining(&budget)?;
+                                        let resolved_map =
+                                            super::search::jump_to_ancestors_at_depth_batch_tx(
+                                                tx,
+                                                &scope.space_id,
+                                                &batch_reqs,
+                                            )
+                                            .await?;
+                                        for (d, start_seq) in batch_depths {
+                                            let resolved = resolved_map
+                                                .get(&(request.thread.clone(), start_seq, d as u32))
+                                                .map(|seq| seq.get() as i64);
+                                            depth_ancestors.insert(d, resolved);
+                                        }
+                                    }
                                 }
                                 let mut last_seq = cursor_max;
                                 for (cand_seq, cand_depth) in candidates {
@@ -835,21 +866,50 @@ async fn oldest_prefix(
                                 let mut band_has_tail = false;
                                 loop {
                                     deadline.remaining(&budget)?;
-                                    let step = if band_depth == through_depth {
+                                    let is_first_band = band_depth == through_depth;
+                                    let step = if is_first_band {
                                         ((limit as i32) + 64).min(MAX_PREFIX_SCAN_CHUNK)
                                     } else {
                                         MAX_PREFIX_SCAN_CHUNK
                                     };
                                     let target_depth =
                                         band_depth.saturating_add(step).min(leaf_depth);
-                                    let anchor = if target_depth >= leaf_depth {
-                                        request.leaf
-                                    } else {
-                                        let Some(seq) = super::jump_to_ancestor_at_depth_tx(
+                                    if !is_first_band && !spine_loaded && target_depth < leaf_depth {
+                                        ensure_leaf_spine_cached_tx(
                                             tx,
                                             &scope.space_id,
                                             &request.thread,
                                             request.leaf,
+                                            leaf_depth,
+                                            &mut depth_ancestors,
+                                            &mut spine_loaded,
+                                        )
+                                        .await?;
+                                    }
+                                    let anchor = if target_depth >= leaf_depth {
+                                        request.leaf
+                                    } else if let Some(&cached) =
+                                        depth_ancestors.get(&target_depth)
+                                    {
+                                        match cached {
+                                            Some(raw) => queue::seq_from_db(raw)?,
+                                            None => {
+                                                checkpoint = None;
+                                                break None;
+                                            }
+                                        }
+                                    } else {
+                                        let start_seq = depth_ancestors
+                                            .range((target_depth + 1)..)
+                                            .find_map(|(_, seq)| *seq)
+                                            .map(queue::seq_from_db)
+                                            .transpose()?
+                                            .unwrap_or(request.leaf);
+                                        let Some(seq) = super::jump_to_ancestor_at_depth_tx(
+                                            tx,
+                                            &scope.space_id,
+                                            &request.thread,
+                                            start_seq,
                                             target_depth.max(0) as u32,
                                         )
                                         .await?
@@ -857,37 +917,45 @@ async fn oldest_prefix(
                                             checkpoint = None;
                                             break None;
                                         };
+                                        depth_ancestors
+                                            .insert(target_depth, Some(seq.get() as i64));
                                         seq
                                     };
-                                    let need = limit.saturating_sub(collected.len());
-                                    let scan = scan_prefix_chain_chunked_tx(
-                                        tx,
-                                        &deadline,
-                                        &budget,
-                                        PrefixScanQuery {
-                                            space_id: &scope.space_id,
-                                            thread_id: &request.thread,
-                                            leaf: anchor,
-                                            min_exclusive: band_floor,
-                                            keeper: None,
-                                            stop_at_compaction: false,
-                                            limit: need,
-                                        },
-                                    )
-                                    .await?;
-                                    if scan.any_tainted {
-                                        any_tainted = true;
+                                    if anchor > band_floor {
+                                        let need = limit.saturating_sub(collected.len());
+                                        let scan = scan_prefix_chain_chunked_tx(
+                                            tx,
+                                            &deadline,
+                                            &budget,
+                                            PrefixScanQuery {
+                                                space_id: &scope.space_id,
+                                                thread_id: &request.thread,
+                                                leaf: anchor,
+                                                min_exclusive: band_floor,
+                                                keeper: None,
+                                                stop_at_compaction: false,
+                                                limit: need,
+                                            },
+                                        )
+                                        .await?;
+                                        if scan.any_tainted {
+                                            any_tainted = true;
+                                        }
+                                        collected.extend(scan.oldest_seqs);
+                                        if scan.has_tail {
+                                            band_has_tail = true;
+                                        }
                                     }
-                                    collected.extend(scan.oldest_seqs);
-                                    if scan.has_tail {
-                                        band_has_tail = true;
-                                    }
-                                    if (collected.len() >= limit && band_has_tail)
+                                    // When a compaction checkpoint occupies slot 0, `limit`
+                                    // post-checkpoint entries already guarantee `retained.len()
+                                    // = 1 + limit > limit` (`has_tail = true`), so stop now.
+                                    if (checkpoint.is_some() && collected.len() >= limit)
+                                        || (collected.len() >= limit && band_has_tail)
                                         || target_depth >= leaf_depth
                                     {
                                         break Some((collected, band_has_tail));
                                     }
-                                    band_floor = anchor;
+                                    band_floor = band_floor.max(anchor);
                                     band_depth = target_depth;
                                 }
                             }
@@ -1139,4 +1207,57 @@ pub(super) async fn hydrated_prefix(
         contents,
         has_tail: window.has_tail,
     })
+}
+
+/// Populates `depth_ancestors` with every mod-256 ancestor along `leaf`'s spine
+/// in a single SQL walk (`O(leaf_depth / 256)` hops total) so subsequent depth
+/// probes and band jumps cost at most `<= 16` `anc_16_seq` hops each.
+async fn ensure_leaf_spine_cached_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    thread_id: &ChatThreadId,
+    leaf: ThreadEntrySeq,
+    leaf_depth: i32,
+    depth_ancestors: &mut std::collections::BTreeMap<i32, Option<i64>>,
+    spine_loaded: &mut bool,
+) -> Result<(), PortError> {
+    if *spine_loaded || leaf_depth < 256 {
+        *spine_loaded = true;
+        return Ok(());
+    }
+    *spine_loaded = true;
+    let aligned_depth = (leaf_depth / 256) * 256;
+    let aligned_seq = if aligned_depth == leaf_depth {
+        leaf.get() as i64
+    } else if let Some(&cached) = depth_ancestors.get(&aligned_depth) {
+        let Some(seq) = cached else {
+            return Ok(());
+        };
+        seq
+    } else {
+        let Some(seq) = super::jump_to_ancestor_at_depth_tx(
+            tx,
+            space_id,
+            thread_id,
+            leaf,
+            aligned_depth as u32,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        let raw = seq.get() as i64;
+        depth_ancestors.insert(aligned_depth, Some(raw));
+        raw
+    };
+    if let Some(spine_edges) =
+        super::walk_anc_256_spine_tx(tx, space_id, thread_id, &[aligned_seq], 0).await?
+    {
+        for (seq, (depth, _)) in spine_edges {
+            if let Ok(d_i32) = i32::try_from(depth) {
+                depth_ancestors.entry(d_i32).or_insert(Some(seq));
+            }
+        }
+    }
+    Ok(())
 }
