@@ -686,6 +686,9 @@ impl CanonicalStore {
             Box::pin(async move {
                 let record = load_space_record(tx, &scope.space_id).await?;
                 record.scope.check(&scope)?;
+                if record.space.lifecycle != SpaceLifecycle::Active {
+                    return Ok(Vec::new());
+                }
                 Ok(
                     list_fenced_collab_leases_tx(tx, &scope.space_id, i64::from(limit))
                         .await?
@@ -713,6 +716,9 @@ impl CanonicalStore {
             Box::pin(async move {
                 let record = load_space_record(tx, &scope.space_id).await?;
                 record.scope.check(&scope)?;
+                if record.space.lifecycle != SpaceLifecycle::Active {
+                    return Ok(Vec::new());
+                }
                 const SQL: &str = "SELECT note_id FROM collab_sessions
                     WHERE space_id = $1 AND room_state = 'active' AND owner_id = $2
                     ORDER BY note_id LIMIT $3";

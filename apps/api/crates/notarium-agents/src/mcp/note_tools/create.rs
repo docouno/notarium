@@ -284,7 +284,7 @@ async fn project_placement(
 fn validate_draft_syntax(
     draft: &NoteDraft,
     folder_page: bool,
-) -> Result<CarrierPatchPlan, PortError> {
+) -> Result<(CarrierPatchPlan, usize), PortError> {
     if folder_page && draft.file_name.is_some() {
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
@@ -320,10 +320,13 @@ fn validate_draft_syntax(
         &NoteId::from_bytes([1; 16]),
         &fields(draft, &title),
     )?;
+    let mut links_escaped_bytes = 0usize;
     for link in &draft.links {
-        organize::validate_link_args(link)?;
+        let line = organize::validated_link_line(link)?;
+        links_escaped_bytes =
+            links_escaped_bytes.saturating_add(proposal::json_escaped_str_len(&line));
     }
-    Ok(plan)
+    Ok((plan, links_escaped_bytes))
 }
 
 impl PreparedDraft {

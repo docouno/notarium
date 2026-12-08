@@ -4373,6 +4373,14 @@ async fn fence_collab_session_impl(
             move |tx| {
                 Box::pin(async move {
                     let space = lock_peer_space(tx, &room_store.inner, &spec.scope).await?;
+                    if space.space.lifecycle != SpaceLifecycle::Active {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    if is_note_purge_fenced_tx(tx, &space.scope.space_id, spec.note.as_str())
+                        .await?
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
                     let guard = room_store
                         .inner
                         .room_fences

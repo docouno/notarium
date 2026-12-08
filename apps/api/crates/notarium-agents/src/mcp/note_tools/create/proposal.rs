@@ -4,7 +4,7 @@ use notarium_core::{
     ids::{ContentDigest, NoteId},
     model::HistoryScope,
     patch::CarrierPatchPlan,
-    ports::{LinkTarget, Mutation, Preconditions},
+    ports::{Mutation, Preconditions},
     receipt::{CausalBasis, ReceiptSet},
 };
 use serde::{Deserialize, Serialize};
@@ -97,7 +97,7 @@ pub(in crate::mcp::note_tools) async fn describe(
 
 /// Exact JSON-escaped UTF-8 byte count of `text` (excluding surrounding quotes),
 /// matching `serde_json` string serialization without allocating.
-fn json_escaped_str_len(text: &str) -> usize {
+pub(super) fn json_escaped_str_len(text: &str) -> usize {
     text.bytes()
         .map(|b| match b {
             b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2usize,
@@ -113,6 +113,7 @@ fn json_escaped_str_len(text: &str) -> usize {
 fn normalized_carrier_lower_bound(
     draft: &super::NoteDraft,
     plan: &CarrierPatchPlan,
+    links_escaped_bytes: usize,
 ) -> Result<usize, PortError> {
     let mut bytes = 2usize; // opening and closing JSON quotes
     let mut cursor = 0usize;
@@ -132,16 +133,9 @@ fn normalized_carrier_lower_bound(
         .body
         .get(cursor..)
         .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-    bytes = bytes.saturating_add(json_escaped_str_len(tail));
-    for link in &draft.links {
-        let target = match (link.to.as_deref(), link.to_title.as_deref()) {
-            (Some(raw), None) => LinkTarget::Note(NoteId::parse(raw)?),
-            (None, Some(title)) => LinkTarget::AuthoredName(title.trim().to_owned()),
-            _ => return Err(invalid(ValidationReason::InvalidQuery)),
-        };
-        let line = crate::mcp::organize::format_link_line(&link.relation, &target, None)?;
-        bytes = bytes.saturating_add(json_escaped_str_len(&line));
-    }
+    bytes = bytes
+        .saturating_add(json_escaped_str_len(tail))
+        .saturating_add(links_escaped_bytes);
     Ok(bytes)
 }
 
@@ -158,8 +152,9 @@ pub(in crate::mcp::note_tools) fn validate_create_input(
     match tool {
         ToolName::CreateNote => {
             let input: CreateInput = decode(args.clone())?;
-            let plan = super::validate_draft_syntax(&input.draft, input.folder_page)?;
-            Ok(normalized_carrier_lower_bound(&input.draft, &plan)? > max_body)
+            let (plan, links_bytes) =
+                super::validate_draft_syntax(&input.draft, input.folder_page)?;
+            Ok(normalized_carrier_lower_bound(&input.draft, &plan, links_bytes)? > max_body)
         }
         ToolName::CreateNotes => {
             let input: BatchInput = decode(args.clone())?;
@@ -167,10 +162,10 @@ pub(in crate::mcp::note_tools) fn validate_create_input(
             let mut any_fits = false;
             for raw in input.notes {
                 if let Ok(draft) = decode::<super::NoteDraft>(raw)
-                    && let Ok(plan) = super::validate_draft_syntax(&draft, false)
+                    && let Ok((plan, links_bytes)) = super::validate_draft_syntax(&draft, false)
                 {
                     any_valid = true;
-                    if normalized_carrier_lower_bound(&draft, &plan)? <= max_body {
+                    if normalized_carrier_lower_bound(&draft, &plan, links_bytes)? <= max_body {
                         any_fits = true;
                         break;
                     }

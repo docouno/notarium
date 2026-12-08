@@ -791,9 +791,11 @@ yPC8DpksHoMx+2Y=\n\
         "when >= 65 expired running jobs exist, fallback must pick earliest created_seq"
     );
 
-    // 3. Worker job RPCs and snapshot-only collab checkpoints must reject Archived
-    //    Spaces with ResourceNotFound without advancing `spaces.last_seq`, and resume
-    //    once reactivated.
+    // 3. Archiving a Space must reject active or fenced collab sessions with
+    //    `InvalidState` without advancing `spaces.last_seq`. Once closed and
+    //    archived, worker job RPCs and stale collab checkpoint/close/fence RPCs
+    //    must reject Archived Spaces with `ResourceNotFound` without advancing
+    //    `spaces.last_seq`, and resume once reactivated.
     use notarium_core::ports::{ControlCatalogPort, NoteWritePort};
     let collab_note_id = sample_note_id(254);
     let collab_carrier = "---\ntitle: Archived Snapshot Check\n---\n# Archived Snapshot Check\n";
@@ -851,6 +853,84 @@ yPC8DpksHoMx+2Y=\n\
         .await
         .unwrap()
         .last_seq;
+    assert!(
+        matches!(
+            store
+                .change_lifecycle(
+                    make_budget(),
+                    AccountCommandIdentity {
+                        owner: owner.clone(),
+                        actor: owner.clone(),
+                        key: CommandKey::from_bytes([
+                            0xEC, 0x25, 0x30, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10,
+                        ]),
+                        hash: ContentDigest::from_bytes([0xE4; 32]),
+                        expected: notarium_core::ids::ControlRevision::ZERO,
+                    },
+                    fallback_scope.clone(),
+                    SpaceLifecycle::Archived,
+                )
+                .await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "archiving a Space with an active collab session must fail InvalidState"
+    );
+    let fenced_before_archive = store
+        .fence_collab_session(
+            &make_budget(),
+            notarium_canonical::FenceCollabSession {
+                scope: fallback_scope.clone(),
+                note: collab_note_id.clone(),
+                owner_id: "collab-archived-check".to_owned(),
+                expected_lease: collab_session.lease_epoch,
+                expected_lineage: collab_session.lineage_epoch,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            store
+                .change_lifecycle(
+                    make_budget(),
+                    AccountCommandIdentity {
+                        owner: owner.clone(),
+                        actor: owner.clone(),
+                        key: CommandKey::from_bytes([
+                            0xEC, 0x25, 0x30, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11,
+                        ]),
+                        hash: ContentDigest::from_bytes([0xE5; 32]),
+                        expected: notarium_core::ids::ControlRevision::ZERO,
+                    },
+                    fallback_scope.clone(),
+                    SpaceLifecycle::Archived,
+                )
+                .await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "archiving a Space with a fenced collab session must fail InvalidState"
+    );
+    let closed_before_archive = store
+        .close_collab_session(
+            &make_budget(),
+            notarium_canonical::CloseCollabSession {
+                scope: fallback_scope.clone(),
+                note: collab_note_id.clone(),
+                owner_id: None,
+                expected_lease: fenced_before_archive.lease_epoch,
+                expected_lineage: fenced_before_archive.lineage_epoch,
+                final_yrs_snapshot: Some(vec![4, 5, 6]),
+                compacted_through_update_seq: Some(0),
+                carrier_settlement: None,
+                unchanged_carrier_digest: Some(ContentDigest::from_bytes(
+                    *blake3::hash(collab_carrier.as_bytes()).as_bytes(),
+                )),
+            },
+        )
+        .await
+        .unwrap();
     store
         .change_lifecycle(
             make_budget(),
@@ -920,8 +1000,8 @@ yPC8DpksHoMx+2Y=\n\
                     scope: fallback_scope.clone(),
                     note: collab_note_id.clone(),
                     owner_id: "collab-archived-check".to_owned(),
-                    expected_lease: collab_session.lease_epoch,
-                    expected_lineage: collab_session.lineage_epoch,
+                    expected_lease: closed_before_archive.lease_epoch,
+                    expected_lineage: closed_before_archive.lineage_epoch,
                     yrs_snapshot: vec![4, 5, 6],
                     compacted_through_update_seq: Some(1),
                     carrier_settlement: None,
@@ -939,8 +1019,8 @@ yPC8DpksHoMx+2Y=\n\
                     scope: fallback_scope.clone(),
                     note: collab_note_id.clone(),
                     owner_id: Some("collab-archived-check".to_owned()),
-                    expected_lease: collab_session.lease_epoch,
-                    expected_lineage: collab_session.lineage_epoch,
+                    expected_lease: closed_before_archive.lease_epoch,
+                    expected_lineage: closed_before_archive.lineage_epoch,
                     final_yrs_snapshot: Some(vec![4, 5, 6]),
                     compacted_through_update_seq: Some(1),
                     carrier_settlement: None,
@@ -958,8 +1038,8 @@ yPC8DpksHoMx+2Y=\n\
                     scope: fallback_scope.clone(),
                     note: collab_note_id.clone(),
                     owner_id: Some("collab-archived-check".to_owned()),
-                    expected_lease: collab_session.lease_epoch,
-                    expected_lineage: collab_session.lineage_epoch,
+                    expected_lease: closed_before_archive.lease_epoch,
+                    expected_lineage: closed_before_archive.lineage_epoch,
                     final_yrs_snapshot: None,
                     compacted_through_update_seq: None,
                     carrier_settlement: None,
@@ -969,6 +1049,40 @@ yPC8DpksHoMx+2Y=\n\
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
+    assert!(matches!(
+        store
+            .fence_collab_session(
+                &make_budget(),
+                notarium_canonical::FenceCollabSession {
+                    scope: fallback_scope.clone(),
+                    note: collab_note_id.clone(),
+                    owner_id: "collab-archived-check".to_owned(),
+                    expected_lease: closed_before_archive.lease_epoch,
+                    expected_lineage: closed_before_archive.lineage_epoch,
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(
+        store
+            .list_fenced_collab_sessions(Some(&make_budget()), &fallback_scope, 16)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_owned_active_collab_sessions(
+                Some(&make_budget()),
+                &fallback_scope,
+                "collab-archived-check",
+                16,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         store
             .read_space(&fallback_scope.space_id)
@@ -1110,6 +1224,22 @@ yPC8DpksHoMx+2Y=\n\
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::InvalidRange
     ));
+    let reopened = store
+        .open_collab_session(
+            &make_budget(),
+            notarium_canonical::OpenCollabSession {
+                scope: fallback_scope.clone(),
+                note: collab_note_id.clone(),
+                owner_id: "collab-archived-check".to_owned(),
+                expected_carrier_rev: collab_created.value.revision.clone(),
+                expected_lease: None,
+                expected_lineage: None,
+                initial_yrs_snapshot: None,
+                allow_fenced_recovery: false,
+            },
+        )
+        .await
+        .expect("open_collab_session must succeed after Space reactivation");
     let checkpointed = store
         .checkpoint_collab_session(
             &make_budget(),
@@ -1117,10 +1247,10 @@ yPC8DpksHoMx+2Y=\n\
                 scope: fallback_scope.clone(),
                 note: collab_note_id.clone(),
                 owner_id: "collab-archived-check".to_owned(),
-                expected_lease: collab_session.lease_epoch,
-                expected_lineage: collab_session.lineage_epoch,
-                yrs_snapshot: vec![4, 5, 6],
-                compacted_through_update_seq: Some(1),
+                expected_lease: reopened.lease_epoch,
+                expected_lineage: reopened.lineage_epoch,
+                yrs_snapshot: vec![7, 8, 9],
+                compacted_through_update_seq: Some(0),
                 carrier_settlement: None,
                 unchanged_carrier_digest: None,
             },

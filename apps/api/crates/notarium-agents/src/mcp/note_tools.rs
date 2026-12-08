@@ -33,6 +33,17 @@ pub(in crate::mcp) struct NoteRoute {
     pub(super) revision: RevisionId,
 }
 
+pub(super) async fn has_journaled_direct_note_for_space(
+    call: &ToolCallContext<'_>,
+    space: &notarium_core::ids::SpaceId,
+    note: &NoteId,
+) -> Result<bool, PortError> {
+    Ok(call
+        .lookup_journal::<NoteRoute>("note_route")
+        .await?
+        .is_some_and(|route| route.scope.space_id == *space && route.note == *note))
+}
+
 pub(super) async fn handle(
     call: &mut ToolCallContext<'_>,
     tool: ToolName,

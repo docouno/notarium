@@ -5132,6 +5132,7 @@ async fn exercise_authored_link_sec7_f1_to_f3(
         src_id,
         consented_shared,
         shared_proj,
+        shared_user_note,
         ..
     } = *env;
     let make_w_ctx = |auth: EngineAuthContext, tag: u8| authored_link_w_ctx(local, auth, tag);
@@ -5914,6 +5915,165 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             rename_attempt2.structured_content["outcome"],
             json!("created")
         );
+
+        // (e2) Combined-invalid link syntax (`*rel` + `lbl*` spanning `[[...]]`)
+        //      must be rejected in pure syntax validation: `create_notes` must
+        //      isolate it per-item regardless of order (never aborting the whole
+        //      batch via `?`), and `link` must reject it with `InvalidPathComponent`
+        //      before probing foreign vs nonexistent targets (zero taint/egress).
+        let bad_link_draft = json!({
+            "title": "Combined Invalid Link Draft",
+            "body": "Body",
+            "links": [{ "relation": "*rel", "toTitle": "lbl*" }],
+        });
+        for (idx, notes) in [
+            (
+                140u8,
+                json!([
+                    bad_link_draft.clone(),
+                    { "title": "Valid Batch Sibling A", "body": "Valid body A" }
+                ]),
+            ),
+            (
+                141u8,
+                json!([
+                    { "title": "Valid Batch Sibling B", "body": "Valid body B" },
+                    bad_link_draft
+                ]),
+            ),
+        ] {
+            let batch_res = local
+                .registry
+                .call_personal_tool_with_egress_for_test(
+                    make_w_ctx(witness_auth.clone(), idx),
+                    prop_binding_1.clone(),
+                    "create_notes",
+                    json!({
+                        "project": format!("{}/ephemeral-renamed-proj", personal_rec.slug),
+                        "notes": notes,
+                    }),
+                )
+                .await
+                .expect("create_notes must isolate combined-invalid link item regardless of order");
+            let items = batch_res.structured_content["results"]
+                .as_array()
+                .expect("create_notes results array");
+            assert_eq!(items.len(), 2);
+            let ok_count = items.iter().filter(|r| r["ok"] == json!(true)).count();
+            let err_count = items.iter().filter(|r| r["ok"] == json!(false)).count();
+            assert_eq!(
+                (ok_count, err_count),
+                (1, 1),
+                "pg={pg}: create_notes must create valid sibling and isolate combined-invalid link item: {items:?}"
+            );
+        }
+        let missing_note_id =
+            NoteId::from_bytes([0xD8, 142, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+        for (idx, target_from) in [(142u8, shared_user_note.clone()), (143u8, missing_note_id)] {
+            let link_auth = witness_auth.with_staged_taint();
+            let (link_err, link_egress) = *local
+                .registry
+                .call_personal_tool_with_egress_for_test(
+                    make_w_ctx(link_auth.clone(), idx),
+                    prop_binding_1.clone(),
+                    "link",
+                    json!({
+                        "from": target_from,
+                        "relation": "*rel",
+                        "toTitle": "lbl*",
+                    }),
+                )
+                .await
+                .err()
+                .expect("combined-invalid link syntax must fail InvalidPathComponent");
+            assert!(
+                matches!(
+                    link_err,
+                    PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                        if diagnostic.reason == ValidationReason::InvalidPathComponent
+                ),
+                "pg={pg}: combined-invalid link syntax must fail InvalidPathComponent before target lookup, got {link_err:?}"
+            );
+            assert!(
+                !link_auth.taint().has_external_read() && link_egress.is_empty(),
+                "pg={pg}: combined-invalid link must not taint or emit egress"
+            );
+        }
+
+        // (e3) Untainted Personal-chat direct `delete_note` and `link` must
+        //      survive same-key replay after the note is trashed (`needs_proposal`
+        //      consults the caller's own committed `note_route` / `link-route`
+        //      journal when `locate_note_preflight` returns `ResourceNotFound`).
+        let replay_target_created = local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(witness_auth.clone(), 144),
+                prop_binding_1.clone(),
+                "create_note",
+                json!({
+                    "project": format!("{}/ephemeral-renamed-proj", personal_rec.slug),
+                    "title": "Personal Delete And Link Replay Target",
+                    "body": "Body before link and trash",
+                }),
+            )
+            .await
+            .expect("create target note for personal delete/link replay");
+        let replay_target_id = NoteId::parse(
+            replay_target_created.structured_content["noteId"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let link_args = json!({
+            "from": replay_target_id,
+            "relation": "relates_to",
+            "toTitle": "Replay Target Anchor",
+        });
+        let link_first = local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(witness_auth.clone(), 145),
+                prop_binding_1.clone(),
+                "link",
+                link_args.clone(),
+            )
+            .await
+            .expect("initial personal direct link must succeed");
+        let del_args = json!({ "ref": replay_target_id });
+        let del_first = local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(witness_auth.clone(), 146),
+                prop_binding_1.clone(),
+                "delete_note",
+                del_args.clone(),
+            )
+            .await
+            .expect("initial personal direct delete_note must succeed");
+        assert_eq!(del_first.structured_content["outcome"], json!("trashed"));
+        let del_replay = local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(witness_auth.clone(), 146),
+                prop_binding_1.clone(),
+                "delete_note",
+                del_args,
+            )
+            .await
+            .expect("same-key replay of personal direct delete_note must succeed after trash");
+        assert_eq!(del_replay.structured_content["outcome"], json!("trashed"));
+        assert!(link_first.structured_content["versionToken"].is_string());
+        let link_replay = local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(witness_auth.clone(), 145),
+                prop_binding_1.clone(),
+                "link",
+                link_args,
+            )
+            .await
+            .expect("same-key replay of personal direct link must succeed after note trash");
+        assert_eq!(link_replay.structured_content["ok"], json!(true));
 
         // (f2) `project_root`-pinned secondary foreign Space is stripped by
         //      `for_in_app_provider` before catalog access (`ResourceNotFound`,

@@ -1394,7 +1394,7 @@ impl<'a> ToolCallContext<'a> {
         Ok(())
     }
 
-    async fn lookup_journal<T: DeserializeOwned>(
+    pub(super) async fn lookup_journal<T: DeserializeOwned>(
         &self,
         label: &str,
     ) -> Result<Option<T>, PortError> {

@@ -185,7 +185,23 @@ async fn execute(
                             }
                             let state = match lifecycle {
                                 SpaceLifecycle::Active => "active",
-                                SpaceLifecycle::Archived => "archived",
+                                SpaceLifecycle::Archived => {
+                                    let unclosed_collab: bool = db!(
+                                        write tx,
+                                        sqlx::query_scalar(
+                                            "SELECT EXISTS(SELECT 1 FROM collab_sessions WHERE space_id=$1 AND room_state!='closed')"
+                                        ),
+                                        fetch_one,
+                                        scope.space_id.as_str()
+                                    )?;
+                                    if unclosed_collab {
+                                        return Err(DomainError::validation(
+                                            ValidationReason::InvalidState,
+                                        )
+                                        .into());
+                                    }
+                                    "archived"
+                                }
                                 SpaceLifecycle::Closing => {
                                     return Err(DomainError::validation(
                                         ValidationReason::InvalidState,

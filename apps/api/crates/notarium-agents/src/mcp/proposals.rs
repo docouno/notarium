@@ -1002,8 +1002,23 @@ pub(super) async fn needs_proposal(
             } else {
                 "ref"
             };
-            let (scope, _) = corpus::locate_note_preflight(call, &reference(args, arg)?).await?;
-            external(&scope.scope().space_id)
+            let note = reference(args, arg)?;
+            match corpus::locate_note_preflight(call, &note).await {
+                Ok((scope, _)) => external(&scope.scope().space_id),
+                Err(error) if matches!(error, PortError::Domain(DomainError::ResourceNotFound)) => {
+                    let replayed_primary = if call.tool == ToolName::Link {
+                        organize::has_journaled_direct_link_for_space(call, pin, &note).await?
+                    } else {
+                        note_tools::has_journaled_direct_note_for_space(call, pin, &note).await?
+                    };
+                    if replayed_primary {
+                        false
+                    } else {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
         ToolName::LinkMany => {
             let items = args["links"]

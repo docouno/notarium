@@ -336,7 +336,7 @@ impl CollabHub {
                     &cancellation,
                     deadline,
                     b"collab_hub_shutdown",
-                    room.shutdown(room_budget),
+                    room.shutdown(room_budget.clone()),
                 )
                 .await
                 .map_err(upgrade_effect_unknown)?
@@ -364,6 +364,28 @@ impl CollabHub {
                         if crate::room::scope_has_changed(&error) {
                             hub.clear_unsettled(room.scope(), room.note());
                             return Ok(());
+                        }
+                        if matches!(error, PortError::Domain(DomainError::ResourceNotFound)) {
+                            let slot = hub.slot(room.scope(), room.note());
+                            let mut rem = room_budget;
+                            rem.remaining = deadline.saturating_duration_since(Instant::now());
+                            let _held = lock_slot(&slot, &rem)
+                                .await
+                                .map_err(upgrade_effect_unknown)?;
+                            rem.remaining = deadline.saturating_duration_since(Instant::now());
+                            return match await_bounded(
+                                &cancellation,
+                                deadline,
+                                b"collab_hub_shutdown_recovery",
+                                hub.recover_unhosted(&rem, room.scope(), room.note()),
+                            )
+                            .await
+                            .map_err(upgrade_effect_unknown)?
+                            {
+                                Ok(_) => Ok(()),
+                                Err(rec_err) if crate::room::scope_has_changed(&rec_err) => Ok(()),
+                                Err(rec_err) => Err(upgrade_effect_unknown(rec_err)),
+                            };
                         }
                         Err(error)
                     }
@@ -1420,6 +1442,10 @@ impl HubInner {
             // also returns `Ok(false)` if the durable row is unhosted `Active` (e.g.
             // after a failed `room.fence()`), which still requires `recover_unhosted`.
             Ok(false) => Ok(false),
+            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                self.clear_unsettled(scope, note);
+                Ok(false)
+            }
             Err(error) if crate::room::scope_has_changed(&error) => {
                 self.clear_unsettled(scope, note);
                 Err(error)
@@ -1462,7 +1488,7 @@ impl HubInner {
             .await
         {
             Ok(Some(snapshot)) => snapshot,
-            Ok(None) => {
+            Ok(None) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
                 self.clear_unsettled(scope, note);
                 return Ok(false);
             }
@@ -1478,6 +1504,10 @@ impl HubInner {
         {
             match Room::fence_record(&self.store, budget, scope, &record, &self.owner).await {
                 Ok(()) => {}
+                Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                    self.clear_unsettled(scope, note);
+                    return Ok(false);
+                }
                 Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                     if matches!(
                         diagnostic.reason,
@@ -3430,6 +3460,10 @@ mod tests {
                 "overflowing unsettled_shutdown_rooms must flip policy_evictions_overflowed"
             );
         }
+        // Hold the room slot so conservative recovery genuinely waits and times
+        // out on the short budget when `policy_evictions_overflowed == true`.
+        let overflow_slot = hub.0.slot(&scope, &note);
+        let held_overflow_slot = overflow_slot.state.lock().await;
         let short_revoke = hub
             .revoke(
                 &MaintenanceContext {
@@ -3445,9 +3479,10 @@ mod tests {
                 RevocationReason::PermissionChanged,
             )
             .await;
+        drop(held_overflow_slot);
         assert!(
-            short_revoke.is_err(),
-            "CollabHub::revoke must conservatively wait (and time out on short budget) when unsettled_shutdown_rooms has policy_evictions_overflowed == true"
+            matches!(short_revoke, Err(PortError::DeadlineExceeded(_))),
+            "CollabHub::revoke must conservatively wait (and time out on short budget) when unsettled_shutdown_rooms has policy_evictions_overflowed == true, got {short_revoke:?}"
         );
         hub.0
             .unsettled_shutdown_rooms

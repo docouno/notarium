@@ -157,20 +157,33 @@ fn authored_name(value: &str) -> Result<&str, PortError> {
     )?)
 }
 
-pub(in super::super) fn validate_link_args(edge: &LinkArgs) -> Result<(), PortError> {
+pub(in super::super) fn validated_link_line(edge: &LinkArgs) -> Result<String, PortError> {
     let relation = notarium_syntax::extract::validate_link_relation(&edge.relation)?;
     corpus::validate_field_key(relation)?;
-    match (edge.to.as_deref(), edge.to_title.as_deref()) {
-        (Some(id), None) => {
-            let _ = NoteId::parse(id)?;
-            Ok(())
-        }
-        (None, Some(name)) => {
-            let _ = authored_name(name)?;
-            Ok(())
-        }
-        _ => Err(invalid(ValidationReason::InvalidQuery)),
-    }
+    let target = match (edge.to.as_deref(), edge.to_title.as_deref()) {
+        (Some(id), None) => LinkTarget::Note(NoteId::parse(id)?),
+        (None, Some(name)) => LinkTarget::AuthoredName(authored_name(name)?.to_owned()),
+        _ => return Err(invalid(ValidationReason::InvalidQuery)),
+    };
+    Ok(notarium_syntax::extract::format_link_line(
+        relation, &target, None,
+    )?)
+}
+
+pub(in super::super) fn validate_link_args(edge: &LinkArgs) -> Result<(), PortError> {
+    let _ = validated_link_line(edge)?;
+    Ok(())
+}
+
+pub(in super::super) async fn has_journaled_direct_link_for_space(
+    call: &ToolCallContext<'_>,
+    space: &notarium_core::ids::SpaceId,
+    note: &NoteId,
+) -> Result<bool, PortError> {
+    Ok(call
+        .lookup_journal::<JournaledLinkPlan>("link-route")
+        .await?
+        .is_some_and(|plan| plan.scope.space_id == *space && plan.source == *note))
 }
 
 pub(in super::super) fn format_link_line(

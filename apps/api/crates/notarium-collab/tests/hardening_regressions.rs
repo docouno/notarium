@@ -3010,3 +3010,78 @@ async fn collab_connect_rejects_in_app_provider_and_proposal_readonly() {
     drop(hub);
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn stale_room_actor_shuts_down_cleanly_after_remote_close_and_space_archive() {
+    use notarium_core::ports::ControlCatalogPort;
+    let (_root, store, runtime, hub, owner) =
+        open_sqlite_env("stale-actor-archived-shutdown", CollabConfig::default()).await;
+    let seed = create_note(&store, &owner, 41, "Initial.\n", None).await;
+    let (mut client, _) = synced_client(&hub, &owner, &seed.note, 3401).await;
+    client.send_update(&client.append("Edited.\n")).await;
+    client.ack().await;
+
+    // Simulate another pod fencing, closing, and archiving the Shared Space
+    // while `hub` still hosts the stale in-memory room actor.
+    let active_snap = store
+        .read_collab_session(None, owner.scope(), &seed.note)
+        .await
+        .unwrap()
+        .unwrap();
+    let fenced = store
+        .fence_collab_session(
+            &budget(),
+            notarium_canonical::FenceCollabSession {
+                scope: owner.scope().clone(),
+                note: seed.note.clone(),
+                owner_id: active_snap.session.owner_id.clone().unwrap(),
+                expected_lease: active_snap.session.lease_epoch,
+                expected_lineage: active_snap.session.lineage_epoch,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .close_collab_session(
+            &budget(),
+            notarium_canonical::CloseCollabSession {
+                scope: owner.scope().clone(),
+                note: seed.note.clone(),
+                owner_id: None,
+                expected_lease: fenced.lease_epoch,
+                expected_lineage: fenced.lineage_epoch,
+                final_yrs_snapshot: active_snap.session.yrs_snapshot_blob.clone(),
+                compacted_through_update_seq: Some(0),
+                carrier_settlement: None,
+                unchanged_carrier_digest: None,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .change_lifecycle(
+            budget(),
+            notarium_core::receipt::AccountCommandIdentity {
+                owner: owner.auth().principal().clone(),
+                actor: owner.auth().principal().clone(),
+                key: CommandKey::from_bytes([0xD4; 16]),
+                hash: ContentDigest::from_bytes([0xD4; 32]),
+                expected: notarium_core::ids::ControlRevision::ZERO,
+            },
+            owner.scope().clone(),
+            notarium_core::auth::SpaceLifecycle::Archived,
+        )
+        .await
+        .unwrap();
+
+    // First `hub.shutdown()` must reconcile the `ResourceNotFound` from the
+    // stale actor's `close_collab_session` against durable `Closed`/Archived
+    // state and succeed cleanly on the very first call.
+    hub.shutdown(&budget())
+        .await
+        .expect("stale room actor shutdown must succeed on first call after remote close+archive");
+    assert_eq!(hub.active_room_count(), 0);
+
+    drop((client, hub));
+    runtime.shutdown().await.unwrap();
+}
