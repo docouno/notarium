@@ -1188,7 +1188,9 @@ async fn sqlite_pruned_revocation_event_resumes_pending_archive_and_avoids_doubl
     // Simulate a crash before `delivered_at` was stamped on the pending archive event.
     fixture
         .observer
-        .execute("UPDATE revocation_events SET delivered_at = NULL")
+        .execute(
+            "UPDATE revocation_events SET delivered_at = NULL WHERE authority_version = (SELECT MAX(authority_version) FROM revocation_events)",
+        )
         .await;
     deliveries.store(0, Ordering::SeqCst);
     let acct_3 = AccountContext::new(
@@ -1218,6 +1220,156 @@ async fn sqlite_pruned_revocation_event_resumes_pending_archive_and_avoids_doubl
         deliveries.load(Ordering::SeqCst),
         1,
         "finish_lifecycle must deliver SpaceClosed exactly once when flush_event delivered it"
+    );
+
+    // 4. Advance clock >7 days AFTER `create_space` (now Day 16) and `archived_2`
+    //    (now Day 8 post-commit), run `cleanup_telemetry`, and verify both
+    //    committed `control_operations` rows survive for the full 30-day
+    //    `control_commands` replay window so replays of both `create_space`
+    //    and `change_space_lifecycle` succeed.
+    fixture
+        .clock
+        .0
+        .fetch_add(8 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+    let _ = resumed
+        .cleanup_telemetry(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+                budget: budget(),
+            },
+            200,
+        )
+        .await
+        .unwrap();
+    let replay_create_acct = AccountContext::new(
+        resumed
+            .resolve(evidence(AuthEvidenceKind::Session, session.token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let replayed_create = resumed
+        .create_space(
+            replay_create_acct,
+            AccountMutation {
+                identity: command(
+                    &session.account.id,
+                    &session.account.id,
+                    91,
+                    session.account.revision,
+                ),
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([91; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Pruned archive fixture".to_owned(),
+                },
+            },
+        )
+        .await
+        .expect("replaying create_space after >7d cleanup within 30d window must succeed");
+    assert_eq!(replayed_create.value.history, shared);
+    let replay_arch_acct = AccountContext::new(
+        resumed
+            .resolve(evidence(AuthEvidenceKind::Session, session.token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let manage_replay_arch = resumed
+        .admit_space_management(replay_arch_acct, shared.clone())
+        .await
+        .unwrap();
+    let replayed_arch_2 = resumed
+        .change_space_lifecycle(
+            manage_replay_arch,
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([94; 16]),
+                lifecycle: SpaceLifecycle::Archived,
+                expected: reactivated.revision,
+            },
+        )
+        .await
+        .expect("replaying committed archive after >7d cleanup within 30d window must succeed");
+    assert_eq!(
+        replayed_arch_2.value.space.lifecycle,
+        SpaceLifecycle::Archived
+    );
+
+    // 5. Pending `control_operations` row (`command_key = request_...`) must keep
+    //    its referencing `control_commands` receipt (`command_key = cmd_...`) alive
+    //    past 30 days, and once committed past 30 days both rows must prune cleanly.
+    let pending_op_id = fixture
+        .observer
+        .text("SELECT operation_id FROM control_operations WHERE kind = 'lifecycle' ORDER BY updated_at DESC LIMIT 1")
+        .await;
+    let control_support::Observer::Sqlite(obs_conn) = &mut fixture.observer else {
+        unreachable!("sqlite test")
+    };
+    sqlx::query("UPDATE control_operations SET state = 'pending' WHERE operation_id = ?")
+        .bind(&pending_op_id)
+        .execute(&mut *obs_conn)
+        .await
+        .unwrap();
+    fixture
+        .clock
+        .0
+        .fetch_add(31 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+    let _ = resumed
+        .cleanup_telemetry(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+                budget: budget(),
+            },
+            200,
+        )
+        .await
+        .unwrap();
+    let live_cmd_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM control_commands WHERE instr(safe_result, ?) > 0")
+            .bind(&pending_op_id)
+            .fetch_one(&mut *obs_conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        live_cmd_count, 1,
+        "expired control_commands receipt must survive while its referenced control_operations row is pending"
+    );
+    sqlx::query(
+        "UPDATE control_operations SET state = 'committed', updated_at = 1000 WHERE operation_id = ?",
+    )
+    .bind(&pending_op_id)
+    .execute(&mut *obs_conn)
+    .await
+    .unwrap();
+    let _ = resumed
+        .cleanup_telemetry(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+                budget: budget(),
+            },
+            200,
+        )
+        .await
+        .unwrap();
+    let pruned_cmd_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM control_commands WHERE instr(safe_result, ?) > 0")
+            .bind(&pending_op_id)
+            .fetch_one(&mut *obs_conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        pruned_cmd_count, 0,
+        "expired control_commands receipt must prune once its operation commits"
+    );
+    let pruned_op_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM control_operations WHERE operation_id = ?")
+            .bind(&pending_op_id)
+            .fetch_one(&mut *obs_conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        pruned_op_count, 0,
+        "committed control_operations row older than 30d must prune once its control_commands receipt is gone"
     );
 
     drop((resumed, revocations, hub));

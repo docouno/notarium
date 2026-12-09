@@ -408,9 +408,25 @@ async fn recover_fenced_inner(
     note: &NoteId,
     #[cfg(test)] before_close: Option<&BeforeRecoverCloseHook>,
 ) -> Result<bool, PortError> {
+    let deadline = tokio::time::Instant::now()
+        .checked_add(budget.remaining)
+        .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
+    let step_budget = || -> Result<CallBudget, PortError> {
+        if budget.cancellation.is_cancelled() {
+            return Err(crate::hub::cancelled_error(b"collab_recover_fenced"));
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(crate::hub::deadline_error(b"collab_recover_fenced"));
+        }
+        let mut next = budget.clone();
+        next.remaining = remaining;
+        Ok(next)
+    };
     let authority = ServiceAuthority::admit(ServicePurpose::CollabRecovery);
+    let read_budget = step_budget()?;
     let Some(input) = store
-        .read_fenced_collab_recovery(Some(budget), scope, note, &authority)
+        .read_fenced_collab_recovery(Some(&read_budget), scope, note, &authority)
         .await?
     else {
         return Ok(false);
@@ -444,8 +460,9 @@ async fn recover_fenced_inner(
     if let Some(hook) = before_close {
         hook().await;
     }
+    let close_budget = step_budget()?;
     match Box::pin(store.close_collab_session(
-        budget,
+        &close_budget,
         CloseCollabSession {
             scope: scope.clone(),
             note: note.clone(),
@@ -479,14 +496,21 @@ async fn recover_fenced_inner(
                 },
             ),
         ) => {
-            match store.owns_space_writer_lease(Some(budget), scope).await {
+            let lease_budget = step_budget()?;
+            match store
+                .owns_space_writer_lease(Some(&lease_budget), scope)
+                .await
+            {
                 Ok(true) => {}
                 Ok(false) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
                     return Ok(false);
                 }
                 Err(lease_err) => return Err(lease_err),
             }
-            match Box::pin(store.read_collab_session_after_transition(budget, scope, note)).await {
+            let recheck_budget = step_budget()?;
+            match Box::pin(store.read_collab_session_after_transition(&recheck_budget, scope, note))
+                .await
+            {
                 Ok(None) | Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(false),
                 Ok(Some(snap))
                     if snap.session.room_state != notarium_canonical::CollabRoomState::Fenced

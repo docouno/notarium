@@ -4346,3 +4346,170 @@ async fn sqlite_schedule_instance_mint_and_empty_read_hiding() {
 async fn postgres_schedule_instance_mint_and_empty_read_hiding() {
     schedule_instance_mint_and_empty_read_hiding(true).await;
 }
+
+async fn delete_schedule_replay_survives_short_compact_retention(pg: bool) {
+    let mut fixture = Fixture::new(pg, "delete_schedule_short_compact_retention").await;
+    let mode = AuthenticationMode::TrustedNone {
+        owner: PrincipalId::from_bytes([181; 16]),
+    };
+    let service = fixture.service(mode).await.unwrap();
+    service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "owner".into(),
+                email: None,
+                display_name: "Owner".into(),
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+    let ctx = AccountContext::new(
+        service
+            .trusted_none(
+                PerimeterAttestation::attest_checked().with_human_management(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let space = service
+        .list_spaces(ctx.clone(), ControlPageRequest::new(10, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.space.kind == SpaceKind::Personal)
+        .unwrap()
+        .space
+        .id;
+    let role = AbilityRef {
+        identity: AbilityIdentity::System {
+            name: "short-retention-role".into(),
+        },
+        scope: AbilityScope::System,
+        revision: RevisionId::from_bytes([182; 16]),
+    };
+    fixture
+        .catalog
+        .ability_entries
+        .lock()
+        .unwrap()
+        .push(AbilitySummary {
+            reference: role.clone(),
+            kind: AbilityKind::Role,
+            name: "short-retention-role".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: vec![],
+            metadata: None,
+        });
+    let cur_settings = service.telemetry_settings(ctx.clone()).await.unwrap();
+    service
+        .update_telemetry_settings(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 1).await,
+                input: TelemetrySettings {
+                    compact_retention_days: 1,
+                    detailed_retention_days: 1,
+                    ..cur_settings
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let created = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 2).await,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([183; 16]),
+                    definition: ScheduleDefinition {
+                        space,
+                        project: None,
+                        title: "Short retention schedule".into(),
+                        init_prompt: "Review space".into(),
+                        cron: "0 0 12 * * * *".into(),
+                        timezone: "UTC".into(),
+                        approved_role: role,
+                        limits: RunLimits::default(),
+                    },
+                    approved_skills: vec![],
+                    next_slot: Timestamp::parse("2023-11-15T12:00:00Z").unwrap(),
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let delete = AccountMutation {
+        identity: identity(&service, &ctx, 3).await,
+        input: DeleteSchedule {
+            schedule: created.id.clone(),
+            expected: created.revision,
+        },
+    };
+    service
+        .delete_schedule(ctx.clone(), delete.clone())
+        .await
+        .unwrap();
+
+    // Advance +2 days (> compact_retention_days = 1, < 30-day command receipt TTL)
+    // and run cleanup_telemetry: the tombstone must survive so 30-day replay succeeds.
+    fixture
+        .clock
+        .0
+        .fetch_add(2 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+    let maintenance = || MaintenanceContext {
+        authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+        budget: budget(),
+    };
+    service.cleanup_telemetry(maintenance(), 200).await.unwrap();
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM agent_schedules")
+            .await,
+        1,
+        "pg={pg}: deleted schedule tombstone must survive short compact_retention_days while 30d receipt lives"
+    );
+    service
+        .delete_schedule(ctx.clone(), delete)
+        .await
+        .expect("pg={pg}: idempotent delete_schedule replay within 30d window must succeed");
+
+    // Advance +31 days: expired command receipt and childless tombstone both prune.
+    fixture
+        .clock
+        .0
+        .fetch_add(31 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+    service.cleanup_telemetry(maintenance(), 200).await.unwrap();
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM agent_schedules")
+            .await,
+        0,
+        "pg={pg}: childless deleted schedule tombstone must prune once 30d receipt expires"
+    );
+
+    drop(service);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_delete_schedule_replay_survives_short_compact_retention() {
+    delete_schedule_replay_survives_short_compact_retention(false).await;
+}
+
+#[tokio::test]
+async fn postgres_delete_schedule_replay_survives_short_compact_retention() {
+    delete_schedule_replay_survives_short_compact_retention(true).await;
+}

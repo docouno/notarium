@@ -735,6 +735,18 @@ impl CanonicalStore {
                 crate::runtime::WriterReadGuard::Owned => return Ok(true),
                 crate::runtime::WriterReadGuard::NotOwner => return Ok(false),
                 crate::runtime::WriterReadGuard::StaleSnapshot => continue,
+                crate::runtime::WriterReadGuard::PendingLocalGrant(notify) => {
+                    let wait_budget = remaining_budget(budget, started);
+                    wait_for_pending_writer_grant(
+                        &self.inner,
+                        &scope.space_id,
+                        active_epoch,
+                        notify,
+                        wait_budget.as_ref(),
+                    )
+                    .await?;
+                    continue;
+                }
             }
         }
         Err(DomainError::validation(ValidationReason::NotReady).into())
@@ -751,17 +763,14 @@ impl CanonicalStore {
         for _ in 0..MAX_STALE_WRITER_SNAPSHOT_RETRIES {
             let attempt_budget = remaining_budget(budget, started);
             let inner = std::sync::Arc::clone(&self.inner);
-            let scope = scope.clone();
+            let scope_cl = scope.clone();
             let outcome = self
                 .with_read_tx_budget(attempt_budget.as_ref(), |tx| {
                     Box::pin(async move {
-                        let record = load_space_record(tx, &scope.space_id).await?;
-                        record.scope.check(&scope)?;
-                        if record.space.lifecycle != SpaceLifecycle::Active {
-                            return Ok(LeaseReadOutcome::Done(Vec::new()));
-                        }
+                        let record = load_space_record(tx, &scope_cl.space_id).await?;
+                        record.scope.check(&scope_cl)?;
                         match inner
-                            .classify_writer_epoch_for_read(&scope.space_id, record.active_epoch)
+                            .classify_writer_epoch_for_read(&scope_cl.space_id, record.active_epoch)
                         {
                             crate::runtime::WriterReadGuard::Owned => {}
                             crate::runtime::WriterReadGuard::NotOwner => {
@@ -770,9 +779,18 @@ impl CanonicalStore {
                             crate::runtime::WriterReadGuard::StaleSnapshot => {
                                 return Ok(LeaseReadOutcome::StaleSnapshot);
                             }
+                            crate::runtime::WriterReadGuard::PendingLocalGrant(notify) => {
+                                return Ok(LeaseReadOutcome::PendingLocalGrant(
+                                    record.active_epoch,
+                                    notify,
+                                ));
+                            }
+                        }
+                        if record.space.lifecycle != SpaceLifecycle::Active {
+                            return Ok(LeaseReadOutcome::Done(Vec::new()));
                         }
                         Ok(LeaseReadOutcome::Done(
-                            list_fenced_collab_leases_tx(tx, &scope.space_id, i64::from(limit))
+                            list_fenced_collab_leases_tx(tx, &scope_cl.space_id, i64::from(limit))
                                 .await?
                                 .into_iter()
                                 .map(|(note, _)| note)
@@ -781,8 +799,20 @@ impl CanonicalStore {
                     })
                 })
                 .await?;
-            if let LeaseReadOutcome::Done(notes) = outcome {
-                return Ok(notes);
+            match outcome {
+                LeaseReadOutcome::Done(notes) => return Ok(notes),
+                LeaseReadOutcome::StaleSnapshot => continue,
+                LeaseReadOutcome::PendingLocalGrant(db_epoch, notify) => {
+                    let wait_budget = remaining_budget(budget, started);
+                    wait_for_pending_writer_grant(
+                        &self.inner,
+                        &scope.space_id,
+                        db_epoch,
+                        notify,
+                        wait_budget.as_ref(),
+                    )
+                    .await?;
+                }
             }
         }
         Err(DomainError::validation(ValidationReason::NotReady).into())
@@ -801,18 +831,15 @@ impl CanonicalStore {
         for _ in 0..MAX_STALE_WRITER_SNAPSHOT_RETRIES {
             let attempt_budget = remaining_budget(budget, started);
             let inner = std::sync::Arc::clone(&self.inner);
-            let scope = scope.clone();
+            let scope_cl = scope.clone();
             let owner_id = owner_id.to_owned();
             let outcome = self
                 .with_read_tx_budget(attempt_budget.as_ref(), |tx| {
                     Box::pin(async move {
-                        let record = load_space_record(tx, &scope.space_id).await?;
-                        record.scope.check(&scope)?;
-                        if record.space.lifecycle != SpaceLifecycle::Active {
-                            return Ok(LeaseReadOutcome::Done(Vec::new()));
-                        }
+                        let record = load_space_record(tx, &scope_cl.space_id).await?;
+                        record.scope.check(&scope_cl)?;
                         match inner
-                            .classify_writer_epoch_for_read(&scope.space_id, record.active_epoch)
+                            .classify_writer_epoch_for_read(&scope_cl.space_id, record.active_epoch)
                         {
                             crate::runtime::WriterReadGuard::Owned => {}
                             crate::runtime::WriterReadGuard::NotOwner => {
@@ -821,13 +848,22 @@ impl CanonicalStore {
                             crate::runtime::WriterReadGuard::StaleSnapshot => {
                                 return Ok(LeaseReadOutcome::StaleSnapshot);
                             }
+                            crate::runtime::WriterReadGuard::PendingLocalGrant(notify) => {
+                                return Ok(LeaseReadOutcome::PendingLocalGrant(
+                                    record.active_epoch,
+                                    notify,
+                                ));
+                            }
+                        }
+                        if record.space.lifecycle != SpaceLifecycle::Active {
+                            return Ok(LeaseReadOutcome::Done(Vec::new()));
                         }
                         const SQL: &str = "SELECT note_id FROM collab_sessions
-                            WHERE space_id = $1 AND room_state = 'active' AND owner_id = $2
+                            WHERE space_id = $1 AND room_state = 'active' AND room_state <> 'closed' AND owner_id = $2
                             ORDER BY note_id LIMIT $3";
                         let notes: Vec<String> = match tx {
                             BackendConn::Sqlite(conn) => sqlx::query_scalar(SQL)
-                                .bind(scope.space_id.as_str())
+                                .bind(scope_cl.space_id.as_str())
                                 .bind(&owner_id)
                                 .bind(i64::from(limit))
                                 .fetch_all(&mut **conn)
@@ -839,7 +875,7 @@ impl CanonicalStore {
                                     )
                                 })?,
                             BackendConn::Postgres(conn) => sqlx::query_scalar(SQL)
-                                .bind(scope.space_id.as_str())
+                                .bind(scope_cl.space_id.as_str())
                                 .bind(&owner_id)
                                 .bind(i64::from(limit))
                                 .fetch_all(&mut **conn)
@@ -858,8 +894,20 @@ impl CanonicalStore {
                     })
                 })
                 .await?;
-            if let LeaseReadOutcome::Done(notes) = outcome {
-                return Ok(notes);
+            match outcome {
+                LeaseReadOutcome::Done(notes) => return Ok(notes),
+                LeaseReadOutcome::StaleSnapshot => continue,
+                LeaseReadOutcome::PendingLocalGrant(db_epoch, notify) => {
+                    let wait_budget = remaining_budget(budget, started);
+                    wait_for_pending_writer_grant(
+                        &self.inner,
+                        &scope.space_id,
+                        db_epoch,
+                        notify,
+                        wait_budget.as_ref(),
+                    )
+                    .await?;
+                }
             }
         }
         Err(DomainError::validation(ValidationReason::NotReady).into())
@@ -898,6 +946,12 @@ impl CanonicalStore {
                             crate::runtime::WriterReadGuard::StaleSnapshot => {
                                 return Ok(LeaseReadOutcome::StaleSnapshot);
                             }
+                            crate::runtime::WriterReadGuard::PendingLocalGrant(notify) => {
+                                return Ok(LeaseReadOutcome::PendingLocalGrant(
+                                    srec.active_epoch,
+                                    notify,
+                                ));
+                            }
                         }
                         let (head, _) =
                             load_room_note_facts_tx(tx, &srec.space, &note, false).await?;
@@ -922,10 +976,24 @@ impl CanonicalStore {
                     })
                 })
                 .await?;
-            if let LeaseReadOutcome::Done(value) = outcome {
-                recovered = value;
-                resolved = true;
-                break;
+            match outcome {
+                LeaseReadOutcome::Done(value) => {
+                    recovered = value;
+                    resolved = true;
+                    break;
+                }
+                LeaseReadOutcome::StaleSnapshot => continue,
+                LeaseReadOutcome::PendingLocalGrant(db_epoch, notify) => {
+                    let wait_budget = remaining_budget(budget, started);
+                    wait_for_pending_writer_grant(
+                        &self.inner,
+                        &scope.space_id,
+                        db_epoch,
+                        notify,
+                        wait_budget.as_ref(),
+                    )
+                    .await?;
+                }
             }
         }
         if !resolved {
@@ -959,6 +1027,59 @@ const MAX_STALE_WRITER_SNAPSHOT_RETRIES: usize = 4;
 enum LeaseReadOutcome<T> {
     Done(T),
     StaleSnapshot,
+    PendingLocalGrant(LeaseEpoch, std::sync::Arc<tokio::sync::Notify>),
+}
+
+async fn wait_for_pending_writer_grant(
+    inner: &crate::runtime::CanonicalInner,
+    space: &SpaceId,
+    db_epoch: LeaseEpoch,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+    budget: Option<&CallBudget>,
+) -> Result<(), PortError> {
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if !matches!(
+        inner.classify_writer_epoch_for_read(space, db_epoch),
+        crate::runtime::WriterReadGuard::PendingLocalGrant(_)
+    ) {
+        return Ok(());
+    }
+    match budget {
+        Some(budget) => {
+            if budget.cancellation.is_cancelled() {
+                return Err(crate::codec::cancelled_not_committed(
+                    "wait_pending_writer_grant",
+                    "cancelled while awaiting local writer lease grant",
+                ));
+            }
+            if budget.remaining.is_zero() {
+                return Err(crate::codec::deadline_not_committed(
+                    "wait_pending_writer_grant",
+                    "budget expired while awaiting local writer lease grant",
+                ));
+            }
+            let deadline =
+                crate::runtime::deadline_after(tokio::time::Instant::now(), budget.remaining);
+            tokio::select! {
+                biased;
+                () = budget.cancellation.cancelled() => Err(crate::codec::cancelled_not_committed(
+                    "wait_pending_writer_grant",
+                    "cancelled while awaiting local writer lease grant",
+                )),
+                () = notified => Ok(()),
+                () = tokio::time::sleep_until(deadline) => Err(crate::codec::deadline_not_committed(
+                    "wait_pending_writer_grant",
+                    "budget expired while awaiting local writer lease grant",
+                )),
+            }
+        }
+        None => {
+            notified.await;
+            Ok(())
+        }
+    }
 }
 
 fn remaining_budget(
@@ -1152,7 +1273,7 @@ pub(crate) async fn list_fenced_collab_leases_tx(
     limit: i64,
 ) -> Result<Vec<(NoteId, LeaseEpoch)>, PortError> {
     const SQL: &str = "SELECT note_id, lease_epoch FROM collab_sessions
-        WHERE space_id = $1 AND room_state = 'fenced' ORDER BY note_id LIMIT $2";
+        WHERE space_id = $1 AND room_state = 'fenced' AND room_state <> 'closed' ORDER BY note_id LIMIT $2";
     let notes: Vec<(String, i64)> = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(SQL)
             .bind(space.as_str())

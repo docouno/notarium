@@ -651,7 +651,7 @@ pub(crate) async fn fence_rooms_on_takeover_tx(
 ) -> Result<(), PortError> {
     let sql = "UPDATE collab_sessions SET room_state = 'fenced',
                lease_epoch = lease_epoch + 1, owner_id = NULL
-               WHERE space_id = $1 AND room_state = 'active'";
+               WHERE space_id = $1 AND room_state = 'active' AND room_state <> 'closed'";
     match tx {
         BackendConn::Postgres(conn) => sqlx::query(sql)
             .bind(scope.space_id.as_str())
@@ -686,7 +686,7 @@ pub(crate) async fn reconcile_collab_fences_on_startup(
                              SET room_state = 'fenced',
                                  lease_epoch = lease_epoch + 1,
                                  owner_id = NULL
-                             WHERE room_state = 'active'",
+                             WHERE room_state = 'active' AND room_state <> 'closed'",
                         )
                         .execute(&mut **conn)
                         .await

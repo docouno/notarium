@@ -139,7 +139,7 @@ pub(crate) struct CanonicalInner {
     pub witness: DatabaseWitness,
     pub sql: SqlDriverState,
     pub blobs: BlobBackendDriver,
-    writer_leases: std::sync::Mutex<std::collections::HashMap<SpaceId, LeaseEpoch>>,
+    writer_leases: std::sync::Mutex<WriterLeaseState>,
     pub chat_run_generation: String,
     pub writer_coord: OnceLock<Arc<WriteCoordinator>>,
     pub wal_coord: OnceLock<Arc<SqliteWalCoordinator>>,
@@ -252,11 +252,69 @@ impl<'a> SqliteCommitSeqGuard<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
+struct WriterLeaseState {
+    granted: std::collections::HashMap<SpaceId, LeaseEpoch>,
+    pending: std::collections::HashMap<SpaceId, Vec<(u64, LeaseEpoch, Arc<tokio::sync::Notify>)>>,
+    next_pending_id: u64,
+}
+
+pub(crate) struct PendingWriterEpochGuard {
+    inner: Arc<CanonicalInner>,
+    space: SpaceId,
+    epoch: LeaseEpoch,
+    token: u64,
+    notify: Arc<tokio::sync::Notify>,
+    finished: bool,
+}
+
+impl PendingWriterEpochGuard {
+    pub(crate) fn grant_and_finish(mut self) {
+        self.finished = true;
+        {
+            let mut state = self.inner.writer_leases.lock().expect("writer leases");
+            if matches!(&self.inner.sql, SqlDriverState::Postgres { .. }) {
+                state
+                    .granted
+                    .entry(self.space.clone())
+                    .and_modify(|current| *current = (*current).max(self.epoch))
+                    .or_insert(self.epoch);
+            }
+            if let Some(entries) = state.pending.get_mut(&self.space) {
+                entries.retain(|(token, _, _)| *token != self.token);
+                if entries.is_empty() {
+                    state.pending.remove(&self.space);
+                }
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+impl Drop for PendingWriterEpochGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        {
+            let mut state = self.inner.writer_leases.lock().expect("writer leases");
+            if let Some(entries) = state.pending.get_mut(&self.space) {
+                entries.retain(|(token, _, _)| *token != self.token);
+                if entries.is_empty() {
+                    state.pending.remove(&self.space);
+                }
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum WriterReadGuard {
     Owned,
     NotOwner,
     StaleSnapshot,
+    PendingLocalGrant(Arc<tokio::sync::Notify>),
 }
 
 impl Drop for SqliteCommitSeqGuard<'_> {
@@ -316,12 +374,45 @@ impl CanonicalInner {
         Ok(())
     }
 
+    /// Registers an in-flight local PostgreSQL writer-lease commit before
+    /// `tx.commit()` so concurrent reads observing `spaces.active_epoch == epoch`
+    /// wait for the local grant instead of misclassifying it as `NotOwner`.
+    pub(crate) fn begin_pending_writer_epoch(
+        self: &Arc<Self>,
+        space: &SpaceId,
+        epoch: LeaseEpoch,
+    ) -> PendingWriterEpochGuard {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let token = {
+            let mut state = self.writer_leases.lock().expect("writer leases");
+            state.next_pending_id = state.next_pending_id.wrapping_add(1);
+            let token = state.next_pending_id;
+            if matches!(&self.sql, SqlDriverState::Postgres { .. }) {
+                state.pending.entry(space.clone()).or_default().push((
+                    token,
+                    epoch,
+                    Arc::clone(&notify),
+                ));
+            }
+            token
+        };
+        PendingWriterEpochGuard {
+            inner: Arc::clone(self),
+            space: space.clone(),
+            epoch,
+            token,
+            notify,
+            finished: false,
+        }
+    }
+
     /// PostgreSQL write authority is granted only by provisioning, takeover, or restore.
     pub(crate) fn grant_writer_epoch(&self, space: &SpaceId, epoch: LeaseEpoch) {
         if matches!(&self.sql, SqlDriverState::Postgres { .. }) {
             self.writer_leases
                 .lock()
                 .expect("writer leases")
+                .granted
                 .entry(space.clone())
                 .and_modify(|current| *current = (*current).max(epoch))
                 .or_insert(epoch);
@@ -332,6 +423,7 @@ impl CanonicalInner {
         self.writer_leases
             .lock()
             .expect("writer leases")
+            .granted
             .get(space)
             .copied()
             .ok_or_else(|| DomainError::validation(ValidationReason::InvalidAuthority).into())
@@ -341,6 +433,7 @@ impl CanonicalInner {
         self.writer_leases
             .lock()
             .expect("writer leases")
+            .granted
             .remove(space);
     }
 
@@ -365,10 +458,21 @@ impl CanonicalInner {
         if !matches!(&self.sql, SqlDriverState::Postgres { .. }) {
             return WriterReadGuard::Owned;
         }
-        match self.writer_epoch(space) {
-            Ok(local) if local == db_epoch => WriterReadGuard::Owned,
-            Ok(local) if local > db_epoch => WriterReadGuard::StaleSnapshot,
-            _ => WriterReadGuard::NotOwner,
+        let state = self.writer_leases.lock().expect("writer leases");
+        match state.granted.get(space).copied() {
+            Some(local) if local == db_epoch => WriterReadGuard::Owned,
+            Some(local) if local > db_epoch => WriterReadGuard::StaleSnapshot,
+            _ => {
+                if let Some((_, _, notify)) = state
+                    .pending
+                    .get(space)
+                    .and_then(|entries| entries.iter().find(|(_, ep, _)| *ep >= db_epoch))
+                {
+                    WriterReadGuard::PendingLocalGrant(Arc::clone(notify))
+                } else {
+                    WriterReadGuard::NotOwner
+                }
+            }
         }
     }
 

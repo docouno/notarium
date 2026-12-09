@@ -386,7 +386,8 @@ impl ControlService {
                 if pending.kind!=SpaceKind::Instance {
                     execute!(tx.inner_mut(),"UPDATE space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND admission='pending'","UPDATE v1_control.space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND admission='pending'";pending.space.as_str(),pending.owner.as_str())?;
                 }
-                execute!(tx.inner_mut(),"UPDATE control_operations SET state='committed',canonical_receipt=$1,next_action='done',updated_at=$2 WHERE operation_id=$3","UPDATE v1_control.control_operations SET state='committed',canonical_receipt=$1,next_action='done',updated_at=$2 WHERE operation_id=$3";&receipt,self.clock.now_ms()?,id.as_str())?;
+                let updated_at = current.updated_at.max(self.clock.now_ms()?);
+                execute!(tx.inner_mut(),"UPDATE control_operations SET state='committed',canonical_receipt=$1,next_action='done',updated_at=$2 WHERE operation_id=$3","UPDATE v1_control.control_operations SET state='committed',canonical_receipt=$1,next_action='done',updated_at=$2 WHERE operation_id=$3";&receipt,updated_at,id.as_str())?;
                 Ok(())
             },CommitEffect::Unknown).await?;
             budget.commit_tx(tx).await?;

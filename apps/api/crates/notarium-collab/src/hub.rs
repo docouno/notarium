@@ -1525,13 +1525,32 @@ impl HubInner {
         scope: &HistoryScope,
         note: &NoteId,
     ) -> Result<bool, PortError> {
-        if !self.owns_writer_lease_or_clear(budget, scope, note).await? {
+        let deadline = Instant::now()
+            .checked_add(budget.remaining)
+            .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
+        let step_budget = || -> Result<CallBudget, PortError> {
+            if budget.cancellation.is_cancelled() {
+                return Err(cancelled_error(b"collab_recover_unhosted"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(deadline_error(b"collab_recover_unhosted"));
+            }
+            let mut next = budget.clone();
+            next.remaining = remaining;
+            Ok(next)
+        };
+        if !self
+            .owns_writer_lease_or_clear(&step_budget()?, scope, note)
+            .await?
+        {
             return Ok(false);
         }
         for _ in 0..4 {
+            let rem = step_budget()?;
             let snapshot = match self
                 .store
-                .read_collab_session_after_transition(budget, scope, note)
+                .read_collab_session_after_transition(&rem, scope, note)
                 .await
             {
                 Ok(Some(snapshot)) => snapshot,
@@ -1549,7 +1568,9 @@ impl HubInner {
             if record.room_state == CollabRoomState::Active
                 && record.owner_id.as_deref() == Some(self.owner.as_ref())
             {
-                match Room::fence_record(&self.store, budget, scope, &record, &self.owner).await {
+                match Room::fence_record(&self.store, &step_budget()?, scope, &record, &self.owner)
+                    .await
+                {
                     Ok(()) => {}
                     Err(PortError::Domain(DomainError::ResourceNotFound)) => {
                         self.clear_unsettled(scope, note);
@@ -1563,7 +1584,10 @@ impl HubInner {
                                 | ValidationReason::SourceMismatch
                         ) =>
                     {
-                        if !self.owns_writer_lease_or_clear(budget, scope, note).await? {
+                        if !self
+                            .owns_writer_lease_or_clear(&step_budget()?, scope, note)
+                            .await?
+                        {
                             return Ok(false);
                         }
                         continue;
@@ -1578,16 +1602,19 @@ impl HubInner {
                 self.clear_unsettled(scope, note);
                 return Ok(false);
             }
-            if Box::pin(self.recover_fenced_room(budget, scope, note)).await? {
+            if Box::pin(self.recover_fenced_room(&step_budget()?, scope, note)).await? {
                 return Ok(true);
             }
-            if !self.owns_writer_lease_or_clear(budget, scope, note).await? {
+            if !self
+                .owns_writer_lease_or_clear(&step_budget()?, scope, note)
+                .await?
+            {
                 return Ok(false);
             }
         }
         match self
             .store
-            .read_collab_session_after_transition(budget, scope, note)
+            .read_collab_session_after_transition(&step_budget()?, scope, note)
             .await
         {
             Ok(None) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
@@ -1603,7 +1630,10 @@ impl HubInner {
                 Ok(false)
             }
             Ok(Some(_)) => {
-                if !self.owns_writer_lease_or_clear(budget, scope, note).await? {
+                if !self
+                    .owns_writer_lease_or_clear(&step_budget()?, scope, note)
+                    .await?
+                {
                     return Ok(false);
                 }
                 Err(operation_error(
@@ -1984,15 +2014,25 @@ impl HubInner {
                         ValidationReason::SourceMismatch | ValidationReason::InvalidAuthority
                     ) =>
                 {
+                    if diagnostic.reason == ValidationReason::InvalidAuthority {
+                        budget.remaining = deadline.saturating_duration_since(Instant::now());
+                        if !self
+                            .store
+                            .owns_space_writer_lease(Some(&budget), &admission.scope)
+                            .await?
+                        {
+                            return Err(DomainError::validation(ValidationReason::NotReady).into());
+                        }
+                    }
                     open_conflicts += 1;
                 }
                 Err(error) if unknown(&error) => {
                     // The open may finish after the handshake expires. Resolve
                     // any unpublished lease under the same slot; if recovery
                     // fails, record it so shutdown reconciles it before Ok(()).
-                    if let Err(rec_err) = self
-                        .recover_unhosted(&self.budget(), &admission.scope, note)
-                        .await
+                    if let Err(rec_err) =
+                        Box::pin(self.recover_unhosted(&self.budget(), &admission.scope, note))
+                            .await
                     {
                         if !crate::room::scope_has_changed(&rec_err) {
                             self.unsettled_shutdown_rooms
@@ -2398,7 +2438,7 @@ pub(crate) fn operation_error(operation: &[u8], effect: CommitEffect) -> PortErr
     )
 }
 
-fn deadline_error(operation: &[u8]) -> PortError {
+pub(crate) fn deadline_error(operation: &[u8]) -> PortError {
     shutdown_deadline_error(operation, false)
 }
 
@@ -2415,7 +2455,7 @@ fn shutdown_deadline_error(operation: &[u8], started_close: bool) -> PortError {
     )
 }
 
-fn cancelled_error(operation: &[u8]) -> PortError {
+pub(crate) fn cancelled_error(operation: &[u8]) -> PortError {
     shutdown_cancelled_error(operation, false)
 }
 

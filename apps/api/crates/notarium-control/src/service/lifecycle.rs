@@ -222,11 +222,13 @@ impl ControlService {
                 let current=rows!(tx.inner_mut(),ControlOperationsRow,fetch_one,"SELECT * FROM control_operations WHERE operation_id=$1","SELECT * FROM v1_control.control_operations WHERE operation_id=$1 FOR UPDATE";id.as_str())?;
                 if current.payload_hash!=row.payload_hash {return Err(invalid(ValidationReason::InvalidState));}
                 if current.state=="committed" {return Ok(());}
+                let op_updated_at = current.updated_at;
                 let current=admission(tx.inner_mut(),&pending.scope.space_id,true).await?;
                 if current.state!="closing" || current.revision!=pending.revision || current.admission_epoch!=pending.epoch {return Err(invalid(ValidationReason::InvalidState));}
                 let state=if pending.lifecycle==SpaceLifecycle::Active {"active"} else {"archived"};
                 execute!(tx.inner_mut(),"UPDATE space_admission SET state=$1 WHERE space_id=$2","UPDATE v1_control.space_admission SET state=$1 WHERE space_id=$2";state,pending.scope.space_id.as_str())?;
-                execute!(tx.inner_mut(),"UPDATE control_operations SET state='committed',canonical_receipt=$1,next_action='done',updated_at=$2 WHERE operation_id=$3","UPDATE v1_control.control_operations SET state='committed',canonical_receipt=$1,next_action='done',updated_at=$2 WHERE operation_id=$3";&receipt,self.clock.now_ms()?,id.as_str())?;
+                let updated_at = op_updated_at.max(self.clock.now_ms()?);
+                execute!(tx.inner_mut(),"UPDATE control_operations SET state='committed',canonical_receipt=$1,next_action='done',updated_at=$2 WHERE operation_id=$3","UPDATE v1_control.control_operations SET state='committed',canonical_receipt=$1,next_action='done',updated_at=$2 WHERE operation_id=$3";&receipt,updated_at,id.as_str())?;
                 Ok(())
             },CommitEffect::Unknown).await?;
             budget.commit_tx(tx).await?;

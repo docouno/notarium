@@ -39,6 +39,9 @@ impl ControlService {
                     let cutoff_7d = now
                         .checked_sub(7 * DAY)
                         .ok_or_else(|| invalid(ValidationReason::InvalidTimestamp))?;
+                    let cutoff_30d = now
+                        .checked_sub(30 * DAY)
+                        .ok_or_else(|| invalid(ValidationReason::InvalidTimestamp))?;
                     let mut remaining = i64::from(limit);
                     let mut result = TelemetryCleanup {
                         details: 0,
@@ -225,7 +228,7 @@ impl ControlService {
                         )? as i64;
                     }
 
-                    // 7 days after expiry/revocation/completion: sessions, refresh tokens/families, delivered revocations, committed operations.
+                    // 7 days after expiry/revocation/delivery: sessions, refresh tokens/families, delivered revocations.
                     // Never delete rotated (`used_at`) refresh tokens before `expires_at + 7d`:
                     // retaining used tombstones until token expiry preserves OAuth 2.1 reuse detection.
                     if remaining > 0 {
@@ -291,12 +294,16 @@ impl ControlService {
                             cutoff_7d, remaining
                         )? as i64;
                     }
+                    // 30 days after completion (once no referencing command receipt remains): committed control operations.
+                    // Because `control_operations.updated_at` is monotonic from creation and command receipts expire at `created_at + 30d`,
+                    // any still-present receipt referencing an operation older than 30d has `state='committed' AND expires_at<=now`,
+                    // allowing both SQLite and PostgreSQL to probe via `command_pending(state,expires_at)`.
                     if remaining > 0 {
                         remaining -= execute!(
                             tx.inner_mut(),
-                            "DELETE FROM control_operations WHERE operation_id IN (SELECT operation_id FROM control_operations WHERE state='committed' AND updated_at<=$1 ORDER BY updated_at,operation_id LIMIT $2)",
-                            "DELETE FROM v1_control.control_operations WHERE operation_id IN (SELECT operation_id FROM v1_control.control_operations WHERE state='committed' AND updated_at<=$1 ORDER BY updated_at,operation_id LIMIT $2 FOR UPDATE SKIP LOCKED)";
-                            cutoff_7d, remaining
+                            "DELETE FROM control_operations WHERE operation_id IN (SELECT o.operation_id FROM control_operations o WHERE o.state='committed' AND o.updated_at<=$1 AND NOT EXISTS(SELECT 1 FROM control_commands c WHERE c.state='committed' AND c.expires_at<=$3 AND c.safe_result IS NOT NULL AND (instr(c.safe_result,o.operation_id)>0 OR (c.target='create-account' AND instr(c.safe_result,o.target_space)>0))) ORDER BY o.updated_at,o.operation_id LIMIT $2)",
+                            "DELETE FROM v1_control.control_operations WHERE operation_id IN (SELECT o.operation_id FROM v1_control.control_operations o WHERE o.state='committed' AND o.updated_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.control_commands c WHERE c.state='committed' AND c.expires_at<=$3 AND c.safe_result IS NOT NULL AND (strpos(c.safe_result,o.operation_id)>0 OR (c.target='create-account' AND strpos(c.safe_result,o.target_space)>0))) ORDER BY o.updated_at,o.operation_id LIMIT $2 FOR UPDATE OF o SKIP LOCKED)";
+                            cutoff_30d, remaining, now
                         )? as i64;
                     }
 
@@ -323,11 +330,12 @@ impl ControlService {
                         )? as i64;
                     }
                     if remaining > 0 {
+                        let schedule_tombstone_cutoff = compact.min(cutoff_30d);
                         remaining -= execute!(
                             tx.inner_mut(),
                             DELETE_SCHEDULES_RETENTION_SQLITE_SQL,
                             DELETE_SCHEDULES_RETENTION_POSTGRES_SQL;
-                            compact, remaining
+                            schedule_tombstone_cutoff, remaining
                         )? as i64;
                     }
 
@@ -415,8 +423,8 @@ async fn run_telemetry_cleanup_bucket(
             // operation or any contemporaneous revocation obligation is pending.
             let deleted = execute!(
                 tx,
-                "DELETE FROM control_commands WHERE (owner,actor,command_key) IN (SELECT c.owner,c.actor,c.command_key FROM control_commands c WHERE c.state='committed' AND c.expires_at<=$1 AND NOT EXISTS(SELECT 1 FROM revocation_events e WHERE e.delivered_at IS NULL AND e.committed_at<=c.expires_at) AND NOT EXISTS(SELECT 1 FROM control_operations o WHERE o.command_key=c.command_key AND o.state<>'committed') ORDER BY c.expires_at,c.owner,c.actor,c.command_key LIMIT $2)",
-                "DELETE FROM v1_control.control_commands WHERE (owner,actor,command_key) IN (SELECT c.owner,c.actor,c.command_key FROM v1_control.control_commands c WHERE c.state='committed' AND c.expires_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.revocation_events e WHERE e.delivered_at IS NULL AND e.committed_at<=c.expires_at) AND NOT EXISTS(SELECT 1 FROM v1_control.control_operations o WHERE o.command_key=c.command_key AND o.state<>'committed') ORDER BY c.expires_at,c.owner,c.actor,c.command_key LIMIT $2 FOR UPDATE OF c SKIP LOCKED)";
+                "DELETE FROM control_commands WHERE (owner,actor,command_key) IN (SELECT c.owner,c.actor,c.command_key FROM control_commands c WHERE c.state='committed' AND c.expires_at<=$1 AND NOT EXISTS(SELECT 1 FROM revocation_events e WHERE e.delivered_at IS NULL AND e.committed_at<=c.expires_at) AND NOT EXISTS(SELECT 1 FROM control_operations o WHERE o.state IN ('pending','canonical') AND (o.command_key=c.command_key OR (c.safe_result IS NOT NULL AND (instr(c.safe_result,o.operation_id)>0 OR (c.target='create-account' AND instr(c.safe_result,o.target_space)>0))))) ORDER BY c.expires_at,c.owner,c.actor,c.command_key LIMIT $2)",
+                "DELETE FROM v1_control.control_commands WHERE (owner,actor,command_key) IN (SELECT c.owner,c.actor,c.command_key FROM v1_control.control_commands c WHERE c.state='committed' AND c.expires_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.revocation_events e WHERE e.delivered_at IS NULL AND e.committed_at<=c.expires_at) AND NOT EXISTS(SELECT 1 FROM v1_control.control_operations o WHERE o.state IN ('pending','canonical') AND (o.command_key=c.command_key OR (c.safe_result IS NOT NULL AND (strpos(c.safe_result,o.operation_id)>0 OR (c.target='create-account' AND strpos(c.safe_result,o.target_space)>0))))) ORDER BY c.expires_at,c.owner,c.actor,c.command_key LIMIT $2 FOR UPDATE OF c SKIP LOCKED)";
                 cutoffs.now, cap
             )? as i64;
             result.commands += deleted as u16;

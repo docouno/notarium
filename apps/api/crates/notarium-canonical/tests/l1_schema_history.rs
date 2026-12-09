@@ -2508,3 +2508,107 @@ async fn schema_clear_timeline_preserves_other_schema_notes_and_project_recent_d
         }
     }
 }
+
+#[tokio::test]
+async fn sqlite_collab_unclosed_partial_index_used_by_recovery_queries() {
+    use sqlx::{Connection, Row};
+
+    let temp = TempDataRoot::new("l1-collab-partial-index-plan");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(93),
+        temp.data_root(),
+    ))
+    .await
+    .unwrap();
+    let space = sample_space_id(93);
+    let root = sample_folder_id(93);
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: space.clone(),
+            incarnation: sample_incarnation(93),
+            root_folder_id: root.clone(),
+            slug: "partial-index-space".to_owned(),
+            kind: SpaceKind::Personal,
+            owner: sample_principal_id(93),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    runtime.shutdown().await.unwrap();
+
+    let mut raw = temp.open_raw_sqlite().await;
+    // Populate closed + active + fenced rows and run ANALYZE so SQLite's query
+    // planner reflects realistic table statistics.
+    for i in 0..200_u32 {
+        let note_id = format!("note_{i:032x}");
+        let state = match i {
+            0 => "active",
+            1 => "fenced",
+            _ => "closed",
+        };
+        let owner = (state == "active").then_some("owner-1");
+        sqlx::query(
+            "INSERT INTO note_heads(
+                space_id, note_id, parent_folder_id, slug, slug_fold, title, title_fold,
+                doc_class, head_rev_id, content_blake3, byte_size, lifecycle_state,
+                visibility_mask, settlement_successor_id, created_seq, updated_seq,
+                created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
+             ) VALUES (?, ?, ?, ?, ?, 'T', 't', 'user-doc', 'rev1', zeroblob(32), 1, 'active', 1, NULL, 1, 1, 0, 0, 0, 0, 'owner')",
+        )
+        .bind(space.as_str())
+        .bind(&note_id)
+        .bind(root.as_str())
+        .bind(format!("n-{i}"))
+        .bind(format!("n-{i}"))
+        .execute(&mut raw)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO collab_sessions(
+                space_id, note_id, lease_epoch, lineage_epoch, carrier_rev_id,
+                yrs_snapshot_blake3, room_state, owner_id, updated_seq, yrs_snapshot_blob
+             ) VALUES (?, ?, 1, 1, 'rev1', NULL, ?, ?, 1, NULL)",
+        )
+        .bind(space.as_str())
+        .bind(&note_id)
+        .bind(state)
+        .bind(owner)
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    }
+    sqlx::raw_sql("ANALYZE").execute(&mut raw).await.unwrap();
+
+    for (label, sql) in [
+        (
+            "list_fenced_collab_leases_tx",
+            "EXPLAIN QUERY PLAN SELECT note_id, lease_epoch FROM collab_sessions WHERE space_id = 's' AND room_state = 'fenced' AND room_state <> 'closed' ORDER BY note_id LIMIT 64",
+        ),
+        (
+            "list_owned_active_collab_sessions",
+            "EXPLAIN QUERY PLAN SELECT note_id FROM collab_sessions WHERE space_id = 's' AND room_state = 'active' AND room_state <> 'closed' AND owner_id = 'owner-1' ORDER BY note_id LIMIT 64",
+        ),
+        (
+            "fence_rooms_on_takeover_tx",
+            "EXPLAIN QUERY PLAN UPDATE collab_sessions SET room_state = 'fenced', lease_epoch = lease_epoch + 1, owner_id = NULL WHERE space_id = 's' AND room_state = 'active' AND room_state <> 'closed'",
+        ),
+        (
+            "reconcile_collab_fences_on_startup",
+            "EXPLAIN QUERY PLAN UPDATE collab_sessions SET room_state = 'fenced', lease_epoch = lease_epoch + 1, owner_id = NULL WHERE room_state = 'active' AND room_state <> 'closed'",
+        ),
+    ] {
+        let rows = sqlx::query(sql).fetch_all(&mut raw).await.unwrap();
+        let details: Vec<String> = rows
+            .into_iter()
+            .map(|r| r.get::<String, _>("detail"))
+            .collect();
+        let joined = details.join(" | ");
+        assert!(
+            joined.contains("idx_collab_sessions_unclosed"),
+            "{label} must use partial index idx_collab_sessions_unclosed on SQLite, got plan: {joined}"
+        );
+    }
+    let _ = raw.close().await;
+}

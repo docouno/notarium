@@ -236,14 +236,14 @@ impl CanonicalStore {
     ) -> Result<bool, PortError> {
         if let SqlDriverState::Postgres { pool, .. } = &self.inner.sql {
             let room_fences = &self.inner.room_fences;
-            let takeover_sync = {
+            let (pending_grant, takeover_sync) = {
                 let _gate = self.inner.writer()?.acquire_commit_read_guard().await;
                 let mut visibility = self
                     .inner
                     .live_visibility
                     .for_write(vec![scope.space_id.clone()])
                     .await;
-                let fenced = {
+                let (pending_grant, fenced) = {
                     let mut connection = pool.acquire().await.map_err(|e| {
                         unavailable_retryable(
                             "pg_acquire_lease",
@@ -290,13 +290,16 @@ impl CanonicalStore {
                         i64::MAX,
                     )
                     .await?;
+                    let pending_grant = self
+                        .inner
+                        .begin_pending_writer_epoch(&scope.space_id, new_epoch);
                     attempt.submit()?;
                     visibility.committing();
                     tx.commit().await.map_err(|e| {
                         crate::codec::unknown_commit_outcome("pg_commit_lease", e.to_string())
                     })?;
                     lease.complete();
-                    fenced
+                    (pending_grant, fenced)
                 };
                 // Capture all local and fenced slots AFTER releasing the PG
                 // connection (avoiding single-conn pool starvation) while STILL
@@ -304,7 +307,10 @@ impl CanonicalStore {
                 // Space restore nor a concurrent `advance_space_lease` for a
                 // remote-restored incarnation can interleave before `space_sync`
                 // records `(sync_gen, inc, epoch)`.
-                room_fences.begin_space_takeover_sync(scope, new_epoch, fenced)
+                (
+                    pending_grant,
+                    room_fences.begin_space_takeover_sync(scope, new_epoch, fenced),
+                )
             };
             // Lock and update each captured slot AFTER releasing `_gate` so
             // waiting on an in-flight local room fence never blocks safe points.
@@ -321,6 +327,7 @@ impl CanonicalStore {
                     );
                 }
             }
+            pending_grant.grant_and_finish();
             return Ok(true);
         }
         let scope = scope.clone();

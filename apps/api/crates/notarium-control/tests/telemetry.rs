@@ -922,7 +922,7 @@ async fn cleanup_operational_tables(pg: bool) {
         "SELECT COUNT(*) FROM agent_schedule_runs",
         "SELECT COUNT(*) FROM agent_schedules",
         "SELECT COUNT(*) FROM revocation_events WHERE delivered_at IS NOT NULL",
-        "SELECT COUNT(*) FROM control_operations WHERE operation_id = 'req_41414141414141414141414141414141'",
+        "SELECT COUNT(*) FROM control_operations WHERE operation_id = 'request_41414141414141414141414141414141'",
     ] {
         assert_eq!(
             fixture.observer.count(sql).await,

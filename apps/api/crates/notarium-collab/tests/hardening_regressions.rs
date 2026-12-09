@@ -2511,7 +2511,7 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
     hub_cfg.idle_unload = Duration::from_secs(60);
     let hub_a = CollabHub::new(store_a.clone(), hub_cfg.clone()).unwrap();
     hub_a.register().unwrap();
-    let hub_b = CollabHub::new(store_b.clone(), hub_cfg).unwrap();
+    let hub_b = CollabHub::new(store_b.clone(), hub_cfg.clone()).unwrap();
     hub_b.register().unwrap();
 
     let scope = test_scope();
@@ -2607,7 +2607,7 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
     // `hub_b_close` backed by `store_b`, all with confirmed WAL so when A takes
     // back over we can verify `Logout`, `shutdown`, and `SpaceClosed` on a
     // superseded PG pod against genuinely LIVE room actors.
-    let hub_b_close = CollabHub::new(store_b.clone(), CollabConfig::default()).unwrap();
+    let hub_b_close = CollabHub::new(store_b.clone(), hub_cfg.clone()).unwrap();
     let (mut b_n2, _) = synced_client(&hub_b, &owner, &n2.note, 3020).await;
     b_n2.send_update(&b_n2.append("FromB.\n")).await;
     b_n2.ack().await;
@@ -2717,6 +2717,79 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
     assert_eq!(
         note_head(&store_a, &owner, &n4.note).await.1,
         "Note4.\nFromB4.\n"
+    );
+
+    // 4. Same-pod PG `advance_space_lease` post-commit / pre-grant window:
+    //    holding `n2`'s `RoomFenceState` lock pauses `update_lease` AFTER
+    //    `tx.commit()` (exposing `spaces.active_epoch = 4` in PG) and BEFORE
+    //    `grant_and_finish()`. A concurrent `owns_space_writer_lease` on pod A
+    //    must wait for the local grant and return `Ok(true)` (never `Ok(false)`).
+    let n2_fence_lock = store_a.room_fences().get_or_init(&scope, &n2.note);
+    let held_n2_fence = n2_fence_lock.lock_owned().await;
+    let adv_store = store_a.clone();
+    let adv_scope = scope.clone();
+    let adv_task = tokio::spawn(async move {
+        adv_store
+            .advance_space_lease(
+                &maintenance_ctx(ServicePurpose::Revocation),
+                &adv_scope,
+                LeaseEpoch::new(4).unwrap(),
+            )
+            .await
+    });
+    // Wait until `advance_space_lease` has committed `active_epoch = 4` in PG
+    // and parked on `held_n2_fence`: check `n2` via raw PG observation using
+    // `store_a.owns_space_writer_lease` with a short budget that must hit
+    // `PendingLocalGrant` -> `DeadlineExceeded` (NOT `Ok(false)`!) while held,
+    // then confirm a full-budget call completes with `Ok(true)` once released.
+    let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let short_budget = notarium_core::ports::CallBudget {
+            request: RequestId::from_bytes([0xE4; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_millis(40),
+        };
+        match store_a
+            .owns_space_writer_lease(Some(&short_budget), &scope)
+            .await
+        {
+            Ok(true) => {
+                // `tx.commit()` hasn't exposed epoch 4 yet; keep polling until parked.
+                assert!(
+                    tokio::time::Instant::now() < probe_deadline,
+                    "advance_space_lease did not reach post-commit fence wait within 5s"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(PortError::DeadlineExceeded(_)) => {
+                // Confirmed parked in `PendingLocalGrant` waiting on `held_n2_fence`!
+                break;
+            }
+            Ok(false) => {
+                panic!(
+                    "owns_space_writer_lease returned Ok(false) during same-pod advance_space_lease post-commit/pre-grant window!"
+                );
+            }
+            Err(other) => {
+                panic!("unexpected error probing post-commit/pre-grant window: {other:?}");
+            }
+        }
+    }
+    let wait_store = store_a.clone();
+    let wait_scope = scope.clone();
+    let waiter = tokio::spawn(async move {
+        wait_store
+            .owns_space_writer_lease(Some(&budget()), &wait_scope)
+            .await
+    });
+    drop(held_n2_fence);
+    assert_eq!(
+        adv_task.await.unwrap().unwrap(),
+        LeaseEpoch::new(4).unwrap()
+    );
+    assert!(
+        waiter.await.unwrap().unwrap(),
+        "concurrent owns_space_writer_lease during same-pod PG lease advance must return Ok(true)"
     );
 
     drop((b_n2, b_n3, b_n4));

@@ -831,10 +831,12 @@ command receipts (retained only while their own canonical operation or a
 contemporaneous revocation event is still pending), and the 14 growing operational
 tables: 24 hours after expiry for one-time tokens, OAuth auth codes/access tokens,
 OIDC transactions, `mcp_dedup` entries and closed provider budget buckets; 7 days
-after expiry/revocation/completion for sessions, OAuth refresh tokens and childless
-expired or revoked refresh families, delivered revocation events and committed control
-operations; and `compact_retention_days` for settled provider call logs, terminal
-schedule runs and childless deleted schedule tombstones. Active calls, their
+after expiry/revocation/delivery for sessions, OAuth refresh tokens, childless
+expired or revoked refresh families and delivered revocation events; 30 days
+after completion (once no referencing command receipt remains) for committed
+control operations; and `compact_retention_days` for settled provider call logs,
+terminal schedule runs and (with a 30-day floor matching command receipt
+retention) childless deleted schedule tombstones. Active calls, their
 retrievals and pending commands survive. Cleanup never settles or
 re-executes live schedule/provider runs.
 
