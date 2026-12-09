@@ -365,7 +365,7 @@ impl CollabHub {
                             hub.clear_unsettled(room.scope(), room.note());
                             return Ok(());
                         }
-                        if matches!(error, PortError::Domain(DomainError::ResourceNotFound)) {
+                        if crate::room::is_fatal_room_metadata_error(&error) {
                             let slot = hub.slot(room.scope(), room.note());
                             let mut rem = room_budget;
                             rem.remaining = deadline.saturating_duration_since(Instant::now());
@@ -507,7 +507,7 @@ impl CollabHub {
                 &budget.cancellation,
                 deadline,
                 b"collab_shutdown_recovery",
-                self.0.recover_unhosted(&remaining, &scope, &note),
+                Box::pin(self.0.recover_unhosted(&remaining, &scope, &note)),
             )
             .await
             .map_err(upgrade_effect_unknown)?
@@ -762,7 +762,7 @@ impl CollabHub {
                         &rem.cancellation,
                         deadline,
                         b"collab_revocation_recovery",
-                        hub.recover_unhosted(&rem, scope, note),
+                        Box::pin(hub.recover_unhosted(&rem, scope, note)),
                     )
                     .await?
                     {
@@ -875,7 +875,7 @@ impl CollabHub {
                     &rem.cancellation,
                     deadline,
                     b"collab_revocation_recovery",
-                    self.0.recover_unhosted(&rem, &scope, &note),
+                    Box::pin(self.0.recover_unhosted(&rem, &scope, &note)),
                 )
                 .await?
                 {
@@ -888,12 +888,12 @@ impl CollabHub {
         if let Some(space) = close_space
             && !stale_space_close
         {
-            self.settle_unhosted_before_archive(
+            Box::pin(self.settle_unhosted_before_archive(
                 space,
                 authority_version,
                 ctx.budget.clone(),
                 deadline,
-            )
+            ))
             .await?;
         }
         Ok(())
@@ -1010,7 +1010,7 @@ impl CollabHub {
                             &budget.cancellation,
                             deadline,
                             b"collab_revocation_recovery",
-                            self.0.recover_unhosted(&budget, &scope, &note),
+                            Box::pin(self.0.recover_unhosted(&budget, &scope, &note)),
                         )
                         .await?
                         {
@@ -1029,7 +1029,7 @@ impl CollabHub {
                         &budget.cancellation,
                         deadline,
                         b"collab_revocation_recovery",
-                        self.0.recover_unhosted(&budget, &scope, &note),
+                        Box::pin(self.0.recover_unhosted(&budget, &scope, &note)),
                     )
                     .await?
                     {
@@ -1060,7 +1060,7 @@ impl CollabHub {
                 authority: ServiceAuthority::admit(ServicePurpose::CollabRecovery),
                 budget: budget.clone(),
             };
-            match self.recover_fenced_rooms(&recovery, &scope).await {
+            match Box::pin(self.recover_fenced_rooms(&recovery, &scope)).await {
                 Ok(_) => return Ok(()),
                 Err(error) if crate::room::scope_has_changed(&error) => {
                     budget.remaining = deadline.saturating_duration_since(Instant::now());
@@ -1476,62 +1476,120 @@ impl HubInner {
         }
     }
 
+    async fn owns_writer_lease_or_clear(
+        &self,
+        budget: &CallBudget,
+        scope: &HistoryScope,
+        note: &NoteId,
+    ) -> Result<bool, PortError> {
+        match self
+            .store
+            .owns_space_writer_lease(Some(budget), scope)
+            .await
+        {
+            Ok(true) => Ok(true),
+            Ok(false) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                self.clear_unsettled(scope, note);
+                Ok(false)
+            }
+            Err(error) if crate::room::scope_has_changed(&error) => {
+                self.clear_unsettled(scope, note);
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn recover_unhosted(
         &self,
         budget: &CallBudget,
         scope: &HistoryScope,
         note: &NoteId,
     ) -> Result<bool, PortError> {
-        let snapshot = match self
-            .store
-            .read_collab_session_after_transition(budget, scope, note)
-            .await
-        {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                self.clear_unsettled(scope, note);
-                return Ok(false);
-            }
-            Err(error) if crate::room::scope_has_changed(&error) => {
-                self.clear_unsettled(scope, note);
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        };
-        let record = snapshot.session;
-        if record.room_state == CollabRoomState::Active
-            && record.owner_id.as_deref() == Some(self.owner.as_ref())
-        {
-            match Room::fence_record(&self.store, budget, scope, &record, &self.owner).await {
-                Ok(()) => {}
-                Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+        if !self.owns_writer_lease_or_clear(budget, scope, note).await? {
+            return Ok(false);
+        }
+        for _ in 0..2 {
+            let snapshot = match self
+                .store
+                .read_collab_session_after_transition(budget, scope, note)
+                .await
+            {
+                Ok(Some(snapshot)) => snapshot,
+                Ok(None) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
                     self.clear_unsettled(scope, note);
                     return Ok(false);
-                }
-                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                    if matches!(
-                        diagnostic.reason,
-                        ValidationReason::InvalidState
-                            | ValidationReason::InvalidAuthority
-                            | ValidationReason::SourceMismatch
-                    ) =>
-                {
-                    // Another transition (for example, a clean idle close or
-                    // concurrent fence) advanced the lease in the meantime.
-                    // Finish recovery if it transitioned to `Fenced`.
-                    return self.recover_fenced_room(budget, scope, note).await;
                 }
                 Err(error) if crate::room::scope_has_changed(&error) => {
                     self.clear_unsettled(scope, note);
                     return Err(error);
                 }
                 Err(error) => return Err(error),
+            };
+            let record = snapshot.session;
+            if record.room_state == CollabRoomState::Active
+                && record.owner_id.as_deref() == Some(self.owner.as_ref())
+            {
+                match Room::fence_record(&self.store, budget, scope, &record, &self.owner).await {
+                    Ok(()) => {}
+                    Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                        self.clear_unsettled(scope, note);
+                        return Ok(false);
+                    }
+                    Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                        if matches!(
+                            diagnostic.reason,
+                            ValidationReason::InvalidState
+                                | ValidationReason::InvalidAuthority
+                                | ValidationReason::SourceMismatch
+                        ) =>
+                    {
+                        if !self.owns_writer_lease_or_clear(budget, scope, note).await? {
+                            return Ok(false);
+                        }
+                        continue;
+                    }
+                    Err(error) if crate::room::scope_has_changed(&error) => {
+                        self.clear_unsettled(scope, note);
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else if record.room_state != CollabRoomState::Fenced {
+                self.clear_unsettled(scope, note);
+                return Ok(false);
             }
-        } else if record.room_state != CollabRoomState::Fenced {
-            self.clear_unsettled(scope, note);
-            return Ok(false);
+            if Box::pin(self.recover_fenced_room(budget, scope, note)).await? {
+                return Ok(true);
+            }
+            if !self.owns_writer_lease_or_clear(budget, scope, note).await? {
+                return Ok(false);
+            }
         }
-        self.recover_fenced_room(budget, scope, note).await
+        match self
+            .store
+            .read_collab_session_after_transition(budget, scope, note)
+            .await
+        {
+            Ok(None) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                self.clear_unsettled(scope, note);
+                Ok(false)
+            }
+            Ok(Some(snap))
+                if snap.session.room_state != CollabRoomState::Fenced
+                    && !(snap.session.room_state == CollabRoomState::Active
+                        && snap.session.owner_id.as_deref() == Some(self.owner.as_ref())) =>
+            {
+                self.clear_unsettled(scope, note);
+                Ok(false)
+            }
+            Ok(Some(_)) => Ok(false),
+            Err(error) if crate::room::scope_has_changed(&error) => {
+                self.clear_unsettled(scope, note);
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn admit(

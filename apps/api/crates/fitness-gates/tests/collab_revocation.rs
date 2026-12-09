@@ -30,6 +30,7 @@ use notarium_core::{
     epoch::DataRoot,
     error::PortError,
     ids::{CommandKey, ControlRevision, InstallationId, SpaceId},
+    model::HistoryScope,
     ports::{
         AccountContext, AccountMutation, AuthEvidenceKind, BootstrapAccount, Cancellation,
         CreateSpace, IssuedSession, MaintenanceContext, PasswordLogin, ServiceAuthority,
@@ -76,7 +77,7 @@ async fn archive_space_with_open_room(
     hub: &CollabHub,
     registry: &Arc<dyn SessionRevocationPort>,
     session: &IssuedSession,
-) {
+) -> (HistoryScope, ControlRevision, Duration) {
     let account = || async {
         AccountContext::new(
             control
@@ -203,7 +204,7 @@ async fn archive_space_with_open_room(
         .admit_space_management(account().await, shared.clone())
         .await
         .unwrap();
-    control
+    let reactivated = control
         .change_space_lifecycle(
             owner,
             SpaceLifecycleChange {
@@ -214,14 +215,148 @@ async fn archive_space_with_open_room(
         )
         .await
         .unwrap();
-    let owner = SpaceContext::new(account().await.auth().clone(), shared, budget()).unwrap();
+    let owner_ctx =
+        SpaceContext::new(account().await.auth().clone(), shared.clone(), budget()).unwrap();
     assert_eq!(
-        note_head(store, &owner, &seed.note).await.1,
+        note_head(store, &owner_ctx, &seed.note).await.1,
         "Open space.\nConfirmed before closing. 🧾\n",
     );
     assert_eq!(
-        note_head(store, &owner, &orphan_seed.note).await.1,
+        note_head(store, &owner_ctx, &orphan_seed.note).await.1,
         "Departed room.\nConfirmed before fencing. 🧾\n",
+    );
+
+    (shared, reactivated.revision, until_archive)
+}
+
+#[inline(never)]
+async fn verify_archive_retry_after_delivered_at(
+    control: &ControlService,
+    store: &CanonicalStore,
+    registry: &Arc<dyn SessionRevocationPort>,
+    session: &IssuedSession,
+    shared: HistoryScope,
+    expected_revision: ControlRevision,
+    until_archive: Duration,
+) {
+    let account = || async {
+        AccountContext::new(
+            control
+                .resolve(evidence(AuthEvidenceKind::Session, session.token.expose()))
+                .await
+                .unwrap(),
+            budget(),
+        )
+    };
+    let owner_ctx =
+        SpaceContext::new(account().await.auth().clone(), shared.clone(), budget()).unwrap();
+
+    // Retry of a pending Space archive whose `revocation_events.delivered_at`
+    // was already stamped while an unsubscribed pod still held an active room
+    // MUST still drive `CollabHub::revoke` on replay so newly fenced rooms are
+    // settled before `catalog.change_lifecycle(..., Archived)`.
+    let retry_seed = create_note(store, &owner_ctx, 204, "Retry archive.\n", None).await;
+    let mut departed_cfg_2 = CollabConfig::default();
+    departed_cfg_2.idle_checkpoint = until_archive;
+    departed_cfg_2.periodic_checkpoint = until_archive;
+    departed_cfg_2.idle_unload = until_archive;
+    let departed_hub_2 = CollabHub::new(store.clone(), departed_cfg_2).unwrap();
+    let retry_auth = session_auth(registry, &owner_ctx).await;
+    let mut departed_writer_2 = Client::new(
+        departed_hub_2
+            .connect(owner_ctx.clone(), retry_seed.note.clone(), retry_auth)
+            .await
+            .unwrap(),
+        309,
+    );
+    departed_writer_2.ready(LineageHello::Fresh).await;
+    departed_writer_2.sync().await;
+    departed_writer_2
+        .send_update(&departed_writer_2.append("Recovered on archive retry.\n"))
+        .await;
+    departed_writer_2.ack().await;
+
+    let archive_owner_1 = control
+        .admit_space_management(account().await, shared.clone())
+        .await
+        .unwrap();
+    let first_archive_err = control
+        .change_space_lifecycle(
+            archive_owner_1,
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([89; 16]),
+                lifecycle: SpaceLifecycle::Archived,
+                expected: expected_revision,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(first_archive_err, PortError::Unavailable(_)),
+        "archive attempt while unsubscribed pod still owns an active room must fail Unavailable (leaving Space in closing with delivered_at stamped), got {first_archive_err:?}"
+    );
+    let dirty_retry = store
+        .read_collab_session(None, &shared, &retry_seed.note)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .fence_collab_session(
+            &budget(),
+            FenceCollabSession {
+                scope: shared.clone(),
+                note: retry_seed.note.clone(),
+                owner_id: dirty_retry.session.owner_id.unwrap(),
+                expected_lease: dirty_retry.session.lease_epoch,
+                expected_lineage: dirty_retry.session.lineage_epoch,
+            },
+        )
+        .await
+        .unwrap();
+    drop((departed_hub_2, departed_writer_2));
+
+    let archive_owner_2 = control
+        .admit_space_management(account().await, shared.clone())
+        .await
+        .unwrap();
+    let archived_2 = control
+        .change_space_lifecycle(
+            archive_owner_2,
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([89; 16]),
+                lifecycle: SpaceLifecycle::Archived,
+                expected: expected_revision,
+            },
+        )
+        .await
+        .expect("replaying pending archive after fencing remote room must settle it and complete archiving");
+    assert_eq!(archived_2.value.space.lifecycle, SpaceLifecycle::Archived);
+    let settled_retry = store
+        .read_collab_session(None, &shared, &retry_seed.note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled_retry.session.room_state, CollabRoomState::Closed);
+    let reactivate_owner = control
+        .admit_space_management(account().await, shared.clone())
+        .await
+        .unwrap();
+    control
+        .change_space_lifecycle(
+            reactivate_owner,
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([90; 16]),
+                lifecycle: SpaceLifecycle::Active,
+                expected: archived_2.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let final_owner_ctx =
+        SpaceContext::new(account().await.auth().clone(), shared, budget()).unwrap();
+    assert_eq!(
+        note_head(store, &final_owner_ctx, &retry_seed.note).await.1,
+        "Retry archive.\nRecovered on archive retry.\n",
     );
 }
 
@@ -465,7 +600,24 @@ async fn logout_with_open_collaboration_session(pg: bool) {
     assert!(saved.updates.len() <= 1);
 
     registry.gate.store(false, Ordering::SeqCst);
-    archive_space_with_open_room(&control, &store, &hub, &revocations, &other).await;
+    let (shared, reactivated_revision, until_archive) = Box::pin(archive_space_with_open_room(
+        &control,
+        &store,
+        &hub,
+        &revocations,
+        &other,
+    ))
+    .await;
+    Box::pin(verify_archive_retry_after_delivered_at(
+        &control,
+        &store,
+        &revocations,
+        &other,
+        shared,
+        reactivated_revision,
+        until_archive,
+    ))
+    .await;
     retained.sync().await;
     assert_eq!(retained.text(), expected);
     assert_eq!(hub.active_room_count(), 1);

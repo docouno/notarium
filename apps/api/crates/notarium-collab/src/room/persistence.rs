@@ -407,26 +407,60 @@ pub(crate) async fn recover_fenced(
     }
     let final_carrier = carrier.materialize(&replay.final_body, &replay.final_overrides)?;
     let same = carrier.matches_base(&final_carrier);
-    store
-        .close_collab_session(
-            budget,
-            CloseCollabSession {
-                scope: scope.clone(),
-                note: note.clone(),
-                owner_id: None,
-                expected_lease: collab.session.lease_epoch,
-                expected_lineage: collab.session.lineage_epoch,
-                final_yrs_snapshot: Some(replay.final_snapshot),
-                compacted_through_update_seq: Some(0),
-                carrier_settlement: (!same).then(|| CollabCarrierSettlement {
-                    actor: recovery(),
-                    carrier: final_carrier,
-                }),
-                unchanged_carrier_digest: same.then_some(carrier.carrier_blob_blake3),
-            },
-        )
-        .await?;
-    Ok(true)
+    match Box::pin(store.close_collab_session(
+        budget,
+        CloseCollabSession {
+            scope: scope.clone(),
+            note: note.clone(),
+            owner_id: None,
+            expected_lease: collab.session.lease_epoch,
+            expected_lineage: collab.session.lineage_epoch,
+            final_yrs_snapshot: Some(replay.final_snapshot),
+            compacted_through_update_seq: Some(0),
+            carrier_settlement: (!same).then(|| CollabCarrierSettlement {
+                actor: recovery(),
+                carrier: final_carrier,
+            }),
+            unchanged_carrier_digest: same.then_some(carrier.carrier_blob_blake3),
+        },
+    ))
+    .await
+    {
+        Ok(_) => Ok(true),
+        Err(
+            err @ PortError::Domain(
+                DomainError::RevisionConflict { .. }
+                | DomainError::ValidationFailed {
+                    diagnostic:
+                        notarium_core::error::Diagnostic {
+                            reason:
+                                ValidationReason::InvalidState
+                                | ValidationReason::InvalidAuthority
+                                | ValidationReason::SourceMismatch,
+                            ..
+                        },
+                },
+            ),
+        ) => {
+            if !store.owns_space_writer_lease(Some(budget), scope).await? {
+                return Ok(false);
+            }
+            match Box::pin(store.read_collab_session_after_transition(budget, scope, note)).await {
+                Ok(None) | Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(false),
+                Ok(Some(snap))
+                    if snap.session.room_state != notarium_canonical::CollabRoomState::Fenced
+                        || snap.session.lease_epoch != collab.session.lease_epoch
+                        || snap.session.lineage_epoch != collab.session.lineage_epoch
+                        || snap.session.carrier_rev_id != collab.session.carrier_rev_id =>
+                {
+                    Ok(false)
+                }
+                Ok(Some(_)) => Err(err),
+                Err(read_err) => Err(read_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn restore(

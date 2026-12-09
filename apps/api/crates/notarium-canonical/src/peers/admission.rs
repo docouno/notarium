@@ -674,6 +674,34 @@ impl CanonicalStore {
         .await
     }
 
+    /// Returns `true` when this node currently holds the canonical writer lease
+    /// for `scope` (always `true` on SQLite; checks `writer_leases` against
+    /// `spaces.active_epoch` on PostgreSQL).
+    pub async fn owns_space_writer_lease(
+        &self,
+        budget: Option<&CallBudget>,
+        scope: &HistoryScope,
+    ) -> Result<bool, PortError> {
+        if matches!(
+            &self.inner.sql,
+            crate::runtime::SqlDriverState::Sqlite { .. }
+        ) {
+            return Ok(true);
+        }
+        let Ok(local_epoch) = self.inner.writer_epoch(&scope.space_id) else {
+            return Ok(false);
+        };
+        let scope = scope.clone();
+        self.with_read_tx_budget(budget, |tx| {
+            Box::pin(async move {
+                let record = load_space_record(tx, &scope.space_id).await?;
+                record.scope.check(&scope)?;
+                Ok(record.active_epoch == local_epoch)
+            })
+        })
+        .await
+    }
+
     /// Lists a bounded set of rooms with no current owner awaiting recovery.
     pub async fn list_fenced_collab_sessions(
         &self,
@@ -681,12 +709,17 @@ impl CanonicalStore {
         scope: &HistoryScope,
         limit: u16,
     ) -> Result<Vec<NoteId>, PortError> {
+        let inner = std::sync::Arc::clone(&self.inner);
         let scope = scope.clone();
         self.with_read_tx_budget(budget, |tx| {
             Box::pin(async move {
                 let record = load_space_record(tx, &scope.space_id).await?;
                 record.scope.check(&scope)?;
-                if record.space.lifecycle != SpaceLifecycle::Active {
+                if record.space.lifecycle != SpaceLifecycle::Active
+                    || inner
+                        .check_writer_epoch(&scope.space_id, record.active_epoch)
+                        .is_err()
+                {
                     return Ok(Vec::new());
                 }
                 Ok(
@@ -710,13 +743,18 @@ impl CanonicalStore {
         owner_id: &str,
         limit: u16,
     ) -> Result<Vec<NoteId>, PortError> {
+        let inner = std::sync::Arc::clone(&self.inner);
         let scope = scope.clone();
         let owner_id = owner_id.to_owned();
         self.with_read_tx_budget(budget, |tx| {
             Box::pin(async move {
                 let record = load_space_record(tx, &scope.space_id).await?;
                 record.scope.check(&scope)?;
-                if record.space.lifecycle != SpaceLifecycle::Active {
+                if record.space.lifecycle != SpaceLifecycle::Active
+                    || inner
+                        .check_writer_epoch(&scope.space_id, record.active_epoch)
+                        .is_err()
+                {
                     return Ok(Vec::new());
                 }
                 const SQL: &str = "SELECT note_id FROM collab_sessions
@@ -763,6 +801,7 @@ impl CanonicalStore {
         authority: &ServiceAuthority,
     ) -> Result<Option<FencedCollabRecovery>, PortError> {
         authority.require(ServicePurpose::CollabRecovery)?;
+        let inner = std::sync::Arc::clone(&self.inner);
         let scope_cl = scope.clone();
         let note = note.clone();
         let recovered = self
@@ -770,6 +809,12 @@ impl CanonicalStore {
                 Box::pin(async move {
                     let srec = load_space_record(tx, &scope_cl.space_id).await?;
                     srec.scope.check(&scope_cl)?;
+                    if inner
+                        .check_writer_epoch(&scope_cl.space_id, srec.active_epoch)
+                        .is_err()
+                    {
+                        return Ok(None);
+                    }
                     let (head, _) = load_room_note_facts_tx(tx, &srec.space, &note, false).await?;
                     if head.doc_class != DocClass::UserDoc {
                         return Err(DomainError::ResourceNotFound.into());

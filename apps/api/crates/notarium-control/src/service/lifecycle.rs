@@ -149,10 +149,11 @@ impl ControlService {
             command.save(tx.inner_mut(),revision,&saved,now).await?;
             Ok((revision,saved,enqueued))
         },CommitEffect::NotCommitted).await?;
+        let delivered_locally = !enqueued.is_empty();
         self.commit_revocations(tx, &budget, &enqueued).await?;
-        let current = self
-            .finish_lifecycle(&budget, &saved.value.operation)
-            .await?;
+        let current =
+            Box::pin(self.finish_lifecycle(&budget, &saved.value.operation, delivered_locally))
+                .await?;
         Ok(ControlCommit {
             revision,
             value: AccessibleSpace {
@@ -176,14 +177,19 @@ impl ControlService {
             let Some(pending) = pending else {
                 return Ok(());
             };
-            self.finish_lifecycle(budget, &RequestId::parse(&pending.operation_id)?)
-                .await?;
+            Box::pin(self.finish_lifecycle(
+                budget,
+                &RequestId::parse(&pending.operation_id)?,
+                false,
+            ))
+            .await?;
         }
     }
     async fn finish_lifecycle(
         &self,
         budget: &OperationBudget,
         id: &RequestId,
+        delivered_locally: bool,
     ) -> Result<CatalogSpace, PortError> {
         let work=async {
             let row=budget.run(async{read_rows!(&self.store.backend,ControlOperationsRow,fetch_one,"SELECT * FROM control_operations WHERE operation_id=$1","SELECT * FROM v1_control.control_operations WHERE operation_id=$1";id.as_str())},CommitEffect::Unknown).await?;
@@ -194,6 +200,24 @@ impl ControlService {
                 return self.load_space_receipt(budget, id, &pending.scope.space_id, row.canonical_receipt.as_deref()).await;
             }
             self.flush_event(budget,&pending.event).await?;
+            if pending.lifecycle == SpaceLifecycle::Archived && !delivered_locally {
+                let authority_version = u64::try_from(pending.epoch)
+                    .map_err(|_| invalid(ValidationReason::InvalidState))?;
+                budget
+                    .run(
+                        self.revoker.revoke(
+                            MaintenanceContext {
+                                authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+                                budget: budget.context(pending.event.clone()),
+                            },
+                            RevocationSelector::Space(pending.scope.space_id.clone()),
+                            authority_version,
+                            RevocationReason::SpaceClosed,
+                        ),
+                        CommitEffect::Unknown,
+                    )
+                    .await?;
+            }
             let identity=AccountCommandIdentity{owner:pending.owner.clone(),actor:pending.owner,key:pending.key,hash:pending.hash,expected:pending.expected};
             let result=budget.run(self.catalog.change_lifecycle(budget.context(id.clone()),identity,pending.scope.clone(),pending.lifecycle),CommitEffect::Unknown).await?;
             result.history.check(&pending.scope)?;
