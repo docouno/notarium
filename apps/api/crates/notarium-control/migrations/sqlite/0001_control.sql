@@ -681,7 +681,8 @@ CREATE TABLE control_commands (
     CHECK (operation_id IS NULL OR instr(operation_id,char(0))=0),
     CHECK (coalesce(length(CAST(owner AS BLOB)),0) + coalesce(length(CAST(actor AS BLOB)),0) + coalesce(length(CAST(command_key AS BLOB)),0) <= 2048),
     CHECK (coalesce(length(CAST(state AS BLOB)),0) + 8 + coalesce(length(CAST(owner AS BLOB)),0) + coalesce(length(CAST(actor AS BLOB)),0) + coalesce(length(CAST(command_key AS BLOB)),0) <= 2048),
-    CHECK (operation_id IS NULL OR coalesce(length(CAST(operation_id AS BLOB)),0) <= 2048)
+    CHECK (operation_id IS NULL OR coalesce(length(CAST(operation_id AS BLOB)),0) <= 2048),
+    CHECK (target NOT IN ('create-space','change-space-lifecycle','create-account') OR operation_id IS NOT NULL)
 ) STRICT;
 CREATE INDEX command_pending ON control_commands(state,expires_at,owner,actor,command_key);
 CREATE INDEX command_operation_ref ON control_commands(operation_id) WHERE operation_id IS NOT NULL;
@@ -716,5 +717,6 @@ CREATE TABLE revocation_events (
     CHECK (delivered_at IS NOT NULL OR coalesce(length(CAST(selector AS BLOB)),0) + coalesce(length(CAST(event_id AS BLOB)),0) <= 2048)
 ) STRICT;
 CREATE INDEX revocation_pending ON revocation_events(delivered_at,committed_at,event_id);
+CREATE INDEX revocation_undelivered ON revocation_events(committed_at,event_id) WHERE delivered_at IS NULL;
 CREATE INDEX revocation_pending_selector ON revocation_events(selector,event_id) WHERE delivered_at IS NULL;
 CREATE INDEX revocation_events_committed ON revocation_events(committed_at,event_id);

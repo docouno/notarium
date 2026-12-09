@@ -140,6 +140,8 @@ pub(crate) struct CanonicalInner {
     pub sql: SqlDriverState,
     pub blobs: BlobBackendDriver,
     writer_leases: std::sync::Mutex<WriterLeaseState>,
+    #[cfg(feature = "test-support")]
+    pending_writer_waiters: std::sync::atomic::AtomicUsize,
     pub chat_run_generation: String,
     pub writer_coord: OnceLock<Arc<WriteCoordinator>>,
     pub wal_coord: OnceLock<Arc<SqliteWalCoordinator>>,
@@ -395,6 +397,20 @@ impl Drop for PendingWriterEpochGuard {
     }
 }
 
+#[cfg(feature = "test-support")]
+pub(crate) struct PendingWriterWaiterGuard<'a> {
+    inner: &'a CanonicalInner,
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for PendingWriterWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.inner
+            .pending_writer_waiters
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum WriterReadGuard {
     Owned,
@@ -531,6 +547,12 @@ impl CanonicalInner {
             .lock()
             .expect("writer leases")
             .classify(space, db_epoch)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn track_pending_writer_waiter(&self) -> PendingWriterWaiterGuard<'_> {
+        self.pending_writer_waiters.fetch_add(1, Ordering::AcqRel);
+        PendingWriterWaiterGuard { inner: self }
     }
 
     pub(crate) fn yield_pg_writer(&self) -> Option<crate::dialect::postgres::WriterSlotWait<'_>> {
@@ -775,6 +797,8 @@ impl CanonicalRuntime {
             sql,
             blobs,
             writer_leases: Default::default(),
+            #[cfg(feature = "test-support")]
+            pending_writer_waiters: std::sync::atomic::AtomicUsize::new(0),
             chat_run_generation: crate::codec::new_prefixed_hex_id("crg_")?,
             writer_coord: OnceLock::new(),
             wal_coord: OnceLock::new(),
@@ -2520,6 +2544,12 @@ impl CanonicalStore {
             })
         })
         .await
+    }
+
+    /// Returns the number of tasks currently parked in `PendingLocalGrant` wait loops.
+    #[cfg(feature = "test-support")]
+    pub fn pending_writer_waiters(&self) -> usize {
+        self.inner.pending_writer_waiters.load(Ordering::Acquire)
     }
 
     /// Returns the SQL query plan for the immutable `visibility_seq <= cutoff` query to certify index selection.

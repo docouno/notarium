@@ -1450,3 +1450,103 @@ async fn admit_rejects_stale_lookup_across_repeated_retries_after_unadmitted_pur
 
     reopened_runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn restore_rotation_returns_not_ready_for_new_incarnation_and_releases_old_lookup() {
+    use notarium_core::{model::HistoryScope, ports::BackupParticipantPort, receipt::ChangeCursor};
+
+    struct SeqLookup {
+        note: NoteId,
+        generation: ProjectionGeneration,
+        seq: SpaceSeq,
+    }
+    impl LiveDenseLookup for SeqLookup {
+        fn slots(&self) -> u32 {
+            1
+        }
+        fn dense_id(&self, note: &NoteId) -> Option<u32> {
+            (note == &self.note).then_some(0)
+        }
+        fn generation(&self) -> Option<ProjectionGeneration> {
+            Some(self.generation)
+        }
+        fn published_seq(&self) -> Option<SpaceSeq> {
+            Some(self.seq)
+        }
+    }
+
+    let temp = TempDataRoot::new("visibility-restore-rotation");
+    let config = CanonicalConfig::local_default(sample_installation_id(95), temp.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let projection = maintenance_ctx(ServicePurpose::Projection);
+    let space = create_space(&store, 95).await;
+    let note_id = NoteId::from_bytes([95; 16]);
+    let gen1 = ProjectionGeneration::new(1).unwrap();
+    let old_lookup: Arc<dyn LiveDenseLookup> = Arc::new(SeqLookup {
+        note: note_id,
+        generation: gen1,
+        seq: space.last_seq,
+    });
+    let weak_old_lookup = Arc::downgrade(&old_lookup);
+    let _admitted_i1 = store
+        .admit_projection_space_with_lookup(&projection, &space.scope, old_lookup)
+        .await
+        .unwrap();
+    assert!(
+        weak_old_lookup.upgrade().is_some(),
+        "admitted LiveState must hold lookup before restore"
+    );
+
+    let scope_i2 = HistoryScope {
+        space_id: space.scope.space_id.clone(),
+        incarnation: sample_incarnation(195),
+    };
+    let cursor = ChangeCursor {
+        scope: scope_i2.clone(),
+        after: space.last_seq,
+    };
+    store
+        .restore_cursors(maintenance_ctx(ServicePurpose::Restore), vec![cursor])
+        .await
+        .unwrap();
+
+    // Stale pre-restore lookup must be released immediately on visibility invalidation.
+    assert!(
+        weak_old_lookup.upgrade().is_none(),
+        "restore invalidation must drop pre-restore DenseLookup rather than pinning old generation handles"
+    );
+
+    // Valid post-restore scope (S, I2) must see NotReady (not HistoryIncarnationMismatch)
+    // across all three LiveLifecycleFence read entrypoints until (S, I2) is admitted.
+    let fence = store.live_visibility_fence();
+    let read_budget = projection.budget.clone();
+    assert_validation_err(
+        &fence.space(&scope_i2).map(|_| ()),
+        ValidationReason::NotReady,
+    );
+    assert_validation_err(
+        &fence.read_space(&scope_i2, &read_budget).await.map(|_| ()),
+        ValidationReason::NotReady,
+    );
+    assert_validation_err(
+        &fence
+            .read_verified_for_projection(&scope_i2, &read_budget)
+            .await
+            .map(|_| ()),
+        ValidationReason::NotReady,
+    );
+
+    // Once (S, I2) is admitted, (S, I2) succeeds and stale (S, I1) is rejected as
+    // HistoryIncarnationMismatch.
+    let _admitted_i2 = store
+        .admit_projection_space(&projection, &scope_i2)
+        .await
+        .unwrap();
+    assert!(fence.space(&scope_i2).is_ok());
+    assert_validation_err(
+        &fence.space(&space.scope).map(|_| ()),
+        ValidationReason::HistoryIncarnationMismatch,
+    );
+
+    runtime.shutdown().await.unwrap();
+}

@@ -153,9 +153,9 @@ impl CanonicalStore {
             let _ = recovery.await;
         });
         register_cleanup_task(&self.inner, task);
-        result
-            .await
-            .map_err(|e| crate::codec::unknown_commit_outcome("lease_worker", e.to_string()))?
+        result.await.map_err(|e| {
+            crate::codec::unknown_commit_non_idempotent("lease_worker", e.to_string())
+        })?
     }
 
     async fn lease_recovery(
@@ -308,7 +308,7 @@ impl CanonicalStore {
                                 .begin_pending_writer_epoch(&scope.space_id, new_epoch);
                             visibility.committing();
                             tx.commit().await.map_err(|e| {
-                                crate::codec::unknown_commit_outcome(
+                                crate::codec::unknown_commit_non_idempotent(
                                     "pg_commit_lease",
                                     e.to_string(),
                                 )
@@ -364,6 +364,8 @@ impl CanonicalStore {
                                 .into());
                             }
                         }
+                        #[cfg(feature = "test-support")]
+                        let _waiter_guard = self.inner.track_pending_writer_waiter();
                         tokio::select! {
                             biased;
                             err = attempt.stopped() => return Err(err),

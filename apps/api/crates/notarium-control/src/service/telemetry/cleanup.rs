@@ -79,8 +79,23 @@ impl ControlService {
                     let mut unlocked_calls = [false; 2];
                     let mut last_active: Option<usize> = None;
 
+                    // Query the oldest undelivered revocation once before Bucket 4 so
+                    // `command_pending` bounds the range scan in O(log R) instead of
+                    // scanning all expired receipts blocked behind a delivery stall.
+                    let pending_before: Option<i64> = rows!(
+                        tx.inner_mut(),
+                        (i64,),
+                        fetch_optional,
+                        OLDEST_PENDING_REVOCATION_SQLITE_SQL,
+                        OLDEST_PENDING_REVOCATION_POSTGRES_SQL;
+                    )?
+                    .map(|(ts,)| ts);
+                    let command_cutoff = pending_before
+                        .map_or(now, |min_pending| now.min(min_pending.saturating_sub(1)));
+
                     let cutoffs = CleanupCutoffs {
                         now,
+                        command_cutoff,
                         compact,
                         detailed,
                         cutoff_24h,
@@ -336,14 +351,24 @@ impl ControlService {
                     }
                     if remaining > 0 {
                         let mut schedule_tombstone_cutoff = compact.min(cutoff_30d);
-                        let oldest_pending_revocation: Option<(i64,)> = rows!(
+                        // Re-check undelivered revocations and take the minimum with
+                        // `pending_before`: under PostgreSQL `READ COMMITTED`, this protects
+                        // against both an outbox delivery completing between Bucket 4 and here
+                        // (retaining the receipt via `pending_before`) and a concurrent insert
+                        // observed by Bucket 4's SQL `NOT EXISTS` (`pending_after`).
+                        let pending_after: Option<i64> = rows!(
                             tx.inner_mut(),
                             (i64,),
                             fetch_optional,
                             OLDEST_PENDING_REVOCATION_SQLITE_SQL,
                             OLDEST_PENDING_REVOCATION_POSTGRES_SQL;
-                        )?;
-                        if let Some((min_pending,)) = oldest_pending_revocation {
+                        )?
+                        .map(|(ts,)| ts);
+                        let effective_pending = match (pending_before, pending_after) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                        if let Some(min_pending) = effective_pending {
                             // Bucket 4 retains any command receipt with `c.expires_at >= min_pending`.
                             // Because schedule `updated_at`/`deleted_at` is monotonic and command
                             // receipts expire at `created_at + 30d`, any tombstone with
@@ -375,6 +400,7 @@ impl ControlService {
 #[derive(Clone, Copy)]
 struct CleanupCutoffs {
     now: i64,
+    command_cutoff: i64,
     compact: i64,
     detailed: i64,
     cutoff_24h: i64,
@@ -447,7 +473,7 @@ async fn run_telemetry_cleanup_bucket(
                 tx,
                 DELETE_CONTROL_COMMANDS_RETENTION_SQLITE_SQL,
                 DELETE_CONTROL_COMMANDS_RETENTION_POSTGRES_SQL;
-                cutoffs.now, cap
+                cutoffs.command_cutoff, cap
             )? as i64;
             result.commands += deleted as u16;
             Ok(deleted)

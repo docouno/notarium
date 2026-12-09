@@ -2777,9 +2777,18 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
             )
             .await
     });
-    // Give both spawned tasks time to complete their PG reads and enter
-    // `PendingLocalGrant` wait while `held_n2_fence` is still held.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Deterministically verify BOTH spawned tasks actually entered the
+    // `PendingLocalGrant` wait loop while `held_n2_fence` is held (no sleep race),
+    // and also verify the `DeadlineExceeded` path of `wait_for_pending_writer_grant`.
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while store_a.pending_writer_waiters() < 2 {
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "expected both waiter and retry_adv to park in PendingLocalGrant, saw {}",
+            store_a.pending_writer_waiters()
+        );
+        tokio::task::yield_now().await;
+    }
     assert!(
         !adv_task.is_finished(),
         "adv_task must remain parked on held_n2_fence"
@@ -2791,6 +2800,21 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
     assert!(
         !retry_adv.is_finished(),
         "same-command advance_space_lease retry must park on PendingLocalGrant rather than failing InvalidState"
+    );
+    let short_budget = notarium_core::ports::CallBudget {
+        request: RequestId::from_bytes([0xE4; 16]),
+        cancellation: Cancellation::default(),
+        remaining: Duration::from_millis(25),
+    };
+    let timeout_err = store_a
+        .owns_space_writer_lease(Some(&short_budget), &scope)
+        .await
+        .expect_err(
+            "short-budget owns_space_writer_lease while PendingLocalGrant is held must time out",
+        );
+    assert!(
+        matches!(timeout_err, PortError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded while awaiting PendingLocalGrant, got {timeout_err:?}"
     );
     drop(held_n2_fence);
     assert_eq!(

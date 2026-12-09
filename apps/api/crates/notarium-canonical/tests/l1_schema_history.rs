@@ -2508,3 +2508,95 @@ async fn schema_clear_timeline_preserves_other_schema_notes_and_project_recent_d
         }
     }
 }
+
+#[tokio::test]
+async fn postgres_collab_unclosed_partial_index_used_by_production_queries() {
+    use sqlx::Connection;
+
+    let fixtures = StorageTestFixtures::load_required();
+    let pg_schema = fixtures.fresh_pg_schema();
+    let cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(94), &pg_schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    let space = sample_space_id(94);
+    let root = sample_folder_id(94);
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: space.clone(),
+            incarnation: sample_incarnation(94),
+            slug: "pg-collab-plan".to_owned(),
+            root_folder_id: root.clone(),
+            kind: SpaceKind::Shared,
+            owner: sample_principal_id(94),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+
+    // Seed realistic closed + active + fenced rows and ANALYZE on PostgreSQL so the
+    // planner reflects realistic table cardinality.
+    let mut pg_conn = fixtures.open_raw_pg().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{pg_schema}\""
+    )))
+    .execute(&mut pg_conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO note_heads(
+            space_id, note_id, parent_folder_id, slug, slug_fold, title, title_fold,
+            doc_class, head_rev_id, content_blake3, byte_size, lifecycle_state,
+            visibility_mask, settlement_successor_id, created_seq, updated_seq,
+            created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
+         )
+         SELECT $1, 'note_' || lpad(to_hex(g), 32, '0'), $2, 'n-' || g, 'n-' || g,
+                'T', 't', 'user-doc', 'rev1', decode(repeat('00', 32), 'hex'), 1, 'active',
+                1, NULL, 1, 1, 0, 0, 0, 0, 'owner'
+         FROM generate_series(1, 500) AS g",
+    )
+    .bind(space.as_str())
+    .bind(root.as_str())
+    .execute(&mut pg_conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO collab_sessions(
+            space_id, note_id, lease_epoch, lineage_epoch, carrier_rev_id,
+            yrs_snapshot_blake3, room_state, owner_id, updated_seq, yrs_snapshot_blob
+         )
+         SELECT $1, 'note_' || lpad(to_hex(g), 32, '0'), 1, 1, 'rev1', NULL,
+                CASE WHEN g <= 2 THEN 'active' WHEN g <= 4 THEN 'fenced' ELSE 'closed' END,
+                CASE WHEN g <= 2 THEN 'owner-1' ELSE NULL END,
+                1, NULL
+         FROM generate_series(1, 500) AS g",
+    )
+    .bind(space.as_str())
+    .execute(&mut pg_conn)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE collab_sessions")
+        .execute(&mut pg_conn)
+        .await
+        .unwrap();
+    pg_conn.close().await.unwrap();
+
+    let plans = store
+        .explain_collab_unclosed_plans_for_test(&space)
+        .await
+        .unwrap();
+    assert_eq!(plans.len(), 3);
+    for (label, plan) in plans {
+        assert!(
+            plan.contains("idx_collab_sessions_unclosed")
+                && !plan.contains("Seq Scan")
+                && !plan.contains("Sort"),
+            "PG {label} must use idx_collab_sessions_unclosed without Seq Scan or Sort, got:\n{plan}"
+        );
+    }
+
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&pg_schema).await;
+}

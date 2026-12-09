@@ -630,7 +630,7 @@ async fn cleanup_operational_tables(pg: bool) {
                     actor: owner.to_string(),
                     command_key: CommandKey::from_bytes([62; 16]).to_string(),
                     request_hash: vec![7; 32],
-                    target: "create-space".into(),
+                    target: "update-schedule".into(),
                     expected: 0,
                     result_revision: Some(1),
                     state: "committed".into(),
@@ -1342,6 +1342,36 @@ async fn cleanup_operational_tables(pg: bool) {
         .await,
         0,
         "pg={pg}: committed control_operations older than 30d must prune once its receipt is gone"
+    );
+
+    // Operation-backed command receipts (`create-space` / `change-space-lifecycle` /
+    // `create-account`) must fail closed on import validation when `operation_id` is None.
+    let missing_op_record = TargetRecord::ControlCommands {
+        owner: owner.to_string(),
+        actor: owner.to_string(),
+        command_key: CommandKey::from_bytes([99; 16]).to_string(),
+        request_hash: vec![9; 32],
+        target: "create-space".into(),
+        expected: 0,
+        result_revision: Some(1),
+        state: "committed".into(),
+        safe_result: Some("{}".into()),
+        operation_id: None,
+        expires_at: now + 60_000,
+    };
+    let import_res = fixture
+        .store
+        .import_target_batch(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Restore),
+                budget: budget(),
+            },
+            &[missing_op_record],
+        )
+        .await;
+    assert!(
+        import_res.is_err(),
+        "pg={pg}: operation-backed ControlCommands record without operation_id must fail import validation"
     );
 
     drop(control);

@@ -265,26 +265,30 @@ impl Room {
             compacted_through_update_seq: Some(this.last_seq),
         };
         let settlement = build_settlement(self, &materialized);
-        request.context.budget.remaining = request
-            .context
-            .budget
-            .remaining
-            .saturating_sub(request_start.elapsed());
+        let initial_remaining = request.context.budget.remaining;
+        request.context.budget.remaining =
+            initial_remaining.saturating_sub(request_start.elapsed());
         let result = commit(&self.store, request.clone(), settlement).await;
         let result = if result.as_ref().err().is_some_and(unknown) {
-            let original_id = request.context.budget.request.clone();
-            request.context.budget = self.budget();
-            request.context.budget.request = original_id;
-            let retry_settlement = build_settlement(self, &materialized);
-            commit(&self.store, request, retry_settlement)
-                .await
-                .map_err(|error| {
-                    if unknown(&error) {
-                        error
-                    } else {
-                        operation_error(b"collab_command_retry_unresolved", CommitEffect::Unknown)
-                    }
-                })
+            let remaining = initial_remaining.saturating_sub(request_start.elapsed());
+            if request.context.budget.cancellation.is_cancelled() || remaining.is_zero() {
+                result
+            } else {
+                request.context.budget.remaining = remaining;
+                let retry_settlement = build_settlement(self, &materialized);
+                commit(&self.store, request, retry_settlement)
+                    .await
+                    .map_err(|error| {
+                        if unknown(&error) {
+                            error
+                        } else {
+                            operation_error(
+                                b"collab_command_retry_unresolved",
+                                CommitEffect::Unknown,
+                            )
+                        }
+                    })
+            }
         } else {
             result
         };

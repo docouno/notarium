@@ -1066,6 +1066,8 @@ async fn wait_for_pending_writer_grant(
                         "budget expired while awaiting local writer lease grant",
                     ));
                 }
+                #[cfg(feature = "test-support")]
+                let _waiter_guard = inner.track_pending_writer_waiter();
                 tokio::select! {
                     biased;
                     () = budget.cancellation.cancelled() => {
@@ -1084,6 +1086,8 @@ async fn wait_for_pending_writer_grant(
                 }
             }
             _ => {
+                #[cfg(feature = "test-support")]
+                let _waiter_guard = inner.track_pending_writer_waiter();
                 notified.await;
             }
         }

@@ -454,13 +454,19 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             .await
             .unwrap();
             let linked_op = (c < 4).then_some(op_id.as_str());
+            let target = if linked_op.is_some() {
+                "create-space"
+            } else {
+                "update-schedule"
+            };
             sqlx::query(
                 "INSERT INTO control_commands(owner,actor,command_key,request_hash,target,expected,result_revision,state,safe_result,operation_id,expires_at)
-                 VALUES (?1,?1,?2,?3,'create-space',0,1,'committed','{}',?4,?5)",
+                 VALUES (?1,?1,?2,?3,?4,0,1,'committed','{}',?5,?6)",
             )
             .bind(&uid)
             .bind(format!("cmd_{u:02x}{c:02x}0000000000000000000000000000"))
             .bind(&[0xEEu8; 32][..])
+            .bind(target)
             .bind(linked_op)
             .bind(1000 + i64::from(u) * 100 + i64::from(c))
             .execute(&mut conn)
@@ -1005,7 +1011,7 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
         check_plan(
             phase,
             "oldest_pending_revocation",
-            "USING COVERING INDEX revocation_pending",
+            "USING COVERING INDEX revocation_",
             &rows,
         );
     }
@@ -1587,7 +1593,9 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     sqlx::query(
         "INSERT INTO v1_control.control_commands(owner,actor,command_key,request_hash,target,expected,result_revision,state,safe_result,operation_id,expires_at)
          SELECT 'usr_bulk_' || ((g % 2500) + 1), 'usr_bulk_' || ((g % 2500) + 1), 'cmd_bulk_' || g,
-                $1, 'create-space', 0, 1, 'committed', repeat('r', 512),
+                $1,
+                CASE WHEN g <= 200 THEN 'create-space' ELSE 'update-schedule' END,
+                0, 1, 'committed', repeat('r', 512),
                 CASE WHEN g <= 200 THEN 'op_bulk_' || g ELSE NULL END,
                 5000 + g
          FROM generate_series(1, 5000) AS g",
@@ -1599,7 +1607,7 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     sqlx::query(
         "INSERT INTO v1_control.revocation_events(event_id,selector,reason,authority_version,committed_at,delivered_at,attempts)
          SELECT 'rev_bulk_' || g, '{}', 'space-closed', 1, 5000 + g,
-                CASE WHEN g = 1 THEN NULL ELSE 6000 + g END, 0
+                CASE WHEN g >= 1900 THEN NULL ELSE 6000 + g END, 0
          FROM generate_series(1, 2000) AS g",
     )
     .execute(&mut conn)
@@ -2086,8 +2094,9 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     assert!(
         joined_ops.contains("operation_state_time")
             && joined_ops.contains("command_operation_ref")
-            && !joined_ops.contains("Seq Scan"),
-        "pg delete_control_operations_retention must use operation_state_time + command_operation_ref without Seq Scan, got:\n{joined_ops}"
+            && !joined_ops.contains("Seq Scan")
+            && !joined_ops.contains("Sort"),
+        "pg delete_control_operations_retention must use operation_state_time + command_operation_ref without Seq Scan or Sort, got:\n{joined_ops}"
     );
     check_pg_plan(
         "delete_control_operations_retention",
@@ -2105,6 +2114,19 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     .await
     .unwrap();
     sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
+    let joined_cmds = rows.join("\n");
+    assert!(
+        joined_cmds.contains("command_pending")
+            && (joined_cmds.contains("revocation_undelivered")
+                || joined_cmds.contains("revocation_pending"))
+            && (joined_cmds.contains("operation_state_time")
+                || joined_cmds.contains("control_operations_pkey"))
+            && joined_cmds.contains("control_commands_pkey")
+            && !joined_cmds.contains("Seq Scan")
+            && !joined_cmds.contains("Sort")
+            && !joined_cmds.contains("(never executed)"),
+        "pg delete_control_commands_retention must execute command_pending + revocation_undelivered/pending + operation index + control_commands_pkey without Seq Scan, Sort, or short-circuit, got:\n{joined_cmds}"
+    );
     check_pg_plan(
         "delete_control_commands_retention",
         "command_pending",
@@ -2117,7 +2139,14 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     .fetch_all(&mut conn)
     .await
     .unwrap();
-    check_pg_plan("oldest_pending_revocation", "revocation_pending", &rows);
+    let joined_rev = rows.join("\n");
+    assert!(
+        joined_rev.contains("revocation_undelivered")
+            && !joined_rev.contains("Seq Scan")
+            && !joined_rev.contains("Sort"),
+        "pg oldest_pending_revocation must use revocation_undelivered without Seq Scan or Sort, got:\n{joined_rev}"
+    );
+    check_pg_plan("oldest_pending_revocation", "revocation_undelivered", &rows);
 
     conn.close().await.unwrap();
     let _ = sqlx::query("DROP DATABASE IF EXISTS control_hot_query_plans WITH (FORCE)")

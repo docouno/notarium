@@ -1292,6 +1292,13 @@ target_tables! {
             command_key: String,
         ]
         indexes(|r| {
+            if matches!(
+                r.target.as_str(),
+                "create-space" | "change-space-lifecycle" | "create-account"
+            ) && r.operation_id.is_none()
+            {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
             validate_index(r.owner.len() + r.actor.len() + r.command_key.len())?;
             validate_index(r.state.len() + 8 + r.owner.len() + r.actor.len() + r.command_key.len())?;
             if let Some(op) = r.operation_id.as_deref() {

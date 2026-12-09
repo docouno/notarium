@@ -2391,6 +2391,129 @@ impl CanonicalStore {
         })
         .await
     }
+
+    /// Explains the production `collab_sessions` recovery/takeover SQL constants on
+    /// SQLite (all 4 queries) or PostgreSQL (all 3 dual-DB queries) so tests assert
+    /// `idx_collab_sessions_unclosed` usage against the real SQL strings.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn explain_collab_unclosed_plans_for_test(
+        &self,
+        space_id: &SpaceId,
+    ) -> Result<Vec<(&'static str, String)>, PortError> {
+        let space_str = space_id.as_str().to_owned();
+        self.with_read_tx(|tx| {
+            Box::pin(async move {
+                match tx {
+                    BackendConn::Sqlite(conn) => {
+                        let mut plans = Vec::with_capacity(4);
+                        for (label, rows) in [
+                            (
+                                "LIST_FENCED_COLLAB_LEASES_SQL",
+                                sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(
+                                    format!(
+                                        "EXPLAIN QUERY PLAN {}",
+                                        admission::LIST_FENCED_COLLAB_LEASES_SQL
+                                    ),
+                                ))
+                                .bind(&space_str)
+                                .bind(64i64)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|e| internal_not_committed("eqp_fenced", e.to_string()))?,
+                            ),
+                            (
+                                "LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL",
+                                sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(
+                                    format!(
+                                        "EXPLAIN QUERY PLAN {}",
+                                        admission::LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL
+                                    ),
+                                ))
+                                .bind(&space_str)
+                                .bind("owner-1")
+                                .bind(64i64)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|e| internal_not_committed("eqp_owned", e.to_string()))?,
+                            ),
+                            (
+                                "FENCE_ROOMS_ON_TAKEOVER_SQL",
+                                sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(
+                                    format!("EXPLAIN QUERY PLAN {FENCE_ROOMS_ON_TAKEOVER_SQL}"),
+                                ))
+                                .bind(&space_str)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|e| {
+                                    internal_not_committed("eqp_takeover", e.to_string())
+                                })?,
+                            ),
+                            (
+                                "RECONCILE_SQLITE_ACTIVE_COLLAB_SQL",
+                                sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(
+                                    format!(
+                                        "EXPLAIN QUERY PLAN {RECONCILE_SQLITE_ACTIVE_COLLAB_SQL}"
+                                    ),
+                                ))
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|e| {
+                                    internal_not_committed("eqp_reconcile", e.to_string())
+                                })?,
+                            ),
+                        ] {
+                            let joined = rows
+                                .into_iter()
+                                .map(|(_, _, _, detail)| detail)
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+                            plans.push((label, joined));
+                        }
+                        Ok(plans)
+                    }
+                    BackendConn::Postgres(conn) => {
+                        let mut plans = Vec::with_capacity(3);
+                        let p_fenced: Vec<String> =
+                            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                                "EXPLAIN (COSTS OFF) {}",
+                                admission::LIST_FENCED_COLLAB_LEASES_SQL
+                            )))
+                            .bind(&space_str)
+                            .bind(64i64)
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(|e| crate::runtime::pg_read_error("pg_eqp_fenced", e))?;
+                        plans.push(("LIST_FENCED_COLLAB_LEASES_SQL", p_fenced.join("\n")));
+
+                        let p_owned: Vec<String> =
+                            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                                "EXPLAIN (COSTS OFF) {}",
+                                admission::LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL
+                            )))
+                            .bind(&space_str)
+                            .bind("owner-1")
+                            .bind(64i64)
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(|e| crate::runtime::pg_read_error("pg_eqp_owned", e))?;
+                        plans.push(("LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL", p_owned.join("\n")));
+
+                        let p_takeover: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+                            format!("EXPLAIN (COSTS OFF) {FENCE_ROOMS_ON_TAKEOVER_SQL}"),
+                        ))
+                        .bind(&space_str)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|e| crate::runtime::pg_read_error("pg_eqp_takeover", e))?;
+                        plans.push(("FENCE_ROOMS_ON_TAKEOVER_SQL", p_takeover.join("\n")));
+
+                        Ok(plans)
+                    }
+                }
+            })
+        })
+        .await
+    }
 }
 
 async fn query_jobs_page_tx(

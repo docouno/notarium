@@ -706,8 +706,11 @@ impl LiveLifecycleFence {
             .ok_or_else(not_ready)?;
         let guard = gate.try_read().map_err(|_| not_ready())?;
         let state = guard.state().ok_or_else(not_ready)?;
+        if !state.readable || self.closed.load(Ordering::Acquire) {
+            return Err(not_ready());
+        }
         state.record.scope.check(scope)?;
-        if !state.readable || state.lookup_retired || self.closed.load(Ordering::Acquire) {
+        if state.lookup_retired {
             return Err(not_ready());
         }
         let epoch = state.record.active_epoch;
@@ -733,8 +736,11 @@ impl LiveLifecycleFence {
             crate::runtime::deadline_after(tokio::time::Instant::now(), budget.remaining);
         let guard = budgeted(budget, deadline, Arc::clone(&gate).read_owned()).await?;
         let state = guard.state().ok_or_else(not_ready)?;
+        if !state.readable || self.closed.load(Ordering::Acquire) {
+            return Err(not_ready());
+        }
         state.record.scope.check(scope)?;
-        if !state.readable || state.lookup_retired || self.closed.load(Ordering::Acquire) {
+        if state.lookup_retired {
             return Err(not_ready());
         }
         let epoch = state.record.active_epoch;
@@ -771,8 +777,11 @@ impl LiveLifecycleFence {
             crate::runtime::deadline_after(tokio::time::Instant::now(), budget.remaining);
         let guard = budgeted(budget, deadline, Arc::clone(&gate).read_owned()).await?;
         let state = guard.state().ok_or_else(not_ready)?;
+        if !state.readable || self.closed.load(Ordering::Acquire) {
+            return Err(not_ready());
+        }
         state.record.scope.check(scope)?;
-        if !state.readable || state.lookup_retired || self.closed.load(Ordering::Acquire) {
+        if state.lookup_retired {
             return Err(not_ready());
         }
         Ok(LiveReadPermit {
@@ -1280,9 +1289,12 @@ impl LiveWriteSet {
                     .live_visibility
                     .record_retired_floor(&state.record.scope, floor);
             }
-            state.readable = visibility.is_ok();
             if let Err(error) = visibility {
+                state.readable = false;
+                state.lookup = None;
                 tracing::warn!(?error, "canonical visibility admission needs a fresh cut");
+            } else {
+                state.readable = true;
             }
         }
         self.preserve = true;
