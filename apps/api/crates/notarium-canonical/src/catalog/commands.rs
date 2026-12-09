@@ -86,9 +86,12 @@ async fn execute(
             space_id,
             visible_space,
             Some((&budget, deadline)),
-            move |(result, grant): (CatalogSpace, Option<(SpaceId, LeaseEpoch)>)| {
-                if let Some((space, epoch)) = grant {
-                    grants.grant_writer_epoch(&space, epoch);
+            move |(result, grant): (
+                CatalogSpace,
+                Option<crate::runtime::PendingWriterEpochGuard>,
+            )| {
+                if let Some(guard) = grant {
+                    guard.grant_and_finish();
                 }
                 grants
                     .broadcast_hub
@@ -230,7 +233,9 @@ async fn execute(
                         id.actor.as_str(),
                         id.key.as_str()
                     )?;
-                    Ok((catalog_space(record), grant))
+                    let pending_grant = grant
+                        .map(|(space, epoch)| inner.begin_pending_writer_epoch(&space, epoch));
+                    Ok((catalog_space(record), pending_grant))
                 })
             },
         )

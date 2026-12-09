@@ -836,7 +836,8 @@ expired or revoked refresh families and delivered revocation events; 30 days
 after completion (once no referencing command receipt remains) for committed
 control operations; and `compact_retention_days` for settled provider call logs,
 terminal schedule runs and (with a 30-day floor matching command receipt
-retention) childless deleted schedule tombstones. Active calls, their
+retention, further held while contemporaneous revocation events remain
+undelivered) childless deleted schedule tombstones. Active calls, their
 retrievals and pending commands survive. Cleanup never settles or
 re-executes live schedule/provider runs.
 

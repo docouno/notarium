@@ -37,8 +37,13 @@ use super::{
         cleanup::{
             CLEANUP_FINISHED_AGENT_CALLS_POSTGRES_SQL, CLEANUP_FINISHED_AGENT_CALLS_SQLITE_SQL,
             CLEANUP_PENDING_AGENT_CALLS_POSTGRES_SQL, CLEANUP_PENDING_AGENT_CALLS_SQLITE_SQL,
+            DELETE_CONTROL_COMMANDS_RETENTION_POSTGRES_SQL,
+            DELETE_CONTROL_COMMANDS_RETENTION_SQLITE_SQL,
+            DELETE_CONTROL_OPERATIONS_RETENTION_POSTGRES_SQL,
+            DELETE_CONTROL_OPERATIONS_RETENTION_SQLITE_SQL,
             DELETE_SCHEDULE_RUNS_RETENTION_POSTGRES_SQL, DELETE_SCHEDULE_RUNS_RETENTION_SQLITE_SQL,
             DELETE_SCHEDULES_RETENTION_POSTGRES_SQL, DELETE_SCHEDULES_RETENTION_SQLITE_SQL,
+            OLDEST_PENDING_REVOCATION_POSTGRES_SQL, OLDEST_PENDING_REVOCATION_SQLITE_SQL,
         },
         queries::{LIST_AGENT_CALLS_POSTGRES_SQL, LIST_AGENT_CALLS_SQLITE_SQL},
     },
@@ -423,6 +428,52 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             .bind(started)
             .bind(finished)
             .bind(&[0xCCu8; 32][..])
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        for c in 0..32u8 {
+            let op_id = format!("request_{u:02x}{c:02x}0000000000000000000000000000");
+            let op_state = if u == 0 && c == 0 {
+                "pending"
+            } else if u == 0 && c == 1 {
+                "canonical"
+            } else {
+                "committed"
+            };
+            sqlx::query(
+                "INSERT INTO control_operations(operation_id,command_key,kind,target_space,state,payload_hash,payload,canonical_receipt,next_action,updated_at)
+                 VALUES (?1,?1,'create-space',?2,?3,?4,'{}',NULL,'done',?5)",
+            )
+            .bind(&op_id)
+            .bind(&space_id)
+            .bind(op_state)
+            .bind(&[0xDDu8; 32][..])
+            .bind(1000 + i64::from(u) * 100 + i64::from(c))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            let linked_op = (c < 4).then_some(op_id.as_str());
+            sqlx::query(
+                "INSERT INTO control_commands(owner,actor,command_key,request_hash,target,expected,result_revision,state,safe_result,operation_id,expires_at)
+                 VALUES (?1,?1,?2,?3,'create-space',0,1,'committed','{}',?4,?5)",
+            )
+            .bind(&uid)
+            .bind(format!("cmd_{u:02x}{c:02x}0000000000000000000000000000"))
+            .bind(&[0xEEu8; 32][..])
+            .bind(linked_op)
+            .bind(1000 + i64::from(u) * 100 + i64::from(c))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            let delivered = (!(u == 0 && c == 0)).then_some(2000 + i64::from(c));
+            sqlx::query(
+                "INSERT INTO revocation_events(event_id,selector,reason,authority_version,committed_at,delivered_at,attempts)
+                 VALUES (?1,'{}','space-closed',1,?2,?3,0)",
+            )
+            .bind(format!("rev_{u:02x}_{c:02x}"))
+            .bind(1000 + i64::from(u) * 100 + i64::from(c))
+            .bind(delivered)
             .execute(&mut conn)
             .await
             .unwrap();
@@ -905,6 +956,56 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             phase,
             "cleanup_pending_agent_calls",
             "agent_call_pending",
+            &rows,
+        );
+
+        // 24. control_operations & control_commands retention cleanup + oldest pending revocation
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {DELETE_CONTROL_OPERATIONS_RETENTION_SQLITE_SQL}"
+        )))
+        .bind(1200i64)
+        .bind(100i64)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        check_plan(
+            phase,
+            "delete_control_operations_retention",
+            "operation_state_time",
+            &rows,
+        );
+        check_plan(
+            phase,
+            "delete_control_operations_retention_ref",
+            "command_operation_ref",
+            &rows,
+        );
+
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {DELETE_CONTROL_COMMANDS_RETENTION_SQLITE_SQL}"
+        )))
+        .bind(1200i64)
+        .bind(100i64)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        check_plan(
+            phase,
+            "delete_control_commands_retention",
+            "command_pending",
+            &rows,
+        );
+
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {OLDEST_PENDING_REVOCATION_SQLITE_SQL}"
+        )))
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        check_plan(
+            phase,
+            "oldest_pending_revocation",
+            "USING COVERING INDEX revocation_pending",
             &rows,
         );
     }
@@ -1471,6 +1572,39 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     .execute(&mut conn)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.control_operations(operation_id,command_key,kind,target_space,state,payload_hash,payload,canonical_receipt,next_action,updated_at)
+         SELECT 'op_bulk_' || g, 'op_bulk_' || g, 'create-space', $1,
+                CASE WHEN g = 1 THEN 'pending' WHEN g = 2 THEN 'canonical' ELSE 'committed' END,
+                $2, repeat('p', 512), NULL, 'done', 5000 + g
+         FROM generate_series(1, 5000) AS g",
+    )
+    .bind(&first_space)
+    .bind(&[0xDDu8; 32][..])
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.control_commands(owner,actor,command_key,request_hash,target,expected,result_revision,state,safe_result,operation_id,expires_at)
+         SELECT 'usr_bulk_' || ((g % 2500) + 1), 'usr_bulk_' || ((g % 2500) + 1), 'cmd_bulk_' || g,
+                $1, 'create-space', 0, 1, 'committed', repeat('r', 512),
+                CASE WHEN g <= 200 THEN 'op_bulk_' || g ELSE NULL END,
+                5000 + g
+         FROM generate_series(1, 5000) AS g",
+    )
+    .bind(&[0xEEu8; 32][..])
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.revocation_events(event_id,selector,reason,authority_version,committed_at,delivered_at,attempts)
+         SELECT 'rev_bulk_' || g, '{}', 'space-closed', 1, 5000 + g,
+                CASE WHEN g = 1 THEN NULL ELSE 6000 + g END, 0
+         FROM generate_series(1, 2000) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
     sqlx::query("COMMIT").execute(&mut conn).await.unwrap();
     sqlx::query("ANALYZE").execute(&mut conn).await.unwrap();
 
@@ -1936,6 +2070,54 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
         "pg cleanup_pending_agent_calls must use agent_call_pending without Seq Scan or Sort, got:\n{joined_pend}"
     );
     check_pg_plan("cleanup_pending_agent_calls", "agent_call_pending", &rows);
+
+    // 24. control_operations & control_commands retention cleanup + oldest pending revocation
+    sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {DELETE_CONTROL_OPERATIONS_RETENTION_POSTGRES_SQL}"
+    )))
+    .bind(6500i64)
+    .bind(20i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
+    let joined_ops = rows.join("\n");
+    assert!(
+        joined_ops.contains("operation_state_time")
+            && joined_ops.contains("command_operation_ref")
+            && !joined_ops.contains("Seq Scan"),
+        "pg delete_control_operations_retention must use operation_state_time + command_operation_ref without Seq Scan, got:\n{joined_ops}"
+    );
+    check_pg_plan(
+        "delete_control_operations_retention",
+        "command_operation_ref",
+        &rows,
+    );
+
+    sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {DELETE_CONTROL_COMMANDS_RETENTION_POSTGRES_SQL}"
+    )))
+    .bind(6500i64)
+    .bind(20i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
+    check_pg_plan(
+        "delete_control_commands_retention",
+        "command_pending",
+        &rows,
+    );
+
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {OLDEST_PENDING_REVOCATION_POSTGRES_SQL}"
+    )))
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("oldest_pending_revocation", "revocation_pending", &rows);
 
     conn.close().await.unwrap();
     let _ = sqlx::query("DROP DATABASE IF EXISTS control_hot_query_plans WITH (FORCE)")

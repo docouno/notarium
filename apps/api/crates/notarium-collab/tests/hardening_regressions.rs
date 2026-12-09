@@ -2722,8 +2722,10 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
     // 4. Same-pod PG `advance_space_lease` post-commit / pre-grant window:
     //    holding `n2`'s `RoomFenceState` lock pauses `update_lease` AFTER
     //    `tx.commit()` (exposing `spaces.active_epoch = 4` in PG) and BEFORE
-    //    `grant_and_finish()`. A concurrent `owns_space_writer_lease` on pod A
-    //    must wait for the local grant and return `Ok(true)` (never `Ok(false)`).
+    //    `grant_and_finish()`. Both a concurrent `owns_space_writer_lease` and
+    //    a same-command `advance_space_lease(4)` retry on pod A must park on
+    //    `PendingLocalGrant` while `held_n2_fence` is held and then resolve
+    //    cleanly (`Ok(true)` / `Ok(4)`) once released.
     let n2_fence_lock = store_a.room_fences().get_or_init(&scope, &n2.note);
     let held_n2_fence = n2_fence_lock.lock_owned().await;
     let adv_store = store_a.clone();
@@ -2737,43 +2739,25 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
             )
             .await
     });
-    // Wait until `advance_space_lease` has committed `active_epoch = 4` in PG
-    // and parked on `held_n2_fence`: check `n2` via raw PG observation using
-    // `store_a.owns_space_writer_lease` with a short budget that must hit
-    // `PendingLocalGrant` -> `DeadlineExceeded` (NOT `Ok(false)`!) while held,
-    // then confirm a full-budget call completes with `Ok(true)` once released.
+    // Deterministically wait until PostgreSQL durably exposes `active_epoch = 4`
+    // (proving `adv_task` committed its PG transaction and is now parked on
+    // `held_n2_fence` before `grant_and_finish()`).
     let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let short_budget = notarium_core::ports::CallBudget {
-            request: RequestId::from_bytes([0xE4; 16]),
-            cancellation: Cancellation::default(),
-            remaining: Duration::from_millis(40),
-        };
-        match store_a
-            .owns_space_writer_lease(Some(&short_budget), &scope)
+        if store_b
+            .get_space(&scope.space_id)
             .await
+            .unwrap()
+            .active_epoch
+            == LeaseEpoch::new(4).unwrap()
         {
-            Ok(true) => {
-                // `tx.commit()` hasn't exposed epoch 4 yet; keep polling until parked.
-                assert!(
-                    tokio::time::Instant::now() < probe_deadline,
-                    "advance_space_lease did not reach post-commit fence wait within 5s"
-                );
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            Err(PortError::DeadlineExceeded(_)) => {
-                // Confirmed parked in `PendingLocalGrant` waiting on `held_n2_fence`!
-                break;
-            }
-            Ok(false) => {
-                panic!(
-                    "owns_space_writer_lease returned Ok(false) during same-pod advance_space_lease post-commit/pre-grant window!"
-                );
-            }
-            Err(other) => {
-                panic!("unexpected error probing post-commit/pre-grant window: {other:?}");
-            }
+            break;
         }
+        assert!(
+            tokio::time::Instant::now() < probe_deadline,
+            "advance_space_lease did not commit active_epoch = 4 to PG within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let wait_store = store_a.clone();
     let wait_scope = scope.clone();
@@ -2782,10 +2766,41 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
             .owns_space_writer_lease(Some(&budget()), &wait_scope)
             .await
     });
+    let retry_store = store_a.clone();
+    let retry_scope = scope.clone();
+    let retry_adv = tokio::spawn(async move {
+        retry_store
+            .advance_space_lease(
+                &maintenance_ctx(ServicePurpose::Revocation),
+                &retry_scope,
+                LeaseEpoch::new(4).unwrap(),
+            )
+            .await
+    });
+    // Give both spawned tasks time to complete their PG reads and enter
+    // `PendingLocalGrant` wait while `held_n2_fence` is still held.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !adv_task.is_finished(),
+        "adv_task must remain parked on held_n2_fence"
+    );
+    assert!(
+        !waiter.is_finished(),
+        "owns_space_writer_lease must park on PendingLocalGrant rather than returning early"
+    );
+    assert!(
+        !retry_adv.is_finished(),
+        "same-command advance_space_lease retry must park on PendingLocalGrant rather than failing InvalidState"
+    );
     drop(held_n2_fence);
     assert_eq!(
         adv_task.await.unwrap().unwrap(),
         LeaseEpoch::new(4).unwrap()
+    );
+    assert_eq!(
+        retry_adv.await.unwrap().unwrap(),
+        LeaseEpoch::new(4).unwrap(),
+        "same-command advance_space_lease retry during post-commit/pre-grant window must succeed idempotently"
     );
     assert!(
         waiter.await.unwrap().unwrap(),

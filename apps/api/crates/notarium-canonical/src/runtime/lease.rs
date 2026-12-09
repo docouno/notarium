@@ -120,7 +120,6 @@ impl CanonicalStore {
             drop(turnover);
             match result {
                 Ok(true) => {
-                    store.inner.grant_writer_epoch(&scope.space_id, new_epoch);
                     if matches!(&store.inner.sql, SqlDriverState::Postgres { .. }) {
                         store
                             .inner
@@ -236,14 +235,14 @@ impl CanonicalStore {
     ) -> Result<bool, PortError> {
         if let SqlDriverState::Postgres { pool, .. } = &self.inner.sql {
             let room_fences = &self.inner.room_fences;
-            let (pending_grant, takeover_sync) = {
+            let pg_step = {
                 let _gate = self.inner.writer()?.acquire_commit_read_guard().await;
                 let mut visibility = self
                     .inner
                     .live_visibility
                     .for_write(vec![scope.space_id.clone()])
                     .await;
-                let (pending_grant, fenced) = {
+                let tx_outcome = {
                     let mut connection = pool.acquire().await.map_err(|e| {
                         unavailable_retryable(
                             "pg_acquire_lease",
@@ -265,52 +264,113 @@ impl CanonicalStore {
                         .begin_with(sqlx::AssertSqlSafe(begin))
                         .await
                         .map_err(|e| internal_not_committed("pg_begin_lease", e.to_string()))?;
-                    let changed = self
+                    match self
                         .update_lease_rows(
                             &mut BackendConn::Postgres(&mut tx),
                             scope,
                             new_epoch,
                             &attempt,
                         )
-                        .await?;
-                    if !changed {
-                        tx.rollback().await.map_err(|e| {
-                            unavailable_retryable(
-                                "pg_end_lease_recheck",
-                                e.to_string(),
-                                Duration::from_millis(50),
+                        .await?
+                    {
+                        LeaseRowsOutcome::AlreadyOwned => {
+                            tx.rollback().await.map_err(|e| {
+                                unavailable_retryable(
+                                    "pg_end_lease_recheck",
+                                    e.to_string(),
+                                    Duration::from_millis(50),
+                                )
+                            })?;
+                            lease.complete();
+                            None
+                        }
+                        LeaseRowsOutcome::PendingLocalGrant(notify) => {
+                            tx.rollback().await.map_err(|e| {
+                                unavailable_retryable(
+                                    "pg_end_lease_pending_wait",
+                                    e.to_string(),
+                                    Duration::from_millis(50),
+                                )
+                            })?;
+                            lease.complete();
+                            Some(Err(notify))
+                        }
+                        LeaseRowsOutcome::Updated => {
+                            let fenced = crate::peers::list_fenced_collab_leases_tx(
+                                &mut BackendConn::Postgres(&mut tx),
+                                &scope.space_id,
+                                i64::MAX,
                             )
-                        })?;
-                        lease.complete();
-                        return Ok(false);
+                            .await?;
+                            attempt.submit()?;
+                            let pending_grant = self
+                                .inner
+                                .begin_pending_writer_epoch(&scope.space_id, new_epoch);
+                            visibility.committing();
+                            tx.commit().await.map_err(|e| {
+                                crate::codec::unknown_commit_outcome(
+                                    "pg_commit_lease",
+                                    e.to_string(),
+                                )
+                            })?;
+                            lease.complete();
+                            Some(Ok((pending_grant, fenced)))
+                        }
                     }
-                    let fenced = crate::peers::list_fenced_collab_leases_tx(
-                        &mut BackendConn::Postgres(&mut tx),
-                        &scope.space_id,
-                        i64::MAX,
-                    )
-                    .await?;
-                    let pending_grant = self
-                        .inner
-                        .begin_pending_writer_epoch(&scope.space_id, new_epoch);
-                    attempt.submit()?;
-                    visibility.committing();
-                    tx.commit().await.map_err(|e| {
-                        crate::codec::unknown_commit_outcome("pg_commit_lease", e.to_string())
-                    })?;
-                    lease.complete();
-                    (pending_grant, fenced)
                 };
-                // Capture all local and fenced slots AFTER releasing the PG
-                // connection (avoiding single-conn pool starvation) while STILL
-                // holding `_gate` and per-Space `visibility` so neither a local
-                // Space restore nor a concurrent `advance_space_lease` for a
-                // remote-restored incarnation can interleave before `space_sync`
-                // records `(sync_gen, inc, epoch)`.
-                (
-                    pending_grant,
-                    room_fences.begin_space_takeover_sync(scope, new_epoch, fenced),
-                )
+                match tx_outcome {
+                    None => return Ok(false),
+                    Some(Err(notify)) => Err(notify),
+                    Some(Ok((pending_grant, fenced))) => {
+                        // Capture all local and fenced slots AFTER releasing the PG
+                        // connection (avoiding single-conn pool starvation) while STILL
+                        // holding `_gate` and per-Space `visibility` so neither a local
+                        // Space restore nor a concurrent `advance_space_lease` for a
+                        // remote-restored incarnation can interleave before `space_sync`
+                        // records `(sync_gen, inc, epoch)`.
+                        Ok((
+                            pending_grant,
+                            room_fences.begin_space_takeover_sync(scope, new_epoch, fenced),
+                        ))
+                    }
+                }
+            };
+            let (pending_grant, takeover_sync) = match pg_step {
+                Ok(updated) => updated,
+                Err(notify) => {
+                    // A same-pod `advance_space_lease` already committed `new_epoch`
+                    // in PostgreSQL and is finishing `takeover_sync`. Wait outside
+                    // `_gate`, `visibility`, and the PG pool so retries honoring
+                    // `RetryAdvice::RetrySameCommand` resolve idempotently.
+                    loop {
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        match self
+                            .inner
+                            .classify_writer_epoch_for_read(&scope.space_id, new_epoch)
+                        {
+                            crate::runtime::WriterReadGuard::PendingLocalGrant(_) => {}
+                            crate::runtime::WriterReadGuard::Owned => {
+                                attempt.check()?;
+                                return Ok(false);
+                            }
+                            crate::runtime::WriterReadGuard::StaleSnapshot
+                            | crate::runtime::WriterReadGuard::NotOwner => {
+                                attempt.check()?;
+                                return Err(DomainError::validation(
+                                    ValidationReason::InvalidState,
+                                )
+                                .into());
+                            }
+                        }
+                        tokio::select! {
+                            biased;
+                            err = attempt.stopped() => return Err(err),
+                            () = notified => {}
+                        }
+                    }
+                }
             };
             // Lock and update each captured slot AFTER releasing `_gate` so
             // waiting on an in-flight local room fence never blocks safe points.
@@ -338,9 +398,12 @@ impl CanonicalStore {
             Some(space),
             move |tx| {
                 Box::pin(async move {
-                    let changed = store
-                        .update_lease_rows(tx, &scope, new_epoch, &attempt)
-                        .await?;
+                    let changed = matches!(
+                        store
+                            .update_lease_rows(tx, &scope, new_epoch, &attempt)
+                            .await?,
+                        LeaseRowsOutcome::Updated
+                    );
                     if changed {
                         attempt.submit()?;
                     }
@@ -358,19 +421,27 @@ impl CanonicalStore {
         scope: &HistoryScope,
         new_epoch: LeaseEpoch,
         attempt: &Attempt,
-    ) -> Result<bool, PortError> {
+    ) -> Result<LeaseRowsOutcome, PortError> {
         let current = load_space_record_for_update_opt(tx, &scope.space_id)
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
         current.scope.check(scope)?;
-        if new_epoch == current.active_epoch
-            && self
+        if new_epoch == current.active_epoch {
+            match self
                 .inner
-                .check_writer_epoch(&scope.space_id, new_epoch)
-                .is_ok()
-        {
-            attempt.check()?;
-            return Ok(false);
+                .classify_writer_epoch_for_read(&scope.space_id, new_epoch)
+            {
+                crate::runtime::WriterReadGuard::Owned => {
+                    attempt.check()?;
+                    return Ok(LeaseRowsOutcome::AlreadyOwned);
+                }
+                crate::runtime::WriterReadGuard::PendingLocalGrant(notify) => {
+                    attempt.check()?;
+                    return Ok(LeaseRowsOutcome::PendingLocalGrant(notify));
+                }
+                crate::runtime::WriterReadGuard::StaleSnapshot
+                | crate::runtime::WriterReadGuard::NotOwner => {}
+            }
         }
         if new_epoch <= current.active_epoch {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
@@ -405,6 +476,12 @@ impl CanonicalStore {
         if tx.is_postgres() {
             crate::peers::fence_rooms_on_takeover_tx(tx, scope).await?;
         }
-        Ok(true)
+        Ok(LeaseRowsOutcome::Updated)
     }
+}
+
+enum LeaseRowsOutcome {
+    Updated,
+    AlreadyOwned,
+    PendingLocalGrant(Arc<tokio::sync::Notify>),
 }

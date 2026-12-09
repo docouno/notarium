@@ -1273,7 +1273,7 @@ target_tables! {
         })
     },
     ControlCommands (ControlCommandsRow, "control_commands") {
-        cols("owner,actor,command_key,request_hash,target,expected,result_revision,state,safe_result,expires_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10"): [
+        cols("owner,actor,command_key,request_hash,target,expected,result_revision,state,safe_result,operation_id,expires_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11"): [
             owner: String => id(PrincipalId),
             actor: String => text,
             command_key: String => text,
@@ -1283,6 +1283,7 @@ target_tables! {
             result_revision: Option<i64> => num,
             state: String => text,
             safe_result: Option<String> => opt_text,
+            operation_id: Option<String> => opt_text,
             expires_at: i64 => num,
         ]
         pk(sqlite_order: "owner,actor,command_key", pg_order: "owner COLLATE \"C\",actor COLLATE \"C\",command_key COLLATE \"C\"", sqlite_gt: "(owner,actor,command_key) > ($1,$2,$3)", pg_gt: "(owner COLLATE \"C\",actor COLLATE \"C\",command_key COLLATE \"C\") > ($1,$2,$3)", limit_param: "$4"): [
@@ -1292,7 +1293,10 @@ target_tables! {
         ]
         indexes(|r| {
             validate_index(r.owner.len() + r.actor.len() + r.command_key.len())?;
-            validate_index(r.state.len() + 8)?;
+            validate_index(r.state.len() + 8 + r.owner.len() + r.actor.len() + r.command_key.len())?;
+            if let Some(op) = r.operation_id.as_deref() {
+                validate_index(op.len())?;
+            }
         })
     },
     ControlOperations (ControlOperationsRow, "control_operations") {
@@ -1314,7 +1318,7 @@ target_tables! {
         indexes(|r| {
             validate_index(r.operation_id.len())?;
             validate_index(r.command_key.len())?;
-            validate_index(r.state.len() + 8)?;
+            validate_index(r.state.len() + 8 + r.operation_id.len())?;
         })
     },
     RevocationEvents (RevocationEventsRow, "revocation_events") {

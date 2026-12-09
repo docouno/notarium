@@ -524,12 +524,12 @@ impl ControlService {
             let record=TargetRecord::from(row.clone());
             record.validate()?;
             record.insert_or_conflict(tx.inner_mut()).await?;
-            stage_personal(tx.inner_mut(),&row,now).await?;
+            let operation = stage_personal(tx.inner_mut(),&row,now).await?;
             let revision=next(actor.revision)?;
             execute!(tx.inner_mut(),"UPDATE users SET revision=$1 WHERE user_id=$2","UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&actor.user_id)?;
             let revision=ControlRevision::new(revision as u64)?;
             let saved=SavedResult{value:account_info(&row)?,events:vec![]};
-            command.save(tx.inner_mut(),revision,&saved,now).await?;
+            command.save_with_operation(tx.inner_mut(),revision,&saved,Some(&operation),now).await?;
             Ok((revision,saved))
         },CommitEffect::NotCommitted).await?;
         budget.commit_tx(tx).await?;

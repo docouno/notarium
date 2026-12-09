@@ -409,8 +409,8 @@ impl ControlService {
             let revision=next(actor.revision)?;
             execute!(tx.inner_mut(),"UPDATE users SET revision=$1 WHERE user_id=$2","UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&actor.user_id)?;
             let revision=ControlRevision::new(revision as u64)?;
-            let saved=SavedResult{value:CreatedSpace{space,operation},events:vec![]};
-            command.save(tx.inner_mut(),revision,&saved,now).await?;
+            let saved=SavedResult{value:CreatedSpace{space,operation:operation.clone()},events:vec![]};
+            command.save_with_operation(tx.inner_mut(),revision,&saved,Some(&operation),now).await?;
             Ok((revision,saved))
         },CommitEffect::NotCommitted).await?;
         budget.commit_tx(tx).await?;

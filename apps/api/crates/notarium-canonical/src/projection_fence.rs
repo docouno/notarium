@@ -1766,7 +1766,8 @@ impl CanonicalStore {
             }
             source::set_owner_phase(self, identity.clone(), "draining", &ctx.budget, deadline)
                 .await?;
-            self.inner.revoke_writer_epoch(&scope.space_id);
+            self.inner
+                .revoke_writer_epoch(&scope.space_id, identity.epoch);
             Some(identity)
         } else {
             None

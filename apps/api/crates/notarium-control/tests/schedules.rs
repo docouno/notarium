@@ -4449,11 +4449,38 @@ async fn delete_schedule_replay_survives_short_compact_retention(pg: bool) {
         .await
         .unwrap()
         .value;
-    let delete = AccountMutation {
+    // Update at T1, then step wall clock backward by 5 days to T2 before deleting.
+    // Monotonic `deleted_at = row.updated_at.max(now)` must keep the tombstone alive
+    // through T1 + 30d so `update_schedule` replay within its unexpired 30d receipt
+    // window still succeeds.
+    let update = AccountMutation {
         identity: identity(&service, &ctx, 3).await,
-        input: DeleteSchedule {
+        input: UpdateSchedule {
             schedule: created.id.clone(),
             expected: created.revision,
+            definition: ScheduleDefinition {
+                title: "Updated before backward clock step".into(),
+                ..created.definition.clone()
+            },
+            approved_skills: Some(vec![]),
+            next_slot: Some(Timestamp::parse("2023-11-15T12:00:00Z").unwrap()),
+            paused: false,
+        },
+    };
+    let updated = service
+        .update_schedule(ctx.clone(), update.clone())
+        .await
+        .unwrap()
+        .value;
+
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    fixture.clock.0.fetch_sub(5 * DAY_MS, Ordering::SeqCst);
+
+    let delete = AccountMutation {
+        identity: identity(&service, &ctx, 4).await,
+        input: DeleteSchedule {
+            schedule: updated.id.clone(),
+            expected: updated.revision,
         },
     };
     service
@@ -4461,12 +4488,9 @@ async fn delete_schedule_replay_survives_short_compact_retention(pg: bool) {
         .await
         .unwrap();
 
-    // Advance +2 days (> compact_retention_days = 1, < 30-day command receipt TTL)
-    // and run cleanup_telemetry: the tombstone must survive so 30-day replay succeeds.
-    fixture
-        .clock
-        .0
-        .fetch_add(2 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+    // Advance to T2 + 2d (> compact_retention_days = 1, < 30-day receipt TTL):
+    // tombstone survives and delete_schedule replay succeeds.
+    fixture.clock.0.fetch_add(2 * DAY_MS, Ordering::SeqCst);
     let maintenance = || MaintenanceContext {
         authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
         budget: budget(),
@@ -4481,15 +4505,31 @@ async fn delete_schedule_replay_survives_short_compact_retention(pg: bool) {
         "pg={pg}: deleted schedule tombstone must survive short compact_retention_days while 30d receipt lives"
     );
     service
-        .delete_schedule(ctx.clone(), delete)
+        .delete_schedule(ctx.clone(), delete.clone())
         .await
         .expect("pg={pg}: idempotent delete_schedule replay within 30d window must succeed");
 
-    // Advance +31 days: expired command receipt and childless tombstone both prune.
-    fixture
-        .clock
-        .0
-        .fetch_add(31 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+    // Advance +29d more (now = T2 + 31d = T1 + 26d): past T2 + 30d, still < T1 + 30d!
+    // Monotonic `deleted_at >= T1` must preserve the tombstone so `update_schedule`
+    // replay still succeeds while its 30d receipt is unexpired.
+    fixture.clock.0.fetch_add(29 * DAY_MS, Ordering::SeqCst);
+    service.cleanup_telemetry(maintenance(), 200).await.unwrap();
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM agent_schedules")
+            .await,
+        1,
+        "pg={pg}: monotonic deleted_at must preserve tombstone through earlier update_schedule 30d window"
+    );
+    service
+        .update_schedule(ctx.clone(), update)
+        .await
+        .expect("pg={pg}: update_schedule replay within unexpired 30d receipt must succeed after backward-clock delete");
+
+    // Advance +5d more (now = T1 + 31d): with no pending revocations, the expired
+    // receipts and childless tombstone for schedule 1 prune cleanly.
+    fixture.clock.0.fetch_add(5 * DAY_MS, Ordering::SeqCst);
     service.cleanup_telemetry(maintenance(), 200).await.unwrap();
     assert_eq!(
         fixture
@@ -4497,7 +4537,69 @@ async fn delete_schedule_replay_survives_short_compact_retention(pg: bool) {
             .count("SELECT COUNT(*) FROM agent_schedules")
             .await,
         0,
-        "pg={pg}: childless deleted schedule tombstone must prune once 30d receipt expires"
+        "pg={pg}: childless deleted schedule tombstone must prune once all 30d receipts expire"
+    );
+
+    // Now verify undelivered revocation_events past 30 days: create and delete a
+    // second schedule, simulate its Schedule revocation remaining undelivered, and
+    // advance +35d (> 30d). Both the expired `delete-schedule` receipt and the
+    // childless tombstone must survive so replay succeeds and flushes the revocation.
+    let created2 = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 5).await,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([184; 16]),
+                    definition: created.definition.clone(),
+                    approved_skills: vec![],
+                    next_slot: Timestamp::parse("2023-11-15T12:00:00Z").unwrap(),
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let delete2 = AccountMutation {
+        identity: identity(&service, &ctx, 6).await,
+        input: DeleteSchedule {
+            schedule: created2.id.clone(),
+            expected: created2.revision,
+        },
+    };
+    service
+        .delete_schedule(ctx.clone(), delete2.clone())
+        .await
+        .unwrap();
+    fixture
+        .observer
+        .execute("UPDATE revocation_events SET delivered_at = NULL")
+        .await;
+    fixture.clock.0.fetch_add(35 * DAY_MS, Ordering::SeqCst);
+    service.cleanup_telemetry(maintenance(), 200).await.unwrap();
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM agent_schedules")
+            .await,
+        1,
+        "pg={pg}: deleted schedule tombstone must survive past 30d while revocation_events are undelivered"
+    );
+    service.delete_schedule(ctx.clone(), delete2).await.expect(
+        "pg={pg}: delete_schedule replay must succeed while revocation is undelivered past 30d",
+    );
+
+    // Once revocations are delivered (by the replay above), cleanup prunes the expired
+    // receipt and childless tombstone cleanly.
+    service.cleanup_telemetry(maintenance(), 200).await.unwrap();
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM agent_schedules")
+            .await,
+        0,
+        "pg={pg}: childless deleted schedule tombstone must prune once 30d receipt and revocations clear"
     );
 
     drop(service);

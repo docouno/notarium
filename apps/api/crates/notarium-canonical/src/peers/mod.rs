@@ -643,22 +643,30 @@ impl CanonicalStore {
     }
 }
 
+pub(crate) const FENCE_ROOMS_ON_TAKEOVER_SQL: &str =
+    "UPDATE collab_sessions SET room_state = 'fenced',
+           lease_epoch = lease_epoch + 1, owner_id = NULL
+           WHERE space_id = $1 AND room_state = 'active' AND room_state <> 'closed'";
+
+pub(crate) const RECONCILE_SQLITE_ACTIVE_COLLAB_SQL: &str = "UPDATE collab_sessions
+    SET room_state = 'fenced',
+        lease_epoch = lease_epoch + 1,
+        owner_id = NULL
+    WHERE room_state = 'active' AND room_state <> 'closed'";
+
 /// Fence active rooms when a Space writer changes. Snapshots and uncompacted
 /// updates remain available to the new owner for explicit recovery.
 pub(crate) async fn fence_rooms_on_takeover_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
 ) -> Result<(), PortError> {
-    let sql = "UPDATE collab_sessions SET room_state = 'fenced',
-               lease_epoch = lease_epoch + 1, owner_id = NULL
-               WHERE space_id = $1 AND room_state = 'active' AND room_state <> 'closed'";
     match tx {
-        BackendConn::Postgres(conn) => sqlx::query(sql)
+        BackendConn::Postgres(conn) => sqlx::query(FENCE_ROOMS_ON_TAKEOVER_SQL)
             .bind(scope.space_id.as_str())
             .execute(&mut **conn)
             .await
             .map(|_| ()),
-        BackendConn::Sqlite(conn) => sqlx::query(sql)
+        BackendConn::Sqlite(conn) => sqlx::query(FENCE_ROOMS_ON_TAKEOVER_SQL)
             .bind(scope.space_id.as_str())
             .execute(&mut **conn)
             .await
@@ -681,18 +689,15 @@ pub(crate) async fn reconcile_collab_fences_on_startup(
             .with_write_tx(|tx| {
                 Box::pin(async move {
                     if let BackendConn::Sqlite(conn) = tx {
-                        sqlx::query(
-                            "UPDATE collab_sessions
-                             SET room_state = 'fenced',
-                                 lease_epoch = lease_epoch + 1,
-                                 owner_id = NULL
-                             WHERE room_state = 'active' AND room_state <> 'closed'",
-                        )
-                        .execute(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_fence_active_collab", err.to_string())
-                        })?;
+                        sqlx::query(RECONCILE_SQLITE_ACTIVE_COLLAB_SQL)
+                            .execute(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed(
+                                    "sqlite_fence_active_collab",
+                                    err.to_string(),
+                                )
+                            })?;
                     }
                     Ok(())
                 })
@@ -5198,5 +5203,167 @@ impl RoomCarrierTransition {
             item_ctx.on_commit(move || transition.publish());
         }
         Ok(out_rec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FENCE_ROOMS_ON_TAKEOVER_SQL, RECONCILE_SQLITE_ACTIVE_COLLAB_SQL,
+        admission::{LIST_FENCED_COLLAB_LEASES_SQL, LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL},
+    };
+    use crate::config::CanonicalConfig;
+    use crate::runtime::{CanonicalRuntime, CreateSpaceSpec};
+    use notarium_core::{
+        auth::SpaceKind,
+        epoch::DataRoot,
+        ids::{
+            FolderId, HistoryIncarnation, InstallationId, LeaseEpoch, PrincipalId, SpaceId,
+            SpaceSeq,
+        },
+    };
+    use sqlx::{Connection, Row};
+
+    struct TestDir(std::path::PathBuf);
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let mut rnd = [0u8; 8];
+            let _ = getrandom::fill(&mut rnd);
+            let path = std::env::temp_dir()
+                .join(format!("notarium-{tag}-{:016x}", u64::from_le_bytes(rnd)));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_collab_unclosed_partial_index_used_by_production_queries() {
+        let dir = TestDir::new("collab-unclosed-plan");
+        let data_root = DataRoot::new(&dir.0);
+        let db_path = data_root.canonical();
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([0x61; 16]),
+            data_root,
+        ))
+        .await
+        .unwrap();
+        let space = SpaceId::from_bytes([0x62; 16]);
+        let root = FolderId::from_bytes([0x63; 16]);
+        store
+            .create_space(CreateSpaceSpec {
+                space_id: space.clone(),
+                incarnation: HistoryIncarnation::from_bytes([0x64; 16]),
+                slug: "plan-test".into(),
+                root_folder_id: root.clone(),
+                kind: SpaceKind::Shared,
+                owner: PrincipalId::from_bytes([0x65; 16]),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        runtime.shutdown().await.unwrap();
+
+        let mut raw = sqlx::SqliteConnection::connect(&format!("sqlite://{}", db_path.display()))
+            .await
+            .unwrap();
+        for i in 0..200_u32 {
+            let note_id = format!("note_{i:032x}");
+            let state = match i {
+                0 => "active",
+                1 => "fenced",
+                _ => "closed",
+            };
+            let owner = (state == "active").then_some("owner-1");
+            sqlx::query(
+                "INSERT INTO note_heads(
+                    space_id, note_id, parent_folder_id, slug, slug_fold, title, title_fold,
+                    doc_class, head_rev_id, content_blake3, byte_size, lifecycle_state,
+                    visibility_mask, settlement_successor_id, created_seq, updated_seq,
+                    created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
+                 ) VALUES (?, ?, ?, ?, ?, 'T', 't', 'user-doc', 'rev1', zeroblob(32), 1, 'active', 1, NULL, 1, 1, 0, 0, 0, 0, 'owner')",
+            )
+            .bind(space.as_str())
+            .bind(&note_id)
+            .bind(root.as_str())
+            .bind(format!("n-{i}"))
+            .bind(format!("n-{i}"))
+            .execute(&mut raw)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO collab_sessions(
+                    space_id, note_id, lease_epoch, lineage_epoch, carrier_rev_id,
+                    yrs_snapshot_blake3, room_state, owner_id, updated_seq, yrs_snapshot_blob
+                 ) VALUES (?, ?, 1, 1, 'rev1', NULL, ?, ?, 1, NULL)",
+            )
+            .bind(space.as_str())
+            .bind(&note_id)
+            .bind(state)
+            .bind(owner)
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        }
+        sqlx::raw_sql("ANALYZE").execute(&mut raw).await.unwrap();
+
+        let plan_fenced = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {LIST_FENCED_COLLAB_LEASES_SQL}"
+        )))
+        .bind(space.as_str())
+        .bind(64i64)
+        .fetch_all(&mut raw)
+        .await
+        .unwrap();
+        let plan_owned = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL}"
+        )))
+        .bind(space.as_str())
+        .bind("owner-1")
+        .bind(64i64)
+        .fetch_all(&mut raw)
+        .await
+        .unwrap();
+        let plan_takeover = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {FENCE_ROOMS_ON_TAKEOVER_SQL}"
+        )))
+        .bind(space.as_str())
+        .fetch_all(&mut raw)
+        .await
+        .unwrap();
+        let plan_startup = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {RECONCILE_SQLITE_ACTIVE_COLLAB_SQL}"
+        )))
+        .fetch_all(&mut raw)
+        .await
+        .unwrap();
+
+        for (label, rows) in [
+            ("LIST_FENCED_COLLAB_LEASES_SQL", plan_fenced),
+            ("LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL", plan_owned),
+            ("FENCE_ROOMS_ON_TAKEOVER_SQL", plan_takeover),
+            ("RECONCILE_SQLITE_ACTIVE_COLLAB_SQL", plan_startup),
+        ] {
+            let joined = rows
+                .into_iter()
+                .map(|r| r.get::<String, _>("detail"))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            assert!(
+                joined.contains("idx_collab_sessions_unclosed"),
+                "{label} must use idx_collab_sessions_unclosed on SQLite, got plan: {joined}"
+            );
+            assert!(
+                !joined.contains("USE TEMP B-TREE"),
+                "{label} must not build a temp B-tree, got plan: {joined}"
+            );
+        }
+        let _ = raw.close().await;
     }
 }

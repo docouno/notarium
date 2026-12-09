@@ -435,13 +435,14 @@ impl ControlService {
                         revision: next_rev,
                         config_revision: next_config_rev,
                         created_at: row.created_at,
-                        updated_at: now,
+                        updated_at: row.updated_at.max(now),
                     };
+                    let updated_at = updated_row.updated_at;
                     let info = schedule_info(&updated_row)?;
                     execute!(tx.inner_mut(),
                         "UPDATE agent_schedules SET project_folder_id=$1,title=$2,init_prompt=$3,cron_expr=$4,timezone=$5,approved_role=$6,approved_skills=$7,budgets=$8,next_slot_utc_ms=$9,paused_reason=$10,revision=$11,config_revision=$12,updated_at=$13 WHERE schedule_id=$14",
                         "UPDATE v1_control.agent_schedules SET project_folder_id=$1,title=$2,init_prompt=$3,cron_expr=$4,timezone=$5,approved_role=$6,approved_skills=$7,budgets=$8,next_slot_utc_ms=$9,paused_reason=$10,revision=$11,config_revision=$12,updated_at=$13 WHERE schedule_id=$14";
-                        project,&input.definition.title,&input.definition.init_prompt,&input.definition.cron,&input.definition.timezone,approved,skills,limits,next_slot_ms,reason,next_rev,next_config_rev,now,input.schedule.as_str())?;
+                        project,&input.definition.title,&input.definition.init_prompt,&input.definition.cron,&input.definition.timezone,approved,skills,limits,next_slot_ms,reason,next_rev,next_config_rev,updated_at,input.schedule.as_str())?;
                     (input.schedule, Some(info), Some(next_config_rev))
                 }
                 Change::Delete(input) => {
@@ -449,7 +450,8 @@ impl ControlService {
                     if row.owner_id!=owner.user_id || row.deleted_at.is_some() {return Err(DomainError::ResourceNotFound.into());}
                     expect(&row,input.expected)?;
                     let next_config_rev = next(row.config_revision)?;
-                    execute!(tx.inner_mut(),"UPDATE agent_schedules SET title='',init_prompt='',deleted_at=$1,revision=$2,config_revision=$3,updated_at=$1 WHERE schedule_id=$4","UPDATE v1_control.agent_schedules SET title='',init_prompt='',deleted_at=$1,revision=$2,config_revision=$3,updated_at=$1 WHERE schedule_id=$4";now,next(row.revision)?,next_config_rev,input.schedule.as_str())?;
+                    let deleted_at = row.updated_at.max(now);
+                    execute!(tx.inner_mut(),"UPDATE agent_schedules SET title='',init_prompt='',deleted_at=$1,revision=$2,config_revision=$3,updated_at=$1 WHERE schedule_id=$4","UPDATE v1_control.agent_schedules SET title='',init_prompt='',deleted_at=$1,revision=$2,config_revision=$3,updated_at=$1 WHERE schedule_id=$4";deleted_at,next(row.revision)?,next_config_rev,input.schedule.as_str())?;
                     (input.schedule, None, Some(next_config_rev))
                 }
             };

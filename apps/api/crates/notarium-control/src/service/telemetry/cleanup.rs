@@ -5,6 +5,13 @@ pub(crate) const DELETE_SCHEDULE_RUNS_RETENTION_POSTGRES_SQL: &str = "DELETE FRO
 pub(crate) const DELETE_SCHEDULES_RETENTION_SQLITE_SQL: &str = "DELETE FROM agent_schedules WHERE schedule_id IN (SELECT s.schedule_id FROM agent_schedules s WHERE s.deleted_at IS NOT NULL AND s.deleted_at<=$1 AND NOT EXISTS(SELECT 1 FROM agent_schedule_runs r WHERE r.schedule_id=s.schedule_id) ORDER BY s.deleted_at,s.schedule_id LIMIT $2)";
 pub(crate) const DELETE_SCHEDULES_RETENTION_POSTGRES_SQL: &str = "DELETE FROM v1_control.agent_schedules WHERE schedule_id IN (SELECT s.schedule_id FROM v1_control.agent_schedules s WHERE s.deleted_at IS NOT NULL AND s.deleted_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.agent_schedule_runs r WHERE r.schedule_id=s.schedule_id) ORDER BY s.deleted_at,s.schedule_id LIMIT $2 FOR UPDATE OF s SKIP LOCKED)";
 
+pub(crate) const DELETE_CONTROL_OPERATIONS_RETENTION_SQLITE_SQL: &str = "DELETE FROM control_operations WHERE operation_id IN (SELECT o.operation_id FROM control_operations o WHERE o.state='committed' AND o.updated_at<=$1 AND NOT EXISTS(SELECT 1 FROM control_commands c WHERE c.operation_id IS NOT NULL AND c.operation_id=o.operation_id) ORDER BY o.updated_at,o.operation_id LIMIT $2)";
+pub(crate) const DELETE_CONTROL_OPERATIONS_RETENTION_POSTGRES_SQL: &str = "DELETE FROM v1_control.control_operations WHERE operation_id IN (SELECT o.operation_id FROM v1_control.control_operations o WHERE o.state='committed' AND o.updated_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.control_commands c WHERE c.operation_id IS NOT NULL AND c.operation_id=o.operation_id) ORDER BY o.updated_at,o.operation_id LIMIT $2 FOR UPDATE OF o SKIP LOCKED)";
+pub(crate) const DELETE_CONTROL_COMMANDS_RETENTION_SQLITE_SQL: &str = "DELETE FROM control_commands WHERE (owner,actor,command_key) IN (SELECT c.owner,c.actor,c.command_key FROM control_commands c WHERE c.state='committed' AND c.expires_at<=$1 AND NOT EXISTS(SELECT 1 FROM revocation_events e WHERE e.delivered_at IS NULL AND e.committed_at<=c.expires_at) AND (c.operation_id IS NULL OR NOT EXISTS(SELECT 1 FROM control_operations o WHERE o.operation_id=c.operation_id AND o.state IN ('pending','canonical'))) ORDER BY c.expires_at,c.owner,c.actor,c.command_key LIMIT $2)";
+pub(crate) const DELETE_CONTROL_COMMANDS_RETENTION_POSTGRES_SQL: &str = "DELETE FROM v1_control.control_commands WHERE (owner,actor,command_key) IN (SELECT c.owner,c.actor,c.command_key FROM v1_control.control_commands c WHERE c.state='committed' AND c.expires_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.revocation_events e WHERE e.delivered_at IS NULL AND e.committed_at<=c.expires_at) AND (c.operation_id IS NULL OR NOT EXISTS(SELECT 1 FROM v1_control.control_operations o WHERE o.operation_id=c.operation_id AND o.state IN ('pending','canonical'))) ORDER BY c.expires_at,c.owner,c.actor,c.command_key LIMIT $2 FOR UPDATE OF c SKIP LOCKED)";
+pub(crate) const OLDEST_PENDING_REVOCATION_SQLITE_SQL: &str = "SELECT committed_at FROM revocation_events WHERE delivered_at IS NULL ORDER BY committed_at,event_id LIMIT 1";
+pub(crate) const OLDEST_PENDING_REVOCATION_POSTGRES_SQL: &str = "SELECT committed_at FROM v1_control.revocation_events WHERE delivered_at IS NULL ORDER BY committed_at,event_id LIMIT 1";
+
 pub(crate) const CLEANUP_FINISHED_AGENT_CALLS_SQLITE_SQL: &str = "DELETE FROM agent_calls WHERE call_id IN (SELECT c.call_id FROM agent_calls c WHERE c.finished_at IS NOT NULL AND c.finished_at<=$1 AND NOT EXISTS(SELECT 1 FROM agent_retrievals r WHERE r.call_id=c.call_id) AND NOT EXISTS(SELECT 1 FROM agent_call_details d WHERE d.call_id=c.call_id) ORDER BY c.finished_at,c.call_id LIMIT $2)";
 pub(crate) const CLEANUP_FINISHED_AGENT_CALLS_POSTGRES_SQL: &str = "DELETE FROM v1_control.agent_calls WHERE call_id IN (SELECT c.call_id FROM v1_control.agent_calls c WHERE c.finished_at IS NOT NULL AND c.finished_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.agent_retrievals r WHERE r.call_id=c.call_id) AND NOT EXISTS(SELECT 1 FROM v1_control.agent_call_details d WHERE d.call_id=c.call_id) ORDER BY c.finished_at,c.call_id LIMIT $2 FOR UPDATE OF c SKIP LOCKED)";
 pub(crate) const CLEANUP_PENDING_AGENT_CALLS_SQLITE_SQL: &str = "DELETE FROM agent_calls WHERE call_id IN (SELECT c.call_id FROM agent_calls c WHERE c.finished_at IS NULL AND c.started_at<=$1 AND NOT EXISTS(SELECT 1 FROM agent_retrievals r WHERE r.call_id=c.call_id) AND NOT EXISTS(SELECT 1 FROM agent_call_details d WHERE d.call_id=c.call_id) ORDER BY c.finished_at,c.started_at LIMIT $2)";
@@ -295,15 +302,13 @@ impl ControlService {
                         )? as i64;
                     }
                     // 30 days after completion (once no referencing command receipt remains): committed control operations.
-                    // Because `control_operations.updated_at` is monotonic from creation and command receipts expire at `created_at + 30d`,
-                    // any still-present receipt referencing an operation older than 30d has `state='committed' AND expires_at<=now`,
-                    // allowing both SQLite and PostgreSQL to probe via `command_pending(state,expires_at)`.
+                    // Exact covering-index probe via `command_operation_ref(operation_id) WHERE operation_id IS NOT NULL`.
                     if remaining > 0 {
                         remaining -= execute!(
                             tx.inner_mut(),
-                            "DELETE FROM control_operations WHERE operation_id IN (SELECT o.operation_id FROM control_operations o WHERE o.state='committed' AND o.updated_at<=$1 AND NOT EXISTS(SELECT 1 FROM control_commands c WHERE c.state='committed' AND c.expires_at<=$3 AND c.safe_result IS NOT NULL AND (instr(c.safe_result,o.operation_id)>0 OR (c.target='create-account' AND instr(c.safe_result,o.target_space)>0))) ORDER BY o.updated_at,o.operation_id LIMIT $2)",
-                            "DELETE FROM v1_control.control_operations WHERE operation_id IN (SELECT o.operation_id FROM v1_control.control_operations o WHERE o.state='committed' AND o.updated_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.control_commands c WHERE c.state='committed' AND c.expires_at<=$3 AND c.safe_result IS NOT NULL AND (strpos(c.safe_result,o.operation_id)>0 OR (c.target='create-account' AND strpos(c.safe_result,o.target_space)>0))) ORDER BY o.updated_at,o.operation_id LIMIT $2 FOR UPDATE OF o SKIP LOCKED)";
-                            cutoff_30d, remaining, now
+                            DELETE_CONTROL_OPERATIONS_RETENTION_SQLITE_SQL,
+                            DELETE_CONTROL_OPERATIONS_RETENTION_POSTGRES_SQL;
+                            cutoff_30d, remaining
                         )? as i64;
                     }
 
@@ -330,7 +335,24 @@ impl ControlService {
                         )? as i64;
                     }
                     if remaining > 0 {
-                        let schedule_tombstone_cutoff = compact.min(cutoff_30d);
+                        let mut schedule_tombstone_cutoff = compact.min(cutoff_30d);
+                        let oldest_pending_revocation: Option<(i64,)> = rows!(
+                            tx.inner_mut(),
+                            (i64,),
+                            fetch_optional,
+                            OLDEST_PENDING_REVOCATION_SQLITE_SQL,
+                            OLDEST_PENDING_REVOCATION_POSTGRES_SQL;
+                        )?;
+                        if let Some((min_pending,)) = oldest_pending_revocation {
+                            // Bucket 4 retains any command receipt with `c.expires_at >= min_pending`.
+                            // Because schedule `updated_at`/`deleted_at` is monotonic and command
+                            // receipts expire at `created_at + 30d`, any tombstone with
+                            // `deleted_at + 30d >= min_pending` may still have a retained receipt.
+                            let pending_floor =
+                                min_pending.saturating_sub(30 * DAY).saturating_sub(1);
+                            schedule_tombstone_cutoff =
+                                schedule_tombstone_cutoff.min(pending_floor);
+                        }
                         remaining -= execute!(
                             tx.inner_mut(),
                             DELETE_SCHEDULES_RETENTION_SQLITE_SQL,
@@ -423,8 +445,8 @@ async fn run_telemetry_cleanup_bucket(
             // operation or any contemporaneous revocation obligation is pending.
             let deleted = execute!(
                 tx,
-                "DELETE FROM control_commands WHERE (owner,actor,command_key) IN (SELECT c.owner,c.actor,c.command_key FROM control_commands c WHERE c.state='committed' AND c.expires_at<=$1 AND NOT EXISTS(SELECT 1 FROM revocation_events e WHERE e.delivered_at IS NULL AND e.committed_at<=c.expires_at) AND NOT EXISTS(SELECT 1 FROM control_operations o WHERE o.state IN ('pending','canonical') AND (o.command_key=c.command_key OR (c.safe_result IS NOT NULL AND (instr(c.safe_result,o.operation_id)>0 OR (c.target='create-account' AND instr(c.safe_result,o.target_space)>0))))) ORDER BY c.expires_at,c.owner,c.actor,c.command_key LIMIT $2)",
-                "DELETE FROM v1_control.control_commands WHERE (owner,actor,command_key) IN (SELECT c.owner,c.actor,c.command_key FROM v1_control.control_commands c WHERE c.state='committed' AND c.expires_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.revocation_events e WHERE e.delivered_at IS NULL AND e.committed_at<=c.expires_at) AND NOT EXISTS(SELECT 1 FROM v1_control.control_operations o WHERE o.state IN ('pending','canonical') AND (o.command_key=c.command_key OR (c.safe_result IS NOT NULL AND (strpos(c.safe_result,o.operation_id)>0 OR (c.target='create-account' AND strpos(c.safe_result,o.target_space)>0))))) ORDER BY c.expires_at,c.owner,c.actor,c.command_key LIMIT $2 FOR UPDATE OF c SKIP LOCKED)";
+                DELETE_CONTROL_COMMANDS_RETENTION_SQLITE_SQL,
+                DELETE_CONTROL_COMMANDS_RETENTION_POSTGRES_SQL;
                 cutoffs.now, cap
             )? as i64;
             result.commands += deleted as u16;

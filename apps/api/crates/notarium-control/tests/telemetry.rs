@@ -635,6 +635,7 @@ async fn cleanup_operational_tables(pg: bool) {
                     result_revision: Some(1),
                     state: "committed".into(),
                     safe_result: Some("{}".into()),
+                    operation_id: None,
                     expires_at: now - 60_000,
                 },
                 TargetRecord::RevocationEvents {
@@ -1170,6 +1171,177 @@ async fn cleanup_operational_tables(pg: bool) {
             .await,
         0,
         "newly unlocked parent agent_call must be pruned in the same cleanup pass"
+    );
+
+    // Verify `control_commands.operation_id` retention guards on BOTH SQLite and
+    // PostgreSQL (including real `create_account`):
+    // 1. `create_account` persists `control_commands.operation_id` linked to its
+    //    staged personal-space `control_operations` row.
+    // 2. A committed `control_operations` row older than 30d is held while its
+    //    referencing `control_commands` receipt still exists.
+    // 3. An expired `control_commands` receipt is held past 30d while its linked
+    //    `control_operations` row is pending/canonical, and both prune cleanly once
+    //    committed and past 30d.
+    let admin_rev = control
+        .account(ctx.clone(), owner.clone())
+        .await
+        .unwrap()
+        .revision;
+    let created_user = control
+        .create_account(
+            ctx.clone(),
+            AccountMutation {
+                identity: command(&owner, &owner, 91, admin_rev),
+                input: NewAccount {
+                    username: "bob".into(),
+                    email: Some("bob@example.test".into()),
+                    display_name: "Bob".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let bob_space = created_user.personal_space.expect("personal space");
+    let bob_op_id: String = match &mut fixture.observer {
+        Observer::Sqlite(c) => {
+            sqlx::query_scalar("SELECT operation_id FROM control_operations WHERE target_space = ?")
+                .bind(bob_space.as_str())
+                .fetch_one(c)
+                .await
+                .unwrap()
+        }
+        Observer::Postgres(c) => sqlx::query_scalar(
+            "SELECT operation_id FROM v1_control.control_operations WHERE target_space = $1",
+        )
+        .bind(bob_space.as_str())
+        .fetch_one(c)
+        .await
+        .unwrap(),
+    };
+    async fn count_with_op(
+        obs: &mut Observer,
+        sqlite_sql: &'static str,
+        pg_sql: &'static str,
+        op: &str,
+    ) -> i64 {
+        match obs {
+            Observer::Sqlite(c) => sqlx::query_scalar(sqlite_sql)
+                .bind(op)
+                .fetch_one(c)
+                .await
+                .unwrap(),
+            Observer::Postgres(c) => sqlx::query_scalar(pg_sql)
+                .bind(op)
+                .fetch_one(c)
+                .await
+                .unwrap(),
+        }
+    }
+    async fn exec_with_op(
+        obs: &mut Observer,
+        sqlite_sql: &'static str,
+        pg_sql: &'static str,
+        op: &str,
+    ) {
+        match obs {
+            Observer::Sqlite(c) => {
+                sqlx::query(sqlite_sql).bind(op).execute(c).await.unwrap();
+            }
+            Observer::Postgres(c) => {
+                sqlx::query(pg_sql).bind(op).execute(c).await.unwrap();
+            }
+        }
+    }
+    assert_eq!(
+        count_with_op(
+            &mut fixture.observer,
+            "SELECT COUNT(*) FROM control_commands WHERE target = 'create-account' AND operation_id = ?",
+            "SELECT COUNT(*) FROM v1_control.control_commands WHERE target = 'create-account' AND operation_id = $1",
+            &bob_op_id,
+        )
+        .await,
+        1,
+        "pg={pg}: create_account must link control_commands.operation_id to its personal-space operation"
+    );
+    // Backdate ONLY the committed `control_operations` row (>30d old) while the
+    // `create-account` command receipt is still unexpired: operation must survive.
+    exec_with_op(
+        &mut fixture.observer,
+        "UPDATE control_operations SET updated_at = 1000 WHERE operation_id = ?",
+        "UPDATE v1_control.control_operations SET updated_at = 1000 WHERE operation_id = $1",
+        &bob_op_id,
+    )
+    .await;
+    let _ = control.cleanup_telemetry(maintenance(), 200).await.unwrap();
+    assert_eq!(
+        count_with_op(
+            &mut fixture.observer,
+            "SELECT COUNT(*) FROM control_operations WHERE operation_id = ?",
+            "SELECT COUNT(*) FROM v1_control.control_operations WHERE operation_id = $1",
+            &bob_op_id,
+        )
+        .await,
+        1,
+        "pg={pg}: committed control_operations older than 30d must survive while its control_commands receipt exists"
+    );
+    // Mark operation pending and expire the command receipt (>30d): receipt must survive.
+    exec_with_op(
+        &mut fixture.observer,
+        "UPDATE control_operations SET state = 'pending' WHERE operation_id = ?",
+        "UPDATE v1_control.control_operations SET state = 'pending' WHERE operation_id = $1",
+        &bob_op_id,
+    )
+    .await;
+    exec_with_op(
+        &mut fixture.observer,
+        "UPDATE control_commands SET expires_at = 1000 WHERE operation_id = ?",
+        "UPDATE v1_control.control_commands SET expires_at = 1000 WHERE operation_id = $1",
+        &bob_op_id,
+    )
+    .await;
+    let _ = control.cleanup_telemetry(maintenance(), 200).await.unwrap();
+    assert_eq!(
+        count_with_op(
+            &mut fixture.observer,
+            "SELECT COUNT(*) FROM control_commands WHERE operation_id = ?",
+            "SELECT COUNT(*) FROM v1_control.control_commands WHERE operation_id = $1",
+            &bob_op_id,
+        )
+        .await,
+        1,
+        "pg={pg}: expired create-account command receipt must survive while its operation is pending"
+    );
+    // Commit operation (still >30d old) and run cleanup: both receipt and operation prune.
+    exec_with_op(
+        &mut fixture.observer,
+        "UPDATE control_operations SET state = 'committed', updated_at = 1000 WHERE operation_id = ?",
+        "UPDATE v1_control.control_operations SET state = 'committed', updated_at = 1000 WHERE operation_id = $1",
+        &bob_op_id,
+    )
+    .await;
+    let _ = control.cleanup_telemetry(maintenance(), 200).await.unwrap();
+    assert_eq!(
+        count_with_op(
+            &mut fixture.observer,
+            "SELECT COUNT(*) FROM control_commands WHERE operation_id = ?",
+            "SELECT COUNT(*) FROM v1_control.control_commands WHERE operation_id = $1",
+            &bob_op_id,
+        )
+        .await,
+        0,
+        "pg={pg}: expired create-account command receipt must prune once its operation commits"
+    );
+    assert_eq!(
+        count_with_op(
+            &mut fixture.observer,
+            "SELECT COUNT(*) FROM control_operations WHERE operation_id = ?",
+            "SELECT COUNT(*) FROM v1_control.control_operations WHERE operation_id = $1",
+            &bob_op_id,
+        )
+        .await,
+        0,
+        "pg={pg}: committed control_operations older than 30d must prune once its receipt is gone"
     );
 
     drop(control);

@@ -858,29 +858,32 @@ impl CanonicalStore {
                         if record.space.lifecycle != SpaceLifecycle::Active {
                             return Ok(LeaseReadOutcome::Done(Vec::new()));
                         }
-                        const SQL: &str = "SELECT note_id FROM collab_sessions
-                            WHERE space_id = $1 AND room_state = 'active' AND room_state <> 'closed' AND owner_id = $2
-                            ORDER BY note_id LIMIT $3";
                         let notes: Vec<String> = match tx {
-                            BackendConn::Sqlite(conn) => sqlx::query_scalar(SQL)
-                                .bind(scope_cl.space_id.as_str())
-                                .bind(&owner_id)
-                                .bind(i64::from(limit))
-                                .fetch_all(&mut **conn)
-                                .await
-                                .map_err(|err| {
-                                    internal_not_committed(
-                                        "collab_list_owned_rooms",
-                                        err.to_string(),
-                                    )
-                                })?,
-                            BackendConn::Postgres(conn) => sqlx::query_scalar(SQL)
-                                .bind(scope_cl.space_id.as_str())
-                                .bind(&owner_id)
-                                .bind(i64::from(limit))
-                                .fetch_all(&mut **conn)
-                                .await
-                                .map_err(|err| pg_read_error("pg_collab_list_owned_rooms", err))?,
+                            BackendConn::Sqlite(conn) => {
+                                sqlx::query_scalar(LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL)
+                                    .bind(scope_cl.space_id.as_str())
+                                    .bind(&owner_id)
+                                    .bind(i64::from(limit))
+                                    .fetch_all(&mut **conn)
+                                    .await
+                                    .map_err(|err| {
+                                        internal_not_committed(
+                                            "collab_list_owned_rooms",
+                                            err.to_string(),
+                                        )
+                                    })?
+                            }
+                            BackendConn::Postgres(conn) => {
+                                sqlx::query_scalar(LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL)
+                                    .bind(scope_cl.space_id.as_str())
+                                    .bind(&owner_id)
+                                    .bind(i64::from(limit))
+                                    .fetch_all(&mut **conn)
+                                    .await
+                                    .map_err(|err| {
+                                        pg_read_error("pg_collab_list_owned_rooms", err)
+                                    })?
+                            }
                         };
                         notes
                             .into_iter()
@@ -1037,47 +1040,52 @@ async fn wait_for_pending_writer_grant(
     notify: std::sync::Arc<tokio::sync::Notify>,
     budget: Option<&CallBudget>,
 ) -> Result<(), PortError> {
-    let notified = notify.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if !matches!(
-        inner.classify_writer_epoch_for_read(space, db_epoch),
-        crate::runtime::WriterReadGuard::PendingLocalGrant(_)
-    ) {
-        return Ok(());
-    }
-    match budget {
-        Some(budget) => {
-            if budget.cancellation.is_cancelled() {
-                return Err(crate::codec::cancelled_not_committed(
-                    "wait_pending_writer_grant",
-                    "cancelled while awaiting local writer lease grant",
-                ));
-            }
-            if budget.remaining.is_zero() {
-                return Err(crate::codec::deadline_not_committed(
-                    "wait_pending_writer_grant",
-                    "budget expired while awaiting local writer lease grant",
-                ));
-            }
-            let deadline =
-                crate::runtime::deadline_after(tokio::time::Instant::now(), budget.remaining);
-            tokio::select! {
-                biased;
-                () = budget.cancellation.cancelled() => Err(crate::codec::cancelled_not_committed(
-                    "wait_pending_writer_grant",
-                    "cancelled while awaiting local writer lease grant",
-                )),
-                () = notified => Ok(()),
-                () = tokio::time::sleep_until(deadline) => Err(crate::codec::deadline_not_committed(
-                    "wait_pending_writer_grant",
-                    "budget expired while awaiting local writer lease grant",
-                )),
-            }
+    let deadline =
+        budget.map(|b| crate::runtime::deadline_after(tokio::time::Instant::now(), b.remaining));
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !matches!(
+            inner.classify_writer_epoch_for_read(space, db_epoch),
+            crate::runtime::WriterReadGuard::PendingLocalGrant(_)
+        ) {
+            return Ok(());
         }
-        None => {
-            notified.await;
-            Ok(())
+        match (budget, deadline) {
+            (Some(budget), Some(deadline)) => {
+                if budget.cancellation.is_cancelled() {
+                    return Err(crate::codec::cancelled_not_committed(
+                        "wait_pending_writer_grant",
+                        "cancelled while awaiting local writer lease grant",
+                    ));
+                }
+                if budget.remaining.is_zero() || tokio::time::Instant::now() >= deadline {
+                    return Err(crate::codec::deadline_not_committed(
+                        "wait_pending_writer_grant",
+                        "budget expired while awaiting local writer lease grant",
+                    ));
+                }
+                tokio::select! {
+                    biased;
+                    () = budget.cancellation.cancelled() => {
+                        return Err(crate::codec::cancelled_not_committed(
+                            "wait_pending_writer_grant",
+                            "cancelled while awaiting local writer lease grant",
+                        ));
+                    }
+                    () = notified => {}
+                    () = tokio::time::sleep_until(deadline) => {
+                        return Err(crate::codec::deadline_not_committed(
+                            "wait_pending_writer_grant",
+                            "budget expired while awaiting local writer lease grant",
+                        ));
+                    }
+                }
+            }
+            _ => {
+                notified.await;
+            }
         }
     }
 }
@@ -1267,21 +1275,26 @@ async fn collab_base_revision_exists_tx(
     }
 }
 
+pub(crate) const LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL: &str = "SELECT note_id FROM collab_sessions
+    WHERE space_id = $1 AND room_state = 'active' AND room_state <> 'closed' AND owner_id = $2
+    ORDER BY note_id LIMIT $3";
+
+pub(crate) const LIST_FENCED_COLLAB_LEASES_SQL: &str = "SELECT note_id, lease_epoch FROM collab_sessions
+    WHERE space_id = $1 AND room_state = 'fenced' AND room_state <> 'closed' ORDER BY note_id LIMIT $2";
+
 pub(crate) async fn list_fenced_collab_leases_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceId,
     limit: i64,
 ) -> Result<Vec<(NoteId, LeaseEpoch)>, PortError> {
-    const SQL: &str = "SELECT note_id, lease_epoch FROM collab_sessions
-        WHERE space_id = $1 AND room_state = 'fenced' AND room_state <> 'closed' ORDER BY note_id LIMIT $2";
     let notes: Vec<(String, i64)> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_as(SQL)
+        BackendConn::Sqlite(conn) => sqlx::query_as(LIST_FENCED_COLLAB_LEASES_SQL)
             .bind(space.as_str())
             .bind(limit)
             .fetch_all(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("collab_list_fenced_notes", err.to_string()))?,
-        BackendConn::Postgres(conn) => sqlx::query_as(SQL)
+        BackendConn::Postgres(conn) => sqlx::query_as(LIST_FENCED_COLLAB_LEASES_SQL)
             .bind(space.as_str())
             .bind(limit)
             .fetch_all(&mut **conn)

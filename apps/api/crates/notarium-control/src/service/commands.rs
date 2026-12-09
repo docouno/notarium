@@ -93,6 +93,17 @@ impl Command {
         result: &SavedResult<T>,
         now: i64,
     ) -> Result<(), PortError> {
+        self.save_with_operation(tx, revision, result, None, now)
+            .await
+    }
+    pub async fn save_with_operation<T: Serialize>(
+        &self,
+        tx: &mut Transaction,
+        revision: ControlRevision,
+        result: &SavedResult<T>,
+        operation_id: Option<&RequestId>,
+        now: i64,
+    ) -> Result<(), PortError> {
         let value =
             serde_json::to_string(result).map_err(|_| invalid(ValidationReason::InvalidState))?;
         if value.len() > 65536 {
@@ -108,6 +119,7 @@ impl Command {
             result_revision: Some(revision.get() as i64),
             state: "committed".into(),
             safe_result: Some(value),
+            operation_id: operation_id.map(ToString::to_string),
             expires_at: now
                 .checked_add(30 * 24 * 60 * 60 * 1000)
                 .ok_or_else(|| invalid(ValidationReason::InvalidTimestamp))?,

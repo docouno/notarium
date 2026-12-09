@@ -623,6 +623,7 @@ impl CollabHub {
                 let mut budget = budget.clone();
                 budget.remaining = deadline.saturating_duration_since(Instant::now());
                 let _held = lock_slot(&slot, &budget).await?;
+                budget.remaining = deadline.saturating_duration_since(Instant::now());
                 recovered +=
                     usize::from(Box::pin(self.0.recover_fenced_room(&budget, scope, &note)).await?);
             }

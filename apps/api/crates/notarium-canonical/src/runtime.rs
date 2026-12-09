@@ -252,11 +252,110 @@ impl<'a> SqliteCommitSeqGuard<'a> {
     }
 }
 
-#[derive(Default)]
 struct WriterLeaseState {
     granted: std::collections::HashMap<SpaceId, LeaseEpoch>,
-    pending: std::collections::HashMap<SpaceId, Vec<(u64, LeaseEpoch, Arc<tokio::sync::Notify>)>>,
+    revoked_through: std::collections::HashMap<SpaceId, LeaseEpoch>,
+    pending: std::collections::HashMap<SpaceId, Vec<(u64, LeaseEpoch)>>,
+    pending_notify: Arc<tokio::sync::Notify>,
     next_pending_id: u64,
+}
+
+impl Default for WriterLeaseState {
+    fn default() -> Self {
+        Self {
+            granted: std::collections::HashMap::new(),
+            revoked_through: std::collections::HashMap::new(),
+            pending: std::collections::HashMap::new(),
+            pending_notify: Arc::new(tokio::sync::Notify::new()),
+            next_pending_id: 0,
+        }
+    }
+}
+
+impl WriterLeaseState {
+    fn begin_pending(
+        &mut self,
+        space: &SpaceId,
+        epoch: LeaseEpoch,
+    ) -> (u64, Arc<tokio::sync::Notify>) {
+        let notify = Arc::clone(&self.pending_notify);
+        self.next_pending_id = self.next_pending_id.wrapping_add(1);
+        let token = self.next_pending_id;
+        if !self
+            .revoked_through
+            .get(space)
+            .is_some_and(|revoked| epoch <= *revoked)
+        {
+            self.pending
+                .entry(space.clone())
+                .or_default()
+                .push((token, epoch));
+        }
+        (token, notify)
+    }
+
+    fn grant_pending(&mut self, space: &SpaceId, epoch: LeaseEpoch, token: u64) {
+        if !self
+            .revoked_through
+            .get(space)
+            .is_some_and(|revoked| epoch <= *revoked)
+        {
+            self.granted
+                .entry(space.clone())
+                .and_modify(|current| *current = (*current).max(epoch))
+                .or_insert(epoch);
+        }
+        self.remove_pending_token(space, token);
+    }
+
+    fn remove_pending_token(&mut self, space: &SpaceId, token: u64) {
+        if let Some(entries) = self.pending.get_mut(space) {
+            entries.retain(|(t, _)| *t != token);
+            if entries.is_empty() {
+                self.pending.remove(space);
+            }
+        }
+    }
+
+    fn revoke(&mut self, space: &SpaceId, epoch: LeaseEpoch) -> Arc<tokio::sync::Notify> {
+        self.revoked_through
+            .entry(space.clone())
+            .and_modify(|current| *current = (*current).max(epoch))
+            .or_insert(epoch);
+        if self
+            .granted
+            .get(space)
+            .is_some_and(|current| *current <= epoch)
+        {
+            self.granted.remove(space);
+        }
+        if let Some(entries) = self.pending.get_mut(space) {
+            entries.retain(|(_, ep)| *ep > epoch);
+            if entries.is_empty() {
+                self.pending.remove(space);
+            }
+        }
+        Arc::clone(&self.pending_notify)
+    }
+
+    fn classify(&self, space: &SpaceId, db_epoch: LeaseEpoch) -> WriterReadGuard {
+        match self.granted.get(space).copied() {
+            Some(local) if local == db_epoch => WriterReadGuard::Owned,
+            Some(local) if local > db_epoch => WriterReadGuard::StaleSnapshot,
+            _ => {
+                let revoked = self.revoked_through.get(space).copied();
+                if self.pending.get(space).is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|(_, ep)| *ep >= db_epoch && !revoked.is_some_and(|r| *ep <= r))
+                }) {
+                    WriterReadGuard::PendingLocalGrant(Arc::clone(&self.pending_notify))
+                } else {
+                    WriterReadGuard::NotOwner
+                }
+            }
+        }
+    }
 }
 
 pub(crate) struct PendingWriterEpochGuard {
@@ -274,17 +373,9 @@ impl PendingWriterEpochGuard {
         {
             let mut state = self.inner.writer_leases.lock().expect("writer leases");
             if matches!(&self.inner.sql, SqlDriverState::Postgres { .. }) {
-                state
-                    .granted
-                    .entry(self.space.clone())
-                    .and_modify(|current| *current = (*current).max(self.epoch))
-                    .or_insert(self.epoch);
-            }
-            if let Some(entries) = state.pending.get_mut(&self.space) {
-                entries.retain(|(token, _, _)| *token != self.token);
-                if entries.is_empty() {
-                    state.pending.remove(&self.space);
-                }
+                state.grant_pending(&self.space, self.epoch, self.token);
+            } else {
+                state.remove_pending_token(&self.space, self.token);
             }
         }
         self.notify.notify_waiters();
@@ -298,12 +389,7 @@ impl Drop for PendingWriterEpochGuard {
         }
         {
             let mut state = self.inner.writer_leases.lock().expect("writer leases");
-            if let Some(entries) = state.pending.get_mut(&self.space) {
-                entries.retain(|(token, _, _)| *token != self.token);
-                if entries.is_empty() {
-                    state.pending.remove(&self.space);
-                }
-            }
+            state.remove_pending_token(&self.space, self.token);
         }
         self.notify.notify_waiters();
     }
@@ -377,24 +463,19 @@ impl CanonicalInner {
     /// Registers an in-flight local PostgreSQL writer-lease commit before
     /// `tx.commit()` so concurrent reads observing `spaces.active_epoch == epoch`
     /// wait for the local grant instead of misclassifying it as `NotOwner`.
+    /// PostgreSQL write authority is granted exclusively via the returned guard.
     pub(crate) fn begin_pending_writer_epoch(
         self: &Arc<Self>,
         space: &SpaceId,
         epoch: LeaseEpoch,
     ) -> PendingWriterEpochGuard {
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let token = {
+        let (token, notify) = {
             let mut state = self.writer_leases.lock().expect("writer leases");
-            state.next_pending_id = state.next_pending_id.wrapping_add(1);
-            let token = state.next_pending_id;
             if matches!(&self.sql, SqlDriverState::Postgres { .. }) {
-                state.pending.entry(space.clone()).or_default().push((
-                    token,
-                    epoch,
-                    Arc::clone(&notify),
-                ));
+                state.begin_pending(space, epoch)
+            } else {
+                (0, Arc::clone(&state.pending_notify))
             }
-            token
         };
         PendingWriterEpochGuard {
             inner: Arc::clone(self),
@@ -403,19 +484,6 @@ impl CanonicalInner {
             token,
             notify,
             finished: false,
-        }
-    }
-
-    /// PostgreSQL write authority is granted only by provisioning, takeover, or restore.
-    pub(crate) fn grant_writer_epoch(&self, space: &SpaceId, epoch: LeaseEpoch) {
-        if matches!(&self.sql, SqlDriverState::Postgres { .. }) {
-            self.writer_leases
-                .lock()
-                .expect("writer leases")
-                .granted
-                .entry(space.clone())
-                .and_modify(|current| *current = (*current).max(epoch))
-                .or_insert(epoch);
         }
     }
 
@@ -429,12 +497,13 @@ impl CanonicalInner {
             .ok_or_else(|| DomainError::validation(ValidationReason::InvalidAuthority).into())
     }
 
-    pub(crate) fn revoke_writer_epoch(&self, space: &SpaceId) {
-        self.writer_leases
+    pub(crate) fn revoke_writer_epoch(&self, space: &SpaceId, epoch: LeaseEpoch) {
+        let notify = self
+            .writer_leases
             .lock()
             .expect("writer leases")
-            .granted
-            .remove(space);
+            .revoke(space, epoch);
+        notify.notify_waiters();
     }
 
     pub(crate) fn check_writer_epoch(
@@ -458,22 +527,10 @@ impl CanonicalInner {
         if !matches!(&self.sql, SqlDriverState::Postgres { .. }) {
             return WriterReadGuard::Owned;
         }
-        let state = self.writer_leases.lock().expect("writer leases");
-        match state.granted.get(space).copied() {
-            Some(local) if local == db_epoch => WriterReadGuard::Owned,
-            Some(local) if local > db_epoch => WriterReadGuard::StaleSnapshot,
-            _ => {
-                if let Some((_, _, notify)) = state
-                    .pending
-                    .get(space)
-                    .and_then(|entries| entries.iter().find(|(_, ep, _)| *ep >= db_epoch))
-                {
-                    WriterReadGuard::PendingLocalGrant(Arc::clone(notify))
-                } else {
-                    WriterReadGuard::NotOwner
-                }
-            }
-        }
+        self.writer_leases
+            .lock()
+            .expect("writer leases")
+            .classify(space, db_epoch)
     }
 
     pub(crate) fn yield_pg_writer(&self) -> Option<crate::dialect::postgres::WriterSlotWait<'_>> {
@@ -1866,11 +1923,12 @@ impl CanonicalStore {
     /// Initializes a canonical Space row and its permanent root folder atomically.
     pub async fn create_space(&self, spec: CreateSpaceSpec) -> Result<SpaceRecord, PortError> {
         let inner = Arc::clone(&self.inner);
+        let inner_work = Arc::clone(&self.inner);
         self.with_standalone_command(
             spec.space_id.clone(),
             None,
-            move |record: SpaceRecord| {
-                inner.grant_writer_epoch(&record.space.id, record.active_epoch);
+            move |(record, pending_grant): (SpaceRecord, PendingWriterEpochGuard)| {
+                pending_grant.grant_and_finish();
                 inner
                     .broadcast_hub
                     .publish(BroadcastSignal::CatalogChanged {
@@ -1879,7 +1937,15 @@ impl CanonicalStore {
                     });
                 Ok(record)
             },
-            move |tx| Box::pin(create_space_tx(tx, spec)),
+            move |tx| {
+                let inner_work = Arc::clone(&inner_work);
+                Box::pin(async move {
+                    let record = create_space_tx(tx, spec).await?;
+                    let pending_grant = inner_work
+                        .begin_pending_writer_epoch(&record.space.id, record.active_epoch);
+                    Ok((record, pending_grant))
+                })
+            },
         )
         .await
     }
@@ -4075,5 +4141,95 @@ mod seqlock_tests {
         assert_eq!(g2, g1 + 4);
 
         runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn writer_lease_state_replacement_notify_and_revocation_floor() {
+        let state = Arc::new(std::sync::Mutex::new(WriterLeaseState::default()));
+        let space = SpaceId::from_bytes([0x71; 16]);
+        let e4 = LeaseEpoch::new(4).unwrap();
+        let e5 = LeaseEpoch::new(5).unwrap();
+
+        // 1. Replacement guard: attempt 1 drops and attempt 2 takes over before the
+        //    reader enables `notified()`. Because both share `pending_notify`, the
+        //    reader wakes cleanly when attempt 2 grants (never deadlocks on an
+        //    orphaned Notify).
+        let (tok1, notify1) = state.lock().unwrap().begin_pending(&space, e4);
+        let WriterReadGuard::PendingLocalGrant(reader_notify) =
+            state.lock().unwrap().classify(&space, e4)
+        else {
+            panic!("expected PendingLocalGrant for attempt 1");
+        };
+        assert!(Arc::ptr_eq(&notify1, &reader_notify));
+
+        // Attempt 1 aborts and signals before reader enables; attempt 2 registers.
+        state.lock().unwrap().remove_pending_token(&space, tok1);
+        notify1.notify_waiters();
+        let (tok2, notify2) = state.lock().unwrap().begin_pending(&space, e4);
+        assert!(Arc::ptr_eq(&reader_notify, &notify2));
+
+        let state_bg = Arc::clone(&state);
+        let space_bg = space.clone();
+        let waiter = tokio::spawn(async move {
+            loop {
+                let notified = reader_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !matches!(
+                    state_bg.lock().unwrap().classify(&space_bg, e4),
+                    WriterReadGuard::PendingLocalGrant(_)
+                ) {
+                    return;
+                }
+                notified.await;
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "waiter must stay parked for attempt 2"
+        );
+        state.lock().unwrap().grant_pending(&space, e4, tok2);
+        notify2.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("replacement grant must wake waiter without deadlock")
+            .unwrap();
+        assert!(matches!(
+            state.lock().unwrap().classify(&space, e4),
+            WriterReadGuard::Owned
+        ));
+
+        // 2. Revocation floor: revoking epoch 4 clears granted & pending <= 4 and
+        //    prevents a stale guard from resurrecting epoch 4, while permitting a
+        //    subsequent epoch 5 grant.
+        let (stale_tok, stale_notify) = state.lock().unwrap().begin_pending(&space, e4);
+        let rev_notify = state.lock().unwrap().revoke(&space, e4);
+        rev_notify.notify_waiters();
+        assert!(matches!(
+            state.lock().unwrap().classify(&space, e4),
+            WriterReadGuard::NotOwner
+        ));
+        state.lock().unwrap().grant_pending(&space, e4, stale_tok);
+        stale_notify.notify_waiters();
+        assert!(
+            matches!(
+                state.lock().unwrap().classify(&space, e4),
+                WriterReadGuard::NotOwner
+            ),
+            "stale guard for <= revoked_through must not resurrect revoked epoch"
+        );
+
+        let (tok5, notify5) = state.lock().unwrap().begin_pending(&space, e5);
+        assert!(matches!(
+            state.lock().unwrap().classify(&space, e5),
+            WriterReadGuard::PendingLocalGrant(_)
+        ));
+        state.lock().unwrap().grant_pending(&space, e5, tok5);
+        notify5.notify_waiters();
+        assert!(matches!(
+            state.lock().unwrap().classify(&space, e5),
+            WriterReadGuard::Owned
+        ));
     }
 }

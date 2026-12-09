@@ -145,8 +145,8 @@ impl ControlService {
             row.validate()?;row.insert(tx.inner_mut()).await?;
             let revision=ControlRevision::new(revision as u64)?;
             let enqueued = vec![event.clone()];
-            let saved=SavedResult{value:ResultOperation{operation:id},events:vec![event]};
-            command.save(tx.inner_mut(),revision,&saved,now).await?;
+            let saved=SavedResult{value:ResultOperation{operation:id.clone()},events:vec![event]};
+            command.save_with_operation(tx.inner_mut(),revision,&saved,Some(&id),now).await?;
             Ok((revision,saved,enqueued))
         },CommitEffect::NotCommitted).await?;
         let delivered_locally = !enqueued.is_empty();

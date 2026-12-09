@@ -1325,7 +1325,7 @@ async fn sqlite_pruned_revocation_event_resumes_pending_archive_and_avoids_doubl
         .await
         .unwrap();
     let live_cmd_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM control_commands WHERE instr(safe_result, ?) > 0")
+        sqlx::query_scalar("SELECT COUNT(*) FROM control_commands WHERE operation_id = ?")
             .bind(&pending_op_id)
             .fetch_one(&mut *obs_conn)
             .await
@@ -1352,7 +1352,7 @@ async fn sqlite_pruned_revocation_event_resumes_pending_archive_and_avoids_doubl
         .await
         .unwrap();
     let pruned_cmd_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM control_commands WHERE instr(safe_result, ?) > 0")
+        sqlx::query_scalar("SELECT COUNT(*) FROM control_commands WHERE operation_id = ?")
             .bind(&pending_op_id)
             .fetch_one(&mut *obs_conn)
             .await

@@ -671,17 +671,20 @@ CREATE TABLE control_commands (
     request_hash BLOB NOT NULL CHECK (length(request_hash)=32), target TEXT NOT NULL,
     expected INTEGER NOT NULL CHECK (expected>=0), result_revision INTEGER CHECK (result_revision>=0),
     state TEXT NOT NULL CHECK (state IN ('pending','committed')), safe_result TEXT CHECK (length(safe_result)<=65536),
-    expires_at INTEGER NOT NULL, PRIMARY KEY(owner,actor,command_key),
+    operation_id TEXT, expires_at INTEGER NOT NULL, PRIMARY KEY(owner,actor,command_key),
     CHECK (instr(owner,char(0))=0),
     CHECK (instr(actor,char(0))=0),
     CHECK (instr(command_key,char(0))=0),
     CHECK (instr(target,char(0))=0),
     CHECK (instr(state,char(0))=0),
     CHECK (instr(safe_result,char(0))=0),
+    CHECK (operation_id IS NULL OR instr(operation_id,char(0))=0),
     CHECK (coalesce(length(CAST(owner AS BLOB)),0) + coalesce(length(CAST(actor AS BLOB)),0) + coalesce(length(CAST(command_key AS BLOB)),0) <= 2048),
-    CHECK (coalesce(length(CAST(state AS BLOB)),0) + 8 <= 2048)
+    CHECK (coalesce(length(CAST(state AS BLOB)),0) + 8 + coalesce(length(CAST(owner AS BLOB)),0) + coalesce(length(CAST(actor AS BLOB)),0) + coalesce(length(CAST(command_key AS BLOB)),0) <= 2048),
+    CHECK (operation_id IS NULL OR coalesce(length(CAST(operation_id AS BLOB)),0) <= 2048)
 ) STRICT;
-CREATE INDEX command_pending ON control_commands(state,expires_at);
+CREATE INDEX command_pending ON control_commands(state,expires_at,owner,actor,command_key);
+CREATE INDEX command_operation_ref ON control_commands(operation_id) WHERE operation_id IS NOT NULL;
 CREATE TABLE control_operations (
     operation_id TEXT NOT NULL PRIMARY KEY, command_key TEXT NOT NULL UNIQUE,
     kind TEXT NOT NULL CHECK (kind IN ('create-space','lifecycle')), target_space TEXT NOT NULL,
@@ -698,9 +701,9 @@ CREATE TABLE control_operations (
     CHECK (instr(next_action,char(0))=0),
     CHECK (coalesce(length(CAST(operation_id AS BLOB)),0) <= 2048),
     CHECK (coalesce(length(CAST(command_key AS BLOB)),0) <= 2048),
-    CHECK (coalesce(length(CAST(state AS BLOB)),0) + 8 <= 2048)
+    CHECK (coalesce(length(CAST(state AS BLOB)),0) + 8 + coalesce(length(CAST(operation_id AS BLOB)),0) <= 2048)
 ) STRICT;
-CREATE INDEX operation_state_time ON control_operations(state,updated_at);
+CREATE INDEX operation_state_time ON control_operations(state,updated_at,operation_id);
 CREATE TABLE revocation_events (
     event_id TEXT NOT NULL PRIMARY KEY, selector TEXT NOT NULL CHECK (length(selector)<=4096), reason TEXT NOT NULL,
     authority_version INTEGER NOT NULL CHECK (authority_version>=0), committed_at INTEGER NOT NULL,

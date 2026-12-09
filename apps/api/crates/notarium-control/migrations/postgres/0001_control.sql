@@ -473,11 +473,13 @@ CREATE TABLE v1_control.control_commands (
     request_hash BYTEA NOT NULL CHECK (length(request_hash)=32), target TEXT COLLATE "C" NOT NULL,
     expected BIGINT NOT NULL CHECK (expected>=0), result_revision BIGINT CHECK (result_revision>=0),
     state TEXT COLLATE "C" NOT NULL CHECK (state IN ('pending','committed')), safe_result TEXT COLLATE "C" CHECK (length(safe_result)<=65536),
-    expires_at BIGINT NOT NULL, PRIMARY KEY(owner,actor,command_key),
+    operation_id TEXT COLLATE "C", expires_at BIGINT NOT NULL, PRIMARY KEY(owner,actor,command_key),
     CHECK (coalesce(octet_length(owner),0) + coalesce(octet_length(actor),0) + coalesce(octet_length(command_key),0) <= 2048),
-    CHECK (coalesce(octet_length(state),0) + 8 <= 2048)
+    CHECK (coalesce(octet_length(state),0) + 8 + coalesce(octet_length(owner),0) + coalesce(octet_length(actor),0) + coalesce(octet_length(command_key),0) <= 2048),
+    CHECK (operation_id IS NULL OR coalesce(octet_length(operation_id),0) <= 2048)
 );
-CREATE INDEX command_pending ON v1_control.control_commands(state,expires_at);
+CREATE INDEX command_pending ON v1_control.control_commands(state,expires_at,owner,actor,command_key);
+CREATE INDEX command_operation_ref ON v1_control.control_commands(operation_id) WHERE operation_id IS NOT NULL;
 CREATE TABLE v1_control.control_operations (
     operation_id TEXT COLLATE "C" NOT NULL PRIMARY KEY, command_key TEXT COLLATE "C" NOT NULL UNIQUE,
     kind TEXT COLLATE "C" NOT NULL CHECK (kind IN ('create-space','lifecycle')), target_space TEXT COLLATE "C" NOT NULL,
@@ -486,9 +488,9 @@ CREATE TABLE v1_control.control_operations (
     canonical_receipt TEXT COLLATE "C" CHECK (length(canonical_receipt)<=65536), next_action TEXT COLLATE "C" NOT NULL, updated_at BIGINT NOT NULL,
     CHECK (coalesce(octet_length(operation_id),0) <= 2048),
     CHECK (coalesce(octet_length(command_key),0) <= 2048),
-    CHECK (coalesce(octet_length(state),0) + 8 <= 2048)
+    CHECK (coalesce(octet_length(state),0) + 8 + coalesce(octet_length(operation_id),0) <= 2048)
 );
-CREATE INDEX operation_state_time ON v1_control.control_operations(state,updated_at);
+CREATE INDEX operation_state_time ON v1_control.control_operations(state,updated_at,operation_id);
 CREATE TABLE v1_control.revocation_events (
     event_id TEXT COLLATE "C" NOT NULL PRIMARY KEY, selector TEXT COLLATE "C" NOT NULL CHECK (length(selector)<=4096), reason TEXT COLLATE "C" NOT NULL,
     authority_version BIGINT NOT NULL CHECK (authority_version>=0), committed_at BIGINT NOT NULL,

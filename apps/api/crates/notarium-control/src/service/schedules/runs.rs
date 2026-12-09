@@ -298,10 +298,11 @@ impl ControlService {
                     let label: String = parse(&json(&reason)?)?;
                     let revision = next(row.revision)?;
                     let config_revision = next(row.config_revision)?;
+                    let updated_at = row.updated_at.max(now);
                     execute!(tx.inner_mut(),
                         "UPDATE agent_schedules SET paused_reason=$1,revision=$2,config_revision=$3,updated_at=$4 WHERE schedule_id=$5",
                         "UPDATE v1_control.agent_schedules SET paused_reason=$1,revision=$2,config_revision=$3,updated_at=$4 WHERE schedule_id=$5";
-                        label,revision,config_revision,now,request.schedule.as_str()
+                        label,revision,config_revision,updated_at,request.schedule.as_str()
                     )?;
                     let event = super::super::outbox::enqueue(
                         tx.inner_mut(), RevocationSelector::Schedule(request.schedule.clone()),
@@ -429,10 +430,11 @@ async fn advance(
     now: i64,
 ) -> Result<ControlRevision, PortError> {
     let revision = next(row.revision)?;
+    let updated_at = row.updated_at.max(now);
     execute!(tx,
         "UPDATE agent_schedules SET next_slot_utc_ms=$1,revision=$2,updated_at=$3 WHERE schedule_id=$4",
         "UPDATE v1_control.agent_schedules SET next_slot_utc_ms=$1,revision=$2,updated_at=$3 WHERE schedule_id=$4";
-        next_slot,revision,now,schedule.as_str()
+        next_slot,revision,updated_at,schedule.as_str()
     )?;
     Ok(ControlRevision::new(revision as u64)?)
 }
