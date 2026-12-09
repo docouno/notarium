@@ -675,7 +675,7 @@ impl LiveLifecycleFence {
         }
     }
 
-    fn record_retired_floor(&self, scope: &HistoryScope, floor: SpaceSeq) {
+    pub(crate) fn record_retired_floor(&self, scope: &HistoryScope, floor: SpaceSeq) {
         let mut floors = self
             .retired_floors
             .lock()
@@ -1196,20 +1196,22 @@ impl LiveWriteSet {
         state: &LiveState,
         windows: &[VisibilityWindow],
     ) -> Option<(VisibilityChanges, Option<SpaceSeq>)> {
+        if !state.readable {
+            return None;
+        }
         let matching = windows
             .iter()
             .find(|window| window.scope == state.record.scope);
         match matching {
             Some(window)
-                if state.readable
-                    && state.record.last_seq == window.after
+                if state.record.last_seq == window.after
                     && !window.changes.notes
                     && !window.changes.folders
                     && !window.changes.purges =>
             {
                 None
             }
-            Some(window) if state.readable && state.record.last_seq == window.after => {
+            Some(window) if state.record.last_seq == window.after => {
                 Some((window.changes, Some(window.through)))
             }
             _ => Some((VisibilityChanges::all(), None)),
@@ -1254,6 +1256,14 @@ impl LiveWriteSet {
             let Some(state) = guard.state_mut() else {
                 continue;
             };
+            // Once a LiveState has been invalidated (`!state.readable`), its
+            // dense lookup or private buffers may already be dropped (e.g.
+            // after a transient refresh failure, UnknownCommit drop, or failed
+            // re-admission seed). Never resurrect it via incremental refresh;
+            // require a full `admit_live_space` re-seed instead.
+            if !state.readable {
+                continue;
+            }
             if let Some(window) = windows
                 .iter()
                 .find(|window| window.scope == state.record.scope)
@@ -1277,18 +1287,6 @@ impl LiveWriteSet {
             let budget = source::internal_budget();
             let visibility =
                 source::refresh(store, state, &budget, changes, exact_through.is_none()).await;
-            if state.required_erasure_seq > SpaceSeq::ZERO {
-                store
-                    .inner
-                    .live_visibility
-                    .record_required_erasure_seq(&state.record.scope, state.required_erasure_seq);
-            }
-            if let Some(floor) = state.retired_before {
-                store
-                    .inner
-                    .live_visibility
-                    .record_retired_floor(&state.record.scope, floor);
-            }
             if let Err(error) = visibility {
                 state.readable = false;
                 state.lookup = None;
@@ -1691,8 +1689,25 @@ impl CanonicalStore {
             .lock_current_gate(&scope.space_id, &ctx.budget, deadline)
             .await?;
         if let Some(state) = guard.state() {
-            state.record.scope.check(scope)?;
-            if state.lookup_generation.is_some() || state.retired_before.is_some() {
+            if state.readable {
+                state.record.scope.check(scope)?;
+            } else if !fence.closed.load(Ordering::Acquire) {
+                let check_scope = scope.clone();
+                let check_budget = source::page_budget(&ctx.budget, deadline);
+                self.with_read_tx_budget(Some(&check_budget), move |tx| {
+                    Box::pin(async move {
+                        match crate::runtime::load_space_record(tx, &check_scope.space_id).await {
+                            Ok(record) => record.scope.check(&check_scope).map_err(PortError::from),
+                            Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(()),
+                            Err(err) => Err(err),
+                        }
+                    })
+                })
+                .await?;
+            }
+            if state.record.scope == *scope
+                && (state.lookup_generation.is_some() || state.retired_before.is_some())
+            {
                 fence
                     .suspended_watermarks
                     .lock()
@@ -1742,9 +1757,37 @@ impl CanonicalStore {
         let (gate, mut guard) = fence
             .lock_current_gate(&scope.space_id, &ctx.budget, deadline)
             .await?;
-        if let Some(state) = guard.state() {
+        if let Some(state) = guard.state()
+            && state.readable
+        {
             state.record.scope.check(scope)?;
         }
+        let drained_identity = if matches!(&self.inner.sql, SqlDriverState::Postgres { .. }) {
+            let check_budget = source::page_budget(&ctx.budget, deadline);
+            let identity = source::owner_identity(self, scope, &check_budget, false)
+                .await?
+                .ok_or_else(not_ready)?;
+            if identity.process != *fence.process {
+                return Err(not_ready());
+            }
+            Some(identity)
+        } else {
+            if guard.state().is_none_or(|state| !state.readable) {
+                let check_scope = scope.clone();
+                let check_budget = source::page_budget(&ctx.budget, deadline);
+                self.with_read_tx_budget(Some(&check_budget), move |tx| {
+                    Box::pin(async move {
+                        match crate::runtime::load_space_record(tx, &check_scope.space_id).await {
+                            Ok(record) => record.scope.check(&check_scope).map_err(PortError::from),
+                            Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(()),
+                            Err(err) => Err(err),
+                        }
+                    })
+                })
+                .await?;
+            }
+            None
+        };
         fence
             .required_erasure_seq
             .lock()
@@ -1769,21 +1812,12 @@ impl CanonicalStore {
             space: &scope.space_id,
             gate: &gate,
         };
-        let drained_identity = if matches!(&self.inner.sql, SqlDriverState::Postgres { .. }) {
-            let identity = source::owner_identity(self, scope, &ctx.budget, false)
-                .await?
-                .ok_or_else(not_ready)?;
-            if identity.process != *fence.process {
-                return Err(not_ready());
-            }
+        if let Some(identity) = &drained_identity {
             source::set_owner_phase(self, identity.clone(), "draining", &ctx.budget, deadline)
                 .await?;
             self.inner
                 .revoke_writer_epoch(&scope.space_id, identity.epoch);
-            Some(identity)
-        } else {
-            None
-        };
+        }
         drop(remove_gate);
         drop(guard);
         if let Some(identity) = drained_identity {

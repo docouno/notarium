@@ -450,28 +450,16 @@ pub(super) async fn exercise_restored_target(
             .await
             .is_err()
     );
-    tokio::time::timeout(Duration::from_secs(8), async {
-        loop {
-            match engine
-                .wait_for_projected(&replacement, cutoff, &budget())
-                .await
-            {
-                Ok(cut) => {
-                    assert_eq!(cut.projected_seq, cutoff);
-                    break;
-                }
-                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                    if diagnostic.reason
-                        == notarium_core::error::ValidationReason::HistoryIncarnationMismatch =>
-                {
-                    tokio::task::yield_now().await;
-                }
-                Err(error) => panic!("restored target failed to seed: {error:?}"),
-            }
-        }
-    })
+    let cut = tokio::time::timeout(
+        Duration::from_secs(8),
+        engine.wait_for_projected(&replacement, cutoff, &budget()),
+    )
     .await
-    .unwrap();
+    .unwrap()
+    .expect(
+        "valid post-restore incarnation must wait for handoff without HistoryIncarnationMismatch",
+    );
+    assert_eq!(cut.projected_seq, cutoff);
     assert_eq!(
         store.read_space(&source.space_id).await.unwrap().last_seq,
         appended.receipt.seq()

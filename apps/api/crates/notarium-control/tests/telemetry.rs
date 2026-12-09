@@ -8,7 +8,9 @@ use notarium_control::{
     store::TargetRecord,
 };
 use notarium_core::{
+    DomainError,
     auth::*,
+    error::{PortError, ValidationReason},
     ids::*,
     model::HistoryScope,
     ports::{control::*, *},
@@ -1345,34 +1347,183 @@ async fn cleanup_operational_tables(pg: bool) {
     );
 
     // Operation-backed command receipts (`create-space` / `change-space-lifecycle` /
-    // `create-account`) must fail closed on import validation when `operation_id` is None.
-    let missing_op_record = TargetRecord::ControlCommands {
-        owner: owner.to_string(),
-        actor: owner.to_string(),
-        command_key: CommandKey::from_bytes([99; 16]).to_string(),
-        request_hash: vec![9; 32],
-        target: "create-space".into(),
-        expected: 0,
-        result_revision: Some(1),
-        state: "committed".into(),
-        safe_result: Some("{}".into()),
-        operation_id: None,
-        expires_at: now + 60_000,
-    };
-    let import_res = fixture
-        .store
-        .import_target_batch(
-            MaintenanceContext {
-                authority: ServiceAuthority::admit(ServicePurpose::Restore),
-                budget: budget(),
-            },
-            &[missing_op_record],
-        )
+    // `create-account`) must fail closed on BOTH import validation (`operation_id`
+    // missing OR mismatched against `safe_result`) AND direct SQL `CHECK` constraints.
+    // Switch `v1_storage_epoch` back to `'migrating'` so `import_target_batch` actually
+    // reaches `TargetRecord::validate()` and SQL inserts (proven by positive controls).
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='migrating'")
         .await;
-    assert!(
-        import_res.is_err(),
-        "pg={pg}: operation-backed ControlCommands record without operation_id must fail import validation"
-    );
+    let restore_ctx = || MaintenanceContext {
+        authority: ServiceAuthority::admit(ServicePurpose::Restore),
+        budget: budget(),
+    };
+    let valid_space_op = RequestId::from_bytes([98; 16]);
+    let valid_life_op = RequestId::from_bytes([97; 16]);
+    let wrong_op = RequestId::from_bytes([96; 16]);
+    let create_space_result = serde_json::json!({
+        "value": {
+            "space": SpaceId::from_bytes([98; 16]).to_string(),
+            "operation": valid_space_op.to_string(),
+        },
+        "events": [],
+    })
+    .to_string();
+    let lifecycle_result = serde_json::json!({
+        "value": {
+            "operation": valid_life_op.to_string(),
+        },
+        "events": [],
+    })
+    .to_string();
+    let create_account_result = serde_json::json!({
+        "value": {
+            "id": created_user.id,
+            "username": "bob",
+            "email": "bob@example.test",
+            "display_name": "Bob",
+            "is_admin": false,
+            "disabled": false,
+            "personal_space": bob_space,
+            "revision": 0,
+        },
+        "events": [],
+    })
+    .to_string();
+
+    for (idx, (target, safe_res, valid_op)) in [
+        (
+            "create-space",
+            create_space_result.as_str(),
+            valid_space_op.to_string(),
+        ),
+        (
+            "change-space-lifecycle",
+            lifecycle_result.as_str(),
+            valid_life_op.to_string(),
+        ),
+        (
+            "create-account",
+            create_account_result.as_str(),
+            bob_op_id.clone(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key_missing = CommandKey::from_bytes([100 + idx as u8; 16]).to_string();
+        let missing_op_record = TargetRecord::ControlCommands {
+            owner: owner.to_string(),
+            actor: owner.to_string(),
+            command_key: key_missing.clone(),
+            request_hash: vec![9; 32],
+            target: target.into(),
+            expected: 0,
+            result_revision: Some(1),
+            state: "committed".into(),
+            safe_result: Some(safe_res.into()),
+            operation_id: None,
+            expires_at: now + 60_000,
+        };
+        let err = fixture
+            .store
+            .import_target_batch(restore_ctx(), &[missing_op_record])
+            .await
+            .expect_err("operation-backed record without operation_id must fail");
+        assert!(
+            matches!(
+                err,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::InvalidState
+            ),
+            "pg={pg}: missing operation_id on {target} must fail with InvalidState, got {err:?}"
+        );
+
+        let mismatched_op_record = TargetRecord::ControlCommands {
+            owner: owner.to_string(),
+            actor: owner.to_string(),
+            command_key: CommandKey::from_bytes([110 + idx as u8; 16]).to_string(),
+            request_hash: vec![9; 32],
+            target: target.into(),
+            expected: 0,
+            result_revision: Some(1),
+            state: "committed".into(),
+            safe_result: Some(safe_res.into()),
+            operation_id: Some(wrong_op.to_string()),
+            expires_at: now + 60_000,
+        };
+        let mismatch_err = fixture
+            .store
+            .import_target_batch(restore_ctx(), &[mismatched_op_record])
+            .await
+            .expect_err("operation-backed record with mismatched operation_id must fail");
+        assert!(
+            matches!(
+                mismatch_err,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::InvalidState
+            ),
+            "pg={pg}: mismatched operation_id on {target} must fail with InvalidState, got {mismatch_err:?}"
+        );
+
+        let valid_record = TargetRecord::ControlCommands {
+            owner: owner.to_string(),
+            actor: owner.to_string(),
+            command_key: CommandKey::from_bytes([120 + idx as u8; 16]).to_string(),
+            request_hash: vec![9; 32],
+            target: target.into(),
+            expected: 0,
+            result_revision: Some(1),
+            state: "committed".into(),
+            safe_result: Some(safe_res.into()),
+            operation_id: Some(valid_op),
+            expires_at: now + 60_000,
+        };
+        fixture
+            .store
+            .import_target_batch(restore_ctx(), &[valid_record])
+            .await
+            .unwrap_or_else(|e| {
+                panic!("pg={pg}: positive-control valid {target} import must succeed: {e:?}")
+            });
+
+        // Direct SQL INSERT bypassing `target.rs` must still be rejected by DB CHECK.
+        let sql_res = match &mut fixture.observer {
+            Observer::Sqlite(c) => sqlx::query(
+                "INSERT INTO control_commands(owner,actor,command_key,request_hash,target,expected,result_revision,state,safe_result,operation_id,expires_at) VALUES (?1,?1,?2,?3,?4,0,1,'committed',?5,NULL,?6)",
+            )
+            .bind(owner.as_str())
+            .bind(&key_missing)
+            .bind(&[9u8; 32][..])
+            .bind(target)
+            .bind(safe_res)
+            .bind(now + 60_000)
+            .execute(c)
+            .await
+            .map(|_| ()),
+            Observer::Postgres(c) => sqlx::query(
+                "INSERT INTO v1_control.control_commands(owner,actor,command_key,request_hash,target,expected,result_revision,state,safe_result,operation_id,expires_at) VALUES ($1,$1,$2,$3,$4,0,1,'committed',$5,NULL,$6)",
+            )
+            .bind(owner.as_str())
+            .bind(&key_missing)
+            .bind(&[9u8; 32][..])
+            .bind(target)
+            .bind(safe_res)
+            .bind(now + 60_000)
+            .execute(c)
+            .await
+            .map(|_| ()),
+        };
+        assert!(
+            sql_res.is_err(),
+            "pg={pg}: DB CHECK constraint must reject NULL operation_id on {target}"
+        );
+    }
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='ready'")
+        .await;
 
     drop(control);
     fixture.close().await;

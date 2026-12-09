@@ -20,6 +20,7 @@ mod passwords;
 mod pats;
 pub mod provider;
 mod provisioning;
+pub(crate) use provisioning::personal_space_operation_id;
 mod schedules;
 pub(crate) use schedules::validate_stored_calendar;
 #[cfg(test)]

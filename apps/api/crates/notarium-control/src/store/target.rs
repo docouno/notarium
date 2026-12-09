@@ -36,6 +36,58 @@ pub(crate) fn validate_index(bytes: usize) -> Result<(), PortError> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct OperationResultEnvelope {
+    value: OperationRefValue,
+}
+
+#[derive(Deserialize)]
+struct OperationRefValue {
+    operation: RequestId,
+}
+
+#[derive(Deserialize)]
+struct AccountResultEnvelope {
+    value: notarium_core::ports::AccountInfo,
+}
+
+fn validate_command_operation_ref(
+    target: &str,
+    operation_id: Option<&str>,
+    safe_result: Option<&str>,
+) -> Result<(), PortError> {
+    match target {
+        "create-space" | "change-space-lifecycle" => {
+            let op_id = operation_id.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            let expected = RequestId::parse(op_id)?;
+            let raw = safe_result.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            let parsed: OperationResultEnvelope =
+                serde_json::from_str(raw).map_err(|_| invalid(ValidationReason::InvalidState))?;
+            if parsed.value.operation != expected {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+        }
+        "create-account" => {
+            let op_id = operation_id.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            let expected = RequestId::parse(op_id)?;
+            let raw = safe_result.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            let parsed: AccountResultEnvelope =
+                serde_json::from_str(raw).map_err(|_| invalid(ValidationReason::InvalidState))?;
+            let space = parsed
+                .value
+                .personal_space
+                .as_ref()
+                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            let computed = crate::service::personal_space_operation_id(&parsed.value.id, space);
+            if computed != expected {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn hex12(value: &str) -> Result<usize, PortError> {
     let bytes = text_bytes(value)?;
     if value.len() != 12
@@ -1292,13 +1344,11 @@ target_tables! {
             command_key: String,
         ]
         indexes(|r| {
-            if matches!(
+            validate_command_operation_ref(
                 r.target.as_str(),
-                "create-space" | "change-space-lifecycle" | "create-account"
-            ) && r.operation_id.is_none()
-            {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
+                r.operation_id.as_deref(),
+                r.safe_result.as_deref(),
+            )?;
             validate_index(r.owner.len() + r.actor.len() + r.command_key.len())?;
             validate_index(r.state.len() + 8 + r.owner.len() + r.actor.len() + r.command_key.len())?;
             if let Some(op) = r.operation_id.as_deref() {

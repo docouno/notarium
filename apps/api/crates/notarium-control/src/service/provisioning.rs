@@ -97,6 +97,10 @@ fn instance_identity(user: &PrincipalId, space: &SpaceId) -> AccountCommandIdent
         expected: ControlRevision::ZERO,
     }
 }
+pub(crate) fn personal_space_operation_id(user: &PrincipalId, space: &SpaceId) -> RequestId {
+    operation_id(&identity(user, space))
+}
+
 fn operation_id(identity: &AccountCommandIdentity) -> RequestId {
     let bytes = token::digest(
         format!(
@@ -538,8 +542,11 @@ impl ControlService {
             .personal_space
             .as_ref()
             .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-        self.finish_space_operation(&budget, &operation_id(&identity(&saved.value.id, space)))
-            .await?;
+        self.finish_space_operation(
+            &budget,
+            &personal_space_operation_id(&saved.value.id, space),
+        )
+        .await?;
         Ok(ControlCommit {
             revision,
             value: saved.value,

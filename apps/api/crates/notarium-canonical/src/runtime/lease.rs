@@ -20,6 +20,7 @@ struct Attempt {
     abandoned: Cancellation,
     shutdown: Cancellation,
     committing: AtomicBool,
+    postgres: bool,
 }
 
 impl Attempt {
@@ -47,18 +48,30 @@ impl Attempt {
     }
 
     fn interruption(&self, cancelled: bool) -> PortError {
-        let effect = if self.committing.load(Ordering::Acquire) {
-            CommitEffect::Unknown
+        let (effect, retry, idempotent) = if self.committing.load(Ordering::Acquire) {
+            if self.postgres {
+                // On PostgreSQL, if COMMIT succeeds remotely and the connection drops
+                // before the ack arrives, `PendingWriterEpochGuard` drops without
+                // granting the epoch locally, so retrying the same epoch fails with
+                // `InvalidState`; callers must re-read `active_epoch` instead.
+                (CommitEffect::Unknown, RetryAdvice::Never, false)
+            } else {
+                (CommitEffect::Unknown, RetryAdvice::RetrySameCommand, true)
+            }
         } else {
-            CommitEffect::NotCommitted
+            (
+                CommitEffect::NotCommitted,
+                RetryAdvice::RetrySameCommand,
+                true,
+            )
         };
         let failure = OperationalFailure::new(
             crate::codec::diagnostic_digest("advance_space_lease", "interrupted"),
             effect,
-            RetryAdvice::RetrySameCommand,
-            true,
+            retry,
+            idempotent,
         )
-        .expect("a retry specifies the same history and epoch");
+        .expect("interrupted lease failure invariants");
         if cancelled {
             PortError::Cancelled(failure)
         } else {
@@ -93,6 +106,7 @@ impl CanonicalStore {
             abandoned: Cancellation::default(),
             shutdown: self.inner.backup_shutdown.clone(),
             committing: AtomicBool::new(false),
+            postgres: matches!(&self.inner.sql, SqlDriverState::Postgres { .. }),
         });
         attempt.check()?;
         let _abandon = CancelOnDrop(attempt.abandoned.clone());

@@ -900,13 +900,13 @@ async fn postgres_inflight_lease_commit_keeps_its_grant_with_the_initiator() {
         };
         tokio::select! {r = &mut running => panic!("expected blocked lease: {r:?}"), ()=blocked=>{} }
         cancel.cancel();
-        let expected = if in_commit {
-            CommitEffect::Unknown
+        let (expected_effect, expected_retry) = if in_commit {
+            (CommitEffect::Unknown, RetryAdvice::Never)
         } else {
-            CommitEffect::NotCommitted
+            (CommitEffect::NotCommitted, RetryAdvice::RetrySameCommand)
         };
         assert!(
-            matches!(tokio::time::timeout(Duration::from_secs(1), &mut running).await.unwrap(), Err(PortError::Cancelled(e)) if e.effect()==expected && e.retry()==RetryAdvice::RetrySameCommand)
+            matches!(tokio::time::timeout(Duration::from_secs(1), &mut running).await.unwrap(), Err(PortError::Cancelled(e)) if e.effect()==expected_effect && e.retry()==expected_retry)
         );
         if !in_commit {
             tokio::time::timeout(Duration::from_secs(2), async {

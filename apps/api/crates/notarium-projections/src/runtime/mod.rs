@@ -1205,7 +1205,22 @@ impl ProjectionEngine {
                 self.notify_discovery();
                 DomainError::validation(ValidationReason::NotReady)
             })?;
-        scope.check(&cut.cut.scope)?;
+        if cut.cut.scope != *scope {
+            match self.canonical.live_visibility_fence().space(scope) {
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch =>
+                {
+                    return Err(DomainError::validation(
+                        ValidationReason::HistoryIncarnationMismatch,
+                    )
+                    .into());
+                }
+                Ok(_) | Err(_) => {
+                    self.notify_discovery();
+                    return Err(DomainError::validation(ValidationReason::NotReady).into());
+                }
+            }
+        }
         let required_erasure = self
             .canonical
             .live_visibility_fence()
@@ -1405,6 +1420,7 @@ impl ProjectionEngine {
             if slot.is_detached() {
                 continue;
             }
+            let mut scope_mismatch = false;
             let publication_contended = match self.publication.try_read() {
                 Ok(_admission) => {
                     if self.admissions_permanently_closed() {
@@ -1417,8 +1433,11 @@ impl ProjectionEngine {
                             continue;
                         }
                         if let Some(cut) = slot.admitted_cut() {
-                            scope.check(&cut.cut.scope)?;
-                            if cut.cut.projected_seq >= required && !cut.base.repair_pending() {
+                            if cut.cut.scope != *scope {
+                                scope_mismatch = true;
+                            } else if cut.cut.projected_seq >= required
+                                && !cut.base.repair_pending()
+                            {
                                 return Ok(cut);
                             }
                         }
@@ -1427,14 +1446,66 @@ impl ProjectionEngine {
                 }
                 Err(_) => true,
             };
-            let remaining = maximum
+            let mut remaining = maximum
                 .min(budget.remaining)
                 .saturating_sub(started.elapsed());
             if remaining.is_zero() {
+                if scope_mismatch
+                    && matches!(
+                        self.canonical.live_visibility_fence().space(scope),
+                        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                            if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+                    )
+                {
+                    return Err(DomainError::validation(
+                        ValidationReason::HistoryIncarnationMismatch,
+                    )
+                    .into());
+                }
                 return Err(deadline_not_committed(
                     "projection_wait",
                     "projected cut unavailable",
                 ));
+            }
+            if scope_mismatch {
+                let verify_budget = CallBudget {
+                    remaining,
+                    ..budget.clone()
+                };
+                match self
+                    .canonical
+                    .live_visibility_fence()
+                    .read_verified_for_projection(scope, &verify_budget)
+                    .await
+                {
+                    Err(error)
+                        if matches!(
+                            &error,
+                            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+                        ) =>
+                    {
+                        return Err(error);
+                    }
+                    Err(error @ (PortError::Cancelled(_) | PortError::DeadlineExceeded(_))) => {
+                        return Err(error);
+                    }
+                    Ok(_) | Err(_) => {
+                        self.notify_discovery();
+                        if slot.is_detached() {
+                            continue;
+                        }
+                        remaining = maximum
+                            .min(budget.remaining)
+                            .saturating_sub(started.elapsed());
+                        if remaining.is_zero() {
+                            return Err(deadline_not_committed(
+                                "projection_wait",
+                                "projected cut unavailable",
+                            ));
+                        }
+                    }
+                }
             }
             tokio::select! {
                 _ = budget.cancellation.cancelled() => {

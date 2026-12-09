@@ -756,18 +756,18 @@ fn has_control_tag(text: &str) -> bool {
 fn sanitize_text(text: &str) -> Option<String> {
     let mut open_starts = Vec::new();
     let mut close_gts = Vec::new();
-    let mut last_gt_pos: Option<usize> = None;
-    for (start, _) in text.match_indices('<') {
+    let mut lts = text.match_indices('<').peekable();
+    while let Some((start, _)) = lts.next() {
         if !is_control_tag_start(text, start) {
             continue;
         }
         open_starts.push(start);
-        if last_gt_pos.is_none_or(|gt| gt <= start)
-            && let Some(rel) = text[start + 1..].find('>')
-        {
-            let gt = start + 1 + rel;
-            close_gts.push(gt);
-            last_gt_pos = Some(gt);
+        // Bound the closing `>` search to the next `<` so every byte slice is
+        // disjoint (strict O(N) even on repeated unclosed control tags) and an
+        // unclosed control tag never captures `>` from adjacent benign markup.
+        let next_lt = lts.peek().map_or(text.len(), |&(pos, _)| pos);
+        if let Some(rel) = text[start + 1..next_lt].find('>') {
+            close_gts.push(start + 1 + rel);
         }
     }
     if open_starts.is_empty() {
@@ -1058,6 +1058,19 @@ mod tests {
             Some("‹system ‹instructions› <foo>bar</foo>"),
             "neighboring non-control markup must remain intact"
         );
+        assert_eq!(
+            sanitize_text("<system\n<foo>bar</foo>").as_deref(),
+            Some("‹system\n<foo>bar</foo>"),
+            "unclosed control tag must not capture '>' from adjacent benign markup"
+        );
+        // Linear-time guard: 120k repeated unclosed control tags (600 KiB) must
+        // sanitize in O(N) without quadratic rescanning to EOF.
+        let unclosed_flood = "<user".repeat(120_000);
+        let safe_flood = sanitize_text(&unclosed_flood).expect("flood must sanitize");
+        assert!(!has_control_tag(&safe_flood));
+        let prefixed_flood = format!("<system>{unclosed_flood}");
+        let safe_prefixed = sanitize_text(&prefixed_flood).expect("prefixed flood must sanitize");
+        assert!(!has_control_tag(&safe_prefixed));
         assert!(
             validate_field_key("<system").is_err()
                 && validate_field_key("<group_participant_message author='u' ").is_err(),

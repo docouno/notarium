@@ -66,7 +66,7 @@ const FOLDER_PAGE: &str = "SELECT folder_id, parent_folder_id, lifecycle_state,
     write_lock_json IS NOT NULL, is_project <> 0 FROM folder_heads WHERE space_id=$1 AND folder_id>$2
     ORDER BY folder_id LIMIT $3";
 
-fn page_budget(budget: &CallBudget, deadline: tokio::time::Instant) -> CallBudget {
+pub(super) fn page_budget(budget: &CallBudget, deadline: tokio::time::Instant) -> CallBudget {
     CallBudget {
         remaining: deadline.saturating_duration_since(tokio::time::Instant::now()),
         ..budget.clone()
@@ -320,11 +320,21 @@ pub(super) async fn refresh(
     if let Some((purge_floor, redact_floor)) = patch.erasure_floors {
         if purge_floor > SpaceSeq::ZERO {
             state.retire_lookup_before(purge_floor);
+            store
+                .inner
+                .live_visibility
+                .record_retired_floor(&state.record.scope, purge_floor);
         }
         state.required_erasure_seq = state
             .required_erasure_seq
             .max(purge_floor)
             .max(redact_floor);
+        if state.required_erasure_seq > SpaceSeq::ZERO {
+            store
+                .inner
+                .live_visibility
+                .record_required_erasure_seq(&state.record.scope, state.required_erasure_seq);
+        }
     }
     apply_visibility_patch(state, patch)
 }

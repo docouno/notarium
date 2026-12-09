@@ -2801,17 +2801,30 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
         !retry_adv.is_finished(),
         "same-command advance_space_lease retry must park on PendingLocalGrant rather than failing InvalidState"
     );
-    let short_budget = notarium_core::ports::CallBudget {
+    let timeout_store = store_a.clone();
+    let timeout_scope = scope.clone();
+    let timeout_budget = notarium_core::ports::CallBudget {
         request: RequestId::from_bytes([0xE4; 16]),
         cancellation: Cancellation::default(),
-        remaining: Duration::from_millis(25),
+        remaining: Duration::from_millis(200),
     };
-    let timeout_err = store_a
-        .owns_space_writer_lease(Some(&short_budget), &scope)
-        .await
-        .expect_err(
-            "short-budget owns_space_writer_lease while PendingLocalGrant is held must time out",
+    let timeout_task = tokio::spawn(async move {
+        timeout_store
+            .owns_space_writer_lease(Some(&timeout_budget), &timeout_scope)
+            .await
+    });
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while store_a.pending_writer_waiters() < 3 {
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "expected timeout_task to park in PendingLocalGrant wait loop, saw {}",
+            store_a.pending_writer_waiters()
         );
+        tokio::task::yield_now().await;
+    }
+    let timeout_err = timeout_task.await.unwrap().expect_err(
+        "short-budget owns_space_writer_lease while PendingLocalGrant is held must time out",
+    );
     assert!(
         matches!(timeout_err, PortError::DeadlineExceeded(_)),
         "expected DeadlineExceeded while awaiting PendingLocalGrant, got {timeout_err:?}"
@@ -3402,5 +3415,194 @@ async fn stale_room_actor_shuts_down_on_active_space_and_concurrent_fenced_recov
     );
 
     drop((c2, c3, hub, hub2));
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn room_apply_command_unknown_commit_does_not_retry_after_cancel_or_deadline() {
+    struct AllowLease;
+    impl notarium_core::ports::RevocationLease for AllowLease {
+        fn check(&self) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+
+    let (_root, store, runtime, hub, owner) =
+        open_sqlite_env("room-unknown-no-retry", CollabConfig::default()).await;
+
+    // Case 1: Caller cancels while first commit is paused in SQL; first attempt
+    // rolls back with CommitEffect::Unknown, and Room::apply_command must NOT
+    // issue a second write after caller cancellation.
+    {
+        let note = create_note(&store, &owner, 241, "Cancel base.\n", None)
+            .await
+            .note;
+        let (_client, _) = synced_client(&hub, &owner, &note, 9101).await;
+        let base_text = note_head(&store, &owner, &note).await.1;
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let faults = store.writer_faults().unwrap();
+        *faults.active_sql_pause_once.lock().unwrap() =
+            Some(notarium_canonical::writer::ActiveSqlPauseGate {
+                entered: entered_tx,
+                release: release_rx,
+            });
+        faults
+            .rollback_commit_response_once
+            .store(true, Ordering::SeqCst);
+
+        let session_owner = session_role_context(
+            owner.scope(),
+            241,
+            owner.auth().principal().clone(),
+            SpaceRole::Owner,
+            AuthSessionId::from_bytes([0xD1; 16]),
+        );
+        let cancel = Cancellation::default();
+        let mut cancel_budget = session_owner.budget.clone();
+        cancel_budget.cancellation = cancel.clone();
+        let acct =
+            notarium_core::ports::AccountContext::new(session_owner.auth().clone(), cancel_budget);
+        let cancel_ctx = session_owner
+            .with_canonical_effect(
+                &acct,
+                notarium_core::ports::AuthorityGuard::new(
+                    Cancellation::default(),
+                    None,
+                    Arc::new(AllowLease),
+                ),
+            )
+            .unwrap();
+        let cmd = edit(
+            &owner,
+            &note,
+            &base_text,
+            CarrierEditOrigin::Body,
+            base_text.len(),
+            base_text.len(),
+            "MustNotRetryAfterCancel.\n",
+        );
+        let edit_store = store.clone();
+        let edit_task = tokio::spawn(async move { edit_store.edit_note(cancel_ctx, cmd).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("first intercepted edit must reach active SQL pause")
+            .expect("pause gate entered sender");
+        cancel.cancel();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), edit_task)
+            .await
+            .expect("cancelled edit must return without retrying")
+            .unwrap()
+            .expect_err("cancelled intercepted edit must fail with CommitEffect::Unknown");
+        assert!(
+            matches!(
+                err,
+                PortError::Unavailable(ref f)
+                    | PortError::Cancelled(ref f)
+                    | PortError::DeadlineExceeded(ref f)
+                    if f.effect() == notarium_core::error::CommitEffect::Unknown
+            ),
+            "expected Unknown commit outcome on cancel, got {err:?}"
+        );
+
+        let _ = release_tx.send(());
+        // Flush the writer actor queue so any rolled-back batch (and any illegal retry)
+        // finishes before inspecting canonical note_head.
+        let _ = create_note(&store, &owner, 243, "Barrier cancel.\n", None).await;
+        let head_after = note_head(&store, &owner, &note).await.1;
+        assert!(
+            !head_after.contains("MustNotRetryAfterCancel"),
+            "Room::apply_command must not retry a cancelled mutation after CommitEffect::Unknown: {head_after:?}"
+        );
+    }
+
+    // Case 2: Caller deadline expires while first commit is paused in SQL; first
+    // attempt rolls back with CommitEffect::Unknown, and Room::apply_command must
+    // NOT issue a second write with a fresh room budget.
+    {
+        let note = create_note(&store, &owner, 242, "Deadline base.\n", None)
+            .await
+            .note;
+        let (_client, _) = synced_client(&hub, &owner, &note, 9102).await;
+        let base_text = note_head(&store, &owner, &note).await.1;
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let faults = store.writer_faults().unwrap();
+        *faults.active_sql_pause_once.lock().unwrap() =
+            Some(notarium_canonical::writer::ActiveSqlPauseGate {
+                entered: entered_tx,
+                release: release_rx,
+            });
+        faults
+            .rollback_commit_response_once
+            .store(true, Ordering::SeqCst);
+
+        let session_owner = session_role_context(
+            owner.scope(),
+            242,
+            owner.auth().principal().clone(),
+            SpaceRole::Owner,
+            AuthSessionId::from_bytes([0xD2; 16]),
+        );
+        let mut short_budget = session_owner.budget.clone();
+        short_budget.remaining = Duration::from_millis(80);
+        let acct =
+            notarium_core::ports::AccountContext::new(session_owner.auth().clone(), short_budget);
+        let short_ctx = session_owner
+            .with_canonical_effect(
+                &acct,
+                notarium_core::ports::AuthorityGuard::new(
+                    Cancellation::default(),
+                    None,
+                    Arc::new(AllowLease),
+                ),
+            )
+            .unwrap();
+        let cmd = edit(
+            &owner,
+            &note,
+            &base_text,
+            CarrierEditOrigin::Body,
+            base_text.len(),
+            base_text.len(),
+            "MustNotRetryAfterDeadline.\n",
+        );
+        let edit_store = store.clone();
+        let edit_task = tokio::spawn(async move { edit_store.edit_note(short_ctx, cmd).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("first intercepted edit must reach active SQL pause")
+            .expect("pause gate entered sender");
+
+        let err = tokio::time::timeout(Duration::from_secs(5), edit_task)
+            .await
+            .expect("expired edit must return without retrying")
+            .unwrap()
+            .expect_err("expired intercepted edit must fail with CommitEffect::Unknown");
+        assert!(
+            matches!(
+                err,
+                PortError::Unavailable(ref f)
+                    | PortError::DeadlineExceeded(ref f)
+                    if f.effect() == notarium_core::error::CommitEffect::Unknown
+            ),
+            "expected Unknown commit outcome on deadline expiry, got {err:?}"
+        );
+
+        let _ = release_tx.send(());
+        let _ = create_note(&store, &owner, 244, "Barrier deadline.\n", None).await;
+        let head_after = note_head(&store, &owner, &note).await.1;
+        assert!(
+            !head_after.contains("MustNotRetryAfterDeadline"),
+            "Room::apply_command must not retry an expired mutation after CommitEffect::Unknown: {head_after:?}"
+        );
+    }
+
+    hub.shutdown(&budget()).await.unwrap();
     runtime.shutdown().await.unwrap();
 }
