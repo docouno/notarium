@@ -481,17 +481,21 @@ impl ControlService {
     ) -> Result<(), PortError> {
         for event in events {
             if !already_delivered.contains(event) {
-                self.flush_event(budget, event).await?;
+                let _ = self.flush_event(budget, event).await?;
             }
         }
         Ok(())
     }
 
+    /// Flushes a single committed revocation event if it has not yet been
+    /// delivered. Returns `Ok(true)` only when this call actually delivered
+    /// the event locally, or `Ok(false)` when it was already delivered (or
+    /// pruned after prior delivery by telemetry retention cleanup).
     pub(super) async fn flush_event(
         &self,
         budget: &OperationBudget,
         id: &RequestId,
-    ) -> Result<(), PortError> {
+    ) -> Result<bool, PortError> {
         let mut read_tx = self
             .store
             .read(budget.clone())
@@ -505,7 +509,7 @@ impl ControlService {
         let event = budget
             .run(
                 async {
-                    rows!(read_tx.inner_mut(), RevocationEventsRow, fetch_one,
+                    rows!(read_tx.inner_mut(), RevocationEventsRow, fetch_optional,
                         "SELECT * FROM revocation_events WHERE event_id=$1",
                         "SELECT * FROM v1_control.revocation_events WHERE event_id=$1";
                         id.as_str())
@@ -520,8 +524,11 @@ impl ControlService {
                 )
             })?;
         let _ = budget.run(read_tx.finish(), CommitEffect::Unknown).await;
+        let Some(event) = event else {
+            return Ok(false);
+        };
         if event.delivered_at.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let permit = budget
             .run(
@@ -570,6 +577,57 @@ impl ControlService {
             })
     }
 
+    /// Drives local revocation subscribers under the `outbox_delivery`
+    /// concurrency gate without mutating `revocation_events` (used when
+    /// replaying or resuming a pending archive whose outbox row already had
+    /// `delivered_at` stamped or was pruned after prior delivery).
+    pub(super) async fn redrive_local_revocation(
+        &self,
+        budget: &OperationBudget,
+        request: RequestId,
+        selector: RevocationSelector,
+        authority_version: u64,
+        reason: RevocationReason,
+    ) -> Result<(), PortError> {
+        let _permit = budget
+            .run(
+                async {
+                    Arc::clone(&self.outbox_delivery)
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| {
+                            unavailable(
+                                "control revocation delivery gate closed",
+                                CommitEffect::Unknown,
+                            )
+                        })
+                },
+                CommitEffect::Unknown,
+            )
+            .await
+            .map_err(|_: PortError| {
+                unavailable(
+                    "control committed revocation pending",
+                    CommitEffect::Unknown,
+                )
+            })?;
+        budget
+            .run(
+                self.revoker.revoke(
+                    MaintenanceContext {
+                        authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+                        budget: budget.context(request),
+                    },
+                    selector,
+                    authority_version,
+                    reason,
+                ),
+                CommitEffect::Unknown,
+            )
+            .await
+            .map_err(|_| unavailable("control revocation delivery", CommitEffect::Unknown))
+    }
+
     pub async fn drain_revocations(
         &self,
         ctx: MaintenanceContext,
@@ -616,7 +674,9 @@ impl ControlService {
         budget: &OperationBudget,
         event: RevocationEventsRow,
     ) -> Result<(), PortError> {
-        deliver_revocation_parts(&self.store, &self.revoker, &self.clock, budget, event).await
+        let _ = deliver_revocation_parts(&self.store, &self.revoker, &self.clock, budget, event)
+            .await?;
+        Ok(())
     }
 }
 
@@ -626,7 +686,7 @@ async fn deliver_revocation_parts(
     clock: &Arc<dyn super::ControlClock>,
     budget: &OperationBudget,
     event: RevocationEventsRow,
-) -> Result<(), PortError> {
+) -> Result<bool, PortError> {
     let (event_id, request, selector, authority_version, reason) = decode_event(event)?;
     let mut tx = store.write(budget.clone()).await?;
     let changed = budget
@@ -642,7 +702,7 @@ async fn deliver_revocation_parts(
         .await?;
     budget.commit_tx(tx).await?;
     if changed == 0 {
-        return Ok(());
+        return Ok(false);
     }
     budget
         .run(
@@ -678,7 +738,7 @@ async fn deliver_revocation_parts(
     }
     .await
     .map_err(|err| unknown_after_revocation(err, "control revocation mark delivered"))?;
-    Ok(())
+    Ok(true)
 }
 
 fn unknown_after_revocation(error: PortError, label: &'static str) -> PortError {

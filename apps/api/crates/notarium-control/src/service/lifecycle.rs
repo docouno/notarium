@@ -199,24 +199,18 @@ impl ControlService {
             if row.state=="committed" {
                 return self.load_space_receipt(budget, id, &pending.scope.space_id, row.canonical_receipt.as_deref()).await;
             }
-            self.flush_event(budget,&pending.event).await?;
-            if pending.lifecycle == SpaceLifecycle::Archived && !delivered_locally {
+            let flushed_now = self.flush_event(budget, &pending.event).await?;
+            if pending.lifecycle == SpaceLifecycle::Archived && !delivered_locally && !flushed_now {
                 let authority_version = u64::try_from(pending.epoch)
                     .map_err(|_| invalid(ValidationReason::InvalidState))?;
-                budget
-                    .run(
-                        self.revoker.revoke(
-                            MaintenanceContext {
-                                authority: ServiceAuthority::admit(ServicePurpose::Revocation),
-                                budget: budget.context(pending.event.clone()),
-                            },
-                            RevocationSelector::Space(pending.scope.space_id.clone()),
-                            authority_version,
-                            RevocationReason::SpaceClosed,
-                        ),
-                        CommitEffect::Unknown,
-                    )
-                    .await?;
+                self.redrive_local_revocation(
+                    budget,
+                    pending.event.clone(),
+                    RevocationSelector::Space(pending.scope.space_id.clone()),
+                    authority_version,
+                    RevocationReason::SpaceClosed,
+                )
+                .await?;
             }
             let identity=AccountCommandIdentity{owner:pending.owner.clone(),actor:pending.owner,key:pending.key,hash:pending.hash,expected:pending.expected};
             let result=budget.run(self.catalog.change_lifecycle(budget.context(id.clone()),identity,pending.scope.clone(),pending.lifecycle),CommitEffect::Unknown).await?;

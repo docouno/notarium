@@ -779,6 +779,10 @@ CREATE TABLE IF NOT EXISTS collab_sessions (
     FOREIGN KEY (space_id, note_id) REFERENCES note_heads (space_id, note_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_collab_sessions_unclosed
+    ON collab_sessions (space_id, room_state, note_id)
+    WHERE room_state <> 'closed';
+
 CREATE TABLE IF NOT EXISTS collab_update_log (
     space_id TEXT NOT NULL,
     note_id TEXT NOT NULL,

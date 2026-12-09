@@ -730,7 +730,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("updated_seq", Int, false),
             col("yrs_snapshot_blob", Bytes, true),
         ],
-        indexes: &[],
+        indexes: &["idx_collab_sessions_unclosed"],
         history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {

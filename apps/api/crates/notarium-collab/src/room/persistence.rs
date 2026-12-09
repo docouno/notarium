@@ -369,11 +369,44 @@ async fn fence(
         .map(|_| ())
 }
 
+#[cfg(test)]
+pub(crate) type BeforeRecoverCloseHook =
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync;
+
 pub(crate) async fn recover_fenced(
     store: &CanonicalStore,
     budget: &CallBudget,
     scope: &HistoryScope,
     note: &NoteId,
+) -> Result<bool, PortError> {
+    recover_fenced_inner(
+        store,
+        budget,
+        scope,
+        note,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn recover_fenced_with_hook(
+    store: &CanonicalStore,
+    budget: &CallBudget,
+    scope: &HistoryScope,
+    note: &NoteId,
+    before_close: Option<&BeforeRecoverCloseHook>,
+) -> Result<bool, PortError> {
+    recover_fenced_inner(store, budget, scope, note, before_close).await
+}
+
+async fn recover_fenced_inner(
+    store: &CanonicalStore,
+    budget: &CallBudget,
+    scope: &HistoryScope,
+    note: &NoteId,
+    #[cfg(test)] before_close: Option<&BeforeRecoverCloseHook>,
 ) -> Result<bool, PortError> {
     let authority = ServiceAuthority::admit(ServicePurpose::CollabRecovery);
     let Some(input) = store
@@ -407,6 +440,10 @@ pub(crate) async fn recover_fenced(
     }
     let final_carrier = carrier.materialize(&replay.final_body, &replay.final_overrides)?;
     let same = carrier.matches_base(&final_carrier);
+    #[cfg(test)]
+    if let Some(hook) = before_close {
+        hook().await;
+    }
     match Box::pin(store.close_collab_session(
         budget,
         CloseCollabSession {
@@ -442,8 +479,12 @@ pub(crate) async fn recover_fenced(
                 },
             ),
         ) => {
-            if !store.owns_space_writer_lease(Some(budget), scope).await? {
-                return Ok(false);
+            match store.owns_space_writer_lease(Some(budget), scope).await {
+                Ok(true) => {}
+                Ok(false) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                    return Ok(false);
+                }
+                Err(lease_err) => return Err(lease_err),
             }
             match Box::pin(store.read_collab_session_after_transition(budget, scope, note)).await {
                 Ok(None) | Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(false),

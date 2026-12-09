@@ -955,7 +955,7 @@ impl ControlService {
         },CommitEffect::NotCommitted).await?;
         self.commit_revocations(tx, &budget, &enqueued).await?;
         if enqueued.is_empty() {
-            self.flush_event(&budget, &event).await?;
+            let _ = self.flush_event(&budget, &event).await?;
         }
         Ok(())
     }

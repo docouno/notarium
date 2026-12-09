@@ -469,7 +469,7 @@ impl ControlService {
                 return Err(invalid(ValidationReason::InvalidState));
             }
             for event in &saved.events {
-                self.flush_event(&budget, event).await?;
+                let _ = self.flush_event(&budget, event).await?;
             }
             Ok(ControlCommit {
                 revision,

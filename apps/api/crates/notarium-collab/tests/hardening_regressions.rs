@@ -2541,7 +2541,15 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
     }
 
     let n1 = create_note(&store_a, &owner, 211, "Note1.\n", parent.clone()).await;
-    let n2 = create_note(&store_a, &owner, 212, "Note2.\n", parent).await;
+    let n2 = create_note(&store_a, &owner, 212, "Note2.\n", parent.clone()).await;
+    let n3 = create_note(&store_a, &owner, 213, "Note3.\n", parent.clone()).await;
+    let n4 = create_note(&store_a, &owner, 214, "Note4.\n", parent).await;
+    let other_editor = context(
+        &scope,
+        PrincipalId::from_bytes([55; 16]),
+        SpaceRole::Editor,
+        None,
+    );
 
     // 1. Open n1 on A (A's RoomFenceTable has active=true) and broadcast across
     //    two split-session peers using PG single-statement autocommit CTE.
@@ -2595,11 +2603,22 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
         "Note1.\nFromA.\n"
     );
 
-    // Open n2 on B (PG lease_epoch = 1, strictly lower than A's local fence epoch 5!)
-    // and write confirmed WAL, leaving n2 active when A takes back over.
+    // Open n2 (owner) and n3 (other_editor) on hub_b, plus n4 on a second hub
+    // `hub_b_close` backed by `store_b`, all with confirmed WAL so when A takes
+    // back over we can verify `Logout`, `shutdown`, and `SpaceClosed` on a
+    // superseded PG pod against genuinely LIVE room actors.
+    let hub_b_close = CollabHub::new(store_b.clone(), CollabConfig::default()).unwrap();
     let (mut b_n2, _) = synced_client(&hub_b, &owner, &n2.note, 3020).await;
     b_n2.send_update(&b_n2.append("FromB.\n")).await;
     b_n2.ack().await;
+    let (mut b_n3, _) = synced_client(&hub_b, &other_editor, &n3.note, 3021).await;
+    b_n3.send_update(&b_n3.append("FromB3.\n")).await;
+    b_n3.ack().await;
+    let (mut b_n4, _) = synced_client(&hub_b_close, &owner, &n4.note, 3022).await;
+    b_n4.send_update(&b_n4.append("FromB4.\n")).await;
+    b_n4.ack().await;
+    assert_eq!(hub_b.active_room_count(), 2);
+    assert_eq!(hub_b_close.active_room_count(), 1);
 
     // 3. Mode 1A & 1B: Runtime A takes back Space lease (epoch 3):
     //    - n1 was active on A earlier, now closed on PG -> A must clear stale active=true!
@@ -2616,10 +2635,14 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
         .unwrap();
     wait_until(async || hub_a.active_room_count() == 0).await;
 
+    assert!(store_a.owns_space_writer_lease(None, &scope).await.unwrap());
+    assert!(!store_b.owns_space_writer_lease(None, &scope).await.unwrap());
+
     // Superseded PG pod B no longer holds the Space writer lease (epoch 2 < 3)
-    // while `n2` is still `Fenced` and B still has `b_n2` open in memory.
-    // Revocations (`Logout` and `SpaceClosed`) delivered to pod B must NOT fail
-    // with `InvalidAuthority` (which would crash-loop the PG revocation listener).
+    // while `n2`/`n3`/`n4` are `Fenced` in PG and B still holds live room actors.
+    // 1. `Logout` on `owner` evicts `b_n2` without `InvalidAuthority`, leaving
+    //    `b_n3` alive on `hub_b` (`active_room_count() == 1`).
+    assert_eq!(hub_b.active_room_count(), 2);
     hub_b
         .revoke(
             &maintenance_ctx(ServicePurpose::Revocation),
@@ -2629,7 +2652,15 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
         )
         .await
         .expect("superseded PG pod must handle Logout revocation without InvalidAuthority");
-    hub_b
+    assert_eq!(
+        hub_b.active_room_count(),
+        1,
+        "b_n3 (distinct principal) must remain live on hub_b right before hub_b.shutdown()"
+    );
+    // 2. `SpaceClosed` on superseded `hub_b_close` with live `b_n4` must reconcile
+    //    both the live actor and `list_fenced_collab_sessions` without `InvalidAuthority`.
+    assert_eq!(hub_b_close.active_room_count(), 1);
+    hub_b_close
         .revoke(
             &maintenance_ctx(ServicePurpose::Revocation),
             &notarium_core::ports::RevocationSelector::Space(scope.space_id.clone()),
@@ -2638,6 +2669,13 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
         )
         .await
         .expect("superseded PG pod must handle SpaceClosed revocation without InvalidAuthority");
+    assert_eq!(hub_b_close.active_room_count(), 0);
+    // 3. `hub_b.shutdown()` while `b_n3` is genuinely live must reconcile it cleanly.
+    hub_b
+        .shutdown(&budget())
+        .await
+        .expect("superseded PG pod with live stale room must shut down cleanly on first call");
+    assert_eq!(hub_b.active_room_count(), 0);
 
     // Mode 1A check: direct edit_note on n1 via store_a succeeds without stale active block!
     let n1_cur = note_head(&store_a, &owner, &n1.note).await.1;
@@ -2656,7 +2694,7 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
         "Note1.\nFromA.\nAfterTakeover.\n"
     );
 
-    // Mode 1B check: n2 is marked fenced on A and recovery settles B's WAL.
+    // Mode 1B check: n2/n3/n4 are marked fenced on A and recovery settles all WAL edits.
     assert!(
         store_a
             .room_fences()
@@ -2667,19 +2705,24 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
         .recover_fenced_rooms(&maintenance_ctx(ServicePurpose::CollabRecovery), &scope)
         .await
         .unwrap();
-    assert_eq!(rec_a, 1);
+    assert_eq!(rec_a, 3);
     assert_eq!(
         note_head(&store_a, &owner, &n2.note).await.1,
         "Note2.\nFromB.\n"
     );
+    assert_eq!(
+        note_head(&store_a, &owner, &n3.note).await.1,
+        "Note3.\nFromB3.\n"
+    );
+    assert_eq!(
+        note_head(&store_a, &owner, &n4.note).await.1,
+        "Note4.\nFromB4.\n"
+    );
 
-    drop(b_n2);
+    drop((b_n2, b_n3, b_n4));
     hub_a.shutdown(&budget()).await.unwrap();
-    hub_b
-        .shutdown(&budget())
-        .await
-        .expect("superseded PG pod must shut down cleanly on first call");
-    drop((hub_a, hub_b));
+    hub_b_close.shutdown(&budget()).await.unwrap();
+    drop((hub_a, hub_b, hub_b_close));
     runtime_a.shutdown().await.unwrap();
     runtime_b.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
@@ -3120,54 +3163,47 @@ async fn stale_room_actor_shuts_down_on_active_space_and_concurrent_fenced_recov
         CollabConfig::default(),
     )
     .await;
-    let seed_active = create_note(&store, &owner, 42, "Active note.\n", None).await;
     let seed_reactivated = create_note(&store, &owner, 43, "Reactivated note.\n", None).await;
-    let (mut c1, _) = synced_client(&hub, &owner, &seed_active.note, 3411).await;
-    c1.send_update(&c1.append("Edit 1.\n")).await;
-    c1.ack().await;
     let (mut c2, _) = synced_client(&hub, &owner, &seed_reactivated.note, 3412).await;
     c2.send_update(&c2.append("Edit 2.\n")).await;
     c2.ack().await;
 
-    // Remotely fence + close both rooms, then archive and reactivate the Space so
-    // `hub` holds stale actors on an `Active` Space (returning `InvalidState`).
-    for note_id in [&seed_active.note, &seed_reactivated.note] {
-        let snap = store
-            .read_collab_session(None, owner.scope(), note_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let fenced = store
-            .fence_collab_session(
-                &budget(),
-                notarium_canonical::FenceCollabSession {
-                    scope: owner.scope().clone(),
-                    note: note_id.clone(),
-                    owner_id: snap.session.owner_id.clone().unwrap(),
-                    expected_lease: snap.session.lease_epoch,
-                    expected_lineage: snap.session.lineage_epoch,
-                },
-            )
-            .await
-            .unwrap();
-        store
-            .close_collab_session(
-                &budget(),
-                notarium_canonical::CloseCollabSession {
-                    scope: owner.scope().clone(),
-                    note: note_id.clone(),
-                    owner_id: None,
-                    expected_lease: fenced.lease_epoch,
-                    expected_lineage: fenced.lineage_epoch,
-                    final_yrs_snapshot: snap.session.yrs_snapshot_blob.clone(),
-                    compacted_through_update_seq: Some(0),
-                    carrier_settlement: None,
-                    unchanged_carrier_digest: None,
-                },
-            )
-            .await
-            .unwrap();
-    }
+    // Remotely fence + close the room, then archive and reactivate the Space.
+    let snap = store
+        .read_collab_session(None, owner.scope(), &seed_reactivated.note)
+        .await
+        .unwrap()
+        .unwrap();
+    let fenced = store
+        .fence_collab_session(
+            &budget(),
+            notarium_canonical::FenceCollabSession {
+                scope: owner.scope().clone(),
+                note: seed_reactivated.note.clone(),
+                owner_id: snap.session.owner_id.clone().unwrap(),
+                expected_lease: snap.session.lease_epoch,
+                expected_lineage: snap.session.lineage_epoch,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .close_collab_session(
+            &budget(),
+            notarium_canonical::CloseCollabSession {
+                scope: owner.scope().clone(),
+                note: seed_reactivated.note.clone(),
+                owner_id: None,
+                expected_lease: fenced.lease_epoch,
+                expected_lineage: fenced.lineage_epoch,
+                final_yrs_snapshot: snap.session.yrs_snapshot_blob.clone(),
+                compacted_through_update_seq: Some(0),
+                carrier_settlement: None,
+                unchanged_carrier_digest: None,
+            },
+        )
+        .await
+        .unwrap();
     store
         .change_lifecycle(
             budget(),
@@ -3235,6 +3271,11 @@ async fn stale_room_actor_shuts_down_on_active_space_and_concurrent_fenced_recov
         "concurrent recover_fenced_rooms must converge cleanly without error: r1={r1:?}, r2={r2:?}"
     );
     assert_eq!(
+        r1.unwrap() + r2.unwrap(),
+        1,
+        "exactly one concurrent caller must recover the fenced room"
+    );
+    assert_eq!(
         note_head(&store, &owner, &seed_race.note).await.1,
         "Race base.\nRace edit.\n"
     );
@@ -3248,6 +3289,6 @@ async fn stale_room_actor_shuts_down_on_active_space_and_concurrent_fenced_recov
         "stale actor on hub2 after remote fence+recovery must shut down cleanly on first call",
     );
 
-    drop((c1, c2, c3, hub, hub2));
+    drop((c2, c3, hub, hub2));
     runtime.shutdown().await.unwrap();
 }

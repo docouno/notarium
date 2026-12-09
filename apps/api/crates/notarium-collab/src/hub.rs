@@ -161,6 +161,8 @@ pub(crate) struct HubInner {
     admit_error_for_test: Mutex<Option<PortError>>,
     #[cfg(test)]
     on_unsettled_slot_locked_for_test: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    on_before_recover_close_for_test: Mutex<Option<Arc<crate::room::BeforeRecoverCloseHook>>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -250,6 +252,8 @@ impl CollabHub {
             admit_error_for_test: Mutex::default(),
             #[cfg(test)]
             on_unsettled_slot_locked_for_test: Mutex::default(),
+            #[cfg(test)]
+            on_before_recover_close_for_test: Mutex::default(),
         });
         if let Some(signals) = signals {
             runtime.spawn(watch_storage(
@@ -518,7 +522,6 @@ impl CollabHub {
                     return Err(upgrade_effect_unknown(error));
                 }
             }
-            self.0.clear_unsettled(&scope, &note);
         }
         self.0.shutdown.cancel();
         Ok(())
@@ -620,7 +623,8 @@ impl CollabHub {
                 let mut budget = budget.clone();
                 budget.remaining = deadline.saturating_duration_since(Instant::now());
                 let _held = lock_slot(&slot, &budget).await?;
-                recovered += usize::from(self.0.recover_fenced_room(&budget, scope, &note).await?);
+                recovered +=
+                    usize::from(Box::pin(self.0.recover_fenced_room(&budget, scope, &note)).await?);
             }
         }
     }
@@ -1433,7 +1437,22 @@ impl HubInner {
         scope: &HistoryScope,
         note: &NoteId,
     ) -> Result<bool, PortError> {
-        match recover_fenced(&self.store, budget, scope, note).await {
+        #[cfg(test)]
+        let before_close = self
+            .on_before_recover_close_for_test
+            .lock()
+            .expect("before recover close hook")
+            .clone();
+        #[cfg(test)]
+        let outcome = if let Some(hook) = before_close {
+            crate::room::recover_fenced_with_hook(&self.store, budget, scope, note, Some(&*hook))
+                .await
+        } else {
+            recover_fenced(&self.store, budget, scope, note).await
+        };
+        #[cfg(not(test))]
+        let outcome = recover_fenced(&self.store, budget, scope, note).await;
+        match outcome {
             Ok(true) => {
                 self.clear_unsettled(scope, note);
                 Ok(true)
@@ -1465,12 +1484,12 @@ impl HubInner {
             .room_fences()
             .is_room_fenced(&scope.space_id, note)
         {
-            return self.recover_fenced_room(budget, scope, note).await;
+            return Box::pin(self.recover_unhosted(budget, scope, note)).await;
         }
         match self.store.room_fences().is_room_active(scope, note).await {
             Ok(false) => Ok(false),
             Ok(true) | Err(PortError::Unavailable(_)) => {
-                self.recover_unhosted(budget, scope, note).await
+                Box::pin(self.recover_unhosted(budget, scope, note)).await
             }
             Err(error) => Err(error),
         }
@@ -1509,7 +1528,7 @@ impl HubInner {
         if !self.owns_writer_lease_or_clear(budget, scope, note).await? {
             return Ok(false);
         }
-        for _ in 0..2 {
+        for _ in 0..4 {
             let snapshot = match self
                 .store
                 .read_collab_session_after_transition(budget, scope, note)
@@ -1583,7 +1602,15 @@ impl HubInner {
                 self.clear_unsettled(scope, note);
                 Ok(false)
             }
-            Ok(Some(_)) => Ok(false),
+            Ok(Some(_)) => {
+                if !self.owns_writer_lease_or_clear(budget, scope, note).await? {
+                    return Ok(false);
+                }
+                Err(operation_error(
+                    b"collab_unhosted_recovery_incomplete",
+                    CommitEffect::Unknown,
+                ))
+            }
             Err(error) if crate::room::scope_has_changed(&error) => {
                 self.clear_unsettled(scope, note);
                 Err(error)
@@ -1806,8 +1833,17 @@ impl HubInner {
             // observe settled head/lineage without wasted CAS/S3 reads.
             budget.remaining = deadline.saturating_duration_since(Instant::now());
             if stored.is_some_and(|record| record.room_state == CollabRoomState::Fenced) {
-                self.recover_fenced_room(&budget, &admission.scope, note)
-                    .await?;
+                if !Box::pin(self.recover_fenced_room(&budget, &admission.scope, note)).await? {
+                    budget.remaining = deadline.saturating_duration_since(Instant::now());
+                    if !self
+                        .store
+                        .owns_space_writer_lease(Some(&budget), &admission.scope)
+                        .await?
+                    {
+                        return Err(DomainError::validation(ValidationReason::NotReady).into());
+                    }
+                    open_conflicts += 1;
+                }
                 continue;
             }
             if let Some(record) = stored.filter(|record| {
@@ -1825,8 +1861,21 @@ impl HubInner {
                 {
                     Ok(()) => {
                         budget.remaining = deadline.saturating_duration_since(Instant::now());
-                        self.recover_fenced_room(&budget, &admission.scope, note)
-                            .await?;
+                        if !Box::pin(self.recover_fenced_room(&budget, &admission.scope, note))
+                            .await?
+                        {
+                            budget.remaining = deadline.saturating_duration_since(Instant::now());
+                            if !self
+                                .store
+                                .owns_space_writer_lease(Some(&budget), &admission.scope)
+                                .await?
+                            {
+                                return Err(
+                                    DomainError::validation(ValidationReason::NotReady).into()
+                                );
+                            }
+                            open_conflicts += 1;
+                        }
                         continue;
                     }
                     Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
@@ -1837,6 +1886,18 @@ impl HubInner {
                                 | ValidationReason::SourceMismatch
                         ) =>
                     {
+                        if diagnostic.reason == ValidationReason::InvalidAuthority {
+                            budget.remaining = deadline.saturating_duration_since(Instant::now());
+                            if !self
+                                .store
+                                .owns_space_writer_lease(Some(&budget), &admission.scope)
+                                .await?
+                            {
+                                return Err(
+                                    DomainError::validation(ValidationReason::NotReady).into()
+                                );
+                            }
+                        }
                         open_conflicts += 1;
                         continue;
                     }
@@ -4185,6 +4246,532 @@ mod tests {
         assert!(hub.0.shutdown.is_cancelled());
 
         drop(hub);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_reconciles_live_stale_actor_and_recover_races_converge_deterministically() {
+        use std::sync::atomic::AtomicUsize;
+
+        use notarium_canonical::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
+        use notarium_core::{
+            auth::SpaceKind,
+            epoch::DataRoot,
+            ids::{
+                AuthSessionId, CommandKey, FolderId, HistoryIncarnation, InstallationId,
+                LeaseEpoch, PrincipalId, SpaceSeq,
+            },
+            ports::{
+                ControlCatalogPort, CreateNote, GetNote, Mutation, NoteWritePort, Preconditions,
+            },
+            receipt::{CausalBasis, CommandIdentity, ReceiptSet},
+        };
+        use tokio::sync::Notify;
+        use yrs::{Text as _, Transact as _};
+
+        let dir = TestDir::new("det-shutdown-recover");
+        let config = CanonicalConfig::local_default(
+            InstallationId::from_bytes([0xE9; 16]),
+            DataRoot::new(&dir.0),
+        );
+        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+        let owner_id = PrincipalId::from_bytes([0xE8; 16]);
+        let cfg = CollabConfig {
+            idle_checkpoint: Duration::from_secs(120),
+            periodic_checkpoint: Duration::from_secs(120),
+            idle_unload: Duration::from_secs(120),
+            ..CollabConfig::default()
+        };
+        let make_budget = || CallBudget {
+            request: RequestId::from_bytes([0xE7; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(5),
+        };
+        let maint = |purpose| MaintenanceContext {
+            authority: ServiceAuthority::admit(purpose),
+            budget: make_budget(),
+        };
+        let read_body = |ctx: SpaceContext, note: NoteId| {
+            let store = store.clone();
+            async move {
+                let auth = ctx.auth().clone();
+                store
+                    .get_note(
+                        ctx,
+                        GetNote {
+                            note,
+                            revision: None,
+                            causal: CausalBasis::Exact(ReceiptSet::default()),
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .document
+                    .explicit_read(&auth)
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+
+        let open_live_room_no_watcher = |hub: &CollabHub, seed: u8| {
+            let store = store.clone();
+            let hub = hub.clone();
+            let owner_id = owner_id.clone();
+            async move {
+                let scope = HistoryScope {
+                    space_id: SpaceId::from_bytes([seed; 16]),
+                    incarnation: HistoryIncarnation::from_bytes([seed; 16]),
+                };
+                store
+                    .create_space(CreateSpaceSpec {
+                        space_id: scope.space_id.clone(),
+                        incarnation: scope.incarnation,
+                        root_folder_id: FolderId::from_bytes([seed; 16]),
+                        slug: format!("det-space-{seed}"),
+                        kind: SpaceKind::Shared,
+                        owner: owner_id.clone(),
+                        active_epoch: LeaseEpoch::new(1).unwrap(),
+                        initial_last_seq: SpaceSeq::ZERO,
+                        created_at: None,
+                    })
+                    .await
+                    .unwrap();
+                let ctx = session_ctx(
+                    &scope,
+                    seed,
+                    owner_id,
+                    AuthSessionId::from_bytes([seed; 16]),
+                );
+                let note = NoteId::from_bytes([seed.wrapping_add(1); 16]);
+                store
+                    .create_note(
+                        ctx.clone(),
+                        Mutation {
+                            identity: CommandIdentity {
+                                scope: scope.clone(),
+                                actor: ctx.auth().principal().clone(),
+                                key: CommandKey::from_bytes([seed.wrapping_add(2); 16]),
+                                hash: ContentDigest::from_bytes([seed; 32]),
+                            },
+                            preconditions: Preconditions::default(),
+                            input: CreateNote {
+                                note: note.clone(),
+                                parent: None,
+                                slug: format!("note-{seed}"),
+                                class: DocClass::UserDoc,
+                                carrier: "Base body.\n".into(),
+                                folder_page: false,
+                            },
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let guard = PeerGuard::new(CollabSessionAuth::new(
+                    Box::new(NoopLease),
+                    Cancellation::default(),
+                    None,
+                ));
+                let (mut session, outbound, _ingress) = CollabPeerSession::pair(
+                    store.clone(),
+                    ctx.clone(),
+                    note.clone(),
+                    Arc::clone(&guard),
+                );
+                hub.0.peers.lock().unwrap().insert(
+                    u64::from(seed),
+                    PeerRegistration {
+                        scope: ctx.scope().clone(),
+                        note: note.clone(),
+                        evicted_scope: EvictedPeerScope::from_context(&ctx),
+                        guard: Arc::downgrade(&guard),
+                        admitted: true,
+                    },
+                );
+                guard.attach_hub_registration(Arc::downgrade(&hub.0), u64::from(seed));
+                let mut pending = PendingPeer {
+                    guard: Arc::clone(&guard),
+                    id: u64::from(seed),
+                    room: None,
+                };
+                let room = attach_peer(
+                    &hub.0,
+                    &mut pending,
+                    ctx.clone(),
+                    &note,
+                    &LineageHello::Fresh,
+                    &outbound,
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .await
+                .expect("initial peer must open live room");
+                // Append a confirmed dirty CRDT update so the room has WAL edits.
+                let doc = yrs::Doc::new();
+                let text = doc.get_or_insert_text("body");
+                let update = {
+                    let mut txn = doc.transact_mut();
+                    text.insert(&mut txn, 0, "Dirty ");
+                    txn.encode_update_v1()
+                };
+                let mut frame = Vec::new();
+                crate::wire::encode_update_into(&mut frame, &update);
+                room.send(RoomCommand::Frame {
+                    id: u64::from(seed),
+                    frame,
+                })
+                .await
+                .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        match session.recv().await {
+                            Some(SessionEvent::Binary(buf))
+                                if buf.first() == Some(&crate::wire::SERVER_ACK_WATERMARK)
+                                    || (buf.starts_with(&[
+                                        yrs::sync::protocol::MSG_SYNC,
+                                        yrs::sync::protocol::MSG_SYNC_UPDATE,
+                                    ]) && buf.contains(&crate::wire::SERVER_ACK_WATERMARK)) =>
+                            {
+                                break;
+                            }
+                            Some(SessionEvent::Binary(_)) => {}
+                            other => panic!("unexpected event waiting for ACK: {other:?}"),
+                        }
+                    }
+                })
+                .await
+                .expect("room must ACK dirty CRDT update");
+                (scope, note, ctx, room, session, guard, pending)
+            }
+        };
+
+        // 1. Deterministic coverage of `spawn_room_shutdown` reconciling
+        //    `is_fatal_room_metadata_error` (`InvalidState`) on a LIVE stale room
+        //    actor on an `Active` Space (and after archive -> reactivate) without
+        //    any `watch_storage` race.
+        for (seed, reactivate) in [(0x71_u8, false), (0x75_u8, true)] {
+            let hub = CollabHub::new_without_storage_watcher(store.clone(), cfg.clone()).unwrap();
+            let (scope, note, ctx, room, _session, _guard, _pending) =
+                open_live_room_no_watcher(&hub, seed).await;
+            let snap = store
+                .read_collab_session(None, &scope, &note)
+                .await
+                .unwrap()
+                .unwrap();
+            let fenced = store
+                .fence_collab_session(
+                    &make_budget(),
+                    notarium_canonical::FenceCollabSession {
+                        scope: scope.clone(),
+                        note: note.clone(),
+                        owner_id: snap.session.owner_id.clone().unwrap(),
+                        expected_lease: snap.session.lease_epoch,
+                        expected_lineage: snap.session.lineage_epoch,
+                    },
+                )
+                .await
+                .unwrap();
+            store
+                .close_collab_session(
+                    &make_budget(),
+                    notarium_canonical::CloseCollabSession {
+                        scope: scope.clone(),
+                        note: note.clone(),
+                        owner_id: None,
+                        expected_lease: fenced.lease_epoch,
+                        expected_lineage: fenced.lineage_epoch,
+                        final_yrs_snapshot: snap.session.yrs_snapshot_blob.clone(),
+                        compacted_through_update_seq: Some(0),
+                        carrier_settlement: None,
+                        unchanged_carrier_digest: None,
+                    },
+                )
+                .await
+                .unwrap();
+            if reactivate {
+                store
+                    .change_lifecycle(
+                        make_budget(),
+                        notarium_core::receipt::AccountCommandIdentity {
+                            owner: ctx.auth().principal().clone(),
+                            actor: ctx.auth().principal().clone(),
+                            key: CommandKey::from_bytes([seed.wrapping_add(10); 16]),
+                            hash: ContentDigest::from_bytes([seed.wrapping_add(10); 32]),
+                            expected: notarium_core::ids::ControlRevision::ZERO,
+                        },
+                        scope.clone(),
+                        notarium_core::auth::SpaceLifecycle::Archived,
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .change_lifecycle(
+                        make_budget(),
+                        notarium_core::receipt::AccountCommandIdentity {
+                            owner: ctx.auth().principal().clone(),
+                            actor: ctx.auth().principal().clone(),
+                            key: CommandKey::from_bytes([seed.wrapping_add(11); 16]),
+                            hash: ContentDigest::from_bytes([seed.wrapping_add(11); 32]),
+                            expected: notarium_core::ids::ControlRevision::ZERO,
+                        },
+                        scope.clone(),
+                        notarium_core::auth::SpaceLifecycle::Active,
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                hub.active_room_count(),
+                1,
+                "watcher-disabled hub must still hold the live stale room actor right before shutdown (reactivate={reactivate})"
+            );
+            hub.shutdown(&make_budget()).await.expect(
+                "shutdown must reconcile live stale room actor via is_fatal_room_metadata_error",
+            );
+            assert!(room.stopped().is_cancelled());
+            assert_eq!(hub.active_room_count(), 0);
+            assert!(hub.0.unsettled_shutdown_rooms.lock().unwrap().is_empty());
+        }
+
+        // 2. Deterministic overlap of concurrent `recover_fenced` callers:
+        //    caller 1 pauses after `read_fenced_collab_recovery` right before
+        //    `close_collab_session` while caller 2 commits `close_collab_session`;
+        //    caller 1 must converge cleanly with `Ok(false)` instead of erroring.
+        let hub1 = CollabHub::new_without_storage_watcher(store.clone(), cfg.clone()).unwrap();
+        let hub2 = CollabHub::new_without_storage_watcher(store.clone(), cfg.clone()).unwrap();
+        let (scope_race, note_race, ctx_race, _room_r, _sess_r, _guard_r, _pend_r) =
+            open_live_room_no_watcher(&hub1, 0x79).await;
+        let race_snap = store
+            .read_collab_session(None, &scope_race, &note_race)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .fence_collab_session(
+                &make_budget(),
+                notarium_canonical::FenceCollabSession {
+                    scope: scope_race.clone(),
+                    note: note_race.clone(),
+                    owner_id: race_snap.session.owner_id.clone().unwrap(),
+                    expected_lease: race_snap.session.lease_epoch,
+                    expected_lineage: race_snap.session.lineage_epoch,
+                },
+            )
+            .await
+            .unwrap();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            *hub1.0.on_before_recover_close_for_test.lock().unwrap() = Some(Arc::new(move || {
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                })
+            }));
+        }
+        let entered_wait = entered.notified();
+        tokio::pin!(entered_wait);
+        entered_wait.as_mut().enable();
+        let h1 = hub1.clone();
+        let s1 = scope_race.clone();
+        let n1 = note_race.clone();
+        let b1 = make_budget();
+        let caller1 = tokio::spawn(async move { h1.0.recover_fenced_room(&b1, &s1, &n1).await });
+        tokio::time::timeout(Duration::from_secs(5), entered_wait)
+            .await
+            .expect("caller1 must reach pre-close hook after read_fenced_collab_recovery");
+        let rec2 = hub2
+            .recover_fenced_rooms(&maint(ServicePurpose::CollabRecovery), &scope_race)
+            .await
+            .expect("caller2 must settle fenced room cleanly");
+        assert_eq!(rec2, 1);
+        release.notify_one();
+        let rec1 = caller1
+            .await
+            .unwrap()
+            .expect("overlapping caller1 must reconcile concurrent close to Ok(false)");
+        assert!(!rec1, "second overlapping caller must return Ok(false)");
+        assert!(hub1.0.unsettled_shutdown_rooms.lock().unwrap().is_empty());
+        let settled_body = read_body(ctx_race.clone(), note_race.clone()).await;
+        assert!(
+            settled_body.contains("Dirty ") && settled_body.contains("Base body."),
+            "settled body must contain both base text and dirty edit, got {settled_body:?}"
+        );
+        *hub1.0.on_before_recover_close_for_test.lock().unwrap() = None;
+        hub1.shutdown(&make_budget()).await.unwrap();
+        hub2.shutdown(&make_budget()).await.unwrap();
+
+        // 3. `recover_unhosted` retry exhaustion while room remains `Fenced`:
+        //    a concurrent close + reopen + fence advances `lease_epoch` before
+        //    each close attempt -> `shutdown()` MUST return `Err(...)` and preserve
+        //    `unsettled_shutdown_rooms`, then succeed once contention clears.
+        let hub3 = CollabHub::new_without_storage_watcher(store.clone(), cfg.clone()).unwrap();
+        let (scope_exh, note_exh, ctx_exh, _room_e, _sess_e, _guard_e, _pend_e) =
+            open_live_room_no_watcher(&hub3, 0x7D).await;
+        let exh_snap = store
+            .read_collab_session(None, &scope_exh, &note_exh)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .fence_collab_session(
+                &make_budget(),
+                notarium_canonical::FenceCollabSession {
+                    scope: scope_exh.clone(),
+                    note: note_exh.clone(),
+                    owner_id: exh_snap.session.owner_id.clone().unwrap(),
+                    expected_lease: exh_snap.session.lease_epoch,
+                    expected_lineage: exh_snap.session.lineage_epoch,
+                },
+            )
+            .await
+            .unwrap();
+        let hub_exh = CollabHub::new_without_storage_watcher(store.clone(), cfg).unwrap();
+        hub_exh.0.unsettled_shutdown_rooms.lock().unwrap().insert(
+            (scope_exh.clone(), note_exh.clone()),
+            UnsettledRoomMeta::default(),
+        );
+        let churn_counter = Arc::new(AtomicUsize::new(0));
+        {
+            let store_hook = store.clone();
+            let ctx_hook = ctx_exh.clone();
+            let note_hook = note_exh.clone();
+            let scope_hook = scope_exh.clone();
+            let counter = Arc::clone(&churn_counter);
+            *hub_exh.0.on_before_recover_close_for_test.lock().unwrap() =
+                Some(Arc::new(move || {
+                    let store_hook = store_hook.clone();
+                    let ctx_hook = ctx_hook.clone();
+                    let note_hook = note_hook.clone();
+                    let scope_hook = scope_hook.clone();
+                    let seq = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    Box::pin(async move {
+                        let hook_budget = CallBudget {
+                            request: RequestId::from_bytes([0x80_u8.wrapping_add(seq as u8); 16]),
+                            cancellation: Cancellation::default(),
+                            remaining: Duration::from_secs(5),
+                        };
+                        let cur = store_hook
+                            .read_collab_session(None, &scope_hook, &note_hook)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let updates: Vec<notarium_canonical::RoomWalEntry> = cur
+                            .updates
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, u)| notarium_canonical::RoomWalEntry {
+                                update_seq: (idx + 1) as u64,
+                                update_bytes: u.update_bytes.clone(),
+                                auth: ctx_hook.auth().clone(),
+                            })
+                            .collect();
+                        store_hook
+                            .close_collab_session(
+                                &hook_budget,
+                                notarium_canonical::CloseCollabSession {
+                                    scope: scope_hook.clone(),
+                                    note: note_hook.clone(),
+                                    owner_id: None,
+                                    expected_lease: cur.session.lease_epoch,
+                                    expected_lineage: cur.session.lineage_epoch,
+                                    final_yrs_snapshot: cur.session.yrs_snapshot_blob.clone(),
+                                    compacted_through_update_seq: Some(0),
+                                    carrier_settlement: None,
+                                    unchanged_carrier_digest: None,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        let owner = format!("churn-owner-{seq}");
+                        let reopened = store_hook
+                            .open_collab_session(
+                                &hook_budget,
+                                OpenCollabSession {
+                                    scope: scope_hook.clone(),
+                                    note: note_hook.clone(),
+                                    owner_id: owner.clone(),
+                                    expected_lease: None,
+                                    expected_lineage: None,
+                                    expected_carrier_rev: cur.session.carrier_rev_id.clone(),
+                                    initial_yrs_snapshot: cur.session.yrs_snapshot_blob.clone(),
+                                    allow_fenced_recovery: false,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        if !updates.is_empty() {
+                            store_hook
+                                .append_collab_updates(
+                                    &hook_budget,
+                                    notarium_canonical::AppendCollabUpdates {
+                                        scope: scope_hook.clone(),
+                                        note: note_hook.clone(),
+                                        owner_id: owner.clone(),
+                                        expected_lease: reopened.lease_epoch,
+                                        expected_lineage: reopened.lineage_epoch,
+                                        updates,
+                                    },
+                                )
+                                .await
+                                .unwrap();
+                        }
+                        store_hook
+                            .fence_collab_session(
+                                &hook_budget,
+                                notarium_canonical::FenceCollabSession {
+                                    scope: scope_hook,
+                                    note: note_hook,
+                                    owner_id: owner,
+                                    expected_lease: reopened.lease_epoch,
+                                    expected_lineage: reopened.lineage_epoch,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                    })
+                }));
+        }
+        let exhausted_err = hub_exh.shutdown(&make_budget()).await.expect_err(
+            "shutdown must fail when recover_unhosted exhausts retries on a still-Fenced room",
+        );
+        assert!(
+            matches!(exhausted_err, PortError::Unavailable(_)),
+            "expected retryable Unavailable error on exhaustion, got {exhausted_err:?}"
+        );
+        assert_eq!(churn_counter.load(Ordering::SeqCst), 4);
+        assert!(
+            hub_exh
+                .0
+                .unsettled_shutdown_rooms
+                .lock()
+                .unwrap()
+                .contains_key(&(scope_exh.clone(), note_exh.clone())),
+            "unsettled_shutdown_rooms must NOT be cleared when recover_unhosted exhausts retries"
+        );
+        *hub_exh.0.on_before_recover_close_for_test.lock().unwrap() = None;
+        hub_exh
+            .shutdown(&make_budget())
+            .await
+            .expect("subsequent shutdown must settle the preserved unsettled room cleanly");
+        assert!(
+            hub_exh
+                .0
+                .unsettled_shutdown_rooms
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        let exh_body = read_body(ctx_exh, note_exh).await;
+        assert!(
+            exh_body.contains("Dirty ") && exh_body.contains("Base body."),
+            "settled body after retry must contain both base text and dirty edit, got {exh_body:?}"
+        );
+
+        hub3.shutdown(&make_budget()).await.unwrap();
+        drop((hub1, hub2, hub3, hub_exh));
         runtime.shutdown().await.unwrap();
     }
 }

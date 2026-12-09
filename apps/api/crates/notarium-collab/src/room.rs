@@ -45,6 +45,8 @@ use crate::{
 use persistence::{PendingUpdate, PreparedRoom, invalid_state};
 
 pub(crate) use persistence::recover_fenced;
+#[cfg(test)]
+pub(crate) use persistence::{BeforeRecoverCloseHook, recover_fenced_with_hook};
 
 const MAILBOX_CAPACITY: usize = 32;
 const WAL_GROUP_SIZE: usize = 64;

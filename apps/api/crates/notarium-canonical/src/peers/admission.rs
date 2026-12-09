@@ -675,8 +675,9 @@ impl CanonicalStore {
     }
 
     /// Returns `true` when this node currently holds the canonical writer lease
-    /// for `scope` (always `true` on SQLite; checks `writer_leases` against
-    /// `spaces.active_epoch` on PostgreSQL).
+    /// for `scope` (always `true` on SQLite after verifying `scope`; checks
+    /// `writer_leases` against `spaces.active_epoch` on PostgreSQL, retrying on
+    /// stale MVCC snapshots that predate a local committed lease grant).
     pub async fn owns_space_writer_lease(
         &self,
         budget: Option<&CallBudget>,
@@ -686,20 +687,57 @@ impl CanonicalStore {
             &self.inner.sql,
             crate::runtime::SqlDriverState::Sqlite { .. }
         ) {
-            return Ok(true);
+            let scope = scope.clone();
+            return self
+                .with_read_tx_budget(budget, |tx| {
+                    Box::pin(async move {
+                        let record = load_space_record(tx, &scope.space_id).await?;
+                        record.scope.check(&scope)?;
+                        Ok(true)
+                    })
+                })
+                .await;
         }
-        let Ok(local_epoch) = self.inner.writer_epoch(&scope.space_id) else {
-            return Ok(false);
-        };
-        let scope = scope.clone();
-        self.with_read_tx_budget(budget, |tx| {
-            Box::pin(async move {
-                let record = load_space_record(tx, &scope.space_id).await?;
-                record.scope.check(&scope)?;
-                Ok(record.active_epoch == local_epoch)
-            })
-        })
-        .await
+        let started = std::time::Instant::now();
+        for _ in 0..MAX_STALE_WRITER_SNAPSHOT_RETRIES {
+            let attempt_budget = remaining_budget(budget, started);
+            let space_id = scope.space_id.clone();
+            let (inc_bytes, active_epoch_raw): (Vec<u8>, i64) = self
+                .with_pg_single_read_stmt(attempt_budget.as_ref(), |conn| {
+                    let space_id = space_id.clone();
+                    Box::pin(async move {
+                        sqlx::query_as(
+                            "SELECT history_incarnation, active_epoch FROM spaces WHERE space_id = $1",
+                        )
+                        .bind(space_id.as_str())
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(|err| pg_read_error("pg_owns_space_writer_lease", err))?
+                        .ok_or_else(|| DomainError::ResourceNotFound.into())
+                    })
+                })
+                .await?;
+            let inc_arr: [u8; 16] = inc_bytes.try_into().map_err(|_| {
+                internal_not_committed("corrupt_incarnation", "incarnation not 16 bytes")
+            })?;
+            let current_scope = HistoryScope {
+                space_id: scope.space_id.clone(),
+                incarnation: notarium_core::ids::HistoryIncarnation::from_bytes(inc_arr),
+            };
+            current_scope.check(scope)?;
+            let active_epoch_u64 = u64::try_from(active_epoch_raw)
+                .map_err(|err| internal_not_committed("corrupt_active_epoch", err.to_string()))?;
+            let active_epoch = LeaseEpoch::new(active_epoch_u64)?;
+            match self
+                .inner
+                .classify_writer_epoch_for_read(&scope.space_id, active_epoch)
+            {
+                crate::runtime::WriterReadGuard::Owned => return Ok(true),
+                crate::runtime::WriterReadGuard::NotOwner => return Ok(false),
+                crate::runtime::WriterReadGuard::StaleSnapshot => continue,
+            }
+        }
+        Err(DomainError::validation(ValidationReason::NotReady).into())
     }
 
     /// Lists a bounded set of rooms with no current owner awaiting recovery.
@@ -709,29 +747,45 @@ impl CanonicalStore {
         scope: &HistoryScope,
         limit: u16,
     ) -> Result<Vec<NoteId>, PortError> {
-        let inner = std::sync::Arc::clone(&self.inner);
-        let scope = scope.clone();
-        self.with_read_tx_budget(budget, |tx| {
-            Box::pin(async move {
-                let record = load_space_record(tx, &scope.space_id).await?;
-                record.scope.check(&scope)?;
-                if record.space.lifecycle != SpaceLifecycle::Active
-                    || inner
-                        .check_writer_epoch(&scope.space_id, record.active_epoch)
-                        .is_err()
-                {
-                    return Ok(Vec::new());
-                }
-                Ok(
-                    list_fenced_collab_leases_tx(tx, &scope.space_id, i64::from(limit))
-                        .await?
-                        .into_iter()
-                        .map(|(note, _)| note)
-                        .collect(),
-                )
-            })
-        })
-        .await
+        let started = std::time::Instant::now();
+        for _ in 0..MAX_STALE_WRITER_SNAPSHOT_RETRIES {
+            let attempt_budget = remaining_budget(budget, started);
+            let inner = std::sync::Arc::clone(&self.inner);
+            let scope = scope.clone();
+            let outcome = self
+                .with_read_tx_budget(attempt_budget.as_ref(), |tx| {
+                    Box::pin(async move {
+                        let record = load_space_record(tx, &scope.space_id).await?;
+                        record.scope.check(&scope)?;
+                        if record.space.lifecycle != SpaceLifecycle::Active {
+                            return Ok(LeaseReadOutcome::Done(Vec::new()));
+                        }
+                        match inner
+                            .classify_writer_epoch_for_read(&scope.space_id, record.active_epoch)
+                        {
+                            crate::runtime::WriterReadGuard::Owned => {}
+                            crate::runtime::WriterReadGuard::NotOwner => {
+                                return Ok(LeaseReadOutcome::Done(Vec::new()));
+                            }
+                            crate::runtime::WriterReadGuard::StaleSnapshot => {
+                                return Ok(LeaseReadOutcome::StaleSnapshot);
+                            }
+                        }
+                        Ok(LeaseReadOutcome::Done(
+                            list_fenced_collab_leases_tx(tx, &scope.space_id, i64::from(limit))
+                                .await?
+                                .into_iter()
+                                .map(|(note, _)| note)
+                                .collect(),
+                        ))
+                    })
+                })
+                .await?;
+            if let LeaseReadOutcome::Done(notes) = outcome {
+                return Ok(notes);
+            }
+        }
+        Err(DomainError::validation(ValidationReason::NotReady).into())
     }
 
     /// Lists owner-matched active rooms in the current history for an internal
@@ -743,52 +797,72 @@ impl CanonicalStore {
         owner_id: &str,
         limit: u16,
     ) -> Result<Vec<NoteId>, PortError> {
-        let inner = std::sync::Arc::clone(&self.inner);
-        let scope = scope.clone();
-        let owner_id = owner_id.to_owned();
-        self.with_read_tx_budget(budget, |tx| {
-            Box::pin(async move {
-                let record = load_space_record(tx, &scope.space_id).await?;
-                record.scope.check(&scope)?;
-                if record.space.lifecycle != SpaceLifecycle::Active
-                    || inner
-                        .check_writer_epoch(&scope.space_id, record.active_epoch)
-                        .is_err()
-                {
-                    return Ok(Vec::new());
-                }
-                const SQL: &str = "SELECT note_id FROM collab_sessions
-                    WHERE space_id = $1 AND room_state = 'active' AND owner_id = $2
-                    ORDER BY note_id LIMIT $3";
-                let notes: Vec<String> = match tx {
-                    BackendConn::Sqlite(conn) => sqlx::query_scalar(SQL)
-                        .bind(scope.space_id.as_str())
-                        .bind(&owner_id)
-                        .bind(i64::from(limit))
-                        .fetch_all(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("collab_list_owned_rooms", err.to_string())
-                        })?,
-                    BackendConn::Postgres(conn) => sqlx::query_scalar(SQL)
-                        .bind(scope.space_id.as_str())
-                        .bind(&owner_id)
-                        .bind(i64::from(limit))
-                        .fetch_all(&mut **conn)
-                        .await
-                        .map_err(|err| pg_read_error("pg_collab_list_owned_rooms", err))?,
-                };
-                notes
-                    .into_iter()
-                    .map(|note| {
-                        NoteId::parse(&note).map_err(|err| {
-                            internal_not_committed("collab_active_note_id", err.to_string())
-                        })
+        let started = std::time::Instant::now();
+        for _ in 0..MAX_STALE_WRITER_SNAPSHOT_RETRIES {
+            let attempt_budget = remaining_budget(budget, started);
+            let inner = std::sync::Arc::clone(&self.inner);
+            let scope = scope.clone();
+            let owner_id = owner_id.to_owned();
+            let outcome = self
+                .with_read_tx_budget(attempt_budget.as_ref(), |tx| {
+                    Box::pin(async move {
+                        let record = load_space_record(tx, &scope.space_id).await?;
+                        record.scope.check(&scope)?;
+                        if record.space.lifecycle != SpaceLifecycle::Active {
+                            return Ok(LeaseReadOutcome::Done(Vec::new()));
+                        }
+                        match inner
+                            .classify_writer_epoch_for_read(&scope.space_id, record.active_epoch)
+                        {
+                            crate::runtime::WriterReadGuard::Owned => {}
+                            crate::runtime::WriterReadGuard::NotOwner => {
+                                return Ok(LeaseReadOutcome::Done(Vec::new()));
+                            }
+                            crate::runtime::WriterReadGuard::StaleSnapshot => {
+                                return Ok(LeaseReadOutcome::StaleSnapshot);
+                            }
+                        }
+                        const SQL: &str = "SELECT note_id FROM collab_sessions
+                            WHERE space_id = $1 AND room_state = 'active' AND owner_id = $2
+                            ORDER BY note_id LIMIT $3";
+                        let notes: Vec<String> = match tx {
+                            BackendConn::Sqlite(conn) => sqlx::query_scalar(SQL)
+                                .bind(scope.space_id.as_str())
+                                .bind(&owner_id)
+                                .bind(i64::from(limit))
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|err| {
+                                    internal_not_committed(
+                                        "collab_list_owned_rooms",
+                                        err.to_string(),
+                                    )
+                                })?,
+                            BackendConn::Postgres(conn) => sqlx::query_scalar(SQL)
+                                .bind(scope.space_id.as_str())
+                                .bind(&owner_id)
+                                .bind(i64::from(limit))
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|err| pg_read_error("pg_collab_list_owned_rooms", err))?,
+                        };
+                        notes
+                            .into_iter()
+                            .map(|note| {
+                                NoteId::parse(&note).map_err(|err| {
+                                    internal_not_committed("collab_active_note_id", err.to_string())
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                            .map(LeaseReadOutcome::Done)
                     })
-                    .collect()
-            })
-        })
-        .await
+                })
+                .await?;
+            if let LeaseReadOutcome::Done(notes) = outcome {
+                return Ok(notes);
+            }
+        }
+        Err(DomainError::validation(ValidationReason::NotReady).into())
     }
 
     /// Loads a fenced room for internal recovery, without requiring a live
@@ -801,47 +875,73 @@ impl CanonicalStore {
         authority: &ServiceAuthority,
     ) -> Result<Option<FencedCollabRecovery>, PortError> {
         authority.require(ServicePurpose::CollabRecovery)?;
-        let inner = std::sync::Arc::clone(&self.inner);
-        let scope_cl = scope.clone();
-        let note = note.clone();
-        let recovered = self
-            .with_read_tx_budget(budget, |tx| {
-                Box::pin(async move {
-                    let srec = load_space_record(tx, &scope_cl.space_id).await?;
-                    srec.scope.check(&scope_cl)?;
-                    if inner
-                        .check_writer_epoch(&scope_cl.space_id, srec.active_epoch)
-                        .is_err()
-                    {
-                        return Ok(None);
-                    }
-                    let (head, _) = load_room_note_facts_tx(tx, &srec.space, &note, false).await?;
-                    if head.doc_class != DocClass::UserDoc {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let Some(session) = load_collab_snapshot_tx(tx, &scope_cl, &note).await? else {
-                        return Ok(None);
-                    };
-                    if session.session.room_state != CollabRoomState::Fenced {
-                        return Ok(None);
-                    }
-                    if session.session.owner_id.is_some()
-                        || session.session.carrier_rev_id != head.head_rev_id
-                    {
-                        return Err(
-                            DomainError::validation(ValidationReason::SourceMismatch).into()
-                        );
-                    }
-                    Ok(Some((head, session)))
+        let started = std::time::Instant::now();
+        let mut recovered = None;
+        let mut resolved = false;
+        for _ in 0..MAX_STALE_WRITER_SNAPSHOT_RETRIES {
+            let attempt_budget = remaining_budget(budget, started);
+            let inner = std::sync::Arc::clone(&self.inner);
+            let scope_cl = scope.clone();
+            let note = note.clone();
+            let outcome = self
+                .with_read_tx_budget(attempt_budget.as_ref(), |tx| {
+                    Box::pin(async move {
+                        let srec = load_space_record(tx, &scope_cl.space_id).await?;
+                        srec.scope.check(&scope_cl)?;
+                        match inner
+                            .classify_writer_epoch_for_read(&scope_cl.space_id, srec.active_epoch)
+                        {
+                            crate::runtime::WriterReadGuard::Owned => {}
+                            crate::runtime::WriterReadGuard::NotOwner => {
+                                return Ok(LeaseReadOutcome::Done(None));
+                            }
+                            crate::runtime::WriterReadGuard::StaleSnapshot => {
+                                return Ok(LeaseReadOutcome::StaleSnapshot);
+                            }
+                        }
+                        let (head, _) =
+                            load_room_note_facts_tx(tx, &srec.space, &note, false).await?;
+                        if head.doc_class != DocClass::UserDoc {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        let Some(session) = load_collab_snapshot_tx(tx, &scope_cl, &note).await?
+                        else {
+                            return Ok(LeaseReadOutcome::Done(None));
+                        };
+                        if session.session.room_state != CollabRoomState::Fenced {
+                            return Ok(LeaseReadOutcome::Done(None));
+                        }
+                        if session.session.owner_id.is_some()
+                            || session.session.carrier_rev_id != head.head_rev_id
+                        {
+                            return Err(
+                                DomainError::validation(ValidationReason::SourceMismatch).into()
+                            );
+                        }
+                        Ok(LeaseReadOutcome::Done(Some((head, session))))
+                    })
                 })
-            })
-            .await?;
+                .await?;
+            if let LeaseReadOutcome::Done(value) = outcome {
+                recovered = value;
+                resolved = true;
+                break;
+            }
+        }
+        if !resolved {
+            return Err(DomainError::validation(ValidationReason::NotReady).into());
+        }
         let Some((head, session)) = recovered else {
             return Ok(None);
         };
+        let blob_budget = remaining_budget(budget, started);
         let carrier = String::from_utf8(
-            self.read_verified_blob_with_budget(scope, note_carrier_digest(&head)?, budget)
-                .await?,
+            self.read_verified_blob_with_budget(
+                scope,
+                note_carrier_digest(&head)?,
+                blob_budget.as_ref(),
+            )
+            .await?,
         )
         .map_err(|err| {
             internal_not_committed("collab_carrier_utf8", err.utf8_error().to_string())
@@ -852,6 +952,24 @@ impl CanonicalStore {
             session,
         }))
     }
+}
+
+const MAX_STALE_WRITER_SNAPSHOT_RETRIES: usize = 4;
+
+enum LeaseReadOutcome<T> {
+    Done(T),
+    StaleSnapshot,
+}
+
+fn remaining_budget(
+    budget: Option<&CallBudget>,
+    started: std::time::Instant,
+) -> Option<CallBudget> {
+    budget.map(|budget| {
+        let mut next = budget.clone();
+        next.remaining = budget.remaining.saturating_sub(started.elapsed());
+        next
+    })
 }
 
 fn note_carrier_digest(head: &NoteHeadRow) -> Result<ContentDigest, PortError> {

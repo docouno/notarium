@@ -252,6 +252,13 @@ impl<'a> SqliteCommitSeqGuard<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriterReadGuard {
+    Owned,
+    NotOwner,
+    StaleSnapshot,
+}
+
 impl Drop for SqliteCommitSeqGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
@@ -348,6 +355,21 @@ impl CanonicalInner {
             return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
         }
         Ok(())
+    }
+
+    pub(crate) fn classify_writer_epoch_for_read(
+        &self,
+        space: &SpaceId,
+        db_epoch: LeaseEpoch,
+    ) -> WriterReadGuard {
+        if !matches!(&self.sql, SqlDriverState::Postgres { .. }) {
+            return WriterReadGuard::Owned;
+        }
+        match self.writer_epoch(space) {
+            Ok(local) if local == db_epoch => WriterReadGuard::Owned,
+            Ok(local) if local > db_epoch => WriterReadGuard::StaleSnapshot,
+            _ => WriterReadGuard::NotOwner,
+        }
     }
 
     pub(crate) fn yield_pg_writer(&self) -> Option<crate::dialect::postgres::WriterSlotWait<'_>> {
