@@ -5,7 +5,7 @@ mod provider;
 mod support;
 use notarium_control::{
     service::{AuthenticationMode, ControlService},
-    store::TargetRecord,
+    store::{TargetRecord, TargetTable},
 };
 use notarium_core::{
     DomainError,
@@ -558,6 +558,133 @@ async fn postgres_content_free_telemetry() {
     exercise(true).await;
 }
 
+fn restore_ctx() -> MaintenanceContext {
+    MaintenanceContext {
+        authority: ServiceAuthority::admit(ServicePurpose::Restore),
+        budget: budget(),
+    }
+}
+
+fn assert_invalid_state(error: PortError) {
+    assert!(
+        matches!(
+            error,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "expected InvalidState, got {error:?}"
+    );
+}
+
+async fn schedule_receipt_retention(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let mut fixture = Fixture::new(pg, "schedule_receipt_retention").await;
+    let control = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let db = &mut fixture.observer;
+
+    // Owner A has a pending Space operation from day 0. Owner B deleted a
+    // schedule on day 1. Both receipts expired long ago, and the childless
+    // tombstone is older than the 90-day compact retention period.
+    db.execute(
+        "INSERT INTO users(user_id,username,display_name,created_at)
+         VALUES ('a','owner-a','A',0),('b','owner-b','B',0)",
+    )
+    .await;
+    const INSERT_OPERATION: &str =
+        "INSERT INTO control_operations(operation_id,command_key,kind,target_space,state,payload_hash,payload,next_action,updated_at)
+         VALUES ('op','space','create-space','space-a','pending',$1,'{}','create',0)";
+    match db {
+        Observer::Sqlite(c) => {
+            sqlx::query(INSERT_OPERATION)
+                .bind(&[1u8; 32][..])
+                .execute(c)
+                .await
+                .unwrap();
+        }
+        Observer::Postgres(c) => {
+            sqlx::query(INSERT_OPERATION)
+                .bind(&[1u8; 32][..])
+                .execute(c)
+                .await
+                .unwrap();
+        }
+    }
+    db.execute(
+        "INSERT INTO control_commands(owner,actor,command_key,request_hash,target,expected,result_revision,state,safe_result,operation_id,expires_at)
+         SELECT 'a','a','space',payload_hash,'create-space',0,1,'committed','{}',operation_id,2592000000 FROM control_operations
+         UNION ALL
+         SELECT 'b','b','schedule',payload_hash,'create-schedule',0,1,'committed','{}',NULL,2678400000 FROM control_operations",
+    )
+    .await;
+    db.execute(
+        "INSERT INTO agent_schedules(schedule_id,owner_id,space_id,title,init_prompt,cron_expr,timezone,approved_role,write_class_mask,budgets,misfire_policy,deleted_at,config_revision,revision,created_at,updated_at)
+         VALUES ('schedule','b','space-b','','','0 * * * * *','UTC','{}',1,'{}','coalesce_latest',86400000,1,1,86400000,86400000)",
+    )
+    .await;
+    if !pg {
+        db.execute(
+            "INSERT INTO revocation_events(event_id,selector,reason,authority_version,committed_at)
+             VALUES ('delayed','{}','space-closed',1,2678400000)",
+        )
+        .await;
+    }
+
+    // Exercise each target in isolation. PostgreSQL skips the locked receipt
+    // when deleting commands but must still see it when pruning tombstones.
+    for set_target in [
+        "UPDATE control_commands SET target='create-schedule' WHERE owner='b'",
+        "UPDATE control_commands SET target='update-schedule' WHERE owner='b'",
+        "UPDATE control_commands SET target='delete-schedule' WHERE owner='b'",
+    ] {
+        db.execute(set_target).await;
+        if pg {
+            db.execute("BEGIN").await;
+            db.execute("SELECT command_key FROM control_commands WHERE owner='b' FOR UPDATE")
+                .await;
+        }
+        let result = control.cleanup_telemetry(maintenance(), 200).await.unwrap();
+        if pg {
+            db.execute("ROLLBACK").await;
+        }
+        assert_eq!(result.commands, 0, "pg={pg}: {set_target}");
+        assert_eq!(
+            db.count("SELECT COUNT(*) FROM agent_schedules").await,
+            1,
+            "pg={pg}: retained schedule receipt must preserve replay: {set_target}"
+        );
+    }
+
+    // Release B's receipt. A's pending operation still needs its own receipt.
+    if !pg {
+        db.execute("UPDATE revocation_events SET delivered_at=2678400001")
+            .await;
+    }
+    let result = control.cleanup_telemetry(maintenance(), 200).await.unwrap();
+    assert_eq!(result.commands, 1);
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM control_commands WHERE owner='a'")
+            .await,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM agent_schedules").await,
+        0,
+        "pg={pg}: unrelated pending Space operation must not hold schedule tombstones"
+    );
+    drop(control);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_only_schedule_receipts_hold_schedule_tombstones() {
+    schedule_receipt_retention(false).await;
+}
+
+#[tokio::test]
+async fn postgres_only_schedule_receipts_hold_schedule_tombstones() {
+    schedule_receipt_retention(true).await;
+}
+
 async fn cleanup_operational_tables(pg: bool) {
     let _serial = AUTH_TEST_LOCK.lock().await;
     let mut fixture = Fixture::new(pg, "telemetry_retention").await;
@@ -622,10 +749,7 @@ async fn cleanup_operational_tables(pg: bool) {
     fixture
         .store
         .import_target_batch(
-            MaintenanceContext {
-                authority: ServiceAuthority::admit(ServicePurpose::Restore),
-                budget: budget(),
-            },
+            restore_ctx(),
             &[
                 TargetRecord::ControlCommands {
                     owner: owner.to_string(),
@@ -801,87 +925,107 @@ async fn cleanup_operational_tables(pg: bool) {
                     tpm_reserved: 10,
                     tpm_exact: 10,
                 },
-                TargetRecord::ProviderCallLog {
-                    call_id: RequestId::from_bytes([73; 16]).to_string(),
-                    owner_id: owner.to_string(),
-                    principal: owner.to_string(),
-                    run_id: None,
-                    scope_id: format!("space:{personal_id}"),
-                    intent_key: CommandKey::from_bytes([73; 16]).to_string(),
-                    request_hash: vec![73; 32],
-                    resource_id: ProviderResourceId::from_bytes([73; 16]).to_string(),
-                    credential_id: None,
-                    policy_epochs: "{}".into(),
-                    participating_spaces: "[]".into(),
-                    model_id: None,
-                    reserved_tokens: 10,
-                    bucket_keys: "[]".into(),
-                    delivery_state: "settled".into(),
-                    outcome: Some("completed".into()),
-                    usage_source: "exact".into(),
-                    input_tokens: Some(5),
-                    output_tokens: Some(5),
-                    diagnostic: None,
-                    dispatch_owner: None,
-                    created_at: old,
-                    settled_at: Some(old),
-                },
-                TargetRecord::AgentSchedules {
-                    schedule_id: ScheduleId::from_bytes([74; 16]).to_string(),
-                    owner_id: owner.to_string(),
-                    space_id: personal_id.to_string(),
-                    project_folder_id: None,
-                    title: String::new(),
-                    init_prompt: String::new(),
-                    cron_expr: "0 * * * * *".into(),
-                    timezone: "UTC".into(),
-                    approved_role: serde_json::to_string(&AbilityRef {
-                        identity: AbilityIdentity::System {
-                            name: "deleted-role".into(),
-                        },
-                        scope: AbilityScope::System,
-                        revision: RevisionId::from_bytes([1; 16]),
-                    })
-                    .unwrap(),
-                    paused_reason: None,
-                    write_class_mask: 1,
-                    budgets: serde_json::to_string(&RunLimits::default()).unwrap(),
-                    misfire_policy: "coalesce_latest".into(),
-                    approved_skills: "[]".into(),
-                    next_slot_utc_ms: Some(old - (old % 60_000)),
-                    deleted_at: Some(old),
-                    revision: 1,
-                    config_revision: 1,
-                    created_at: old,
-                    updated_at: old,
-                },
-                TargetRecord::AgentScheduleRuns {
-                    run_id: AgentRunId::from_bytes([75; 16]).to_string(),
-                    schedule_id: ScheduleId::from_bytes([74; 16]).to_string(),
-                    slot_utc_ms: old - (old % 60_000),
-                    lease_epoch: 1,
-                    claim_request_hash: vec![75; 32],
-                    claimed_schedule_revision: 0,
-                    approved_skills: "[]".into(),
-                    keeper_log_id: None,
-                    keeper_project_folder_id: None,
-                    reserved_next_slot: Some(old - (old % 60_000) + 60_000),
-                    status: "succeeded".into(),
-                    started_at: old,
-                    finished_at: Some(old + 1000),
-                    safe_result: None,
-                    owner_auth_version: 0,
-                    config_revision: 0,
-                    admission_epoch: 0,
-                    history_scope: serde_json::to_string(&HistoryScope {
-                        space_id: personal_id,
-                        incarnation: HistoryIncarnation::from_bytes([1; 16]),
-                    })
-                    .unwrap(),
-                    expires_at: old + 60_000,
-                },
             ],
         )
+        .await
+        .unwrap();
+    let terminal_rows = |settled_at, finished_at| {
+        [
+            TargetRecord::ProviderCallLog {
+                call_id: RequestId::from_bytes([73; 16]).to_string(),
+                owner_id: owner.to_string(),
+                principal: owner.to_string(),
+                run_id: None,
+                scope_id: format!("space:{personal_id}"),
+                intent_key: CommandKey::from_bytes([73; 16]).to_string(),
+                request_hash: vec![73; 32],
+                resource_id: ProviderResourceId::from_bytes([73; 16]).to_string(),
+                credential_id: None,
+                policy_epochs: "{}".into(),
+                participating_spaces: "[]".into(),
+                model_id: None,
+                reserved_tokens: 10,
+                bucket_keys: "[]".into(),
+                delivery_state: "settled".into(),
+                outcome: Some("completed".into()),
+                usage_source: "exact".into(),
+                input_tokens: Some(5),
+                output_tokens: Some(5),
+                diagnostic: None,
+                dispatch_owner: None,
+                created_at: old,
+                settled_at,
+            },
+            TargetRecord::AgentSchedules {
+                schedule_id: ScheduleId::from_bytes([74; 16]).to_string(),
+                owner_id: owner.to_string(),
+                space_id: personal_id.to_string(),
+                project_folder_id: None,
+                title: String::new(),
+                init_prompt: String::new(),
+                cron_expr: "0 * * * * *".into(),
+                timezone: "UTC".into(),
+                approved_role: serde_json::to_string(&AbilityRef {
+                    identity: AbilityIdentity::System {
+                        name: "deleted-role".into(),
+                    },
+                    scope: AbilityScope::System,
+                    revision: RevisionId::from_bytes([1; 16]),
+                })
+                .unwrap(),
+                paused_reason: None,
+                write_class_mask: 1,
+                budgets: serde_json::to_string(&RunLimits::default()).unwrap(),
+                misfire_policy: "coalesce_latest".into(),
+                approved_skills: "[]".into(),
+                next_slot_utc_ms: Some(old - (old % 60_000)),
+                deleted_at: Some(old),
+                revision: 1,
+                config_revision: 1,
+                created_at: old,
+                updated_at: old,
+            },
+            TargetRecord::AgentScheduleRuns {
+                run_id: AgentRunId::from_bytes([75; 16]).to_string(),
+                schedule_id: ScheduleId::from_bytes([74; 16]).to_string(),
+                slot_utc_ms: old - (old % 60_000),
+                lease_epoch: 1,
+                claim_request_hash: vec![75; 32],
+                claimed_schedule_revision: 0,
+                approved_skills: "[]".into(),
+                keeper_log_id: None,
+                keeper_project_folder_id: None,
+                reserved_next_slot: Some(old - (old % 60_000) + 60_000),
+                status: "succeeded".into(),
+                started_at: old,
+                finished_at,
+                safe_result: None,
+                owner_auth_version: 0,
+                config_revision: 0,
+                admission_epoch: 0,
+                history_scope: serde_json::to_string(&HistoryScope {
+                    space_id: personal_id.clone(),
+                    incarnation: HistoryIncarnation::from_bytes([1; 16]),
+                })
+                .unwrap(),
+                expires_at: old + 60_000,
+            },
+        ]
+    };
+    for rows in [
+        terminal_rows(None, Some(old + 1000)),
+        terminal_rows(Some(old), None),
+    ] {
+        let mut import = fixture
+            .store
+            .begin_target_import(restore_ctx())
+            .await
+            .unwrap();
+        assert_invalid_state(import.append(&rows).await.unwrap_err());
+    }
+    fixture
+        .store
+        .import_target_batch(restore_ctx(), &terminal_rows(Some(old), Some(old + 1000)))
         .await
         .unwrap();
     fixture
@@ -1346,159 +1490,204 @@ async fn cleanup_operational_tables(pg: bool) {
         "pg={pg}: committed control_operations older than 30d must prune once its receipt is gone"
     );
 
-    // Operation-backed command receipts (`create-space` / `change-space-lifecycle` /
-    // `create-account`) must fail closed on BOTH import validation (`operation_id`
-    // missing OR mismatched against `safe_result`) AND direct SQL `CHECK` constraints.
-    // Switch `v1_storage_epoch` back to `'migrating'` so `import_target_batch` actually
-    // reaches `TargetRecord::validate()` and SQL inserts (proven by positive controls).
+    check_operation_imports(&mut fixture, &control, ctx, token.expose(), pg).await;
+    drop(control);
+    fixture.close().await;
+}
+
+async fn check_operation_imports(
+    fixture: &mut Fixture,
+    control: &ControlService,
+    ctx: AccountContext,
+    token: &str,
+    pg: bool,
+) {
+    let owner = ctx.auth().principal();
+    let account = AccountMutation {
+        identity: identity(control, &ctx, 92).await,
+        input: NewAccount {
+            username: "restored".into(),
+            email: None,
+            display_name: "Restored".into(),
+        },
+    };
+    let created = control
+        .create_account(ctx.clone(), account.clone())
+        .await
+        .unwrap();
+    let space = AccountMutation {
+        identity: command(owner, owner, 93, created.revision),
+        input: CreateSpace {
+            id: SpaceId::from_bytes([93; 16]),
+            kind: SpaceKind::Shared,
+            name: "Shared".into(),
+        },
+    };
+    let shared = control
+        .create_space(ctx.clone(), space.clone())
+        .await
+        .unwrap();
+    let auth = control
+        .resolve(evidence(AuthEvidenceKind::Session, token))
+        .await
+        .unwrap();
+    let management = SpaceContext::new(auth, shared.value.history.clone(), budget()).unwrap();
+    let archive = SpaceLifecycleChange {
+        command: CommandKey::from_bytes([94; 16]),
+        lifecycle: SpaceLifecycle::Archived,
+        expected: ControlRevision::ZERO,
+    };
+    control
+        .change_space_lifecycle(management.clone(), archive.clone())
+        .await
+        .unwrap();
+
+    let mut export = fixture
+        .store
+        .export_target(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Backup),
+                budget: budget(),
+            },
+            BackupBudget {
+                deadline: budget().remaining,
+                retention: if pg {
+                    BackupRetentionBudget::PostgresSnapshot {
+                        max_age: budget().remaining,
+                    }
+                } else {
+                    BackupRetentionBudget::SqliteWal {
+                        max_pinned_bytes: 64 * 1024 * 1024,
+                    }
+                },
+                max_spool_bytes: 8 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+    let commands = export
+        .page(TargetTable::ControlCommands, None, 200)
+        .await
+        .unwrap();
+    let operations = export
+        .page(TargetTable::ControlOperations, None, 200)
+        .await
+        .unwrap();
+    export.close().await.unwrap();
+
     fixture
         .observer
         .execute("UPDATE v1_storage_epoch SET state='migrating'")
         .await;
-    let restore_ctx = || MaintenanceContext {
-        authority: ServiceAuthority::admit(ServicePurpose::Restore),
-        budget: budget(),
-    };
-    let valid_space_op = RequestId::from_bytes([98; 16]);
-    let valid_life_op = RequestId::from_bytes([97; 16]);
-    let wrong_op = RequestId::from_bytes([96; 16]);
-    let create_space_result = serde_json::json!({
-        "value": {
-            "space": SpaceId::from_bytes([98; 16]).to_string(),
-            "operation": valid_space_op.to_string(),
-        },
-        "events": [],
-    })
-    .to_string();
-    let lifecycle_result = serde_json::json!({
-        "value": {
-            "operation": valid_life_op.to_string(),
-        },
-        "events": [],
-    })
-    .to_string();
-    let create_account_result = serde_json::json!({
-        "value": {
-            "id": created_user.id,
-            "username": "bob",
-            "email": "bob@example.test",
-            "display_name": "Bob",
-            "is_admin": false,
-            "disabled": false,
-            "personal_space": bob_space,
-            "revision": 0,
-        },
-        "events": [],
-    })
-    .to_string();
-
-    for (idx, (target, safe_res, valid_op)) in [
-        (
-            "create-space",
-            create_space_result.as_str(),
-            valid_space_op.to_string(),
-        ),
-        (
-            "change-space-lifecycle",
-            lifecycle_result.as_str(),
-            valid_life_op.to_string(),
-        ),
-        (
-            "create-account",
-            create_account_result.as_str(),
-            bob_op_id.clone(),
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let key_missing = CommandKey::from_bytes([100 + idx as u8; 16]).to_string();
-        let missing_op_record = TargetRecord::ControlCommands {
-            owner: owner.to_string(),
-            actor: owner.to_string(),
-            command_key: key_missing.clone(),
-            request_hash: vec![9; 32],
-            target: target.into(),
-            expected: 0,
-            result_revision: Some(1),
-            state: "committed".into(),
-            safe_result: Some(safe_res.into()),
-            operation_id: None,
-            expires_at: now + 60_000,
+    fixture.observer.execute("DELETE FROM control_operations WHERE operation_id IN (SELECT operation_id FROM control_commands WHERE operation_id IS NOT NULL)").await;
+    fixture
+        .observer
+        .execute("DELETE FROM control_commands WHERE operation_id IS NOT NULL")
+        .await;
+    for target in ["create-space", "change-space-lifecycle", "create-account"] {
+        let receipt = commands
+            .records
+            .iter()
+            .find(|row| {
+                matches!(row,
+                    TargetRecord::ControlCommands { target: name, .. } if name == target
+                )
+            })
+            .unwrap();
+        let TargetRecord::ControlCommands {
+            command_key,
+            safe_result: Some(safe_result),
+            operation_id: Some(op),
+            expires_at,
+            ..
+        } = receipt
+        else {
+            panic!("missing operation receipt for {target}")
         };
-        let err = fixture
-            .store
-            .import_target_batch(restore_ctx(), &[missing_op_record])
-            .await
-            .expect_err("operation-backed record without operation_id must fail");
-        assert!(
-            matches!(
-                err,
-                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-                    if diagnostic.reason == ValidationReason::InvalidState
+        let operation = operations
+            .records
+            .iter()
+            .find(|row| {
+                matches!(row,
+                    TargetRecord::ControlOperations { operation_id, .. } if operation_id == op
+                )
+            })
+            .unwrap();
+        let mut malformed: serde_json::Value = serde_json::from_str(safe_result).unwrap();
+        let mut no_events = malformed.clone();
+        no_events.as_object_mut().unwrap().remove("events");
+        let mut extra = malformed.clone();
+        extra["value"]["unexpected"] = serde_json::json!(true);
+        let required = match target {
+            "create-space" => "space",
+            "change-space-lifecycle" => "operation",
+            _ => "personal_space",
+        };
+        malformed["value"].as_object_mut().unwrap().remove(required);
+        // Reject malformed receipts at append, before checking their operation at finish.
+        for (reference, result) in [
+            (None, safe_result.clone()),
+            (
+                Some(RequestId::from_bytes([96; 16]).to_string()),
+                safe_result.clone(),
             ),
-            "pg={pg}: missing operation_id on {target} must fail with InvalidState, got {err:?}"
-        );
+            (Some(op.clone()), no_events.to_string()),
+            (Some(op.clone()), malformed.to_string()),
+            (Some(op.clone()), extra.to_string()),
+        ] {
+            let mut bad = receipt.clone();
+            let TargetRecord::ControlCommands {
+                operation_id,
+                safe_result,
+                ..
+            } = &mut bad
+            else {
+                unreachable!()
+            };
+            *operation_id = reference;
+            *safe_result = Some(result);
+            let mut import = fixture
+                .store
+                .begin_target_import(restore_ctx())
+                .await
+                .unwrap();
+            assert_invalid_state(import.append(&[bad]).await.unwrap_err());
+        }
 
-        let mismatched_op_record = TargetRecord::ControlCommands {
-            owner: owner.to_string(),
-            actor: owner.to_string(),
-            command_key: CommandKey::from_bytes([110 + idx as u8; 16]).to_string(),
-            request_hash: vec![9; 32],
-            target: target.into(),
-            expected: 0,
-            result_revision: Some(1),
-            state: "committed".into(),
-            safe_result: Some(safe_res.into()),
-            operation_id: Some(wrong_op.to_string()),
-            expires_at: now + 60_000,
+        let mut wrong_kind = operation.clone();
+        let TargetRecord::ControlOperations { kind, .. } = &mut wrong_kind else {
+            unreachable!()
         };
-        let mismatch_err = fixture
-            .store
-            .import_target_batch(restore_ctx(), &[mismatched_op_record])
-            .await
-            .expect_err("operation-backed record with mismatched operation_id must fail");
-        assert!(
-            matches!(
-                mismatch_err,
-                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-                    if diagnostic.reason == ValidationReason::InvalidState
-            ),
-            "pg={pg}: mismatched operation_id on {target} must fail with InvalidState, got {mismatch_err:?}"
-        );
+        *kind = if kind == "lifecycle" {
+            "create-space"
+        } else {
+            "lifecycle"
+        }
+        .into();
+        for other in [None, Some(wrong_kind)] {
+            let mut import = fixture
+                .store
+                .begin_target_import(restore_ctx())
+                .await
+                .unwrap();
+            import.append(std::slice::from_ref(receipt)).await.unwrap();
+            if let Some(other) = other {
+                import.append(&[other]).await.unwrap();
+            }
+            assert_invalid_state(import.finish().await.unwrap_err());
+        }
 
-        let valid_record = TargetRecord::ControlCommands {
-            owner: owner.to_string(),
-            actor: owner.to_string(),
-            command_key: CommandKey::from_bytes([120 + idx as u8; 16]).to_string(),
-            request_hash: vec![9; 32],
-            target: target.into(),
-            expected: 0,
-            result_revision: Some(1),
-            state: "committed".into(),
-            safe_result: Some(safe_res.into()),
-            operation_id: Some(valid_op),
-            expires_at: now + 60_000,
-        };
-        fixture
-            .store
-            .import_target_batch(restore_ctx(), &[valid_record])
-            .await
-            .unwrap_or_else(|e| {
-                panic!("pg={pg}: positive-control valid {target} import must succeed: {e:?}")
-            });
-
-        // Direct SQL INSERT bypassing `target.rs` must still be rejected by DB CHECK.
+        // Direct SQL INSERT bypassing import validation must still be rejected by DB CHECK.
         let sql_res = match &mut fixture.observer {
             Observer::Sqlite(c) => sqlx::query(
                 "INSERT INTO control_commands(owner,actor,command_key,request_hash,target,expected,result_revision,state,safe_result,operation_id,expires_at) VALUES (?1,?1,?2,?3,?4,0,1,'committed',?5,NULL,?6)",
             )
             .bind(owner.as_str())
-            .bind(&key_missing)
+            .bind(command_key)
             .bind(&[9u8; 32][..])
             .bind(target)
-            .bind(safe_res)
-            .bind(now + 60_000)
+            .bind(safe_result)
+            .bind(*expires_at)
             .execute(c)
             .await
             .map(|_| ()),
@@ -1506,27 +1695,66 @@ async fn cleanup_operational_tables(pg: bool) {
                 "INSERT INTO v1_control.control_commands(owner,actor,command_key,request_hash,target,expected,result_revision,state,safe_result,operation_id,expires_at) VALUES ($1,$1,$2,$3,$4,0,1,'committed',$5,NULL,$6)",
             )
             .bind(owner.as_str())
-            .bind(&key_missing)
+            .bind(command_key)
             .bind(&[9u8; 32][..])
             .bind(target)
-            .bind(safe_res)
-            .bind(now + 60_000)
+            .bind(safe_result)
+            .bind(*expires_at)
             .execute(c)
             .await
             .map(|_| ()),
         };
         assert!(
-            sql_res.is_err(),
+            matches!(sql_res, Err(sqlx::Error::Database(ref err)) if err.is_check_violation()),
             "pg={pg}: DB CHECK constraint must reject NULL operation_id on {target}"
         );
+
+        // The same keys must still be free after both rejected transactions.
+        let mut import = fixture
+            .store
+            .begin_target_import(restore_ctx())
+            .await
+            .unwrap();
+        import.append(std::slice::from_ref(receipt)).await.unwrap();
+        import
+            .append(std::slice::from_ref(operation))
+            .await
+            .unwrap();
+        import.finish().await.unwrap();
     }
     fixture
         .observer
         .execute("UPDATE v1_storage_epoch SET state='ready'")
         .await;
 
-    drop(control);
-    fixture.close().await;
+    assert_eq!(
+        control
+            .create_account(ctx.clone(), account)
+            .await
+            .unwrap()
+            .value
+            .id,
+        created.value.id
+    );
+    assert_eq!(
+        control
+            .create_space(ctx, space)
+            .await
+            .unwrap()
+            .value
+            .history,
+        shared.value.history
+    );
+    assert_eq!(
+        control
+            .change_space_lifecycle(management, archive)
+            .await
+            .unwrap()
+            .value
+            .space
+            .lifecycle,
+        SpaceLifecycle::Archived
+    );
 }
 
 #[tokio::test]

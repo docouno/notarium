@@ -43,8 +43,8 @@ use super::{
             DELETE_CONTROL_OPERATIONS_RETENTION_SQLITE_SQL,
             DELETE_SCHEDULE_RUNS_RETENTION_POSTGRES_SQL, DELETE_SCHEDULE_RUNS_RETENTION_SQLITE_SQL,
             DELETE_SCHEDULES_RETENTION_POSTGRES_SQL, DELETE_SCHEDULES_RETENTION_SQLITE_SQL,
-            OLDEST_COMMITTED_COMMAND_POSTGRES_SQL, OLDEST_COMMITTED_COMMAND_SQLITE_SQL,
             OLDEST_PENDING_REVOCATION_POSTGRES_SQL, OLDEST_PENDING_REVOCATION_SQLITE_SQL,
+            OLDEST_SCHEDULE_RECEIPT_POSTGRES_SQL, OLDEST_SCHEDULE_RECEIPT_SQLITE_SQL,
         },
         queries::{LIST_AGENT_CALLS_POSTGRES_SQL, LIST_AGENT_CALLS_SQLITE_SQL},
     },
@@ -107,6 +107,14 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
         .execute(&mut conn)
         .await
         .unwrap();
+
+    let partial: i64 = sqlx::query_scalar(
+        "SELECT partial FROM pragma_index_list('control_commands') WHERE name='command_schedule_expiry'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(partial, 1, "only index committed schedule receipts");
 
     let first_uid = PrincipalId::from_bytes([0x10; 16]).to_string();
     let first_space = SpaceId::from_bytes([0x40; 16]).to_string();
@@ -1017,15 +1025,15 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
         );
 
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {OLDEST_COMMITTED_COMMAND_SQLITE_SQL}"
+            "EXPLAIN QUERY PLAN {OLDEST_SCHEDULE_RECEIPT_SQLITE_SQL}"
         )))
         .fetch_all(&mut conn)
         .await
         .unwrap();
         check_plan(
             phase,
-            "oldest_committed_command",
-            "USING COVERING INDEX command_pending",
+            "oldest_schedule_receipt",
+            "USING COVERING INDEX command_schedule_expiry",
             &rows,
         );
     }
@@ -2163,19 +2171,17 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     check_pg_plan("oldest_pending_revocation", "revocation_undelivered", &rows);
 
     let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "EXPLAIN (ANALYZE, COSTS OFF) {OLDEST_COMMITTED_COMMAND_POSTGRES_SQL}"
+        "EXPLAIN (ANALYZE, COSTS OFF) {OLDEST_SCHEDULE_RECEIPT_POSTGRES_SQL}"
     )))
     .fetch_all(&mut conn)
     .await
     .unwrap();
-    let joined_oldest_cmd = rows.join("\n");
+    check_pg_plan("oldest_schedule_receipt", "command_schedule_expiry", &rows);
+    let joined = rows.join("\n");
     assert!(
-        joined_oldest_cmd.contains("command_pending")
-            && !joined_oldest_cmd.contains("Seq Scan")
-            && !joined_oldest_cmd.contains("Sort"),
-        "pg oldest_committed_command must use command_pending without Seq Scan or Sort, got:\n{joined_oldest_cmd}"
+        !joined.contains("Sort") && !joined.contains("LockRows"),
+        "pg oldest_schedule_receipt must avoid sorting or locking rows, got:\n{joined}"
     );
-    check_pg_plan("oldest_committed_command", "command_pending", &rows);
 
     conn.close().await.unwrap();
     let _ = sqlx::query("DROP DATABASE IF EXISTS control_hot_query_plans WITH (FORCE)")

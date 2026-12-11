@@ -36,9 +36,9 @@ struct SpaceCursor {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreatedSpace {
+pub(super) struct CreatedSpace {
     space: SpaceId,
-    operation: RequestId,
+    pub(super) operation: RequestId,
 }
 fn membership_command(
     auth: &EngineAuthContext,

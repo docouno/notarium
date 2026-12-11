@@ -39,8 +39,8 @@ struct PendingLifecycle {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ResultOperation {
-    operation: RequestId,
+pub(super) struct ResultOperation {
+    pub(super) operation: RequestId,
 }
 impl ControlService {
     pub async fn change_space_lifecycle(

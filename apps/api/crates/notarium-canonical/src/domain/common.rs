@@ -3764,15 +3764,7 @@ pub(crate) struct StoredCommittedNoteRevV1 {
 }
 
 impl StoredCommittedNoteRevV1 {
-    pub fn into_committed(self) -> Committed<NoteRevision> {
-        self.into_committed_with_replay(false)
-    }
-
-    pub fn into_replayed(self) -> Committed<NoteRevision> {
-        self.into_committed_with_replay(true)
-    }
-
-    pub fn into_committed_with_replay(self, replayed: bool) -> Committed<NoteRevision> {
+    pub fn into_committed(self, replayed: bool) -> Committed<NoteRevision> {
         Committed {
             value: self.value,
             receipt: self.receipt,
@@ -3788,18 +3780,7 @@ pub(crate) struct StoredCommittedNotePlacementV1 {
 }
 
 impl StoredCommittedNotePlacementV1 {
-    pub fn into_committed(self) -> Committed<notarium_core::ports::NotePlacement> {
-        self.into_committed_with_replay(false)
-    }
-
-    pub fn into_replayed(self) -> Committed<notarium_core::ports::NotePlacement> {
-        self.into_committed_with_replay(true)
-    }
-
-    pub fn into_committed_with_replay(
-        self,
-        replayed: bool,
-    ) -> Committed<notarium_core::ports::NotePlacement> {
+    pub fn into_committed(self, replayed: bool) -> Committed<notarium_core::ports::NotePlacement> {
         Committed {
             value: self.value,
             receipt: self.receipt,
@@ -3814,16 +3795,6 @@ pub(crate) struct StoredCommittedFolderRefV1 {
     pub receipt: MutationReceiptToken,
 }
 
-impl StoredCommittedFolderRefV1 {
-    pub fn into_committed(self) -> Committed<FolderRef> {
-        Committed {
-            value: self.value,
-            receipt: self.receipt,
-            replayed: false,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct StoredCommittedFolderRevV1 {
     pub value: notarium_core::ports::FolderRevision,
@@ -3831,11 +3802,11 @@ pub(crate) struct StoredCommittedFolderRevV1 {
 }
 
 impl StoredCommittedFolderRevV1 {
-    pub fn into_committed(self) -> Committed<notarium_core::ports::FolderRevision> {
+    pub fn into_committed(self, replayed: bool) -> Committed<notarium_core::ports::FolderRevision> {
         Committed {
             value: self.value,
             receipt: self.receipt,
-            replayed: false,
+            replayed,
         }
     }
 }
@@ -3893,11 +3864,7 @@ impl StoredCommittedLinkV1 {
         }
     }
 
-    pub fn into_committed(self) -> Committed<Link> {
-        self.into_committed_with_replay(false)
-    }
-
-    pub fn into_committed_with_replay(self, replayed: bool) -> Committed<Link> {
+    pub fn into_committed(self, replayed: bool) -> Committed<Link> {
         Committed {
             value: Link {
                 source: self.source,
@@ -3919,14 +3886,14 @@ pub(crate) struct StoredCommittedMintAndPurgeV1 {
 }
 
 impl StoredCommittedMintAndPurgeV1 {
-    pub fn into_committed(self) -> Committed<MintAndPurgeResult> {
+    pub fn into_committed(self, replayed: bool) -> Committed<MintAndPurgeResult> {
         Committed {
             value: MintAndPurgeResult {
                 old_note: self.old_note,
                 new_note: self.new_note,
             },
             receipt: self.receipt,
-            replayed: false,
+            replayed,
         }
     }
 }
@@ -3941,7 +3908,7 @@ pub(crate) struct StoredCommittedBoardMoveV1 {
 }
 
 impl StoredCommittedBoardMoveV1 {
-    pub fn into_committed(self) -> Committed<BoardMoveResult> {
+    pub fn into_committed(self, replayed: bool) -> Committed<BoardMoveResult> {
         Committed {
             value: BoardMoveResult {
                 revision: self.revision,
@@ -3950,7 +3917,7 @@ impl StoredCommittedBoardMoveV1 {
                 rank: self.rank,
             },
             receipt: self.receipt,
-            replayed: false,
+            replayed,
         }
     }
 }
@@ -4000,7 +3967,7 @@ impl StoredCommittedRollbackV1 {
         changed
     }
 
-    pub fn into_committed(self) -> Committed<RollbackResult> {
+    pub fn into_committed(self, replayed: bool) -> Committed<RollbackResult> {
         Committed {
             value: RollbackResult {
                 restored: self.restored,
@@ -4009,7 +3976,7 @@ impl StoredCommittedRollbackV1 {
                 skipped_room_active: self.skipped_room_active,
             },
             receipt: self.receipt,
-            replayed: false,
+            replayed,
         }
     }
 }
@@ -4021,11 +3988,11 @@ pub(crate) struct StoredCommittedSchemaRevV1 {
 }
 
 impl StoredCommittedSchemaRevV1 {
-    pub fn into_committed(self) -> Committed<SpaceSchemaRevision> {
+    pub fn into_committed(self, replayed: bool) -> Committed<SpaceSchemaRevision> {
         Committed {
             value: self.value,
             receipt: self.receipt,
-            replayed: false,
+            replayed,
         }
     }
 }

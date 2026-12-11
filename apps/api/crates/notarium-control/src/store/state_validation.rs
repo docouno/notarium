@@ -230,6 +230,13 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 },
             )?;
         }
+        TargetRecord::ProviderCallLog {
+            delivery_state,
+            settled_at,
+            ..
+        } if (delivery_state == "settled") != settled_at.is_some() => {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
         TargetRecord::ProviderPreferences {
             owner_id,
             scope_kind,
@@ -564,6 +571,8 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             approved_skills,
             keeper_log_id,
             keeper_project_folder_id,
+            status,
+            finished_at,
             started_at,
             ..
         } => {
@@ -581,6 +590,8 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 || *admission_epoch < 0
                 || reserved_next_slot.is_some_and(|slot| slot <= *slot_utc_ms)
                 || (keeper_log_id.is_none() && keeper_project_folder_id.is_some())
+                || matches!(status.as_str(), "succeeded" | "failed" | "unknown")
+                    != finished_at.is_some()
             {
                 return Err(invalid(ValidationReason::InvalidState));
             }

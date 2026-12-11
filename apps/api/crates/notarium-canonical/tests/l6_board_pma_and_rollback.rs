@@ -2367,6 +2367,8 @@ async fn check_self_trashed_agent_memory_rollback_reopens_slot(
         .rollback_agent_run_by_id(human.clone(), moved_rb_cmd)
         .await
         .expect("immediate replay of moved AgentMemory rollback must succeed");
+    assert!(!moved_rolled.replayed);
+    assert!(moved_replayed.replayed);
     assert_eq!(moved_replayed.receipt, moved_rolled.receipt);
 
     let reopened_moved = store
@@ -2614,6 +2616,8 @@ async fn check_zero_note_run_rollback_isolation(
         .rollback_agent_run_by_id(human, cmd)
         .await
         .expect("unlocked owner replays zero-note rollback");
+    assert!(!committed.replayed);
+    assert!(replayed.replayed);
     assert_eq!(replayed.receipt, committed.receipt);
 }
 
@@ -2874,6 +2878,8 @@ async fn run_note_only_rollback_suite(
         .rollback_agent_run_by_id(human_ctx.clone(), rollback)
         .await
         .expect("idempotent rollback replay");
+    assert!(!rb.replayed);
+    assert!(replayed.replayed);
     assert_eq!(replayed.receipt, rb.receipt);
     assert_eq!(replayed.value, rb.value);
     assert_eq!(rb.value.restored.len(), 1);

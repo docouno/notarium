@@ -171,11 +171,11 @@ struct StoredCommittedChatThreadV1 {
 }
 
 impl StoredCommittedChatThreadV1 {
-    fn into_committed(self) -> Committed<ChatThread> {
+    fn into_committed(self, replayed: bool) -> Committed<ChatThread> {
         Committed {
             value: self.value.into(),
             receipt: self.receipt,
-            replayed: false,
+            replayed,
         }
     }
 }
@@ -1738,18 +1738,20 @@ async fn create_chat_impl(
         }),
     };
 
-    let stored: StoredCommittedChatThreadV1 =
-        match deadline.submit(store, &ctx.budget, intent).await {
-            Ok(ok) => ok,
-            Err(err) => {
-                return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
-            }
-        };
+    let (stored, replayed) = match deadline
+        .submit_with_replay::<StoredCommittedChatThreadV1>(store, &ctx.budget, intent)
+        .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
+        }
+    };
     let committed_mask = merge_thread_taint_mask(0, stored.value.taint_mask, stored.value.tainted);
     if committed_mask != 0 {
         ctx.auth().taint().mark_bits(committed_mask);
     }
-    Ok(stored.into_committed())
+    Ok(stored.into_committed(replayed))
 }
 
 async fn fork_chat_impl(
@@ -1980,18 +1982,20 @@ async fn fork_chat_impl(
         }),
     };
 
-    let stored: StoredCommittedChatThreadV1 =
-        match deadline.submit(store, &ctx.budget, intent).await {
-            Ok(ok) => ok,
-            Err(err) => {
-                return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
-            }
-        };
+    let (stored, replayed) = match deadline
+        .submit_with_replay::<StoredCommittedChatThreadV1>(store, &ctx.budget, intent)
+        .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
+        }
+    };
     let committed_mask = merge_thread_taint_mask(0, stored.value.taint_mask, stored.value.tainted);
     if committed_mask != 0 {
         ctx.auth().taint().mark_bits(committed_mask);
     }
-    Ok(stored.into_committed())
+    Ok(stored.into_committed(replayed))
 }
 
 async fn append_chat_impl(
@@ -4324,8 +4328,9 @@ async fn redact_chat_entry_impl(
         if let Some((replayed, replay_taint)) = replayed {
             replay_taint.commit(ctx.auth());
             let committed = replayed.into_committed(true);
-            store.inner.live_visibility.record_erasure(
+            store.record_replayed_erasure(
                 committed.receipt.scope(),
+                space_rec.active_epoch,
                 committed.receipt.seq(),
                 false,
             );
@@ -4727,8 +4732,9 @@ async fn redact_chat_entry_impl(
     };
     let committed = stored.into_committed(replayed);
     if !committed_in_writer.load(Ordering::Acquire) {
-        store.inner.live_visibility.record_erasure(
+        store.record_replayed_erasure(
             committed.receipt.scope(),
+            space_rec.active_epoch,
             committed.receipt.seq(),
             false,
         );

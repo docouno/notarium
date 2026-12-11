@@ -1115,6 +1115,8 @@ async fn check_batch_and_document_mutations(
         .await
         .expect("exact retry replay");
     assert_eq!(first_ok.value, replay_ok.value);
+    assert!(!first_ok.replayed);
+    assert!(replay_ok.replayed);
     assert_eq!(first_ok.receipt, replay_ok.receipt);
 
     let mut m_forged = next_mutation(
@@ -3187,6 +3189,8 @@ async fn run_purge_and_mint_suite(
         .await
         .expect("idempotent replay of mint_and_purge");
     assert_eq!(minted.value, minted_replay.value);
+    assert!(!minted.replayed);
+    assert!(minted_replay.replayed);
     assert_eq!(minted.receipt, minted_replay.receipt);
 
     // Calling `mint_and_purge` with a read-only viewer context must fail uniformly with
@@ -3457,6 +3461,8 @@ async fn run_purge_and_mint_suite(
         .delete_note(ctx.clone(), purge_replay_mut)
         .await
         .expect("purge replay must remain idempotent");
+    assert!(!purged_r.replayed);
+    assert!(purge_replay_ok.replayed);
     assert_eq!(purge_replay_ok.receipt, purged_r.receipt);
     assert!(matches!(
         store.create_note(ctx.clone(), create_replay_mut).await,
@@ -3933,6 +3939,8 @@ async fn run_purge_and_mint_suite(
         .update_space_schema(ctx.clone(), schema_replay_mut.clone())
         .await
         .expect("update_space_schema replay after folder trash must succeed");
+    assert!(!schema_moved.replayed);
+    assert!(schema_replayed.replayed);
     assert_eq!(schema_replayed.receipt, schema_moved.receipt);
     assert_eq!(
         schema_replayed.value.schema_revision,

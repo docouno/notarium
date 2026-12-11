@@ -429,6 +429,10 @@ CREATE TABLE IF NOT EXISTS blob_retirement_targets (
     FOREIGN KEY (space_id, retirement_id) REFERENCES blob_retirements (space_id, retirement_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_blob_retirement_targets_digest
+    ON blob_retirement_targets (space_id, content_blake3, retirement_id)
+    WHERE retirement_id <> publication_id;
+
 CREATE TABLE IF NOT EXISTS backup_holds (
     backup_id TEXT NOT NULL,
     space_id TEXT NOT NULL,

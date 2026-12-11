@@ -851,20 +851,25 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
 
     // 2. Build branched DAG with skip-pointer boundary depths 15, 16, 17, 255, 256, 257 and large seq gaps!
     // Fork sibling branch B at e1 (depth 0), append 20 entries on branch B so main branch A has seq gaps.
-    store
-        .fork_chat(
-            owner_ctx(&scope, owner.clone()),
-            next_mutation(
-                &scope,
-                &owner,
-                ForkChat {
-                    thread: thread.clone(),
-                    parent: e1.seq,
-                },
-            ),
-        )
+    let fork = next_mutation(
+        &scope,
+        &owner,
+        ForkChat {
+            thread: thread.clone(),
+            parent: e1.seq,
+        },
+    );
+    let forked = store
+        .fork_chat(owner_ctx(&scope, owner.clone()), fork.clone())
         .await
         .expect("fork_chat to e1");
+    let repeated = store
+        .fork_chat(owner_ctx(&scope, owner.clone()), fork)
+        .await
+        .unwrap();
+    assert!(!forked.replayed);
+    assert!(repeated.replayed);
+    assert_eq!(forked.receipt, repeated.receipt);
 
     let mut branch_b_tip = e1.seq;
     for idx in 0..20 {
@@ -3071,8 +3076,18 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
             export_create_mutation.clone(),
         )
         .await
-        .expect("create Export job")
-        .value;
+        .expect("create Export job");
+    let repeated = store
+        .create_job(
+            owner_ctx(&scope, owner.clone()),
+            export_create_mutation.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!job_export.replayed);
+    assert!(repeated.replayed);
+    assert_eq!(job_export.receipt, repeated.receipt);
+    let job_export = job_export.value;
     let job_backup = store
         .create_job(
             owner_ctx(&scope, owner.clone()),
@@ -3485,9 +3500,9 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
             cancel_export_mutation.clone(),
         )
         .await
-        .expect("replay sanitized cancel_job receipt")
-        .value;
-    match replayed_cancel.kind {
+        .expect("replay sanitized cancel_job receipt");
+    assert!(replayed_cancel.replayed);
+    match replayed_cancel.value.kind {
         ContentJobKind::Export { notes, encrypted } => {
             assert!(notes.is_empty());
             assert!(
@@ -7818,23 +7833,25 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
         .unwrap();
     let ctx = owner_ctx(&scope, owner.clone());
     let thread = ChatThreadId::from_bytes([0x9B; 16]);
-    store
-        .create_chat(
-            ctx.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                CreateChat {
-                    thread: thread.clone(),
-                    kind: ChatThreadKind::Personal,
-                    owner: owner.clone(),
-                    project_folder: None,
-                    title: "Chat Replay After Suite".to_owned(),
-                },
-            ),
-        )
+    let create = next_mutation(
+        &scope,
+        &owner,
+        CreateChat {
+            thread: thread.clone(),
+            kind: ChatThreadKind::Personal,
+            owner: owner.clone(),
+            project_folder: None,
+            title: "Chat Replay After Suite".to_owned(),
+        },
+    );
+    let created = store
+        .create_chat(ctx.clone(), create.clone())
         .await
         .unwrap();
+    let repeated = store.create_chat(ctx.clone(), create).await.unwrap();
+    assert!(!created.replayed);
+    assert!(repeated.replayed);
+    assert_eq!(created.receipt, repeated.receipt);
 
     // 1. AppendChat idempotent replay must report `replayed == true`.
     let append_cmd = next_mutation(

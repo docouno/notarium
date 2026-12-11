@@ -602,6 +602,16 @@ impl CollabHub {
         ctx: &MaintenanceContext,
         scope: &HistoryScope,
     ) -> Result<usize, PortError> {
+        self.recover_fenced_rooms_inner(ctx, scope, &mut false)
+            .await
+    }
+
+    async fn recover_fenced_rooms_inner(
+        &self,
+        ctx: &MaintenanceContext,
+        scope: &HistoryScope,
+        settlement_started: &mut bool,
+    ) -> Result<usize, PortError> {
         ctx.authority.require(ServicePurpose::CollabRecovery)?;
         let deadline = Instant::now()
             .checked_add(ctx.budget.remaining)
@@ -624,6 +634,7 @@ impl CollabHub {
                 budget.remaining = deadline.saturating_duration_since(Instant::now());
                 let _held = lock_slot(&slot, &budget).await?;
                 budget.remaining = deadline.saturating_duration_since(Instant::now());
+                *settlement_started = true;
                 recovered +=
                     usize::from(Box::pin(self.0.recover_fenced_room(&budget, scope, &note)).await?);
             }
@@ -636,6 +647,34 @@ impl CollabHub {
         selector: &RevocationSelector,
         authority_version: AuthorityVersion,
         reason: RevocationReason,
+    ) -> Result<(), PortError> {
+        // A room may finish an enqueued settlement after the subscriber stops
+        // waiting. Preserve that uncertainty across the whole drain, including
+        // cancellation at join and later failures during archive recovery.
+        let mut settlement_started = false;
+        let result = self
+            .settle_revocation(
+                ctx,
+                selector,
+                authority_version,
+                reason,
+                &mut settlement_started,
+            )
+            .await;
+        if settlement_started {
+            result.map_err(upgrade_effect_unknown)
+        } else {
+            result
+        }
+    }
+
+    async fn settle_revocation(
+        &self,
+        ctx: &MaintenanceContext,
+        selector: &RevocationSelector,
+        authority_version: AuthorityVersion,
+        reason: RevocationReason,
+        settlement_started: &mut bool,
     ) -> Result<(), PortError> {
         ctx.authority.require(ServicePurpose::Revocation)?;
         let deadline = Instant::now()
@@ -781,6 +820,15 @@ impl CollabHub {
             Ok(())
         };
 
+        if !targeted_rooms.is_empty() {
+            if ctx.budget.cancellation.is_cancelled() {
+                return Err(cancelled_error(b"collab_revocation_settle"));
+            }
+            if Instant::now() >= deadline {
+                return Err(deadline_error(b"collab_revocation_settle"));
+            }
+            *settlement_started = true;
+        }
         let mut pending_iter = targeted_rooms.into_iter();
         let mut draining = tokio::task::JoinSet::new();
         for _ in 0..LIFECYCLE_DRAIN_CONCURRENCY {
@@ -876,6 +924,7 @@ impl CollabHub {
                 .is_some_and(|live| self.0.is_live_replacement(live, &scope));
             if !live_replaced {
                 rem.remaining = deadline.saturating_duration_since(Instant::now());
+                *settlement_started = true;
                 match await_bounded(
                     &rem.cancellation,
                     deadline,
@@ -898,6 +947,7 @@ impl CollabHub {
                 authority_version,
                 ctx.budget.clone(),
                 deadline,
+                settlement_started,
             ))
             .await?;
         }
@@ -910,6 +960,7 @@ impl CollabHub {
         authority_version: AuthorityVersion,
         mut budget: CallBudget,
         deadline: Instant,
+        settlement_started: &mut bool,
     ) -> Result<(), PortError> {
         let mut scope = {
             budget.remaining = deadline.saturating_duration_since(Instant::now());
@@ -961,6 +1012,7 @@ impl CollabHub {
                         }
                         let room = live.clone();
                         drop(held);
+                        *settlement_started = true;
                         match await_bounded(
                             &budget.cancellation,
                             deadline,
@@ -1030,6 +1082,7 @@ impl CollabHub {
                         continue;
                     }
                     budget.remaining = deadline.saturating_duration_since(Instant::now());
+                    *settlement_started = true;
                     match await_bounded(
                         &budget.cancellation,
                         deadline,
@@ -1065,7 +1118,9 @@ impl CollabHub {
                 authority: ServiceAuthority::admit(ServicePurpose::CollabRecovery),
                 budget: budget.clone(),
             };
-            match Box::pin(self.recover_fenced_rooms(&recovery, &scope)).await {
+            match Box::pin(self.recover_fenced_rooms_inner(&recovery, &scope, settlement_started))
+                .await
+            {
                 Ok(_) => return Ok(()),
                 Err(error) if crate::room::scope_has_changed(&error) => {
                     budget.remaining = deadline.saturating_duration_since(Instant::now());
@@ -4243,6 +4298,7 @@ mod tests {
                     2,
                     make_budget(),
                     Instant::now() + Duration::from_secs(5),
+                    &mut false,
                 )
                 .await
         });
@@ -4265,6 +4321,57 @@ mod tests {
         assert!(room_e.stopped().is_cancelled());
         assert_eq!(hub.active_room_count(), 0);
         assert!(hub.0.unsettled_shutdown_rooms.lock().unwrap().is_empty());
+
+        // A reserved permit keeps drain_on_close pending after the actor has
+        // accepted the revocation. Dropping the subscriber cannot undo it.
+        for (seed, cancel) in [(0xE7, true), (0xE8, false)] {
+            let (scope, note, _ctx, room, _peer, _guard, _pending) =
+                open_live_room(&hub, seed).await;
+            let permit = room.reserve_for_test().await.unwrap();
+            let selector = RevocationSelector::Space(scope.space_id.clone());
+            let mut ctx = maint(ServicePurpose::Revocation);
+            let epoch = room.opening_space_epoch() + 1;
+            let stopped = maint(ServicePurpose::Revocation);
+            stopped.budget.cancellation.cancel();
+            assert!(matches!(
+                hub.revoke(&stopped, &selector, epoch, RevocationReason::SpaceClosed).await,
+                Err(PortError::Cancelled(failure)) if failure.effect() == CommitEffect::NotCommitted
+            ));
+            if !cancel {
+                ctx.budget.remaining = Duration::from_millis(250);
+            }
+            let revoke = hub.revoke(&ctx, &selector, epoch, RevocationReason::SpaceClosed);
+            tokio::pin!(revoke);
+            let closing = async {
+                while room.reserve_for_test().await.is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                result = &mut revoke => panic!("expected an enqueued revocation, got {result:?}"),
+                () = closing => {}
+            }
+            if cancel {
+                ctx.budget.cancellation.cancel();
+            }
+            let failure = match revoke.await.unwrap_err() {
+                PortError::Cancelled(failure) if cancel => failure,
+                PortError::DeadlineExceeded(failure) if !cancel => failure,
+                other => panic!("unexpected interrupted revocation: {other:?}"),
+            };
+            assert_eq!(failure.effect(), CommitEffect::Unknown);
+            assert!(!room.stopped().is_cancelled());
+            drop(permit);
+            timeout(Duration::from_secs(5), room.stopped().cancelled())
+                .await
+                .expect("the actor must finish closing after the subscriber leaves");
+            let stored = store
+                .read_collab_session(None, &scope, &note)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.session.room_state, CollabRoomState::Closed);
+        }
 
         // 5. `CollabHub::shutdown` on active stale-incarnation room: must await
         //    `room.stopped()`, clear unsettled state, cancel `hub.0.shutdown`, and return `Ok(())`.

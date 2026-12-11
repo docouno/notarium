@@ -480,6 +480,8 @@ CREATE TABLE v1_control.control_commands (
     CHECK (target NOT IN ('create-space','change-space-lifecycle','create-account') OR operation_id IS NOT NULL)
 );
 CREATE INDEX command_pending ON v1_control.control_commands(state,expires_at,owner,actor,command_key);
+CREATE INDEX command_schedule_expiry ON v1_control.control_commands(expires_at)
+    WHERE state='committed' AND target IN ('create-schedule','update-schedule','delete-schedule');
 CREATE INDEX command_operation_ref ON v1_control.control_commands(operation_id) WHERE operation_id IS NOT NULL;
 CREATE TABLE v1_control.control_operations (
     operation_id TEXT COLLATE "C" NOT NULL PRIMARY KEY, command_key TEXT COLLATE "C" NOT NULL UNIQUE,

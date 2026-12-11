@@ -1534,7 +1534,7 @@ impl crate::CanonicalStore {
         budget: &CallBudget,
         space_id: &SpaceId,
         intents: Vec<PreparedWriteIntent>,
-    ) -> Result<(Vec<Result<R, PortError>>, SpaceSeq), PortError>
+    ) -> Result<(Vec<Result<(R, bool), PortError>>, SpaceSeq), PortError>
     where
         R: Serialize + DeserializeOwned + Send + 'static,
     {
@@ -1553,7 +1553,7 @@ impl crate::CanonicalStore {
                     if let Some(boxed) = outcome.delivery_taint {
                         pending_taints.push(boxed);
                     }
-                    decoded.push(Ok(val));
+                    decoded.push(Ok((val, outcome.replayed)));
                 }
                 Err(err) => decoded.push(Err(err)),
             }
@@ -2748,10 +2748,13 @@ pub(crate) fn visibility_windows(
                 record,
                 persisted_initial_seq,
                 effective_cut,
+                max_purge_seq,
                 changes,
                 ..
             } => Some(crate::projection_fence::VisibilityWindow {
                 scope: record.scope.clone(),
+                active_epoch: record.active_epoch,
+                max_purge_seq: *max_purge_seq,
                 after: *persisted_initial_seq,
                 through: *effective_cut,
                 changes: if persisted_initial_seq < effective_cut {

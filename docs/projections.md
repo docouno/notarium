@@ -82,6 +82,13 @@ state outside the portable backup; ownership handoffs require a completed drain
 or explicit evidence that the previous owner process has terminated. Cluster-wide
 multi-peer generation handoff is deferred to the horizontal transport wave.
 
+If a write has an uncertain outcome or a visibility refresh fails, canonical
+storage invalidates the lookup and wakes its projection worker. The worker
+rebinds a usable checkpoint or recovers from storage, even if the write rolled
+back and no change event follows. A revoked admission cannot acknowledge a
+projected sequence. Shutdown interrupts waits for both publication and history
+verification.
+
 Startup can rebuild a recognized older layout into a new generation under the
 same single-owner control descriptor and reclaim obsolete schemas and cache files
 once open handles release. Cache files are reclaimed on the node that owns them.
@@ -228,6 +235,11 @@ in-memory event queues, and (for note `Purge`/`MintAndPurge`) unlinks obsolete
 local `.mmap` checkpoints in the current history incarnation (both online and
 across restarts after offline erasures). Portable backups carry canonical data and exclude
 installation-local projection cache bindings.
+
+For a batch containing a purge and subsequent writes, delivery waits for the
+end of the batch. Recovery can bind a replacement checkpoint at the last purge
+and apply the remaining commands from there. A delayed receipt from an older
+history cannot replace the restored history's erasure barriers.
 
 For each new PostgreSQL node using a persistent local mmap volume, call
 `PostgresProjectionCache::provision(root)` once on its intended cache volume.

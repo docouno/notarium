@@ -73,8 +73,13 @@ refuses a ready epoch or an existing epoch with an unsupported version. A target
 without an epoch requires an epoch-one migrating witness on the first page;
 resuming an existing target requires the same version and migrating state.
 `begin_target_import` / `append` / `finish` keep one transaction across bounded
-pages. Refresh-rotation references are checked at commit, so
-primary-key export order can be restored without loading the corpus into memory.
+pages. Import decodes account creation, Space creation and lifecycle command
+receipts using the full replay types and verifies the operation ID. At finish,
+each receipt must reference an operation of the expected kind. This allows
+commands to precede their operations on separate pages. Refresh-rotation
+references are checked at commit so primary-key export order can be restored
+without loading the corpus into memory. Settled provider calls and terminal
+schedule runs require completion timestamps. Unfinished rows omit them.
 `import_target_batch` is a convenience for a complete cut fitting in one page.
 Constraint failures, cancellation and expiry roll back the whole cut. Dropping
 an active append future also invalidates the cut; a retained handle cannot commit
@@ -768,9 +773,12 @@ Exact retries return `AlreadyClaimed` inspection receipts, including after resta
 Changed claim payloads conflict. Interactive updates check both schedule
 `revision` and `config_revision` under the write lock (`ControlRevisionConflict`).
 An edit can preserve the existing overdue slot for catch-up. A replacement due
-must be unissued and at or after the current Control clock, including after run
-history expires. Retention protects receipts for a live schedule within the 48
-hours up to and including its saved due. Replayed receipts confer inspection only.
+must be unissued and at or after the current Control clock. Once a schedule has
+issued a run, a replacement must also be strictly later than its monotonic
+`updated_at`. This keeps a backward clock step from revisiting issued slots
+even after run history expires. Retention protects receipts for a live schedule
+within the 48 hours up to and including its saved due. Replayed receipts confer
+inspection only.
 The next distinct due slot can still be claimed through its fresh revision.
 
 Each scheduled effect runs a single-transaction Control-before-Canonical precheck
@@ -835,11 +843,13 @@ after expiry/revocation/delivery for sessions, OAuth refresh tokens, childless
 expired or revoked refresh families and delivered revocation events; 30 days
 after completion (once no referencing command receipt remains) for committed
 control operations; and `compact_retention_days` for settled provider call logs,
-terminal schedule runs and (with a 30-day floor matching command receipt
-retention, further held while contemporaneous revocation events remain
-undelivered) childless deleted schedule tombstones. Active calls, their
-retrievals and pending commands survive. Cleanup never settles or
-re-executes live schedule/provider runs.
+terminal schedule runs and childless deleted schedule tombstones. Tombstones
+have a 30-day minimum retention period. Cleanup also preserves tombstones
+deleted at or after the oldest remaining schedule create, update or delete
+receipt was issued, including receipts held for revocation delivery or skipped
+due to PostgreSQL row locks. Unrelated commands cannot extend that period.
+Active calls, their retrievals and pending commands survive. Cleanup never
+settles or re-executes live schedule/provider runs.
 
 ## Verification
 

@@ -320,21 +320,17 @@ pub(super) async fn refresh(
     if let Some((purge_floor, redact_floor)) = patch.erasure_floors {
         if purge_floor > SpaceSeq::ZERO {
             state.retire_lookup_before(purge_floor);
-            store
-                .inner
-                .live_visibility
-                .record_retired_floor(&state.record.scope, purge_floor);
         }
         state.required_erasure_seq = state
             .required_erasure_seq
             .max(purge_floor)
             .max(redact_floor);
-        if state.required_erasure_seq > SpaceSeq::ZERO {
-            store
-                .inner
-                .live_visibility
-                .record_required_erasure_seq(&state.record.scope, state.required_erasure_seq);
-        }
+        store.inner.live_visibility.publish_floors(
+            &state.record.scope,
+            state.record.active_epoch,
+            state.required_erasure_seq,
+            state.retired_before,
+        );
     }
     apply_visibility_patch(state, patch)
 }

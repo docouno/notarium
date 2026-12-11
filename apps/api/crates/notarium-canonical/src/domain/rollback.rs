@@ -263,7 +263,7 @@ pub(crate) async fn rollback_agent_run_by_id(
         );
         ctx.budget.remaining = rollback_time_left(&ctx.budget, deadline)?;
         match store
-            .submit_write_command_until::<StoredCommittedRollbackV1>(
+            .submit_write_command_until_with_replay::<StoredCommittedRollbackV1>(
                 &ctx.budget,
                 deadline,
                 intent,
@@ -271,7 +271,7 @@ pub(crate) async fn rollback_agent_run_by_id(
             )
             .await
         {
-            Ok(done) => return Ok(done.into_committed()),
+            Ok((done, replayed)) => return Ok(done.into_committed(replayed)),
             Err(PortError::Domain(DomainError::ValidationFailed {
                 diagnostic:
                     Diagnostic {
@@ -309,7 +309,7 @@ async fn execute_room_planned_rollback(
     )
     .await??
     {
-        return Ok(replayed.into_committed());
+        return Ok(replayed.into_committed(true));
     }
 
     let mut attempt = 0;
@@ -348,7 +348,7 @@ async fn execute_room_planned_rollback(
                 )
                 .await??
                 {
-                    return Ok(replayed.into_committed());
+                    return Ok(replayed.into_committed(true));
                 }
                 return Err(err);
             }
@@ -447,7 +447,7 @@ async fn execute_room_planned_rollback(
 
         ctx.budget.remaining = rollback_time_left(&ctx.budget, deadline)?;
         match store
-            .submit_write_command_until::<StoredCommittedRollbackV1>(
+            .submit_write_command_until_with_replay::<StoredCommittedRollbackV1>(
                 &ctx.budget,
                 deadline,
                 intent,
@@ -455,7 +455,7 @@ async fn execute_room_planned_rollback(
             )
             .await
         {
-            Ok(decoded) => return Ok(decoded.into_committed()),
+            Ok((decoded, replayed)) => return Ok(decoded.into_committed(replayed)),
             Err(PortError::Domain(DomainError::ValidationFailed {
                 diagnostic:
                     Diagnostic {

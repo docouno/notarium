@@ -11,8 +11,8 @@ pub(crate) const DELETE_CONTROL_COMMANDS_RETENTION_SQLITE_SQL: &str = "DELETE FR
 pub(crate) const DELETE_CONTROL_COMMANDS_RETENTION_POSTGRES_SQL: &str = "DELETE FROM v1_control.control_commands WHERE (owner,actor,command_key) IN (SELECT c.owner,c.actor,c.command_key FROM v1_control.control_commands c WHERE c.state='committed' AND c.expires_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.revocation_events e WHERE e.delivered_at IS NULL AND e.committed_at<=c.expires_at) AND (c.operation_id IS NULL OR NOT EXISTS(SELECT 1 FROM v1_control.control_operations o WHERE o.operation_id=c.operation_id AND o.state IN ('pending','canonical'))) ORDER BY c.expires_at,c.owner,c.actor,c.command_key LIMIT $2 FOR UPDATE OF c SKIP LOCKED)";
 pub(crate) const OLDEST_PENDING_REVOCATION_SQLITE_SQL: &str = "SELECT committed_at FROM revocation_events WHERE delivered_at IS NULL ORDER BY committed_at,event_id LIMIT 1";
 pub(crate) const OLDEST_PENDING_REVOCATION_POSTGRES_SQL: &str = "SELECT committed_at FROM v1_control.revocation_events WHERE delivered_at IS NULL ORDER BY committed_at,event_id LIMIT 1";
-pub(crate) const OLDEST_COMMITTED_COMMAND_SQLITE_SQL: &str = "SELECT expires_at FROM control_commands WHERE state='committed' ORDER BY expires_at,owner,actor,command_key LIMIT 1";
-pub(crate) const OLDEST_COMMITTED_COMMAND_POSTGRES_SQL: &str = "SELECT expires_at FROM v1_control.control_commands WHERE state='committed' ORDER BY expires_at,owner,actor,command_key LIMIT 1";
+pub(crate) const OLDEST_SCHEDULE_RECEIPT_SQLITE_SQL: &str = "SELECT expires_at FROM control_commands WHERE state='committed' AND target IN ('create-schedule','update-schedule','delete-schedule') ORDER BY expires_at LIMIT 1";
+pub(crate) const OLDEST_SCHEDULE_RECEIPT_POSTGRES_SQL: &str = "SELECT expires_at FROM v1_control.control_commands WHERE state='committed' AND target IN ('create-schedule','update-schedule','delete-schedule') ORDER BY expires_at LIMIT 1";
 
 pub(crate) const CLEANUP_FINISHED_AGENT_CALLS_SQLITE_SQL: &str = "DELETE FROM agent_calls WHERE call_id IN (SELECT c.call_id FROM agent_calls c WHERE c.finished_at IS NOT NULL AND c.finished_at<=$1 AND NOT EXISTS(SELECT 1 FROM agent_retrievals r WHERE r.call_id=c.call_id) AND NOT EXISTS(SELECT 1 FROM agent_call_details d WHERE d.call_id=c.call_id) ORDER BY c.finished_at,c.call_id LIMIT $2)";
 pub(crate) const CLEANUP_FINISHED_AGENT_CALLS_POSTGRES_SQL: &str = "DELETE FROM v1_control.agent_calls WHERE call_id IN (SELECT c.call_id FROM v1_control.agent_calls c WHERE c.finished_at IS NOT NULL AND c.finished_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.agent_retrievals r WHERE r.call_id=c.call_id) AND NOT EXISTS(SELECT 1 FROM v1_control.agent_call_details d WHERE d.call_id=c.call_id) ORDER BY c.finished_at,c.call_id LIMIT $2 FOR UPDATE OF c SKIP LOCKED)";
@@ -353,23 +353,19 @@ impl ControlService {
                     }
                     if remaining > 0 {
                         let mut schedule_tombstone_cutoff = compact.min(cutoff_30d);
-                        // Bound tombstone pruning by the oldest committed command receipt
-                        // currently visible (MVCC read without `SKIP LOCKED`). Because
-                        // schedule `updated_at`/`deleted_at` is monotonic and receipts
-                        // expire at `created_at + 30d`, any receipt retained past Bucket 4
-                        // (whether due to a transient PG `READ COMMITTED` revocation,
-                        // `FOR UPDATE SKIP LOCKED` contention, or a pending operation)
-                        // satisfies `expires_at <= deleted_at + 30d` and preserves its
-                        // tombstone for idempotent replay.
-                        let oldest_command: Option<i64> = rows!(
+                        // An ordinary MVCC read still sees schedule receipts skipped by
+                        // the PostgreSQL cleanup lock or held for revocation delivery.
+                        // Their 30-day expiry and monotonic deleted_at bound the oldest
+                        // tombstone needed for replay. Other commands never replay schedules.
+                        let oldest_schedule_expiry: Option<i64> = rows!(
                             tx.inner_mut(),
                             (i64,),
                             fetch_optional,
-                            OLDEST_COMMITTED_COMMAND_SQLITE_SQL,
-                            OLDEST_COMMITTED_COMMAND_POSTGRES_SQL;
+                            OLDEST_SCHEDULE_RECEIPT_SQLITE_SQL,
+                            OLDEST_SCHEDULE_RECEIPT_POSTGRES_SQL;
                         )?
                         .map(|(ts,)| ts);
-                        if let Some(min_expires) = oldest_command {
+                        if let Some(min_expires) = oldest_schedule_expiry {
                             let command_floor =
                                 min_expires.saturating_sub(30 * DAY).saturating_sub(1);
                             schedule_tombstone_cutoff =

@@ -844,7 +844,7 @@ pub(crate) async fn move_board_card_impl(
         })
         .await??
     {
-        return Ok(replayed.into_committed());
+        return Ok(replayed.into_committed(true));
     }
 
     let (board_authority, provider) = store.board_facts_provider()?;
@@ -907,7 +907,7 @@ pub(crate) async fn move_board_card_impl(
                     replay_command::<StoredCommittedBoardMoveV1>(store, &ctx, deadline, &idemp)
                         .await?
                 {
-                    return Ok(replayed.into_committed());
+                    return Ok(replayed.into_committed(true));
                 }
                 return Err(error);
             }
@@ -917,7 +917,7 @@ pub(crate) async fn move_board_card_impl(
             && let Some(replayed) =
                 replay_command::<StoredCommittedBoardMoveV1>(store, &ctx, deadline, &idemp).await?
         {
-            return Ok(replayed.into_committed());
+            return Ok(replayed.into_committed(true));
         }
 
         if base_head.doc_class == DocClass::EncryptedNote {
@@ -951,7 +951,7 @@ pub(crate) async fn move_board_card_impl(
                         replay_command::<StoredCommittedBoardMoveV1>(store, &ctx, deadline, &idemp)
                             .await?
                 {
-                    return Ok(replayed.into_committed());
+                    return Ok(replayed.into_committed(true));
                 }
                 if matches!(
                     &error,
@@ -1023,7 +1023,7 @@ pub(crate) async fn move_board_card_impl(
                         )
                         .await?
                     {
-                        return Ok(replayed.into_committed());
+                        return Ok(replayed.into_committed(true));
                     }
                     if cursor_stale && attempt + 1 < MAX_PLANNER_RETRIES {
                         continue;
@@ -1044,7 +1044,7 @@ pub(crate) async fn move_board_card_impl(
             if let Some(replayed) =
                 replay_command::<StoredCommittedBoardMoveV1>(store, &ctx, deadline, &idemp).await?
             {
-                return Ok(replayed.into_committed());
+                return Ok(replayed.into_committed(true));
             }
             return Err(conflict.into());
         }
@@ -1124,7 +1124,7 @@ pub(crate) async fn move_board_card_impl(
 
         ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
         match store
-            .submit_write_command_until::<StoredCommittedBoardMoveV1>(
+            .submit_write_command_until_with_replay::<StoredCommittedBoardMoveV1>(
                 &ctx.budget,
                 deadline.at,
                 intent,
@@ -1132,9 +1132,7 @@ pub(crate) async fn move_board_card_impl(
             )
             .await
         {
-            Ok(decoded) => {
-                return Ok(decoded.into_committed());
-            }
+            Ok((decoded, replayed)) => return Ok(decoded.into_committed(replayed)),
             Err(PortError::Domain(DomainError::ValidationFailed {
                 diagnostic:
                     Diagnostic {
@@ -1190,7 +1188,7 @@ impl CanonicalStore {
             })
             .await?
         {
-            return Ok(replayed.into_committed());
+            return Ok(replayed.into_committed(true));
         }
         let (authority, _) = self.board_facts_provider()?;
         verify_board_move_facts(&authority, &ctx, &request.input, &facts)?;
@@ -1211,10 +1209,15 @@ impl CanonicalStore {
             prepared,
             BoardRoomWrite::Accepted(work.transition),
         );
-        let stored: StoredCommittedBoardMoveV1 = self
-            .submit_write_command_until(&ctx.budget, deadline.at, intent, Some(active_op))
+        let (stored, replayed) = self
+            .submit_write_command_until_with_replay::<StoredCommittedBoardMoveV1>(
+                &ctx.budget,
+                deadline.at,
+                intent,
+                Some(active_op),
+            )
             .await?;
-        Ok(stored.into_committed())
+        Ok(stored.into_committed(replayed))
     }
 
     #[allow(clippy::too_many_arguments)]

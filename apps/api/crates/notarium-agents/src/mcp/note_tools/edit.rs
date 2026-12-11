@@ -372,14 +372,16 @@ fn body_edits(
     Ok(edits)
 }
 
-fn nota_fences(source: &str) -> Result<Vec<&str>, PortError> {
+// The span starts at the opening marker. Changing indentation before it can
+// change the logical YAML even when the bytes inside the span stay identical.
+fn nota_fences(source: &str) -> Result<Vec<(&str, String, bool)>, PortError> {
     let carrier = Carrier::scan(source)?;
     let markdown = markdown::analyze(source, carrier.body)?;
     markdown
         .fences
         .into_iter()
         .filter(|fence| fence.info == "nota")
-        .map(|fence| fence.span.slice(source).map_err(PortError::from))
+        .map(|fence| Ok((fence.span.slice(source)?, fence.text, fence.closed)))
         .collect()
 }
 
@@ -732,6 +734,30 @@ mod tests {
             nota_fences(&changed).unwrap()[1],
             nota_fences(&source).unwrap()[1]
         );
+    }
+
+    #[test]
+    fn prose_edits_cannot_change_view_yaml_by_indenting_the_opening_fence() {
+        let route = note_route();
+        let key = ViewKey::from_bytes([5; 16]);
+        let source = format!("```nota\nid: {key}\ntype: table\nsource:\n  scope: project\n```\n");
+        let indented = format!("  {source}");
+        let original = nota_fences(&source).unwrap();
+        let changed = nota_fences(&indented).unwrap();
+        assert_eq!(original[0].0, changed[0].0);
+        assert!(original[0].1.contains("source:\n  scope: project"));
+        assert!(changed[0].1.contains("source:\nscope: project"));
+
+        let edit: EditInput = decode(json!({
+            "ref": route.note, "operation": "findReplace",
+            "find": "```nota", "content": "  ```nota",
+        }))
+        .unwrap();
+        assert!(matches!(
+            edit.plan(&source, DocClass::UserDoc, &route, &BTreeMap::new()),
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidView
+        ));
     }
 
     #[test]

@@ -23,8 +23,8 @@ use notarium_core::{
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{
-        ChatThreadId, FolderId, LeaseEpoch, NoteId, ProjectionGeneration, SpaceId, SpaceSeq,
-        ThreadEntrySeq,
+        ChatThreadId, FolderId, HistoryIncarnation, LeaseEpoch, NoteId, ProjectionGeneration,
+        SpaceId, SpaceSeq, ThreadEntrySeq,
     },
     model::{HistoryScope, Lifecycle},
     ports::{CallBudget, MaintenanceContext, ServicePurpose, SpaceContext},
@@ -55,6 +55,11 @@ fn not_ready() -> PortError {
 /// A slot must map back to exactly its original identity for the lifetime of
 /// the directory. The lookup may use shared file-backed pages.
 pub trait LiveDenseLookup: Send + Sync {
+    /// The canonical writer lost its admission. Wake the owning publisher even
+    /// if rollback means no change notification follows. Must not block or
+    /// re-enter the fence while the writer holds the Space gate.
+    fn request_rebind(&self) {}
+
     fn slots(&self) -> u32;
     fn dense_id(&self, note: &NoteId) -> Option<u32>;
 
@@ -195,6 +200,8 @@ impl VisibilityChanges {
 #[derive(Clone)]
 pub(crate) struct VisibilityWindow {
     pub scope: HistoryScope,
+    pub active_epoch: LeaseEpoch,
+    pub max_purge_seq: Option<SpaceSeq>,
     pub after: SpaceSeq,
     pub through: SpaceSeq,
     pub changes: VisibilityChanges,
@@ -498,9 +505,15 @@ impl LiveState {
         None
     }
 
-    fn release_private_memory(&mut self) {
+    fn invalidate(&mut self) {
         self.readable = false;
-        self.lookup = None;
+        if let Some(lookup) = self.lookup.take() {
+            lookup.request_rebind();
+        }
+    }
+
+    fn release_private_memory(&mut self) {
+        self.invalidate();
         self.dense = DenseSlots::default();
         self.delta = HashMap::new();
         self.folder_slots = HashMap::new();
@@ -622,14 +635,47 @@ struct SuspendedWatermark {
     retired_before: Option<SpaceSeq>,
 }
 
+#[derive(Clone, Copy)]
+struct ErasureFloors {
+    incarnation: HistoryIncarnation,
+    epoch: LeaseEpoch,
+    required: SpaceSeq,
+    retired_before: Option<SpaceSeq>,
+}
+
+impl ErasureFloors {
+    fn merge(&mut self, next: Self) {
+        if self.incarnation == next.incarnation {
+            self.epoch = self.epoch.max(next.epoch);
+            self.required = self.required.max(next.required);
+            self.retired_before = self.retired_before.max(next.retired_before);
+        } else if next.epoch > self.epoch {
+            // Restore advances the writer epoch. An old receipt can arrive
+            // after cutover, and sequence numbers are local to each history.
+            *self = next;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LiveLifecycleFence {
     topology: Arc<std::sync::RwLock<Topology>>,
     closed: Arc<AtomicBool>,
     process: Arc<str>,
-    required_erasure_seq: Arc<std::sync::Mutex<HashMap<HistoryScope, SpaceSeq>>>,
-    retired_floors: Arc<std::sync::Mutex<HashMap<HistoryScope, SpaceSeq>>>,
+    erasure_floors: Arc<std::sync::Mutex<HashMap<SpaceId, ErasureFloors>>>,
     suspended_watermarks: Arc<std::sync::Mutex<HashMap<SpaceId, SuspendedWatermark>>>,
+}
+
+struct CleanupEmptyGateOnDrop<'a> {
+    fence: &'a LiveLifecycleFence,
+    space: &'a SpaceId,
+    gate: Gate,
+}
+
+impl Drop for CleanupEmptyGateOnDrop<'_> {
+    fn drop(&mut self) {
+        self.fence.cleanup_empty_gate(self.space, &self.gate);
+    }
 }
 
 impl LiveLifecycleFence {
@@ -638,61 +684,55 @@ impl LiveLifecycleFence {
             topology: Arc::default(),
             closed: Arc::default(),
             process: crate::codec::new_prefixed_hex_id("owner_")?.into(),
-            required_erasure_seq: Arc::default(),
-            retired_floors: Arc::default(),
+            erasure_floors: Arc::default(),
             suspended_watermarks: Arc::default(),
         })
     }
 
-    pub fn required_erasure_seq(&self, scope: &HistoryScope) -> SpaceSeq {
-        self.required_erasure_seq
+    fn floors(&self, scope: &HistoryScope) -> Option<ErasureFloors> {
+        self.erasure_floors
             .lock()
-            .expect("projection required erasure seq")
-            .get(scope)
+            .expect("projection erasure floors")
+            .get(&scope.space_id)
             .copied()
-            .unwrap_or(SpaceSeq::ZERO)
+            .filter(|floors| floors.incarnation == scope.incarnation)
     }
 
-    pub(crate) fn record_required_erasure_seq(&self, scope: &HistoryScope, seq: SpaceSeq) {
-        if seq == SpaceSeq::ZERO {
-            return;
-        }
-        let mut floors = self
-            .required_erasure_seq
-            .lock()
-            .expect("projection required erasure seq");
-        floors.retain(|k, _| k.space_id != scope.space_id || k.incarnation == scope.incarnation);
-        floors
-            .entry(scope.clone())
-            .and_modify(|current| *current = (*current).max(seq))
-            .or_insert(seq);
-    }
-
-    pub(crate) fn record_erasure(&self, scope: &HistoryScope, seq: SpaceSeq, is_purge: bool) {
-        self.record_required_erasure_seq(scope, seq);
-        if is_purge && seq > SpaceSeq::ZERO {
-            self.record_retired_floor(scope, seq);
-        }
-    }
-
-    pub(crate) fn record_retired_floor(&self, scope: &HistoryScope, floor: SpaceSeq) {
-        let mut floors = self
-            .retired_floors
-            .lock()
-            .expect("projection retired floors");
-        floors.retain(|k, _| k.space_id != scope.space_id || k.incarnation == scope.incarnation);
-        floors
-            .entry(scope.clone())
-            .and_modify(|current| *current = (*current).max(floor))
-            .or_insert(floor);
+    pub fn required_erasure_seq(&self, scope: &HistoryScope) -> SpaceSeq {
+        self.floors(scope).map_or(SpaceSeq::ZERO, |f| f.required)
     }
 
     fn retired_floor(&self, scope: &HistoryScope) -> Option<SpaceSeq> {
-        self.retired_floors
+        self.floors(scope)?.retired_before
+    }
+
+    // Writer publication and database hydration hold the Space gate.
+    fn publish_floors(
+        &self,
+        scope: &HistoryScope,
+        epoch: LeaseEpoch,
+        required: SpaceSeq,
+        retired_before: Option<SpaceSeq>,
+    ) {
+        if required == SpaceSeq::ZERO {
+            return;
+        }
+        let mut floors = self
+            .erasure_floors
             .lock()
-            .expect("projection retired floors")
-            .get(scope)
-            .copied()
+            .expect("projection erasure floors");
+        if !self.closed.load(Ordering::Acquire) {
+            let next = ErasureFloors {
+                incarnation: scope.incarnation,
+                epoch,
+                required,
+                retired_before,
+            };
+            floors
+                .entry(scope.space_id.clone())
+                .and_modify(|f| f.merge(next))
+                .or_insert(next);
+        }
     }
 
     /// Gets a handle for the current history at this runtime.
@@ -797,13 +837,9 @@ impl LiveLifecycleFence {
 
     pub(crate) async fn close_and_drain(&self) {
         self.closed.store(true, Ordering::Release);
-        self.required_erasure_seq
+        self.erasure_floors
             .lock()
-            .expect("projection required erasure seq")
-            .clear();
-        self.retired_floors
-            .lock()
-            .expect("projection retired floors")
+            .expect("projection erasure floors")
             .clear();
         self.suspended_watermarks
             .lock()
@@ -878,27 +914,32 @@ impl LiveLifecycleFence {
         }
     }
 
-    async fn lock_current_gate(
-        &self,
-        space: &SpaceId,
+    async fn lock_current_gate<'a>(
+        &'a self,
+        space: &'a SpaceId,
         budget: &CallBudget,
         deadline: tokio::time::Instant,
-    ) -> Result<(Gate, OwnedRwLockWriteGuard<GateData>), PortError> {
+    ) -> Result<(CleanupEmptyGateOnDrop<'a>, OwnedRwLockWriteGuard<GateData>), PortError> {
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return Err(not_ready());
             }
-            let gate = self.gate_or_insert(space);
-            let guard = budgeted(budget, deadline, Arc::clone(&gate).write_owned()).await?;
+            let slot = CleanupEmptyGateOnDrop {
+                fence: self,
+                space,
+                gate: self.gate_or_insert(space),
+            };
+            let gate = &slot.gate;
+            let guard = budgeted(budget, deadline, Arc::clone(gate).write_owned()).await?;
             let current = {
                 let topology = self.topology.read().expect("projection topology");
                 !matches!(*guard, GateData::Revoked)
                     && topology
                         .get(space)
-                        .is_some_and(|existing| Arc::ptr_eq(existing, &gate))
+                        .is_some_and(|existing| Arc::ptr_eq(existing, gate))
             };
             if current {
-                return Ok((gate, guard));
+                return Ok((slot, guard));
             }
             drop(guard);
         }
@@ -1245,10 +1286,14 @@ impl LiveWriteSet {
     pub(crate) async fn published(mut self, store: &CanonicalStore, windows: &[VisibilityWindow]) {
         for window in windows {
             if window.changes.erasures() {
-                store.inner.live_visibility.record_erasure(
+                // Wait for the complete batch on delivery. Only the actual
+                // purge retires mmap checkpoints, so recovery can still bind
+                // its replacement before applying unrelated later commands.
+                store.inner.live_visibility.publish_floors(
                     &window.scope,
+                    window.active_epoch,
                     window.through,
-                    window.changes.purges,
+                    window.max_purge_seq,
                 );
             }
         }
@@ -1271,8 +1316,8 @@ impl LiveWriteSet {
                 if window.changes.erasures() {
                     state.required_erasure_seq = state.required_erasure_seq.max(window.through);
                 }
-                if window.changes.purges {
-                    state.retire_lookup_before(window.through);
+                if let Some(purge_seq) = window.max_purge_seq {
+                    state.retire_lookup_before(purge_seq);
                 }
             }
             let Some((changes, exact_through)) = Self::guard_refresh_changes(state, windows) else {
@@ -1288,8 +1333,7 @@ impl LiveWriteSet {
             let visibility =
                 source::refresh(store, state, &budget, changes, exact_through.is_none()).await;
             if let Err(error) = visibility {
-                state.readable = false;
-                state.lookup = None;
+                state.invalidate();
                 tracing::warn!(?error, "canonical visibility admission needs a fresh cut");
             } else {
                 state.readable = true;
@@ -1306,8 +1350,7 @@ impl Drop for LiveWriteSet {
             if !self.preserve
                 && let Some(state) = guard.state_mut()
             {
-                state.readable = false;
-                state.lookup = None;
+                state.invalidate();
             }
             if matches!(**guard, GateData::Empty) {
                 empty_spaces.push(space.clone());
@@ -1335,6 +1378,40 @@ impl Drop for LiveWriteSet {
 }
 
 impl CanonicalStore {
+    pub(crate) fn record_replayed_erasure(
+        &self,
+        scope: &HistoryScope,
+        epoch: LeaseEpoch,
+        seq: SpaceSeq,
+        is_purge: bool,
+    ) {
+        // A replay or retirement scan no longer owns the Space gate. Check
+        // ownership while holding the same lock that clears floors on drain.
+        let fence = &self.inner.live_visibility;
+        let mut floors = fence
+            .erasure_floors
+            .lock()
+            .expect("projection erasure floors");
+        if fence.closed.load(Ordering::Acquire)
+            || self
+                .inner
+                .check_writer_epoch(&scope.space_id, epoch)
+                .is_err()
+        {
+            return;
+        }
+        let next = ErasureFloors {
+            incarnation: scope.incarnation,
+            epoch,
+            required: seq,
+            retired_before: is_purge.then_some(seq),
+        };
+        floors
+            .entry(scope.space_id.clone())
+            .and_modify(|f| f.merge(next))
+            .or_insert(next);
+    }
+
     pub fn live_visibility_fence(&self) -> LiveLifecycleFence {
         self.inner.live_visibility.clone()
     }
@@ -1429,18 +1506,6 @@ impl CanonicalStore {
         {
             return Ok(handle);
         }
-        struct CleanupEmptyGateOnDrop<'a> {
-            fence: &'a LiveLifecycleFence,
-            space: &'a SpaceId,
-            gate: Gate,
-        }
-
-        impl Drop for CleanupEmptyGateOnDrop<'_> {
-            fn drop(&mut self) {
-                self.fence.cleanup_empty_gate(self.space, &self.gate);
-            }
-        }
-
         let started = tokio::time::Instant::now();
         let deadline = crate::runtime::deadline_after(started, ctx.budget.remaining);
         let gate_slot = CleanupEmptyGateOnDrop {
@@ -1567,7 +1632,7 @@ impl CanonicalStore {
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    state.readable = false;
+                    state.invalidate();
                     return Err(error);
                 }
             }
@@ -1576,18 +1641,14 @@ impl CanonicalStore {
             source::owner_space_record(self, &fence.process, scope, &ctx.budget, deadline).await?;
         let (db_purge_floor, db_redact_floor) =
             source::read_erasure_floors(self, scope, &ctx.budget, deadline).await?;
-        let mut retired_floor: Option<SpaceSeq> = fence.retired_floor(scope);
-        if db_purge_floor > SpaceSeq::ZERO {
-            fence.record_retired_floor(scope, db_purge_floor);
-            retired_floor =
-                Some(retired_floor.map_or(db_purge_floor, |cur| cur.max(db_purge_floor)));
-        }
-        let required_erasure = db_purge_floor
-            .max(db_redact_floor)
-            .max(fence.required_erasure_seq(scope));
-        if required_erasure > SpaceSeq::ZERO {
-            fence.record_required_erasure_seq(scope, required_erasure);
-        }
+        fence.publish_floors(
+            scope,
+            record.active_epoch,
+            db_purge_floor.max(db_redact_floor),
+            (db_purge_floor > SpaceSeq::ZERO).then_some(db_purge_floor),
+        );
+        let mut retired_floor = fence.retired_floor(scope);
+        let required_erasure = fence.required_erasure_seq(scope);
         if let Some(old_state) = old.state_mut()
             && &old_state.record.scope == scope
             && old_state.record.active_epoch == record.active_epoch
@@ -1637,9 +1698,12 @@ impl CanonicalStore {
             }
             state.peak_private_bytes = state.peak_private_bytes.max(prev_peak);
         }
-        if state.required_erasure_seq > SpaceSeq::ZERO {
-            fence.record_required_erasure_seq(scope, state.required_erasure_seq);
-        }
+        fence.publish_floors(
+            scope,
+            state.record.active_epoch,
+            state.required_erasure_seq,
+            state.retired_before,
+        );
         if let Some(mark) = fence
             .suspended_watermarks
             .lock()
@@ -1685,7 +1749,7 @@ impl CanonicalStore {
         let fence = &self.inner.live_visibility;
         let deadline =
             crate::runtime::deadline_after(tokio::time::Instant::now(), ctx.budget.remaining);
-        let (gate, mut guard) = fence
+        let (slot, mut guard) = fence
             .lock_current_gate(&scope.space_id, &ctx.budget, deadline)
             .await?;
         if let Some(state) = guard.state() {
@@ -1724,7 +1788,7 @@ impl CanonicalStore {
             }
         }
         *guard = GateData::Revoked;
-        fence.remove_gate_if_same(&scope.space_id, &gate);
+        fence.remove_gate_if_same(&scope.space_id, &slot.gate);
         drop(guard);
         Ok(())
     }
@@ -1754,7 +1818,7 @@ impl CanonicalStore {
         let fence = &self.inner.live_visibility;
         let deadline =
             crate::runtime::deadline_after(tokio::time::Instant::now(), ctx.budget.remaining);
-        let (gate, mut guard) = fence
+        let (slot, mut guard) = fence
             .lock_current_gate(&scope.space_id, &ctx.budget, deadline)
             .await?;
         if let Some(state) = guard.state()
@@ -1789,16 +1853,6 @@ impl CanonicalStore {
             None
         };
         fence
-            .required_erasure_seq
-            .lock()
-            .expect("projection required erasure seq")
-            .retain(|k, _| k.space_id != scope.space_id);
-        fence
-            .retired_floors
-            .lock()
-            .expect("projection retired floors")
-            .retain(|k, _| k.space_id != scope.space_id);
-        fence
             .suspended_watermarks
             .lock()
             .expect("projection suspended watermarks")
@@ -1810,7 +1864,7 @@ impl CanonicalStore {
         let remove_gate = RemoveGateOnDrop {
             fence,
             space: &scope.space_id,
-            gate: &gate,
+            gate: &slot.gate,
         };
         if let Some(identity) = &drained_identity {
             source::set_owner_phase(self, identity.clone(), "draining", &ctx.budget, deadline)
@@ -1818,6 +1872,11 @@ impl CanonicalStore {
             self.inner
                 .revoke_writer_epoch(&scope.space_id, identity.epoch);
         }
+        fence
+            .erasure_floors
+            .lock()
+            .expect("projection erasure floors")
+            .remove(&scope.space_id);
         drop(remove_gate);
         drop(guard);
         if let Some(identity) = drained_identity {
@@ -1914,6 +1973,24 @@ mod fence_concurrency_tests {
             );
         }
         drop(write_set);
+        assert!(!fence.topology.read().unwrap().contains_key(&space));
+    }
+
+    #[tokio::test]
+    async fn abandoned_drain_does_not_keep_an_empty_gate() {
+        let fence = LiveLifecycleFence::new().unwrap();
+        let space = SpaceId::from_bytes([0xA6; 16]);
+        let budget = source::internal_budget();
+        let deadline = tokio::time::Instant::now() + budget.remaining;
+        {
+            // Validate ownership only after locking. An error here returns
+            // without revoking the gate or removing it explicitly.
+            let (_slot, guard) = fence
+                .lock_current_gate(&space, &budget, deadline)
+                .await
+                .unwrap();
+            assert!(matches!(*guard, GateData::Empty));
+        }
         assert!(!fence.topology.read().unwrap().contains_key(&space));
     }
 

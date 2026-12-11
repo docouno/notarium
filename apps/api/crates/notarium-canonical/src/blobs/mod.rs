@@ -4813,18 +4813,25 @@ async fn disarm_publication_discard_tx(
     Ok(())
 }
 
+// Admission closes atomically with a digest retirement and reopens at finalization.
+// Skip historical targets on a new retirement. A retry must still find a pending
+// plan after its last part completed, so do not filter on target_completed.
 const PENDING_RETIREMENT_FOR_DIGEST_SQLITE: &str =
-    "SELECT r.retirement_id FROM blob_retirements r INDEXED BY idx_blob_retirements_status
-        CROSS JOIN blob_retirement_targets t ON t.space_id = r.space_id AND t.retirement_id = r.retirement_id
-        WHERE r.status = 'pending' AND r.space_id = $1 AND r.history_incarnation = $2 AND t.content_blake3 = $3
-        AND r.retirement_id <> t.publication_id
+    "SELECT r.retirement_id FROM blob_catalog c
+        CROSS JOIN blob_retirement_targets t INDEXED BY idx_blob_retirement_targets_digest
+            ON t.space_id = c.space_id AND t.content_blake3 = c.content_blake3
+        CROSS JOIN blob_retirements r ON r.space_id = t.space_id AND r.retirement_id = t.retirement_id
+        WHERE c.space_id = $1 AND r.history_incarnation = $2 AND c.content_blake3 = $3
+        AND c.admission_state = 'retiring' AND t.retirement_id <> t.publication_id AND r.status = 'pending'
         ORDER BY r.created_at_ms, r.retirement_id LIMIT 1";
 
 const PENDING_RETIREMENT_FOR_DIGEST_POSTGRES: &str =
-    "SELECT r.retirement_id FROM blob_retirements r
-        JOIN blob_retirement_targets t ON t.space_id = r.space_id AND t.retirement_id = r.retirement_id
-        WHERE r.status = 'pending' AND r.space_id = $1 AND r.history_incarnation = $2 AND t.content_blake3 = $3
-        AND r.retirement_id <> t.publication_id
+    "SELECT r.retirement_id FROM blob_retirement_targets t
+        JOIN blob_retirements r ON r.space_id = t.space_id AND r.retirement_id = t.retirement_id
+        WHERE t.space_id = $1 AND r.history_incarnation = $2 AND t.content_blake3 = $3
+        AND t.retirement_id <> t.publication_id AND r.status = 'pending'
+        AND EXISTS (SELECT 1 FROM blob_catalog WHERE space_id = $1 AND content_blake3 = $3
+                    AND admission_state = 'retiring')
         ORDER BY r.created_at_ms, r.retirement_id LIMIT 1";
 
 const RETIRE_UNUSED_DIGEST_BODY_SQL: &str =

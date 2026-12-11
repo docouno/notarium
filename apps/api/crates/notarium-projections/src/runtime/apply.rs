@@ -2113,7 +2113,8 @@ async fn publish_cut(
     } else {
         engine.live_handle(scope)?
     };
-    let head = live.try_read()?.head();
+    let permit = live.try_read()?;
+    let head = permit.head();
     let fields = watermark
         .schema
         .as_ref()
@@ -2122,8 +2123,11 @@ async fn publish_cut(
         .unwrap_or_default();
     slot.check_attached()?;
     if active {
+        // Set the flag under the permit so a racing writer cannot lose its
+        // rebind request between the head check and publication.
         slot.lookup_bound.store(true, Ordering::Release);
     }
+    drop(permit);
     Ok(Arc::new(PublishedCut {
         handoff_graph_source: Weak::new(),
         slot: Arc::downgrade(slot),
@@ -2185,8 +2189,10 @@ pub(super) async fn bind_prefetched_cut(
     .await?;
     slot.check_attached()?;
     let mut cut = prefetched.cut.clone();
-    cut.canonical_seq = live.try_read()?.head();
+    let permit = live.try_read()?;
+    cut.canonical_seq = permit.head();
     slot.lookup_bound.store(true, Ordering::Release);
+    drop(permit);
     Ok(Arc::new(PublishedCut {
         handoff_graph_source: Weak::new(),
         slot: Arc::downgrade(slot),
@@ -2275,6 +2281,13 @@ impl DenseLookup {
 }
 
 impl LiveDenseLookup for DenseLookup {
+    fn request_rebind(&self) {
+        if let Some(slot) = self.slot.upgrade() {
+            slot.lookup_bound.store(false, Ordering::Release);
+            slot.repair.notify_one();
+        }
+    }
+
     fn generation(&self) -> Option<ProjectionGeneration> {
         Some(self.base.identity().generation)
     }

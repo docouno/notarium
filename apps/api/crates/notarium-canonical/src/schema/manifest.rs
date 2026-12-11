@@ -434,7 +434,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("versions_deleted", Int, false),
             col("target_completed", Int, false),
         ],
-        indexes: &[],
+        indexes: &["idx_blob_retirement_targets_digest"],
         history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {

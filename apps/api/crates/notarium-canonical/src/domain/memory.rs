@@ -1,8 +1,3 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-
 use notarium_core::{
     DomainError,
     auth::EngineAuthContext,
@@ -57,11 +52,11 @@ struct StoredMemoryAppend {
 }
 
 impl StoredMemoryAppend {
-    fn committed(self, applied: bool) -> Committed<MemoryAppendResult> {
-        let outcome = match (applied, self.created) {
-            (false, _) => MemoryAppendOutcome::Skipped,
-            (true, true) => MemoryAppendOutcome::Created,
-            (true, false) => MemoryAppendOutcome::Appended,
+    fn into_committed(self, replayed: bool) -> Committed<MemoryAppendResult> {
+        let outcome = match (replayed, self.created) {
+            (true, _) => MemoryAppendOutcome::Skipped,
+            (false, true) => MemoryAppendOutcome::Created,
+            (false, false) => MemoryAppendOutcome::Appended,
         };
         Committed {
             value: MemoryAppendResult {
@@ -70,7 +65,7 @@ impl StoredMemoryAppend {
                 summary_updated: self.summary_updated,
             },
             receipt: self.receipt,
-            replayed: false,
+            replayed,
         }
     }
 }
@@ -122,7 +117,7 @@ pub(super) async fn append(
         })
         .await?
     {
-        return Ok(replayed.committed(false));
+        return Ok(replayed.into_committed(true));
     }
     let can_retry = input.mode == MemoryWriteMode::CreateIfMissing
         && request.preconditions == Preconditions::default();
@@ -147,7 +142,7 @@ pub(super) async fn append(
                 })
                 .await?
             {
-                return Ok(replayed.committed(false));
+                return Ok(replayed.into_committed(true));
             }
             return Err(error);
         }
@@ -230,21 +225,19 @@ pub(super) async fn append(
                 )
             }
         };
-        let applied = Arc::new(AtomicBool::new(false));
         let intent = bind_intent(
             intent,
             ctx.auth().clone(),
             target.clone(),
             prepared_revision,
             input.summary.is_some(),
-            Arc::clone(&applied),
         );
         ctx.budget.remaining = deadline.remaining(&budget)?;
         match deadline
-            .submit::<StoredMemoryAppend>(store, &ctx.budget, intent)
+            .submit_with_replay::<StoredMemoryAppend>(store, &ctx.budget, intent)
             .await
         {
-            Ok(stored) => return Ok(stored.committed(applied.load(Ordering::Acquire))),
+            Ok((stored, replayed)) => return Ok(stored.into_committed(replayed)),
             Err(PortError::Domain(DomainError::RevisionConflict { .. }))
                 if can_retry && conflicts < MAX_CONFLICT_RETRIES =>
             {
@@ -344,7 +337,6 @@ fn bind_intent(
     target: ResolvedMemoryTarget,
     prepared_revision: Option<RevisionId>,
     summary_updated: bool,
-    applied: Arc<AtomicBool>,
 ) -> PreparedWriteIntent {
     let scope: HistoryScope = intent.scope.clone();
     let write_note = intent.execute;
@@ -372,7 +364,6 @@ fn bind_intent(
             let bytes = CanonicalStore::encode_command_outcome(&stored)?;
             artifacts.receipt_sanitized_blob = bytes.clone();
             artifacts.response_bytes = bytes;
-            applied.store(true, Ordering::Release);
             Ok(artifacts)
         })
     });
@@ -408,7 +399,8 @@ mod tests {
             CanonicalStore::encode_command_outcome(&decoded).unwrap(),
             bytes
         );
-        let replayed = decoded.committed(false);
+        let replayed = decoded.into_committed(true);
+        assert!(replayed.replayed);
         assert_eq!(replayed.value.revision, legacy.value);
         assert_eq!(replayed.receipt, legacy.receipt);
         assert_eq!(replayed.value.outcome, MemoryAppendOutcome::Skipped);

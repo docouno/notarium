@@ -1,15 +1,20 @@
+use super::{
+    lifecycle::ResultOperation, provisioning::personal_space_operation_id, spaces::CreatedSpace,
+};
 use crate::{
     error::invalid,
     store::{
         Transaction,
         statements::rows,
         target::{ControlCommandsRow, TargetRecord},
+        values::closed_json,
     },
 };
 use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
     ids::*,
+    ports::AccountInfo,
     receipt::AccountCommandIdentity,
 };
 use serde::{Deserialize, Serialize};
@@ -20,6 +25,35 @@ pub(super) struct SavedResult<T> {
     pub value: T,
     pub events: Vec<RequestId>,
 }
+
+pub(crate) fn validate_command_operation_ref(row: &ControlCommandsRow) -> Result<(), PortError> {
+    let invalid_state = || invalid(ValidationReason::InvalidState);
+    let result = || row.safe_result.as_deref().ok_or_else(invalid_state);
+    let operation = match row.target.as_str() {
+        "create-space" => {
+            closed_json::<SavedResult<CreatedSpace>>(result()?)?
+                .value
+                .operation
+        }
+        "change-space-lifecycle" => {
+            closed_json::<SavedResult<ResultOperation>>(result()?)?
+                .value
+                .operation
+        }
+        "create-account" => {
+            let account = closed_json::<SavedResult<AccountInfo>>(result()?)?.value;
+            let space = account.personal_space.as_ref().ok_or_else(invalid_state)?;
+            personal_space_operation_id(&account.id, space)
+        }
+        _ if row.operation_id.is_none() => return Ok(()),
+        _ => return Err(invalid_state()),
+    };
+    if row.operation_id.as_deref() != Some(operation.as_str()) || row.result_revision.is_none() {
+        return Err(invalid_state());
+    }
+    Ok(())
+}
+
 pub(super) struct Command {
     pub identity: AccountCommandIdentity,
     pub operation: &'static str,

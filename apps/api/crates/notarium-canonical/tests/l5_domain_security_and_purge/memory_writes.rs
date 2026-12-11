@@ -104,6 +104,8 @@ pub(super) async fn check(
     let b = b.unwrap();
     assert_eq!(a.value.revision, b.value.revision);
     assert_eq!(a.receipt, b.receipt);
+    assert_eq!(a.replayed, a.value.outcome == MemoryAppendOutcome::Skipped);
+    assert_eq!(b.replayed, b.value.outcome == MemoryAppendOutcome::Skipped);
     assert!(matches!(
         (a.value.outcome, b.value.outcome),
         (MemoryAppendOutcome::Appended, MemoryAppendOutcome::Skipped)
@@ -235,6 +237,8 @@ async fn rollback_new_category(
     let created = store.append_memory(ctx.clone(), new.clone()).await.unwrap();
     assert_eq!(created.value.outcome, MemoryAppendOutcome::Created);
     let replayed = store.append_memory(ctx.clone(), new).await.unwrap();
+    assert!(!created.replayed);
+    assert!(replayed.replayed);
     assert_eq!(replayed.receipt, created.receipt);
     let note = store
         .get_note(

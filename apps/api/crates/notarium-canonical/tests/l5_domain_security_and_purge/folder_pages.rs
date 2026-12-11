@@ -869,6 +869,8 @@ async fn check_atomic_note_placement_and_folder_revisions(
         .await
         .expect("idempotent replay of create_note_at");
     assert_eq!(replayed_create.value, created.value);
+    assert!(!created.replayed);
+    assert!(replayed_create.replayed);
     assert_eq!(replayed_create.receipt, created.receipt);
 
     // Move renamed leaf folder under moved/deep and verify exact returned revision.
@@ -901,6 +903,8 @@ async fn check_atomic_note_placement_and_folder_revisions(
         .rename_folder(ctx.clone(), rename_req)
         .await
         .expect("replay rename_folder");
+    assert!(!renamed.replayed);
+    assert!(replayed_rename.replayed);
     assert_eq!(replayed_rename.value, renamed.value);
 
     // Replay move_note_to after renaming its target folder still returns original placement.
@@ -923,6 +927,8 @@ async fn check_atomic_note_placement_and_folder_revisions(
         .move_note_to(ctx.clone(), valid_move)
         .await
         .expect("replay move_note_to");
+    assert!(!moved.replayed);
+    assert!(replayed_move.replayed);
     assert_eq!(replayed_move.value, moved.value);
 
     // Project folder rename_project returns exact Committed<FolderRevision>.

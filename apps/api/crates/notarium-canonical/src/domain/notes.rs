@@ -216,7 +216,7 @@ impl CanonicalStore {
             })
             .await?
         {
-            return Ok(replayed.into_committed());
+            return Ok(replayed.into_committed(true));
         }
         let work = prepare_room_command(self, &mut ctx, deadline, &input.note, settlement).await?;
         let (info, ticket) = work.stage_carrier(self, &ctx.budget, deadline).await?;
@@ -236,10 +236,15 @@ impl CanonicalStore {
             ticket,
             Some(CarrierRoomWrite::Accepted(work.transition)),
         );
-        let stored: StoredCommittedNoteRevV1 = self
-            .submit_write_command_until(&ctx.budget, deadline.at, intent, Some(active_op))
+        let (stored, replayed) = self
+            .submit_write_command_until_with_replay::<StoredCommittedNoteRevV1>(
+                &ctx.budget,
+                deadline.at,
+                intent,
+                Some(active_op),
+            )
             .await?;
-        Ok(stored.into_committed())
+        Ok(stored.into_committed(replayed))
     }
 }
 
@@ -738,7 +743,7 @@ pub(crate) async fn create_note_impl(
         .await?
     {
         deadline.remaining(&budget)?;
-        return Ok(replayed.into_committed());
+        return Ok(replayed.into_committed(true));
     }
 
     ctx.budget.remaining = deadline.remaining(&budget)?;
@@ -774,14 +779,14 @@ pub(crate) async fn create_note_impl(
     );
     ctx.budget.remaining = deadline.remaining(&budget)?;
     store
-        .submit_write_command_until::<StoredCommittedNoteRevV1>(
+        .submit_write_command_until_with_replay::<StoredCommittedNoteRevV1>(
             &ctx.budget,
             deadline.at,
             intent,
             Some(active_op_guard),
         )
         .await
-        .map(StoredCommittedNoteRevV1::into_committed)
+        .map(|(stored, replayed)| stored.into_committed(replayed))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1318,7 +1323,7 @@ pub(crate) async fn create_note_at_impl(
         .await?
     {
         deadline.remaining(&budget)?;
-        return Ok(replayed.into_replayed());
+        return Ok(replayed.into_committed(true));
     }
 
     ctx.budget.remaining = deadline.remaining(&budget)?;
@@ -1364,7 +1369,7 @@ pub(crate) async fn create_note_at_impl(
             Some(active_op_guard),
         )
         .await?;
-    Ok(stored.into_committed_with_replay(replayed))
+    Ok(stored.into_committed(replayed))
 }
 
 enum EditBaseRead {
@@ -1548,7 +1553,7 @@ pub(crate) async fn edit_note_impl(
     let (space_rec, base_head, base_digest, base_read) = match phase1 {
         EditPhase1Read::Replayed(replayed, pending_taint) => {
             pending_taint.commit(ctx.auth());
-            return Ok(replayed.into_replayed());
+            return Ok(replayed.into_committed(true));
         }
         EditPhase1Read::Proceed {
             space_rec,
@@ -1669,7 +1674,7 @@ pub(crate) async fn edit_note_impl(
                         )
                         .await?
                     {
-                        return Ok(replayed.into_replayed());
+                        return Ok(replayed.into_committed(true));
                     }
                     return Err(err.into());
                 }
@@ -1725,7 +1730,7 @@ pub(crate) async fn edit_note_impl(
             Some(active_op_guard),
         )
         .await?;
-    Ok(stored.into_committed_with_replay(replayed))
+    Ok(stored.into_committed(replayed))
 }
 
 pub(crate) enum CarrierRoomWrite {
@@ -2253,8 +2258,10 @@ async fn delete_impl(
         request.input,
     );
 
-    let stored: StoredCommittedNoteRevV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    Ok(stored.into_committed())
+    let (stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedNoteRevV1>(store, &ctx.budget, intent)
+        .await?;
+    Ok(stored.into_committed(replayed))
 }
 
 /// A relocation or lifecycle revision keeps the carrier bytes and collaborative lineage.
@@ -2760,7 +2767,7 @@ pub(crate) async fn move_note_impl(
             })
             .await?
         {
-            return Ok(replayed.into_committed());
+            return Ok(replayed.into_committed(true));
         }
         let (space, _) = deadline
             .prepare(&ctx.budget, || {
@@ -2802,8 +2809,10 @@ pub(crate) async fn move_note_impl(
     );
 
     ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-    let stored: StoredCommittedNoteRevV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    Ok(stored.into_committed())
+    let (stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedNoteRevV1>(store, &ctx.budget, intent)
+        .await?;
+    Ok(stored.into_committed(replayed))
 }
 
 pub(crate) async fn move_note_to_impl(
@@ -2861,7 +2870,7 @@ pub(crate) async fn move_note_to_impl(
             })
             .await?
         {
-            return Ok(replayed.into_committed());
+            return Ok(replayed.into_committed(true));
         }
         let (space, _) = deadline
             .prepare(&ctx.budget, || {
@@ -2897,9 +2906,10 @@ pub(crate) async fn move_note_to_impl(
     );
 
     ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-    let stored: StoredCommittedNotePlacementV1 =
-        deadline.submit(store, &ctx.budget, intent).await?;
-    Ok(stored.into_committed())
+    let (stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedNotePlacementV1>(store, &ctx.budget, intent)
+        .await?;
+    Ok(stored.into_committed(replayed))
 }
 
 // A move can follow the creation or restoration of the same note in this batch.
@@ -3566,7 +3576,7 @@ pub(crate) async fn rename_note_impl(
         })
         .await??
     {
-        return Ok(replayed.into_committed());
+        return Ok(replayed.into_committed(true));
     }
 
     ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
@@ -3716,10 +3726,15 @@ pub(crate) async fn rename_note_impl(
                 ticket,
                 None,
             );
-            let stored: StoredCommittedNoteRevV1 = store
-                .submit_write_command_until(&ctx.budget, deadline.at, intent, None)
+            let (stored, replayed) = store
+                .submit_write_command_until_with_replay::<StoredCommittedNoteRevV1>(
+                    &ctx.budget,
+                    deadline.at,
+                    intent,
+                    None,
+                )
                 .await?;
-            return Ok(stored.into_committed());
+            return Ok(stored.into_committed(replayed));
         }
     }
 
@@ -3814,10 +3829,15 @@ pub(crate) async fn rename_note_impl(
             ticket,
             None,
         );
-        let stored: StoredCommittedNoteRevV1 = store
-            .submit_write_command_until(&ctx.budget, deadline.at, intent, None)
+        let (stored, replayed) = store
+            .submit_write_command_until_with_replay::<StoredCommittedNoteRevV1>(
+                &ctx.budget,
+                deadline.at,
+                intent,
+                None,
+            )
             .await?;
-        return Ok(stored.into_committed());
+        return Ok(stored.into_committed(replayed));
     }
 
     // Pure slug rename without carrier body rewrite!
@@ -3831,10 +3851,15 @@ pub(crate) async fn rename_note_impl(
         new_slug_fold,
         Ok(move_pin),
     );
-    let stored: StoredCommittedNoteRevV1 = store
-        .submit_write_command_until(&ctx.budget, deadline.at, intent, None)
+    let (stored, replayed) = store
+        .submit_write_command_until_with_replay::<StoredCommittedNoteRevV1>(
+            &ctx.budget,
+            deadline.at,
+            intent,
+            None,
+        )
         .await?;
-    Ok(stored.into_committed())
+    Ok(stored.into_committed(replayed))
 }
 
 fn apply_title_surgery_to_carrier(
@@ -4918,7 +4943,7 @@ pub(crate) async fn link_impl(
         })
         .await?
     {
-        return Ok(replayed.into_committed());
+        return Ok(replayed.into_committed(true));
     }
 
     let intent = deadline
@@ -4926,8 +4951,10 @@ pub(crate) async fn link_impl(
             prepare_link_intent(store, &ctx, request, &link_line, idemp, None)
         })
         .await?;
-    let stored: StoredCommittedLinkV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    Ok(stored.into_committed())
+    let (stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedLinkV1>(store, &ctx.budget, intent)
+        .await?;
+    Ok(stored.into_committed(replayed))
 }
 
 async fn authorize_link_target_tx(
@@ -5131,15 +5158,15 @@ fn has_commit_outcome<T>(item: &Result<T, PortError>) -> bool {
 }
 
 fn batch_results<S, T>(
-    raw: Vec<Result<S, PortError>>,
+    raw: Vec<Result<(S, bool), PortError>>,
     committed_high_watermark: SpaceSeq,
-    convert: impl Fn(S) -> Committed<T>,
+    convert: impl Fn(S, bool) -> Committed<T>,
 ) -> Result<BatchResult<T>, PortError> {
     let may_have_committed = raw.iter().any(has_commit_outcome);
     let mut items = Vec::with_capacity(raw.len());
     for result in raw {
         items.push(match result {
-            Ok(row) => Ok(convert(row)),
+            Ok((row, replayed)) => Ok(convert(row, replayed)),
             Err(PortError::Domain(domain)) => Err(domain),
             Err(error) => return Err(batch_error(error, may_have_committed)),
         });
@@ -5863,10 +5890,13 @@ fn external_observation_identity(
     .for_note(ctx.auth(), &request.input.note)
 }
 
-fn external_observation_result(outcome: StoredExternalObsOutcomeV1) -> ExternalObservationResult {
+fn external_observation_result(
+    outcome: StoredExternalObsOutcomeV1,
+    replayed: bool,
+) -> ExternalObservationResult {
     match outcome {
         StoredExternalObsOutcomeV1::Committed { result, .. } => {
-            ExternalObservationResult::Committed(result.into_committed())
+            ExternalObservationResult::Committed(result.into_committed(replayed))
         }
         StoredExternalObsOutcomeV1::NoChange { revision } => {
             ExternalObservationResult::NoChange { revision }
@@ -5901,7 +5931,7 @@ async fn replay_external_observation(
             ))
         })
         .await?;
-    Ok(Some(external_observation_result(replayed)))
+    Ok(Some(external_observation_result(replayed, true)))
 }
 
 async fn replay_observation_or_conflict(
@@ -5983,7 +6013,7 @@ impl CanonicalStore {
             Some(CarrierRoomWrite::Accepted(work.transition)),
         );
         match self
-            .submit_write_command_until::<StoredExternalObsOutcomeV1>(
+            .submit_write_command_until_with_replay::<StoredExternalObsOutcomeV1>(
                 &ctx.budget,
                 deadline.at,
                 intent,
@@ -5991,7 +6021,7 @@ impl CanonicalStore {
             )
             .await
         {
-            Ok(outcome) => Ok(external_observation_result(outcome)),
+            Ok((outcome, replayed)) => Ok(external_observation_result(outcome, replayed)),
             Err(error) => observation_error(error),
         }
     }
@@ -6278,10 +6308,10 @@ pub(crate) async fn accept_external_observation_impl(
     );
     ctx.budget.remaining = deadline.remaining(&budget)?;
     match deadline
-        .submit::<StoredExternalObsOutcomeV1>(store, &ctx.budget, intent)
+        .submit_with_replay::<StoredExternalObsOutcomeV1>(store, &ctx.budget, intent)
         .await
     {
-        Ok(outcome) => Ok(external_observation_result(outcome)),
+        Ok((outcome, replayed)) => Ok(external_observation_result(outcome, replayed)),
         Err(error) => observation_error(error),
     }
 }
@@ -6806,7 +6836,7 @@ pub(crate) async fn update_space_schema_impl(
         .await?
     {
         deadline.remaining(&ctx.budget)?;
-        return Ok(replayed.into_committed());
+        return Ok(replayed.into_committed(true));
     }
 
     let admission = ctx.clone();
@@ -7344,8 +7374,10 @@ pub(crate) async fn update_space_schema_impl(
         }),
     };
 
-    let stored: StoredCommittedSchemaRevV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    Ok(stored.into_committed())
+    let (stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedSchemaRevV1>(store, &ctx.budget, intent)
+        .await?;
+    Ok(stored.into_committed(replayed))
 }
 
 pub(super) async fn get_note_impl(

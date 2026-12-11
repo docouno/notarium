@@ -1925,12 +1925,14 @@ async fn terminal_slots_and_migrated_folds(pg: bool) {
     let first = parse("2026-11-01T05:30:00Z");
     let next = parse("2026-11-08T06:30:00Z");
     let terminal = parse("2026-12-01T12:00:00Z");
+    let first_time = first.unix_seconds() * 1000;
+    fixture.clock.0.store(first_time, Ordering::SeqCst);
     let calendars = [
         (
             "Repeated local hour",
             "0 30 1 * * Sun *",
             "America/New_York",
-            first,
+            next,
         ),
         ("Finite UTC calendar", "0 0 12 1 12 * 2026", "UTC", terminal),
     ];
@@ -1964,7 +1966,26 @@ async fn terminal_slots_and_migrated_folds(pg: bool) {
             .value;
         schedules.push(created);
     }
-    let first_time = first.unix_seconds() * 1000;
+    let replace_due = |schedule: &AgentSchedule, slot| UpdateSchedule {
+        schedule: schedule.id.clone(),
+        expected: schedule.revision,
+        definition: schedule.definition.clone(),
+        approved_skills: None,
+        next_slot: Some(slot),
+        paused: false,
+    };
+    // Before any claim, an unissued replacement may equal both now and updated_at.
+    let weekly = service
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 83).await,
+                input: replace_due(&schedules[0], first),
+            },
+        )
+        .await
+        .unwrap()
+        .value;
     fixture.clock.0.store(first_time + 15_000, Ordering::SeqCst);
     let make_claim =
         |schedule: &AgentSchedule, slot, _next_slot: Option<Timestamp>| ClaimSchedule {
@@ -1974,7 +1995,7 @@ async fn terminal_slots_and_migrated_folds(pg: bool) {
             current_role: role.clone(),
         };
     let first_claim = service
-        .claim_schedule(scheduler(), make_claim(&schedules[0], first, Some(next)))
+        .claim_schedule(scheduler(), make_claim(&weekly, first, Some(next)))
         .await
         .unwrap();
     let ScheduleClaim::Claimed {
@@ -1989,10 +2010,31 @@ async fn terminal_slots_and_migrated_folds(pg: bool) {
         "autumn DST fold must advance directly past the late fold to next week"
     );
 
+    // Rolling back to an unissued earlier Sunday would advance straight into
+    // the already claimed fold and leave the scheduler racing its own receipt.
+    let earlier = parse("2026-10-25T05:30:00Z");
     fixture
         .clock
         .0
-        .store(terminal.unix_seconds() * 1000 + 15_000, Ordering::SeqCst);
+        .store(earlier.unix_seconds() * 1000 - 1_000, Ordering::SeqCst);
+    let rewind = service
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 84).await,
+                input: replace_due(&advanced, earlier),
+            },
+        )
+        .await;
+    assert!(matches!(
+        rewind,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidTimestamp
+    ));
+
+    // Claim exactly at the due instant so updated_at equals the issued slot.
+    let terminal_ms = terminal.unix_seconds() * 1000;
+    fixture.clock.0.store(terminal_ms, Ordering::SeqCst);
     let final_claim = make_claim(&schedules[1], terminal, None);
     let last = service
         .claim_schedule(scheduler(), final_claim.clone())
@@ -2037,6 +2079,7 @@ async fn terminal_slots_and_migrated_folds(pg: bool) {
         budget: budget(),
     };
     let receipts = "SELECT COUNT(*) FROM agent_schedule_runs WHERE slot_utc_ms=1796126400000";
+    assert_eq!(fixture.observer.count(receipts).await, 1);
     restarted
         .cleanup_telemetry(maintenance(), 200)
         .await
@@ -2047,26 +2090,52 @@ async fn terminal_slots_and_migrated_folds(pg: bool) {
         .get_schedule(owner_scope, schedule.id.clone())
         .await
         .unwrap();
-    let rewind = restarted
+    // The slot stays unavailable even if the clock returns to the exact
+    // millisecond of the claim after its durable receipt has been removed.
+    for (key, now) in [(90, terminal_ms + 91 * 86_400_000), (91, terminal_ms)] {
+        fixture.clock.0.store(now, Ordering::SeqCst);
+        let rewind = restarted
+            .update_schedule(
+                ctx.clone(),
+                AccountMutation {
+                    identity: identity(&restarted, &ctx, key).await,
+                    input: replace_due(&current, terminal),
+                },
+            )
+            .await;
+        assert!(matches!(
+            rewind,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidTimestamp
+        ));
+    }
+
+    // A genuinely new slot can still be scheduled for the current instant.
+    let fresh = tick(terminal_ms + 60_000);
+    fixture
+        .clock
+        .0
+        .store(terminal_ms + 60_000, Ordering::SeqCst);
+    let mut resume = replace_due(&current, fresh);
+    resume.definition.cron = "0 * * * * * *".into();
+    let resumed = restarted
         .update_schedule(
             ctx.clone(),
             AccountMutation {
-                identity: identity(&restarted, &ctx, 90).await,
-                input: UpdateSchedule {
-                    schedule: current.id,
-                    expected: current.revision,
-                    definition: current.definition,
-                    approved_skills: None,
-                    next_slot: Some(terminal),
-                    paused: false,
-                },
+                identity: identity(&restarted, &ctx, 92).await,
+                input: resume,
             },
         )
-        .await;
-    assert!(
-        matches!(rewind, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-        if diagnostic.reason == ValidationReason::InvalidTimestamp)
-    );
+        .await
+        .unwrap()
+        .value;
+    assert!(matches!(
+        restarted
+            .claim_schedule(scheduler(), make_claim(&resumed, fresh, None))
+            .await
+            .unwrap(),
+        ScheduleClaim::Claimed { .. }
+    ));
     drop(restarted);
     drop(service);
     fixture.close().await;

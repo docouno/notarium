@@ -288,7 +288,9 @@ pub(super) async fn check(
     assert_eq!(closed.carrier_rev_id, current.value.revision);
 
     let accepted = store.accept_batch(ctx.clone(), mixed).await.unwrap();
-    assert!(accepted.items[0].is_ok());
+    // Only the independent create committed while the source was in a live room.
+    assert!(!accepted.items[0].as_ref().unwrap().replayed);
+    assert!(accepted.items[1].as_ref().unwrap().replayed);
     assert_eq!(
         &accepted.items[1].as_ref().unwrap().value.revision,
         other_before.metadata().revision()
@@ -297,11 +299,19 @@ pub(super) async fn check(
         .link_many(ctx.clone(), link_batch.clone())
         .await
         .unwrap();
-    assert!(linked.items.iter().all(Result::is_ok));
+    // The first link committed earlier. The second can now enter the closed room.
+    assert!(linked.items[0].as_ref().unwrap().replayed);
+    assert!(!linked.items[1].as_ref().unwrap().replayed);
     let repeated = store
         .link_many(ctx.clone(), link_batch.clone())
         .await
         .unwrap();
+    assert!(
+        repeated
+            .items
+            .iter()
+            .all(|row| row.as_ref().unwrap().replayed)
+    );
     assert_eq!(
         linked.committed_high_watermark,
         repeated.committed_high_watermark
@@ -325,6 +335,7 @@ pub(super) async fn check(
         .link(ctx.clone(), link_batch.items[0].clone())
         .await
         .unwrap();
+    assert!(single_replay.replayed);
     assert_eq!(
         single_replay.receipt,
         linked.items[0].as_ref().unwrap().receipt
@@ -337,6 +348,8 @@ pub(super) async fn check(
         .link_many(ctx.clone(), once(req.clone()))
         .await
         .unwrap();
+    assert!(!single.replayed);
+    assert!(batch_replay.items[0].as_ref().unwrap().replayed);
     assert_eq!(
         batch_replay.items[0].as_ref().unwrap().receipt,
         single.receipt
@@ -457,14 +470,10 @@ async fn check_metadata_retries(
         store.rename_note(ctx.clone(), literal.clone()).await,
         Err(PortError::Domain(DomainError::IdempotencyKeyReused))
     ));
-    assert_eq!(
-        store
-            .rename_note(ctx.clone(), no_title.clone())
-            .await
-            .unwrap()
-            .receipt,
-        first_rename.receipt
-    );
+    let repeated_rename = store.rename_note(ctx.clone(), no_title).await.unwrap();
+    assert!(!first_rename.replayed);
+    assert!(repeated_rename.replayed);
+    assert_eq!(repeated_rename.receipt, first_rename.receipt);
 
     literal.identity = next_mutation(scope, owner, ()).identity;
     literal.preconditions.revision = Some(first_rename.value.revision);
@@ -512,13 +521,9 @@ async fn check_metadata_retries(
         .await
         .unwrap();
     assert_eq!(confirmed.items[0].as_ref().unwrap().receipt, moved.receipt);
-    assert_eq!(
-        store
-            .move_note(ctx.clone(), request.clone())
-            .await
-            .unwrap()
-            .receipt,
-        moved.receipt
-    );
+    let repeated_move = store.move_note(ctx.clone(), request).await.unwrap();
+    assert!(!moved.replayed);
+    assert!(repeated_move.replayed);
+    assert_eq!(repeated_move.receipt, moved.receipt);
     assert_eq!(confirmed.committed_high_watermark, titled.receipt.seq());
 }

@@ -250,11 +250,11 @@ struct StoredCommittedJobV1 {
 }
 
 impl StoredCommittedJobV1 {
-    fn into_committed(self) -> Committed<ContentJob> {
+    fn into_committed(self, replayed: bool) -> Committed<ContentJob> {
         Committed {
             value: self.value.into(),
             receipt: self.receipt,
-            replayed: false,
+            replayed,
         }
     }
 }
@@ -1394,8 +1394,10 @@ async fn create_job_impl(
         }),
     };
 
-    let stored: StoredCommittedJobV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    Ok(stored.into_committed())
+    let (stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedJobV1>(store, &ctx.budget, intent)
+        .await?;
+    Ok(stored.into_committed(replayed))
 }
 
 pub(crate) async fn read_visible_job_tx(
@@ -2828,8 +2830,10 @@ async fn cancel_job_impl(
         }),
     };
 
-    let stored: StoredCommittedJobV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    Ok(stored.into_committed())
+    let (stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedJobV1>(store, &ctx.budget, intent)
+        .await?;
+    Ok(stored.into_committed(replayed))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3420,8 +3424,10 @@ async fn complete_job_impl(
         }),
     };
 
-    let stored: StoredCommittedJobV1 = deadline.submit(store, budget, intent).await?;
-    Ok(stored.into_committed())
+    let (stored, replayed) = deadline
+        .submit_with_replay::<StoredCommittedJobV1>(store, budget, intent)
+        .await?;
+    Ok(stored.into_committed(replayed))
 }
 
 async fn load_collab_session_opt_tx(

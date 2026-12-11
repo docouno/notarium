@@ -1421,6 +1421,7 @@ impl ProjectionEngine {
                 continue;
             }
             let mut scope_mismatch = false;
+            let mut pending_live = None;
             let publication_contended = match self.publication.try_read() {
                 Ok(_admission) => {
                     if self.admissions_permanently_closed() {
@@ -1438,7 +1439,15 @@ impl ProjectionEngine {
                             } else if cut.cut.projected_seq >= required
                                 && !cut.base.repair_pending()
                             {
-                                return Ok(cut);
+                                // Drain revokes this exact gate and may already have
+                                // removed the history's process-local erasure floor.
+                                if let Ok(permit) = cut.live.try_read() {
+                                    if cut.cut.projected_seq >= permit.required_erasure_seq() {
+                                        return Ok(cut);
+                                    }
+                                } else {
+                                    pending_live = Some(cut);
+                                }
                             }
                         }
                     }
@@ -1467,17 +1476,36 @@ impl ProjectionEngine {
                     "projected cut unavailable",
                 ));
             }
-            if scope_mismatch {
+            if scope_mismatch || pending_live.is_some() {
                 let verify_budget = CallBudget {
                     remaining,
                     ..budget.clone()
                 };
-                match self
-                    .canonical
-                    .live_visibility_fence()
-                    .read_verified_for_projection(scope, &verify_budget)
-                    .await
-                {
+                let fence = self.canonical.live_visibility_fence();
+                let verified = tokio::select! {
+                    _ = self.stopped.cancelled() => {
+                        return Err(DomainError::validation(ValidationReason::NotReady).into());
+                    }
+                    _ = activation.changed() => continue,
+                    _ = slot.history_ended.cancelled() => continue,
+                    result = async {
+                        match &pending_live {
+                            Some(cut) => cut.live.read(&verify_budget).await,
+                            None => fence.read_verified_for_projection(scope, &verify_budget).await,
+                        }
+                    } => result,
+                };
+                if pending_live.is_some() {
+                    // A concurrent publication, invalidation or purge may have
+                    // changed the candidate while we waited without admission.
+                    if slot.lookup_bound.load(Ordering::Acquire)
+                        && required >= fence.required_erasure_seq(scope)
+                    {
+                        verified?;
+                    }
+                    continue;
+                }
+                match verified {
                     Err(error)
                         if matches!(
                             &error,

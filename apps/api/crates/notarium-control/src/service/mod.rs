@@ -5,6 +5,7 @@ mod auth_port;
 mod authority;
 mod canonical_effects;
 mod commands;
+pub(crate) use commands::validate_command_operation_ref;
 mod context_state;
 mod control_port;
 pub use control_port::ControlPlane;
@@ -20,7 +21,6 @@ mod passwords;
 mod pats;
 pub mod provider;
 mod provisioning;
-pub(crate) use provisioning::personal_space_operation_id;
 mod schedules;
 pub(crate) use schedules::validate_stored_calendar;
 #[cfg(test)]

@@ -1,6 +1,7 @@
 use super::{
     ControlStore, EXPORT_PAGE_BYTES, Transaction, encoded_size,
     lease::{LeasedTransaction, OperationBudget, TransactionLease},
+    statements::rows,
     target::TargetRecord,
 };
 use crate::error::{database, invalid};
@@ -146,6 +147,27 @@ impl TargetImport {
             .budget
             .run(
                 async {
+                    // A command can precede its operation in the target stream.
+                    let orphan = rows!(
+                        active.tx.inner(),
+                        (i64,),
+                        fetch_optional,
+                        "SELECT CAST(1 AS BIGINT) FROM control_commands c
+                         WHERE c.operation_id IS NOT NULL AND NOT EXISTS (
+                             SELECT 1 FROM control_operations o
+                             WHERE o.operation_id=c.operation_id
+                               AND o.kind=CASE c.target WHEN 'change-space-lifecycle' THEN 'lifecycle' ELSE 'create-space' END
+                         ) LIMIT 1",
+                        "SELECT CAST(1 AS BIGINT) FROM v1_control.control_commands c
+                         WHERE c.operation_id IS NOT NULL AND NOT EXISTS (
+                             SELECT 1 FROM v1_control.control_operations o
+                             WHERE o.operation_id=c.operation_id
+                               AND o.kind=CASE c.target WHEN 'change-space-lifecycle' THEN 'lifecycle' ELSE 'create-space' END
+                         ) LIMIT 1";
+                    )?;
+                    if orphan.is_some() {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
                     match active.tx.inner() {
                         Transaction::Sqlite(conn) => sqlx::query_scalar::<_, i64>(
                             "SELECT EXISTS(\

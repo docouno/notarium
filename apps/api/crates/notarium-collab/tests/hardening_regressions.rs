@@ -3509,9 +3509,9 @@ async fn room_apply_command_unknown_commit_does_not_retry_after_cancel_or_deadli
         );
 
         let _ = release_tx.send(());
-        // Flush the writer actor queue so any rolled-back batch (and any illegal retry)
-        // finishes before inspecting canonical note_head.
-        let _ = create_note(&store, &owner, 243, "Barrier cancel.\n", None).await;
+        // The outer edit can return before the room observes the interruption.
+        // Wait for the room to finish resolving its uncertain attempt.
+        wait_until(async || hub.active_room_count() == 0).await;
         let head_after = note_head(&store, &owner, &note).await.1;
         assert!(
             !head_after.contains("MustNotRetryAfterCancel"),
@@ -3595,7 +3595,7 @@ async fn room_apply_command_unknown_commit_does_not_retry_after_cancel_or_deadli
         );
 
         let _ = release_tx.send(());
-        let _ = create_note(&store, &owner, 244, "Barrier deadline.\n", None).await;
+        wait_until(async || hub.active_room_count() == 0).await;
         let head_after = note_head(&store, &owner, &note).await.1;
         assert!(
             !head_after.contains("MustNotRetryAfterDeadline"),

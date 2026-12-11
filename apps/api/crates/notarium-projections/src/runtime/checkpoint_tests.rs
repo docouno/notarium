@@ -199,6 +199,193 @@ fn command_identity(ctx: &SpaceContext) -> CommandIdentity {
 }
 
 #[tokio::test]
+async fn idle_projection_rebinds_after_unknown_rollback_without_another_write() {
+    use notarium_core::error::CommitEffect;
+
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (canonical, writer) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(entropy()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let ctx = owner(&canonical).await;
+    let original = create(&canonical, &ctx, "original", "Original".into()).await;
+    let generation = ProjectionGeneration::new(GENERATION).unwrap();
+    let derived = DerivedStore::open_sqlite(&root, generation).await.unwrap();
+    let runtime = start(&canonical, &derived, &root).await;
+    let engine = runtime.engine();
+    engine
+        .wait_for_projected(ctx.scope(), original.receipt.seq(), &budget())
+        .await
+        .unwrap();
+
+    canonical
+        .writer_faults()
+        .unwrap()
+        .rollback_commit_response_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let absent = NoteId::from_bytes(entropy());
+    let result = canonical
+        .create_note(
+            ctx.clone(),
+            Mutation {
+                identity: command_identity(&ctx),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: absent.clone(),
+                    parent: None,
+                    slug: "rolled-back".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "Rolled back".into(),
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(PortError::Unavailable(f)) if f.effect() == CommitEffect::Unknown)
+    );
+
+    // No resubmission, manual admission or follow-up command can wake the worker.
+    let cut = engine
+        .wait_for_projected(ctx.scope(), SpaceSeq::ZERO, &budget())
+        .await
+        .unwrap();
+    assert_eq!(cut.projected_seq, original.receipt.seq());
+    let snapshot = engine
+        .acquire_snapshot(ctx.clone(), CausalBasis::Await(Default::default()))
+        .await
+        .unwrap();
+    assert!(snapshot.lookup(&original.value.note).unwrap().is_some());
+    assert!(snapshot.lookup(&absent).unwrap().is_none());
+    drop(snapshot);
+    runtime.shutdown().await.unwrap();
+    writer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn closing_publication_interrupts_history_verification_behind_a_writer() {
+    use std::{future::poll_fn, pin::pin, task::Poll};
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (canonical, writer) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(entropy()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let ctx = owner(&canonical).await;
+    let generation = ProjectionGeneration::new(GENERATION).unwrap();
+    let derived = DerivedStore::open_sqlite(&root, generation).await.unwrap();
+    let runtime = start(&canonical, &derived, &root).await;
+    let engine = runtime.engine();
+    engine
+        .wait_for_projected(ctx.scope(), SpaceSeq::ZERO, &budget())
+        .await
+        .unwrap();
+
+    {
+        let fence = canonical.live_visibility_fence();
+        let permit = fence.try_read(ctx.scope()).unwrap();
+        let projection = projection_context();
+        let mut suspend = pin!(canonical.suspend_projection_space(&projection, ctx.scope()));
+        let other = HistoryScope {
+            space_id: ctx.scope().space_id.clone(),
+            incarnation: HistoryIncarnation::from_bytes(entropy()),
+        };
+        let request = budget();
+        let mut wait = pin!(engine.wait_for_projected(&other, SpaceSeq::ZERO, &request));
+        poll_fn(|cx| {
+            assert!(suspend.as_mut().poll(cx).is_pending());
+            assert!(fence.try_read(ctx.scope()).is_err());
+            assert!(wait.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        engine.close_publication_permanently();
+        let result = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::NotReady)
+        );
+        drop(permit);
+    }
+    runtime.shutdown().await.unwrap();
+    writer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn drained_projection_cannot_acknowledge_a_pre_purge_cut() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (canonical, writer) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(entropy()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let ctx = owner(&canonical).await;
+    let victim = create(&canonical, &ctx, "victim", "Victim".into()).await;
+    let generation = ProjectionGeneration::new(GENERATION).unwrap();
+    let derived = DerivedStore::open_sqlite(&root, generation).await.unwrap();
+    let runtime = start(&canonical, &derived, &root).await;
+    let engine = runtime.engine();
+    engine
+        .wait_for_projected(ctx.scope(), victim.receipt.seq(), &budget())
+        .await
+        .unwrap();
+    let mut held = engine.pause_before_catch_up_for_test(ctx.scope()).unwrap();
+    // Hold an ordinary catch-up before purge can request a resync.
+    create(&canonical, &ctx, "pending", "Pending".into()).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        held.reached_feed_boundary_for_test(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let purge = canonical
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: command_identity(&ctx),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: victim.value.note,
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(purge.receipt.seq() > victim.receipt.seq());
+    canonical
+        .drain_projection_owner(
+            &MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+                budget: budget(),
+            },
+            ctx.scope(),
+        )
+        .await
+        .unwrap();
+    let result = engine
+        .wait_for_projected(ctx.scope(), SpaceSeq::ZERO, &budget())
+        .await;
+    assert!(
+        matches!(result, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+        if diagnostic.reason == ValidationReason::NotReady)
+    );
+    held.resume_for_test().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    writer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn cluster_lens_survives_forced_compaction_and_generation_rotation() {
     use std::{collections::BTreeSet, sync::Arc};
 

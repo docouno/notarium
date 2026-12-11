@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::atomic::Ordering};
+use std::{collections::BTreeMap, sync::atomic::Ordering, time::Duration};
 
 use notarium_canonical::{CanonicalStore, RoomCommandSettlement};
 use notarium_core::{
@@ -9,7 +9,7 @@ use notarium_core::{
     ids::RevisionId,
     patch::{BodyPatchPlan, HeaderMutation},
     ports::{
-        EditNote, ExternalObservationResult, InterceptedMutation, InterceptedOutcome,
+        CallBudget, EditNote, ExternalObservationResult, InterceptedMutation, InterceptedOutcome,
         InterceptedPayload, InterceptionResult,
     },
     value::YamlValue,
@@ -264,39 +264,28 @@ impl Room {
             yrs_snapshot: this.twin.staging_snapshot(),
             compacted_through_update_seq: Some(this.last_seq),
         };
+        // Copying the command and encoding a snapshot both spend the caller's budget.
+        let mut first = request.clone();
         let settlement = build_settlement(self, &materialized);
-        let initial_remaining = request.context.budget.remaining;
-        request.context.budget.remaining =
-            initial_remaining.saturating_sub(request_start.elapsed());
-        let result = commit(&self.store, request.clone(), settlement).await;
-        let result = if result.as_ref().err().is_some_and(unknown) {
-            if request.context.budget.cancellation.is_cancelled()
-                || initial_remaining
-                    .saturating_sub(request_start.elapsed())
-                    .is_zero()
-            {
-                result
-            } else {
-                let retry_settlement = build_settlement(self, &materialized);
-                let remaining = initial_remaining.saturating_sub(request_start.elapsed());
-                if request.context.budget.cancellation.is_cancelled() || remaining.is_zero() {
-                    result
-                } else {
-                    request.context.budget.remaining = remaining;
-                    commit(&self.store, request, retry_settlement)
-                        .await
-                        .map_err(|error| {
-                            if unknown(&error) {
-                                error
-                            } else {
-                                operation_error(
-                                    b"collab_command_retry_unresolved",
-                                    CommitEffect::Unknown,
-                                )
-                            }
-                        })
-                }
-            }
+        let budget = &request.context.budget;
+        first.context.budget.remaining = budget.remaining.saturating_sub(request_start.elapsed());
+        let result = commit(&self.store, first, settlement).await;
+        let result = if let Some((settlement, remaining)) = prepare_retry(
+            &result,
+            budget,
+            || request_start.elapsed(),
+            || build_settlement(self, &materialized),
+        ) {
+            request.context.budget.remaining = remaining;
+            commit(&self.store, request, settlement)
+                .await
+                .map_err(|error| {
+                    if unknown(&error) {
+                        error
+                    } else {
+                        operation_error(b"collab_command_retry_unresolved", CommitEffect::Unknown)
+                    }
+                })
         } else {
             result
         };
@@ -497,6 +486,26 @@ fn fields_conflict(
     })
 }
 
+// A stopped caller keeps the original uncertain outcome. Avoid encoding
+// another snapshot if the budget is gone, then charge the time spent encoding.
+fn prepare_retry<T, S>(
+    first: &Result<T, PortError>,
+    budget: &CallBudget,
+    elapsed: impl Fn() -> Duration,
+    build_settlement: impl FnOnce() -> S,
+) -> Option<(S, Duration)> {
+    if !first.as_ref().is_err_and(unknown) {
+        return None;
+    }
+    let remaining = || {
+        let left = budget.remaining.saturating_sub(elapsed());
+        (!budget.cancellation.is_cancelled() && !left.is_zero()).then_some(left)
+    };
+    remaining()?;
+    let settlement = build_settlement();
+    Some((settlement, remaining()?))
+}
+
 async fn commit(
     store: &CanonicalStore,
     request: InterceptedMutation,
@@ -574,5 +583,46 @@ async fn commit(
             let seq = moved.receipt.seq().get();
             Ok((revision, seq, InterceptedOutcome::BoardMove(moved)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use notarium_core::{ids::RequestId, ports::Cancellation};
+
+    use super::*;
+
+    #[test]
+    fn only_uncertain_commands_with_time_left_can_prepare_a_retry() {
+        let budget = CallBudget {
+            request: RequestId::from_bytes([1; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(5),
+        };
+        let clock = Cell::new(Duration::from_secs(1));
+        let elapsed = || clock.get();
+        let unexpected = || panic!("prepared an ineligible retry");
+        let rejected = Err::<(), _>(operation_error(b"first", CommitEffect::NotCommitted));
+        assert!(prepare_retry(&Ok(()), &budget, elapsed, unexpected).is_none());
+        assert!(prepare_retry(&rejected, &budget, elapsed, unexpected).is_none());
+
+        let first = Err::<(), _>(operation_error(b"first", CommitEffect::Unknown));
+        let retry = prepare_retry(&first, &budget, elapsed, || {
+            clock.set(Duration::from_secs(3))
+        });
+        assert_eq!(retry, Some(((), Duration::from_secs(2))));
+
+        // Stop during snapshot encoding, then try again with an already
+        // exhausted budget. The latter must not invoke the builder at all.
+        let expired = prepare_retry(&first, &budget, elapsed, || clock.set(budget.remaining));
+        assert!(expired.is_none());
+        assert!(prepare_retry(&first, &budget, elapsed, unexpected).is_none());
+
+        clock.set(Duration::from_secs(1));
+        let cancelled = prepare_retry(&first, &budget, elapsed, || budget.cancellation.cancel());
+        assert!(cancelled.is_none());
+        assert!(prepare_retry(&first, &budget, elapsed, unexpected).is_none());
     }
 }

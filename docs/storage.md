@@ -149,8 +149,11 @@ Key schema invariants enforced directly in the v1 baseline:
 - `blob_catalog` (`WITHOUT ROWID` on SQLite) tracks per-Space active publication
   IDs, ref counts and admission state; `blob_references` indexes owners by
   `(space_id, content_blake3)` and `(space_id, owner_kind, owner_id)`;
-  `blob_retirements` indexes pending work status-first `(status, space_id)` so
-  pending checks stay O(1) as completed retirements accumulate.
+  `blob_retirements` indexes pending work by `(status, space_id)` for backup
+  and recovery. A new retirement skips earlier plans while digest admission
+  is open. Retries look up `blob_retirement_targets` by Space and digest,
+  excluding private upload discards, and check the matching plans for pending
+  work in the current history even after the last part has been deleted.
 - `payload_owners` (`WITHOUT ROWID` on SQLite) keys erasable overlays by
   `(space_id, note_id, payload_kind, payload_id)` with a partial job index for
   job-to-note lookups.

@@ -918,7 +918,7 @@ pub(super) async fn ensure(
         .await?;
     if let Some(replay) = replay {
         ctx.budget.remaining = deadline.remaining(&budget)?;
-        let folder = verify_ensured_folder(store, &ctx, replay.into_committed().value).await?;
+        let folder = verify_ensured_folder(store, &ctx, replay.value).await?;
         return Ok(notarium_core::ports::EnsuredFolder {
             folder,
             created: true,
@@ -1071,7 +1071,7 @@ pub(super) async fn ensure(
         .await
     {
         Ok(result) => {
-            let reference = result.into_committed().value;
+            let reference = result.value;
             let folder = if !executed.load(std::sync::atomic::Ordering::SeqCst) {
                 ctx.budget.remaining = deadline.remaining(&budget)?;
                 verify_ensured_folder(store, &ctx, reference).await?

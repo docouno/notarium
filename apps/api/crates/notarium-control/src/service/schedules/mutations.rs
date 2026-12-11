@@ -366,9 +366,15 @@ impl ControlService {
                         validate(&input.definition,input.next_slot,self.config.schedule_limits)?;
                         if input.next_slot != previous.next_slot && let Some(slot) = input.next_slot {
                             let slot = ms(slot)?;
-                            // Run receipts have finite retention. Only the existing due
-                            // can be kept for catch-up once its UTC instant has passed.
-                            if slot < now || runs::slot_receipt(tx.inner_mut(), &input.schedule, slot).await?.is_some() {
+                            // Only a successful claim advances revision alone. From then on,
+                            // monotonic updated_at bounds every issued slot, including a
+                            // claim exactly on time whose receipt has since expired. A clock
+                            // rollback must not let a new calendar step back into that range.
+                            let has_claims = row.revision > row.config_revision;
+                            if slot < now
+                                || (has_claims && slot <= row.updated_at)
+                                || runs::slot_receipt(tx.inner_mut(), &input.schedule, slot).await?.is_some()
+                            {
                                 return Err(invalid(ValidationReason::InvalidTimestamp));
                             }
                         }

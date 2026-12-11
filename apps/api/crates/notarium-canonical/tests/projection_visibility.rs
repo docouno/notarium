@@ -53,6 +53,30 @@ impl LiveDenseLookup for OneNote {
     }
 }
 
+struct SeqLookup {
+    note: NoteId,
+    generation: ProjectionGeneration,
+    seq: SpaceSeq,
+}
+
+impl LiveDenseLookup for SeqLookup {
+    fn slots(&self) -> u32 {
+        1
+    }
+
+    fn dense_id(&self, note: &NoteId) -> Option<u32> {
+        (note == &self.note).then_some(0)
+    }
+
+    fn generation(&self) -> Option<ProjectionGeneration> {
+        Some(self.generation)
+    }
+
+    fn published_seq(&self) -> Option<SpaceSeq> {
+        Some(self.seq)
+    }
+}
+
 async fn create_space(store: &CanonicalStore, seed: u8) -> SpaceRecord {
     store
         .create_space(CreateSpaceSpec {
@@ -1311,31 +1335,99 @@ async fn postgres_multi_space_trickle_writes_never_starve_admit() {
 }
 
 #[tokio::test]
+async fn mixed_batch_retires_lookups_at_the_purge_but_waits_for_the_tail_on_delivery() {
+    let root = TempDataRoot::new("visibility-mixed-purge");
+    let config = CanonicalConfig::local_default(sample_installation_id(76), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let projection = maintenance_ctx(ServicePurpose::Projection);
+    let space = create_space(&store, 76).await;
+    let (_, _, note) = folder_and_note(&store, &space).await;
+    let admitted = store
+        .admit_projection_space(&projection, &space.scope)
+        .await
+        .unwrap();
+    let before = admitted.try_read().unwrap().head();
+
+    // Hold a separate command after batch assembly so the actor sees the
+    // purge and ordinary write together on the next mailbox drain.
+    let hold = store.acquire_writer_safe_point().await.unwrap();
+    tokio::select! {
+        result = store.submit_fixture_write_command::<u64>(&projection.budget, queued_owner_write(&space)) =>
+            panic!("writer bypassed safe point: {result:?}"),
+        blocked = store.wait_for_writer_safe_point_block_for_test() => blocked.unwrap(),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("writer did not reach safe point"),
+    }
+    assert!(!store.has_active_sqlite_writes_for_test().unwrap());
+    let mut purge = pin!(store.delete_note(
+        owner_ctx(&space),
+        Mutation {
+            identity: CommandIdentity {
+                scope: space.scope.clone(),
+                actor: space.owner.clone(),
+                key: CommandKey::from_bytes([76; 16]),
+                hash: ContentDigest::from_bytes([76; 32]),
+            },
+            preconditions: Preconditions::default(),
+            input: DeleteNote {
+                note,
+                disposition: DeleteDisposition::Purge,
+            },
+        },
+    ));
+    poll_fn(|cx| {
+        assert!(purge.as_mut().poll(cx).is_pending());
+        if store.has_active_sqlite_writes_for_test().unwrap() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    let mut tail = pin!(
+        store.submit_fixture_write_command::<u64>(&projection.budget, queued_owner_write(&space))
+    );
+    poll_fn(|cx| {
+        assert!(tail.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(hold);
+
+    let purge_seq = purge.await.unwrap().receipt.seq();
+    let through = SpaceSeq::new(tail.await.unwrap()).unwrap();
+    assert_eq!(through, purge_seq.checked_next().unwrap());
+    assert_eq!(admitted.try_read().unwrap().required_erasure_seq(), through);
+    assert_eq!(
+        store
+            .live_visibility_fence()
+            .required_erasure_seq(&space.scope),
+        through
+    );
+    let lookup = |seq| {
+        Arc::new(SeqLookup {
+            note: sample_note_id(78),
+            generation: ProjectionGeneration::new(1).unwrap(),
+            seq,
+        })
+    };
+    let stale = store
+        .admit_projection_space_with_lookup(&projection, &space.scope, lookup(before))
+        .await
+        .map(|_| ());
+    assert_validation_err(&stale, ValidationReason::NotReady);
+    let recovered = store
+        .admit_projection_space_with_lookup(&projection, &space.scope, lookup(purge_seq))
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.try_read().unwrap().required_erasure_seq(),
+        through
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn admit_rejects_stale_lookup_across_repeated_retries_after_unadmitted_purge() {
-    struct SeqLookup {
-        note: NoteId,
-        generation: ProjectionGeneration,
-        seq: SpaceSeq,
-    }
-
-    impl LiveDenseLookup for SeqLookup {
-        fn slots(&self) -> u32 {
-            1
-        }
-
-        fn dense_id(&self, note: &NoteId) -> Option<u32> {
-            (note == &self.note).then_some(0)
-        }
-
-        fn generation(&self) -> Option<ProjectionGeneration> {
-            Some(self.generation)
-        }
-
-        fn published_seq(&self) -> Option<SpaceSeq> {
-            Some(self.seq)
-        }
-    }
-
     let root = TempDataRoot::new("visibility-retired-floor");
     let config = CanonicalConfig::local_default(sample_installation_id(77), root.data_root());
     let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
@@ -1454,26 +1546,6 @@ async fn admit_rejects_stale_lookup_across_repeated_retries_after_unadmitted_pur
 #[tokio::test]
 async fn restore_rotation_returns_not_ready_for_new_incarnation_and_releases_old_lookup() {
     use notarium_core::{model::HistoryScope, ports::BackupParticipantPort, receipt::ChangeCursor};
-
-    struct SeqLookup {
-        note: NoteId,
-        generation: ProjectionGeneration,
-        seq: SpaceSeq,
-    }
-    impl LiveDenseLookup for SeqLookup {
-        fn slots(&self) -> u32 {
-            1
-        }
-        fn dense_id(&self, note: &NoteId) -> Option<u32> {
-            (note == &self.note).then_some(0)
-        }
-        fn generation(&self) -> Option<ProjectionGeneration> {
-            Some(self.generation)
-        }
-        fn published_seq(&self) -> Option<SpaceSeq> {
-            Some(self.seq)
-        }
-    }
 
     let temp = TempDataRoot::new("visibility-restore-rotation");
     let config = CanonicalConfig::local_default(sample_installation_id(95), temp.data_root());
@@ -1738,26 +1810,34 @@ async fn post_restore_unadmitted_space_allows_suspend_and_pg_drain_and_preserves
             .admit_projection_space(&projection, &space.scope)
             .await
             .unwrap();
-        // Record an erasure floor on `(S, I1)`.
-        store
-            .delete_note(
-                ctx_i1.clone(),
-                Mutation {
-                    identity: CommandIdentity {
-                        scope: space.scope.clone(),
-                        actor: space.owner.clone(),
-                        key: CommandKey::from_bytes([0x75; 16]),
-                        hash: ContentDigest::from_bytes([0x75; 32]),
-                    },
-                    preconditions: Preconditions::default(),
-                    input: DeleteNote {
-                        note: n1,
-                        disposition: DeleteDisposition::Purge,
-                    },
-                },
-            )
+        let first_purge = Mutation {
+            identity: CommandIdentity {
+                scope: space.scope.clone(),
+                actor: space.owner.clone(),
+                key: CommandKey::from_bytes([0x75; 16]),
+                hash: ContentDigest::from_bytes([0x75; 32]),
+            },
+            preconditions: Preconditions::default(),
+            input: DeleteNote {
+                note: n1,
+                disposition: DeleteDisposition::Purge,
+            },
+        };
+        let initial = store
+            .delete_note(ctx_i1.clone(), first_purge.clone())
             .await
             .unwrap();
+
+        // Leave the replay reply queued until the next incarnation has
+        // committed its own purge. The caller no longer owns the Space gate.
+        let (committed, resume) = store.pause_next_visibility_commit_for_test();
+        let mut replay = pin!(store.delete_note(ctx_i1, first_purge));
+        tokio::select! {
+            result = &mut replay => panic!("replay finished before writer pause: {result:?}"),
+            observed = committed => observed.unwrap(),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("writer did not reach replay commit"),
+        }
+        resume.send(()).unwrap();
 
         let after_seq = store
             .read_space(&space.scope.space_id)
@@ -1833,6 +1913,15 @@ async fn post_restore_unadmitted_space_allows_suspend_and_pg_drain_and_preserves
             fence.required_erasure_seq(&scope_i2) >= purge_i2.receipt.seq(),
             "subsequent write on unadmitted (S, I2) must not clobber (S, I2) erasure floor with stale (S, I1)"
         );
+
+        let replayed = replay.await.unwrap();
+        assert!(replayed.replayed);
+        assert_eq!(replayed.receipt.seq(), initial.receipt.seq());
+        assert_eq!(
+            fence.required_erasure_seq(&scope_i2),
+            purge_i2.receipt.seq()
+        );
+        assert_eq!(fence.required_erasure_seq(&space.scope), SpaceSeq::ZERO);
 
         // Stale `(S, I1)` suspend must fail with HistoryIncarnationMismatch;
         // valid `(S, I2)` suspend before re-admission must succeed.
