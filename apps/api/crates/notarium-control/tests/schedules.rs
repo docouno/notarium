@@ -1,6 +1,9 @@
 #[allow(dead_code)]
 mod support;
-use notarium_control::service::{AuthenticationMode, ControlService};
+use notarium_control::{
+    service::{AuthenticationMode, ControlService},
+    store::{TargetRecord, TargetTable},
+};
 use notarium_core::{
     DomainError,
     auth::*,
@@ -2032,10 +2035,33 @@ async fn terminal_slots_and_migrated_folds(pg: bool) {
             if diagnostic.reason == ValidationReason::InvalidTimestamp
     ));
 
-    // Claim exactly at the due instant so updated_at equals the issued slot.
     let terminal_ms = terminal.unix_seconds() * 1000;
-    fixture.clock.0.store(terminal_ms, Ordering::SeqCst);
     let final_claim = make_claim(&schedules[1], terminal, None);
+    // A new claim must be due both before and after the canonical pin.
+    let gate = &fixture.catalog.pin_schedule_gate;
+    gate.enabled.store(true, Ordering::SeqCst);
+    fixture.clock.0.store(terminal_ms, Ordering::SeqCst);
+    let (early, ()) = tokio::join!(
+        service.claim_schedule(scheduler(), final_claim.clone()),
+        async {
+            gate.entered.acquire().await.unwrap().forget();
+            fixture.clock.0.store(terminal_ms - 1, Ordering::SeqCst);
+            gate.release.add_permits(1);
+        }
+    );
+    assert!(matches!(
+        early,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidTimestamp
+    ));
+    assert!(matches!(
+        service.claim_schedule(scheduler(), final_claim.clone()).await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidTimestamp
+    ));
+
+    // Claim exactly at the due instant so updated_at equals the issued slot.
+    fixture.clock.0.store(terminal_ms, Ordering::SeqCst);
     let last = service
         .claim_schedule(scheduler(), final_claim.clone())
         .await
@@ -2055,10 +2081,22 @@ async fn terminal_slots_and_migrated_folds(pg: bool) {
         .whoami(AccountContext::new(context.auth().clone(), budget()))
         .await
         .unwrap();
+    // A lost acknowledgement is recoverable after a restart even if Control
+    // now considers the issued slot to be in the future.
+    for now in [terminal_ms, terminal_ms - 1] {
+        fixture.clock.0.store(now, Ordering::SeqCst);
+        assert!(matches!(
+            restarted.claim_schedule(scheduler(), final_claim.clone()).await.unwrap(),
+            ScheduleClaim::AlreadyClaimed(previous) if previous.run == run && previous.reserved_next_slot.is_none()
+        ));
+    }
+    let mut changed = final_claim;
+    changed.expected = schedule.revision;
     assert!(matches!(
-        restarted.claim_schedule(scheduler(), final_claim).await.unwrap(),
-        ScheduleClaim::AlreadyClaimed(previous) if previous.run == run && previous.reserved_next_slot.is_none()
+        restarted.claim_schedule(scheduler(), changed).await,
+        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
     ));
+    fixture.clock.0.store(terminal_ms, Ordering::SeqCst);
     restarted
         .record_schedule_result(
             scheduler(),
@@ -2085,6 +2123,21 @@ async fn terminal_slots_and_migrated_folds(pg: bool) {
         .await
         .unwrap();
     assert_eq!(fixture.observer.count(receipts).await, 0);
+
+    // Re-approval may preserve a legitimate overdue due through restore.
+    let mut edit = replace_due(&advanced, next);
+    edit.approved_skills = Some(Vec::new());
+    restarted
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&restarted, &ctx, 85).await,
+                input: edit,
+            },
+        )
+        .await
+        .unwrap();
+    check_schedule_restore(&mut fixture, pg, &weekly.id, first_time, earlier).await;
 
     let current = restarted
         .get_schedule(owner_scope, schedule.id.clone())
@@ -2139,6 +2192,126 @@ async fn terminal_slots_and_migrated_folds(pg: bool) {
     drop(restarted);
     drop(service);
     fixture.close().await;
+}
+
+async fn check_schedule_restore(
+    fixture: &mut Fixture,
+    pg: bool,
+    weekly: &ScheduleId,
+    issued: i64,
+    earlier: Timestamp,
+) {
+    let maintenance = |purpose| MaintenanceContext {
+        authority: ServiceAuthority::admit(purpose),
+        budget: budget(),
+    };
+    let mut export = fixture
+        .store
+        .export_target(
+            maintenance(ServicePurpose::Backup),
+            BackupBudget {
+                deadline: budget().remaining,
+                retention: if pg {
+                    BackupRetentionBudget::PostgresSnapshot {
+                        max_age: budget().remaining,
+                    }
+                } else {
+                    BackupRetentionBudget::SqliteWal {
+                        max_pinned_bytes: 64 * 1024 * 1024,
+                    }
+                },
+                max_spool_bytes: 8 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+    let schedules = export
+        .page(TargetTable::AgentSchedules, None, 10)
+        .await
+        .unwrap()
+        .records;
+    let runs = export
+        .page(TargetTable::AgentScheduleRuns, None, 10)
+        .await
+        .unwrap()
+        .records;
+    export.close().await.unwrap();
+    assert_eq!(schedules.len(), 2);
+    assert_eq!(runs.len(), 1);
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='migrating'")
+        .await;
+    fixture
+        .observer
+        .execute("DELETE FROM agent_schedule_runs")
+        .await;
+    fixture
+        .observer
+        .execute("DELETE FROM agent_schedules")
+        .await;
+
+    // Both pages are well-formed in isolation. Unpausing an older due would
+    // advance into a retained slot. Losing the revision or clock guard would
+    // make an issued slot reusable after its receipt expires.
+    for damage in ["same due", "earlier paused due", "revision", "clock"] {
+        let mut damaged = schedules.clone();
+        let row = damaged
+            .iter_mut()
+            .find(|row| matches!(row, TargetRecord::AgentSchedules { schedule_id, .. } if schedule_id == weekly.as_str()))
+            .unwrap();
+        let TargetRecord::AgentSchedules {
+            next_slot_utc_ms,
+            paused_reason,
+            config_revision,
+            revision,
+            updated_at,
+            ..
+        } = row
+        else {
+            unreachable!()
+        };
+        match damage {
+            "same due" => *next_slot_utc_ms = Some(issued),
+            "earlier paused due" => {
+                *next_slot_utc_ms = Some(earlier.unix_seconds() * 1000);
+                *paused_reason = Some("manual".into());
+            }
+            "revision" => *revision = *config_revision,
+            "clock" => *updated_at = issued - 1,
+            _ => unreachable!(),
+        }
+        let mut import = fixture
+            .store
+            .begin_target_import(maintenance(ServicePurpose::Restore))
+            .await
+            .unwrap();
+        import.append(&damaged).await.unwrap();
+        import.append(&runs).await.unwrap();
+        assert!(
+            matches!(
+                import.finish().await,
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidState
+            ),
+            "accepted inconsistent schedule history: {damage}"
+        );
+    }
+
+    // The failed imports rolled back both pages. Keep the genuine DST due
+    // and the exhausted calendar whose terminal receipt was already pruned.
+    let mut import = fixture
+        .store
+        .begin_target_import(maintenance(ServicePurpose::Restore))
+        .await
+        .unwrap();
+    import.append(&schedules).await.unwrap();
+    import.append(&runs).await.unwrap();
+    import.finish().await.unwrap();
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='ready'")
+        .await;
 }
 
 #[tokio::test]
@@ -2965,20 +3138,18 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
 
     // 2. Claim a live run on `existing`, then verify empty-read_classes hides Space across
     //    list_schedules (matching & wrong epoch), ensure_run_inactive, pause_only update, and delete.
+    let existing_claim = ClaimSchedule {
+        schedule: existing.id.clone(),
+        slot: tick(t0),
+        current_role: role.clone(),
+        expected: existing.revision,
+    };
     let ScheduleClaim::Claimed {
         run,
         schedule: after_claim,
         ..
     } = service
-        .claim_schedule(
-            scheduler(),
-            ClaimSchedule {
-                schedule: existing.id.clone(),
-                slot: tick(t0),
-                current_role: role.clone(),
-                expected: existing.revision,
-            },
-        )
+        .claim_schedule(scheduler(), existing_claim.clone())
         .await
         .unwrap()
     else {
@@ -4024,6 +4195,13 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
         "UPDATE space_admission SET state = 'pending' WHERE space_id IN (SELECT space_id FROM instance_space WHERE singleton = 1)"
     };
     fixture.observer.execute(pending_inst_sql).await;
+    assert!(matches!(
+        service
+            .claim_schedule(scheduler(), existing_claim)
+            .await
+            .unwrap(),
+        ScheduleClaim::AlreadyClaimed(_)
+    ));
     let pending_cand_err = service
         .schedule_ability_candidate(
             ctx.clone(),

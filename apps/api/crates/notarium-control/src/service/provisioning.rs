@@ -12,6 +12,7 @@ use crate::{
         lease::OperationBudget,
         statements::{execute, read_rows, rows},
         target::*,
+        values::closed_json,
     },
 };
 use notarium_core::{
@@ -25,9 +26,9 @@ use notarium_core::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
-struct SpaceReceipt(
-    Space,
-    HistoryScope,
+pub(super) struct SpaceReceipt(
+    pub(super) Space,
+    pub(super) HistoryScope,
     SpaceSeq,
     #[serde(default)] Option<String>,
 );
@@ -66,7 +67,7 @@ pub(super) fn save_space_receipt(value: &CatalogSpace) -> Result<String, PortErr
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PendingSpace {
+pub(super) struct PendingSpace {
     version: u8,
     owner: PrincipalId,
     actor: PrincipalId,
@@ -77,6 +78,97 @@ struct PendingSpace {
     kind: SpaceKind,
     name: String,
 }
+impl ControlOperationsRow {
+    pub(crate) fn validate_operation(&self) -> Result<(), PortError> {
+        match self.kind.as_str() {
+            "create-space" => self.decode_creation().map(|_| ()),
+            "lifecycle" => self.decode_lifecycle().map(|_| ()),
+            _ => Err(invalid(ValidationReason::InvalidState)),
+        }
+    }
+
+    pub(super) fn decode_operation<T: serde::de::DeserializeOwned + Serialize>(
+        &self,
+        kind: &str,
+    ) -> Result<(T, Option<SpaceReceipt>), PortError> {
+        let invalid_state = || invalid(ValidationReason::InvalidState);
+        if self.kind != kind
+            || self.command_key != self.operation_id
+            || RequestId::parse(&self.operation_id).is_err()
+            || self.payload_hash != blake3::hash(self.payload.as_bytes()).as_bytes()
+        {
+            return Err(invalid_state());
+        }
+        let payload = closed_json(&self.payload)?;
+        let receipt = match self.canonical_receipt.as_deref() {
+            None if self.state == "committed" => return Err(invalid_state()),
+            None => None,
+            Some(raw) => {
+                // Older receipts are three-element tuples without a slug.
+                let receipt = closed_json::<SpaceReceipt>(raw).or_else(|_| {
+                    closed_json::<(Space, HistoryScope, SpaceSeq)>(raw)
+                        .map(|(space, history, seq)| SpaceReceipt(space, history, seq, None))
+                })?;
+                if receipt.0.id.as_str() != self.target_space
+                    || receipt.1.space_id.as_str() != self.target_space
+                {
+                    return Err(invalid_state());
+                }
+                Some(receipt)
+            }
+        };
+        Ok((payload, receipt))
+    }
+
+    fn decode_creation(&self) -> Result<(PendingSpace, Option<SpaceReceipt>), PortError> {
+        let (pending, receipt) = self.decode_operation::<PendingSpace>("create-space")?;
+        if pending.version != 1
+            || pending.space.as_str() != self.target_space
+            || operation_id(&pending.identity()).as_str() != self.operation_id
+            || receipt.as_ref().is_some_and(|result| {
+                result.0.kind != pending.kind || result.0.lifecycle != SpaceLifecycle::Active
+            })
+        {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        Ok((pending, receipt))
+    }
+}
+
+impl PendingSpace {
+    fn identity(&self) -> AccountCommandIdentity {
+        AccountCommandIdentity {
+            owner: self.owner.clone(),
+            actor: self.actor.clone(),
+            key: self.key.clone(),
+            hash: self.hash,
+            expected: self.expected,
+        }
+    }
+
+    pub(super) fn check_command(
+        &self,
+        row: &ControlCommandsRow,
+        space: &SpaceId,
+        account: Option<&PrincipalId>,
+    ) -> Result<(), PortError> {
+        let matches = match (self.kind, account) {
+            (SpaceKind::Personal, Some(owner)) => self.identity() == identity(owner, space),
+            (SpaceKind::Shared, None) => Command::new(
+                self.identity(),
+                "create-space",
+                (&self.space, self.kind, &self.name),
+            )?
+            .matches(row),
+            _ => false,
+        };
+        if !matches || self.space != *space {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        Ok(())
+    }
+}
+
 fn identity(user: &PrincipalId, space: &SpaceId) -> AccountCommandIdentity {
     let bytes = token::digest(format!("notarium:personal-space:v1:{user}:{space}").as_bytes());
     AccountCommandIdentity {
@@ -246,15 +338,10 @@ impl ControlService {
         &self,
         budget: &OperationBudget,
         request: &RequestId,
-        expected_space: &SpaceId,
-        raw: Option<&str>,
+        receipt: Option<SpaceReceipt>,
     ) -> Result<CatalogSpace, PortError> {
         let SpaceReceipt(space, history, last_seq, slug) =
-            serde_json::from_str(raw.ok_or_else(|| invalid(ValidationReason::InvalidState))?)
-                .map_err(|_| invalid(ValidationReason::InvalidState))?;
-        if space.id != *expected_space || history.space_id != *expected_space {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
+            receipt.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
         let slug = match slug {
             Some(slug) => slug,
             None => {
@@ -262,7 +349,7 @@ impl ControlService {
                 let current = budget
                     .run(
                         self.catalog
-                            .space(budget.context(request.clone()), expected_space.clone()),
+                            .space(budget.context(request.clone()), space.id.clone()),
                         CommitEffect::Unknown,
                     )
                     .await?;
@@ -365,16 +452,11 @@ impl ControlService {
             let row=budget.run(async{read_rows!(&self.store.backend,ControlOperationsRow,fetch_one,
                 "SELECT * FROM control_operations WHERE operation_id=$1","SELECT * FROM v1_control.control_operations WHERE operation_id=$1";id.as_str())
             },CommitEffect::Unknown).await?;
-            if row.kind!="create-space" || row.payload_hash!=blake3::hash(row.payload.as_bytes()).as_bytes() {return Err(invalid(ValidationReason::InvalidState));}
-            let pending:PendingSpace=serde_json::from_str(&row.payload).map_err(|_|invalid(ValidationReason::InvalidState))?;
-            if pending.version!=1 || pending.space.as_str()!=row.target_space {return Err(invalid(ValidationReason::InvalidState));}
+            let (pending, receipt) = row.decode_creation()?;
             if row.state=="committed" {
-                let catalog = self.load_space_receipt(budget, id, &pending.space, row.canonical_receipt.as_deref()).await?;
-                if catalog.space.id!=pending.space || catalog.history.space_id!=pending.space || catalog.space.kind!=pending.kind || catalog.space.lifecycle!=SpaceLifecycle::Active {return Err(invalid(ValidationReason::InvalidState));}
-                return Ok(catalog);
+                return self.load_space_receipt(budget, id, receipt).await;
             }
-            let identity=AccountCommandIdentity{owner:pending.owner.clone(),actor:pending.actor,key:pending.key,hash:pending.hash,expected:pending.expected};
-            if operation_id(&identity)!=*id {return Err(invalid(ValidationReason::InvalidState));}
+            let identity = pending.identity();
             let catalog=budget.run(self.catalog.ensure_space(budget.context(id.clone()),EnsureCatalogSpace{identity,owner:pending.owner.clone(),space:CreateSpace{id:pending.space.clone(),kind:pending.kind,name:pending.name}}),CommitEffect::Unknown).await?;
             if catalog.space.id!=pending.space || catalog.history.space_id!=pending.space || catalog.space.kind!=pending.kind || catalog.space.lifecycle!=SpaceLifecycle::Active {return Err(invalid(ValidationReason::InvalidState));}
             let receipt=save_space_receipt(&catalog)?;

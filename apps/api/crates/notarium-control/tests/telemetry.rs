@@ -788,18 +788,6 @@ async fn cleanup_operational_tables(pg: bool) {
                     delivered_at: Some(old),
                     attempts: 1,
                 },
-                TargetRecord::ControlOperations {
-                    operation_id: RequestId::from_bytes([65; 16]).to_string(),
-                    command_key: CommandKey::from_bytes([65; 16]).to_string(),
-                    kind: "create-space".into(),
-                    target_space: SpaceId::from_bytes([65; 16]).to_string(),
-                    state: "committed".into(),
-                    payload_hash: vec![65; 32],
-                    payload: "{}".into(),
-                    canonical_receipt: None,
-                    next_action: "none".into(),
-                    updated_at: old,
-                },
                 TargetRecord::Sessions {
                     session_id: AuthSessionId::from_bytes([66; 16]).to_string(),
                     token_hash: vec![66; 32],
@@ -1033,6 +1021,18 @@ async fn cleanup_operational_tables(pg: bool) {
         .execute("UPDATE v1_storage_epoch SET state='ready'")
         .await;
 
+    // Bootstrap left two genuine committed operations without command receipts.
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM control_operations")
+            .await,
+        2
+    );
+    fixture
+        .observer
+        .execute("UPDATE control_operations SET updated_at=1000")
+        .await;
     let cleanup = control.cleanup_telemetry(maintenance(), 200).await.unwrap();
     assert_eq!(cleanup.calls, 1, "orphaned >24h agent_call must be pruned");
     assert!(
@@ -1069,7 +1069,7 @@ async fn cleanup_operational_tables(pg: bool) {
         "SELECT COUNT(*) FROM agent_schedule_runs",
         "SELECT COUNT(*) FROM agent_schedules",
         "SELECT COUNT(*) FROM revocation_events WHERE delivered_at IS NOT NULL",
-        "SELECT COUNT(*) FROM control_operations WHERE operation_id = 'request_41414141414141414141414141414141'",
+        "SELECT COUNT(*) FROM control_operations",
     ] {
         assert_eq!(
             fixture.observer.count(sql).await,
@@ -1495,6 +1495,113 @@ async fn cleanup_operational_tables(pg: bool) {
     fixture.close().await;
 }
 
+async fn reject_broken_operations(
+    fixture: &Fixture,
+    receipt: &TargetRecord,
+    operation: &TargetRecord,
+    target: &str,
+) {
+    for case in [
+        "kind",
+        "hash",
+        "version",
+        "payload",
+        "missing",
+        "malformed",
+        "space",
+        "history",
+    ] {
+        let mut bad = operation.clone();
+        let TargetRecord::ControlOperations {
+            kind,
+            payload,
+            payload_hash,
+            canonical_receipt,
+            ..
+        } = &mut bad
+        else {
+            unreachable!()
+        };
+        let mut result: serde_json::Value =
+            serde_json::from_str(canonical_receipt.as_deref().unwrap()).unwrap();
+        match case {
+            "kind" => {
+                *kind = if kind == "lifecycle" {
+                    "create-space"
+                } else {
+                    "lifecycle"
+                }
+                .into()
+            }
+            "hash" => payload_hash[0] ^= 1,
+            "version" | "payload" => {
+                let mut value: serde_json::Value = serde_json::from_str(payload).unwrap();
+                if case == "version" {
+                    value["version"] = serde_json::json!(2);
+                } else {
+                    value.as_object_mut().unwrap().remove("owner");
+                }
+                *payload = value.to_string();
+                *payload_hash = blake3::hash(payload.as_bytes()).as_bytes().to_vec();
+            }
+            "missing" => *canonical_receipt = None,
+            "malformed" => *canonical_receipt = Some("{}".into()),
+            "space" | "history" => {
+                let other = serde_json::json!(SpaceId::from_bytes([99; 16]));
+                if case == "space" {
+                    result[0]["id"] = other;
+                } else if kind == "lifecycle" {
+                    result[1]["incarnation"] =
+                        serde_json::json!(HistoryIncarnation::from_bytes([99; 16]));
+                } else {
+                    result[1]["space_id"] = other;
+                }
+                *canonical_receipt = Some(result.to_string());
+            }
+            _ => unreachable!(),
+        }
+        let mut import = fixture
+            .store
+            .begin_target_import(restore_ctx())
+            .await
+            .unwrap();
+        import.append(std::slice::from_ref(receipt)).await.unwrap();
+        assert_invalid_state(import.append(&[bad]).await.unwrap_err());
+    }
+
+    // Both rows are valid on their own. Verify the cross-page binding as well.
+    let mut mismatch = receipt.clone();
+    let TargetRecord::ControlCommands {
+        command_key,
+        safe_result: Some(raw),
+        ..
+    } = &mut mismatch
+    else {
+        unreachable!()
+    };
+    match target {
+        "create-space" => {
+            let mut saved: serde_json::Value = serde_json::from_str(raw).unwrap();
+            saved["value"]["space"] = serde_json::json!(SpaceId::from_bytes([99; 16]));
+            *raw = saved.to_string();
+        }
+        "change-space-lifecycle" => *command_key = CommandKey::from_bytes([99; 16]).to_string(),
+        "create-account" => return,
+        _ => unreachable!(),
+    }
+    let mut import = fixture
+        .store
+        .begin_target_import(restore_ctx())
+        .await
+        .unwrap();
+    import
+        .append(std::slice::from_ref(operation))
+        .await
+        .unwrap();
+    import.append(&[mismatch]).await.unwrap();
+    assert_invalid_state(import.finish().await.unwrap_err());
+}
+
 async fn check_operation_imports(
     fixture: &mut Fixture,
     control: &ControlService,
@@ -1654,28 +1761,14 @@ async fn check_operation_imports(
             assert_invalid_state(import.append(&[bad]).await.unwrap_err());
         }
 
-        let mut wrong_kind = operation.clone();
-        let TargetRecord::ControlOperations { kind, .. } = &mut wrong_kind else {
-            unreachable!()
-        };
-        *kind = if kind == "lifecycle" {
-            "create-space"
-        } else {
-            "lifecycle"
-        }
-        .into();
-        for other in [None, Some(wrong_kind)] {
-            let mut import = fixture
-                .store
-                .begin_target_import(restore_ctx())
-                .await
-                .unwrap();
-            import.append(std::slice::from_ref(receipt)).await.unwrap();
-            if let Some(other) = other {
-                import.append(&[other]).await.unwrap();
-            }
-            assert_invalid_state(import.finish().await.unwrap_err());
-        }
+        reject_broken_operations(fixture, receipt, operation, target).await;
+        let mut orphan = fixture
+            .store
+            .begin_target_import(restore_ctx())
+            .await
+            .unwrap();
+        orphan.append(std::slice::from_ref(receipt)).await.unwrap();
+        assert_invalid_state(orphan.finish().await.unwrap_err());
 
         // Direct SQL INSERT bypassing import validation must still be rejected by DB CHECK.
         let sql_res = match &mut fixture.observer {
@@ -1709,17 +1802,60 @@ async fn check_operation_imports(
             "pg={pg}: DB CHECK constraint must reject NULL operation_id on {target}"
         );
 
-        // The same keys must still be free after both rejected transactions.
+        // A recoverable operation may precede its command and lack a receipt.
+        let mut unfinished = operation.clone();
+        let TargetRecord::ControlOperations {
+            state,
+            canonical_receipt,
+            next_action,
+            ..
+        } = &mut unfinished
+        else {
+            unreachable!()
+        };
+        *state = "pending".into();
+        *canonical_receipt = None;
+        *next_action = if target == "change-space-lifecycle" {
+            "revoke-then-canonical"
+        } else {
+            "ensure-space"
+        }
+        .into();
+        let mut import = fixture
+            .store
+            .begin_target_import(restore_ctx())
+            .await
+            .unwrap();
+        import.append(&[unfinished]).await.unwrap();
+        import.append(std::slice::from_ref(receipt)).await.unwrap();
+        import.finish().await.unwrap();
+        fixture.observer.execute("DELETE FROM control_commands WHERE operation_id IN (SELECT operation_id FROM control_operations WHERE state='pending')").await;
+        fixture
+            .observer
+            .execute("DELETE FROM control_operations WHERE state='pending'")
+            .await;
+
+        // Restore the committed cut in the opposite order, including a legacy receipt.
+        let mut restored = operation.clone();
+        if target == "create-space" {
+            let TargetRecord::ControlOperations {
+                canonical_receipt: Some(raw),
+                ..
+            } = &mut restored
+            else {
+                unreachable!()
+            };
+            let mut value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert!(value.as_array_mut().unwrap().pop().unwrap().is_string());
+            *raw = value.to_string();
+        }
         let mut import = fixture
             .store
             .begin_target_import(restore_ctx())
             .await
             .unwrap();
         import.append(std::slice::from_ref(receipt)).await.unwrap();
-        import
-            .append(std::slice::from_ref(operation))
-            .await
-            .unwrap();
+        import.append(&[restored]).await.unwrap();
         import.finish().await.unwrap();
     }
     fixture

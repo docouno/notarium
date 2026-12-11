@@ -602,15 +602,24 @@ impl CollabHub {
         ctx: &MaintenanceContext,
         scope: &HistoryScope,
     ) -> Result<usize, PortError> {
-        self.recover_fenced_rooms_inner(ctx, scope, &mut false)
-            .await
+        // Each close commits independently. A later interruption cannot
+        // certify that the whole recovery call left storage unchanged.
+        let mut recovered_any = false;
+        let result = self
+            .recover_fenced_rooms_inner(ctx, scope, &mut recovered_any)
+            .await;
+        if recovered_any {
+            result.map_err(upgrade_effect_unknown)
+        } else {
+            result
+        }
     }
 
     async fn recover_fenced_rooms_inner(
         &self,
         ctx: &MaintenanceContext,
         scope: &HistoryScope,
-        settlement_started: &mut bool,
+        recovered_any: &mut bool,
     ) -> Result<usize, PortError> {
         ctx.authority.require(ServicePurpose::CollabRecovery)?;
         let deadline = Instant::now()
@@ -634,9 +643,10 @@ impl CollabHub {
                 budget.remaining = deadline.saturating_duration_since(Instant::now());
                 let _held = lock_slot(&slot, &budget).await?;
                 budget.remaining = deadline.saturating_duration_since(Instant::now());
-                *settlement_started = true;
-                recovered +=
-                    usize::from(Box::pin(self.0.recover_fenced_room(&budget, scope, &note)).await?);
+                if Box::pin(self.0.recover_fenced_room(&budget, scope, &note)).await? {
+                    *recovered_any = true;
+                    recovered += 1;
+                }
             }
         }
     }
@@ -4394,6 +4404,137 @@ mod tests {
         assert!(hub.0.shutdown.is_cancelled());
 
         drop(hub);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fenced_room_recovery_reports_partial_commit_on_cancellation() {
+        use std::sync::atomic::AtomicUsize;
+
+        use notarium_canonical::CreateSpaceSpec;
+        use notarium_core::{
+            auth::SpaceKind,
+            ids::{CommandKey, FolderId, LeaseEpoch, SpaceSeq},
+            ports::{CreateNote, Mutation, NoteWritePort, Preconditions},
+            receipt::CommandIdentity,
+        };
+
+        let dir = TestDir::new("partial-room-recovery");
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([1; 16]),
+            notarium_core::epoch::DataRoot::new(&dir.0),
+        ))
+        .await
+        .unwrap();
+        let hub = CollabHub::new(store.clone(), CollabConfig::default()).unwrap();
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([2; 16]),
+            incarnation: HistoryIncarnation::from_bytes([3; 16]),
+        };
+        let owner = PrincipalId::from_bytes([4; 16]);
+        store
+            .create_space(CreateSpaceSpec {
+                space_id: scope.space_id.clone(),
+                incarnation: scope.incarnation,
+                root_folder_id: FolderId::from_bytes([5; 16]),
+                slug: "partial-recovery".into(),
+                kind: SpaceKind::Shared,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        let session = AuthSessionId::from_bytes([7; 16]);
+        let ctx = session_ctx(&scope, 6, owner.clone(), session);
+        for seed in [8, 9] {
+            let note = NoteId::from_bytes([seed; 16]);
+            let created = store
+                .create_note(
+                    ctx.clone(),
+                    Mutation {
+                        identity: CommandIdentity {
+                            scope: scope.clone(),
+                            actor: owner.clone(),
+                            key: CommandKey::from_bytes([seed; 16]),
+                            hash: ContentDigest::from_bytes([seed; 32]),
+                        },
+                        preconditions: Preconditions::default(),
+                        input: CreateNote {
+                            note: note.clone(),
+                            parent: None,
+                            slug: format!("note-{seed}"),
+                            class: DocClass::UserDoc,
+                            carrier: "Base body.\n".into(),
+                            folder_page: false,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            let opened = store
+                .open_collab_session(
+                    &hub.0.budget(),
+                    OpenCollabSession {
+                        scope: scope.clone(),
+                        note,
+                        owner_id: hub.0.owner.to_string(),
+                        expected_carrier_rev: created.value.revision,
+                        expected_lease: None,
+                        expected_lineage: None,
+                        initial_yrs_snapshot: None,
+                        allow_fenced_recovery: false,
+                    },
+                )
+                .await
+                .unwrap();
+            Room::fence_record(&store, &hub.0.budget(), &scope, &opened, &hub.0.owner)
+                .await
+                .unwrap();
+        }
+        let recovery = || MaintenanceContext {
+            authority: ServiceAuthority::admit(ServicePurpose::CollabRecovery),
+            budget: hub.0.budget(),
+        };
+        let notes = store
+            .list_fenced_collab_sessions(None, &scope, 64)
+            .await
+            .unwrap();
+        assert_eq!(notes.len(), 2);
+
+        // Cancel immediately before the first close, then before the second.
+        // The latter call has already committed the first room's transition.
+        for (index, effect) in [(0, CommitEffect::NotCommitted), (1, CommitEffect::Unknown)] {
+            let call = recovery();
+            let cancel = call.budget.cancellation.clone();
+            let attempts = AtomicUsize::new(0);
+            *hub.0.on_before_recover_close_for_test.lock().unwrap() = Some(Arc::new(move || {
+                if attempts.fetch_add(1, Ordering::Relaxed) == index {
+                    cancel.cancel();
+                }
+                Box::pin(async {})
+            }));
+            assert!(matches!(
+                hub.recover_fenced_rooms(&call, &scope).await,
+                Err(PortError::Cancelled(failure)) if failure.effect() == effect
+            ));
+            let pending = store
+                .list_fenced_collab_sessions(None, &scope, 64)
+                .await
+                .unwrap();
+            assert_eq!(pending.as_slice(), &notes[index..]);
+        }
+        *hub.0.on_before_recover_close_for_test.lock().unwrap() = None;
+        let first = store
+            .read_collab_session(None, &scope, &notes[0])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.session.room_state, CollabRoomState::Closed);
+        let resumed = hub.recover_fenced_rooms(&recovery(), &scope).await.unwrap();
+        assert_eq!(resumed, 1);
+        hub.shutdown(&hub.0.budget()).await.unwrap();
         runtime.shutdown().await.unwrap();
     }
 

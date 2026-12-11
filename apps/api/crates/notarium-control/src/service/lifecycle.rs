@@ -2,7 +2,7 @@ use super::{
     ControlService,
     authority::*,
     commands::{Command, SavedResult},
-    provisioning::save_space_receipt,
+    provisioning::{SpaceReceipt, save_space_receipt},
     spaces::{admission, expect_space, require_owner_for_lifecycle},
 };
 use crate::{
@@ -25,7 +25,7 @@ use notarium_core::{
 use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PendingLifecycle {
+pub(super) struct PendingLifecycle {
     version: u8,
     owner: PrincipalId,
     key: CommandKey,
@@ -42,6 +42,67 @@ struct PendingLifecycle {
 pub(super) struct ResultOperation {
     pub(super) operation: RequestId,
 }
+fn lifecycle_digest(
+    scope: &HistoryScope,
+    lifecycle: SpaceLifecycle,
+) -> Result<ContentDigest, PortError> {
+    let payload = serde_json::to_vec(&(scope, lifecycle))
+        .map_err(|_| invalid(ValidationReason::InvalidQuery))?;
+    Ok(ContentDigest::from_bytes(
+        *blake3::hash(&payload).as_bytes(),
+    ))
+}
+
+impl ControlOperationsRow {
+    pub(super) fn decode_lifecycle(
+        &self,
+    ) -> Result<(PendingLifecycle, Option<SpaceReceipt>), PortError> {
+        let (pending, receipt) = self.decode_operation::<PendingLifecycle>("lifecycle")?;
+        if pending.version != 1
+            || pending.scope.space_id.as_str() != self.target_space
+            || pending.lifecycle == SpaceLifecycle::Closing
+            || pending.hash != lifecycle_digest(&pending.scope, pending.lifecycle)?
+            || receipt.as_ref().is_some_and(|result| {
+                result.1 != pending.scope || result.0.lifecycle != pending.lifecycle
+            })
+        {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        Ok((pending, receipt))
+    }
+}
+
+impl PendingLifecycle {
+    fn identity(&self) -> AccountCommandIdentity {
+        AccountCommandIdentity {
+            owner: self.owner.clone(),
+            actor: self.owner.clone(),
+            key: self.key.clone(),
+            hash: self.hash,
+            expected: self.expected,
+        }
+    }
+
+    pub(super) fn check_command(
+        &self,
+        row: &ControlCommandsRow,
+        events: &[RequestId],
+    ) -> Result<(), PortError> {
+        let command = Command::new(
+            self.identity(),
+            "change-space-lifecycle",
+            (&self.scope, self.lifecycle),
+        )?;
+        if !command.matches(row)
+            || row.result_revision != Some(self.revision)
+            || events != std::slice::from_ref(&self.event)
+        {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        Ok(())
+    }
+}
+
 impl ControlService {
     pub async fn change_space_lifecycle(
         &self,
@@ -58,13 +119,7 @@ impl ControlService {
             ctx.auth().authorize_human_management()?;
         }
         require_unpinned_project(ctx.auth())?;
-        let digest = ContentDigest::from_bytes(
-            *blake3::hash(
-                &serde_json::to_vec(&(ctx.scope(), request.lifecycle))
-                    .map_err(|_| invalid(ValidationReason::InvalidQuery))?,
-            )
-            .as_bytes(),
-        );
+        let digest = lifecycle_digest(ctx.scope(), request.lifecycle)?;
         let command = Command::new(
             AccountCommandIdentity {
                 owner: ctx.auth().principal().clone(),
@@ -193,11 +248,9 @@ impl ControlService {
     ) -> Result<CatalogSpace, PortError> {
         let work=async {
             let row=budget.run(async{read_rows!(&self.store.backend,ControlOperationsRow,fetch_one,"SELECT * FROM control_operations WHERE operation_id=$1","SELECT * FROM v1_control.control_operations WHERE operation_id=$1";id.as_str())},CommitEffect::Unknown).await?;
-            if row.kind!="lifecycle" || row.payload_hash!=blake3::hash(row.payload.as_bytes()).as_bytes() {return Err(invalid(ValidationReason::InvalidState));}
-            let pending:PendingLifecycle=serde_json::from_str(&row.payload).map_err(|_|invalid(ValidationReason::InvalidState))?;
-            if pending.version!=1 || pending.scope.space_id.as_str()!=row.target_space || pending.lifecycle==SpaceLifecycle::Closing {return Err(invalid(ValidationReason::InvalidState));}
+            let (pending, receipt) = row.decode_lifecycle()?;
             if row.state=="committed" {
-                return self.load_space_receipt(budget, id, &pending.scope.space_id, row.canonical_receipt.as_deref()).await;
+                return self.load_space_receipt(budget, id, receipt).await;
             }
             let flushed_now = self.flush_event(budget, &pending.event).await?;
             if pending.lifecycle == SpaceLifecycle::Archived && !delivered_locally && !flushed_now {
@@ -212,7 +265,7 @@ impl ControlService {
                 )
                 .await?;
             }
-            let identity=AccountCommandIdentity{owner:pending.owner.clone(),actor:pending.owner,key:pending.key,hash:pending.hash,expected:pending.expected};
+            let identity = pending.identity();
             let result=budget.run(self.catalog.change_lifecycle(budget.context(id.clone()),identity,pending.scope.clone(),pending.lifecycle),CommitEffect::Unknown).await?;
             result.history.check(&pending.scope)?;
             if result.space.id!=pending.scope.space_id || result.space.lifecycle!=pending.lifecycle {return Err(invalid(ValidationReason::InvalidState));}

@@ -287,10 +287,9 @@ impl EventBusPort for SpaceEventBus {
             // Register on the verified Space channel before reading the live
             // permit so any concurrent event published during admission is queued.
             let recv = engine.subscribe_space_events(&scope.space_id);
+            let fence = engine.canonical.live_visibility_fence();
             let permit = engine
-                .canonical
-                .live_visibility_fence()
-                .read_verified_for_projection(scope, &ctx.budget)
+                .await_admission(fence.read_verified_for_projection(scope, &ctx.budget))
                 .await?;
             let _admission = engine.admit_delivery(DeliveryAdmission::Generation(generation))?;
             // Re-load the slot AFTER `read_verified_for_projection` so a Space
@@ -399,7 +398,7 @@ impl EventStream {
                 return tokio::select! {
                     biased;
                     _ = history_ended.cancelled() => Ok(Some(self.finish_history())),
-                    event = self.rebind_generation(&engine) => event.map(Some),
+                    event = engine.await_admission(self.rebind_generation(&engine)) => event.map(Some),
                 };
             }
             if let Some(pending) = &mut self.pending {
@@ -723,9 +722,9 @@ impl EventStream {
             return Ok(None);
         };
         can_view_entry(&self.ctx, &permit)?;
-        // Rebind can race with withdrawal of a failed mmap.
-        // A live owner permit alone does not prove this cut can serve reads.
-        if !still_admitted() {
+        // A failed mmap can withdraw the cut. Redaction leaves the same
+        // lookup in place but raises the floor while we wait for this permit.
+        if !still_admitted() || cut.cut.projected_seq < permit.required_erasure_seq() {
             return Ok(None);
         }
         authorize_entry(&self.ctx, &permit)?;
@@ -1366,7 +1365,8 @@ async fn direct_refresh<'engine>(
             continue;
         };
         if ready_through.is_some_and(|through| {
-            admitted_seq(engine, ctx.scope()).is_none_or(|projected| projected < through)
+            let required = through.max(permit.required_erasure_seq());
+            admitted_seq(engine, ctx.scope()).is_none_or(|projected| projected < required)
         }) {
             continue;
         }

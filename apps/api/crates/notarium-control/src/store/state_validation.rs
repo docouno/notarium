@@ -1,6 +1,6 @@
 //! Typed account-state payloads have the same import and service invariants.
-use super::target::TargetRecord;
 use super::values::{closed_json as parse, schedule_timestamp};
+use super::{Transaction, statements::rows, target::TargetRecord};
 use crate::{error::invalid, service::validate_stored_calendar};
 use notarium_core::{
     error::{PortError, ValidationReason},
@@ -9,6 +9,30 @@ use notarium_core::{
     ports::{control::*, telemetry::*},
 };
 use serde::{Serialize, de::DeserializeOwned};
+
+/// A paused schedule may resume at its saved due. Every retained run must
+/// precede that due, and its slot must stay covered by the monotonic edit
+/// guard after retention removes the receipt. An exhausted calendar has no
+/// due, and an overdue catch-up may legitimately precede the last edit.
+pub(super) async fn validate_schedule_slots(tx: &mut Transaction) -> Result<(), PortError> {
+    let conflict = rows!(
+        tx,
+        (i64,),
+        fetch_optional,
+        "SELECT CAST(1 AS BIGINT) FROM agent_schedules s
+         JOIN agent_schedule_runs r ON r.schedule_id=s.schedule_id
+         WHERE s.deleted_at IS NULL AND (s.revision=s.config_revision
+             OR r.slot_utc_ms>s.updated_at OR r.slot_utc_ms>=s.next_slot_utc_ms) LIMIT 1",
+        "SELECT CAST(1 AS BIGINT) FROM v1_control.agent_schedules s
+         JOIN v1_control.agent_schedule_runs r ON r.schedule_id=s.schedule_id
+         WHERE s.deleted_at IS NULL AND (s.revision=s.config_revision
+             OR r.slot_utc_ms>s.updated_at OR r.slot_utc_ms>=s.next_slot_utc_ms) LIMIT 1";
+    )?;
+    if conflict.is_some() {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(())
+}
 
 // These strings are SQL keys, so semantic JSON equality is insufficient. The
 // importer accepts exactly the representation produced by ordinary mutations.

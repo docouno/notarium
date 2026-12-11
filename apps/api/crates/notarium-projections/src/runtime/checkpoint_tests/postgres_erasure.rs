@@ -245,6 +245,39 @@ async fn pg_ephemeral_cache_and_single_runtime_guard_work_on_postgres() {
         "concurrent ProjectorRuntime on the same PostgreSQL cache root must be rejected"
     );
 
+    // Drain and reacquire with the projector still idle. No structural
+    // change will wake the feed, and the old gate must stay revoked.
+    let fence = canonical.live_visibility_fence();
+    let old = fence.space(ctx.scope()).unwrap();
+    let next = old
+        .try_read()
+        .unwrap()
+        .owner_witness()
+        .epoch()
+        .checked_next()
+        .unwrap();
+    let revocation = MaintenanceContext {
+        authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+        budget: budget(),
+    };
+    canonical
+        .drain_projection_owner(&revocation, ctx.scope())
+        .await
+        .unwrap();
+    canonical
+        .advance_space_lease(&revocation, ctx.scope(), next)
+        .await
+        .unwrap();
+    engine1
+        .wait_for_projected(ctx.scope(), first_note.receipt.seq(), &budget())
+        .await
+        .unwrap();
+    assert!(old.try_read().is_err());
+    assert_eq!(
+        fence.try_read(ctx.scope()).unwrap().owner_witness().epoch(),
+        next
+    );
+
     // Hold a retained snapshot across runtime1 shutdown to prove sequential
     // restart succeeds even while the old cache owner Arc is still pinned.
     let retained = engine1

@@ -1292,7 +1292,7 @@ target_tables! {
             command_key: String,
         ]
         indexes(|r| {
-            crate::service::validate_command_operation_ref(&r)?;
+            crate::service::validate_command_operation_ref(&r, None)?;
             validate_index(r.owner.len() + r.actor.len() + r.command_key.len())?;
             validate_index(r.state.len() + 8 + r.owner.len() + r.actor.len() + r.command_key.len())?;
             if let Some(op) = r.operation_id.as_deref() {
@@ -1317,6 +1317,7 @@ target_tables! {
             operation_id: String,
         ]
         indexes(|r| {
+            r.validate_operation()?;
             validate_index(r.operation_id.len())?;
             validate_index(r.command_key.len())?;
             validate_index(r.state.len() + 8 + r.operation_id.len())?;

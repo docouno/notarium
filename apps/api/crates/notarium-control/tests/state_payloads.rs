@@ -125,11 +125,13 @@ async fn payloads(pg: bool) {
         budgets: serde_json::to_string_pretty(&RunLimits::default()).unwrap(),
         misfire_policy: "coalesce_latest".into(),
         approved_skills: "[]".into(),
-        next_slot_utc_ms: Some(1_700_000_000_000),
+        // All three audit slots have already been issued. The last lies
+        // outside the calendar's remaining range.
+        next_slot_utc_ms: None,
         deleted_at: None,
-        revision: 0,
+        revision: 3,
         created_at: 0,
-        updated_at: 0,
+        updated_at: 253_402_300_798_000,
     };
     let base_history = serde_json::to_string_pretty(&catalog.history).unwrap();
     let make_run =

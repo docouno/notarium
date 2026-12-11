@@ -992,6 +992,21 @@ impl ProjectionEngine {
         self.stopped.is_cancelled() || self.publication_state() == PublicationState::Closed
     }
 
+    // A gate may belong to another canonical owner. Only the requesting
+    // projector knows when its publication closes. Keep the same wait (and
+    // deadline) through ordinary activation changes and interrupt it on close.
+    async fn await_admission<T>(
+        &self,
+        wait: impl Future<Output = Result<T, PortError>>,
+    ) -> Result<T, PortError> {
+        let mut activation = self.activation.subscribe();
+        tokio::select! {
+            biased;
+            _ = activation.wait_for(|_| self.admissions_permanently_closed()) => Err(read::not_ready()),
+            result = wait => result,
+        }
+    }
+
     fn close_admissions(&self) {
         self.close_publication_permanently();
         self.stopped.cancel();
@@ -1180,10 +1195,8 @@ impl ProjectionEngine {
         {
             return Err(DomainError::validation(ValidationReason::NotReady).into());
         }
-        self.canonical
-            .live_visibility_fence()
-            .read_space(scope, budget)
-            .await
+        let fence = self.canonical.live_visibility_fence();
+        self.await_admission(fence.read_space(scope, budget)).await
     }
 
     pub(crate) fn published_cut(
@@ -1323,7 +1336,7 @@ impl ProjectionEngine {
         mode: DeliveryAdmission,
         expected_head: Option<SpaceSeq>,
     ) -> Result<(notarium_canonical::LiveReadPermit, DeliveryGuard<'_>), PortError> {
-        let permit = live.read(budget).await?;
+        let permit = self.await_admission(live.read(budget)).await?;
         let guard = self.admit_delivery(mode)?;
         if let Some(head) = expected_head {
             if permit.space().lifecycle != notarium_core::auth::SpaceLifecycle::Active {

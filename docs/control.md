@@ -74,9 +74,13 @@ without an epoch requires an epoch-one migrating witness on the first page;
 resuming an existing target requires the same version and migrating state.
 `begin_target_import` / `append` / `finish` keep one transaction across bounded
 pages. Import decodes account creation, Space creation and lifecycle command
-receipts using the full replay types and verifies the operation ID. At finish,
-each receipt must reference an operation of the expected kind. This allows
-commands to precede their operations on separate pages. Refresh-rotation
+receipts and operations using the replay types. It verifies payload hashes and
+versions, and requires a canonical receipt for each committed operation. The
+receipt must match the target Space and, for lifecycle changes, its history
+incarnation. Older receipts may omit the slug. At finish, a streaming join
+checks the operation ID, kind, Space and command identity, including the
+derived personal Space identity for account creation. Either side may arrive
+first on separate pages. Refresh-rotation
 references are checked at commit so primary-key export order can be restored
 without loading the corpus into memory. Settled provider calls and terminal
 schedule runs require completion timestamps. Unfinished rows omit them.
@@ -98,6 +102,9 @@ different whitespace or object ordering; unknown members are rejected rather tha
 retained or silently removed. Schedule and run slots use the same decoder at
 import and receipt projection: whole UTC seconds within the core Timestamp range
 (years 0000 through 9999). Out-of-range or fractional slots abort the import.
+For a live or paused schedule with retained runs, the revision must reflect
+issuance and the last update must cover all issued slots. A saved next slot
+must be strictly later than every retained run, even when it is overdue.
 
 Target export pins a real read transaction and returns keyset pages of at most
 200 records, bounded to 8 MiB including record envelopes. The source snapshot
@@ -769,7 +776,9 @@ run and next-slot advancement commit together without scheduler clock-probing
 retries, and a series of missed windows produces one catch-up run.
 Finite calendars issue their last due slot and store a null next slot. Only the new
 winner receives a non-deserializable ScheduledRun credential and Keeper context.
-Exact retries return `AlreadyClaimed` inspection receipts, including after restart.
+Exact retries return `AlreadyClaimed` inspection receipts, including after restart
+or a backward clock step. Only a new issuance needs a due slot and a live
+credential source.
 Changed claim payloads conflict. Interactive updates check both schedule
 `revision` and `config_revision` under the write lock (`ControlRevisionConflict`).
 An edit can preserve the existing overdue slot for catch-up. A replacement due

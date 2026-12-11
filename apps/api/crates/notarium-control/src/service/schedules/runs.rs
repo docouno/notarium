@@ -109,13 +109,11 @@ impl ControlService {
             ctx.authority.require(ServicePurpose::Scheduler)?;
             let slot = ms(request.slot)?;
             let observed_at = self.clock.now_ms()?;
-            if slot > observed_at {
-                return Err(invalid(ValidationReason::InvalidTimestamp));
-            }
             let fingerprint = blake3::hash(json(&(1, &request))?.as_bytes()).as_bytes().to_vec();
             let budget = OperationBudget::new(ctx.budget.clone());
             let observed = self.observe_schedule(&budget, &request.schedule).await?;
-            let prechecked = if observed.deleted_at.is_none()
+            let prechecked = if slot <= observed_at
+                && observed.deleted_at.is_none()
                 && observed.paused_reason.is_none()
                 && observed.next_slot_utc_ms == Some(slot)
             {
@@ -170,21 +168,25 @@ impl ControlService {
                     run: run.clone(),
                     lease,
                 };
+                // Preserve owner -> Space -> schedule lock order. Admission and
+                // clock checks apply only to issuance. A retained receipt is
+                // inspectable even during provisioning or a backward clock step.
                 let source = self.schedule_source(
                     tx.inner_mut(), &owner, &space, credential,
                     grant("scheduled-run", run.as_str()), true,
-                ).await?;
+                ).await;
                 let row = schedule(tx.inner_mut(), &request.schedule, true).await?;
-                let locked_now = self.clock.now_ms()?;
-                if slot > locked_now {
-                    return Err(invalid(ValidationReason::InvalidTimestamp));
-                }
                 if let Some(previous) = slot_receipt(tx.inner_mut(), &request.schedule, slot).await? {
                     if previous.claim_request_hash == fingerprint {
                         return Ok((ScheduleClaim::AlreadyClaimed(receipt(&previous)?), Vec::new(), Vec::new(), None));
                     }
                     return Err(DomainError::IdempotencyKeyReused.into());
                 }
+                let locked_now = self.clock.now_ms()?;
+                if slot > observed_at || slot > locked_now {
+                    return Err(invalid(ValidationReason::InvalidTimestamp));
+                }
+                let source = source?;
                 if row.deleted_at.is_some() {
                     return Err(DomainError::ResourceNotFound.into());
                 }

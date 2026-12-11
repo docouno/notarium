@@ -1857,6 +1857,14 @@ impl CanonicalStore {
             .lock()
             .expect("projection suspended watermarks")
             .remove(&scope.space_id);
+        // A PostgreSQL worker can regain ownership in a new epoch without
+        // another change to its feed. Retire its binding under the old gate
+        // so it waits for the grant before opening the replacement.
+        if drained_identity.is_some()
+            && let Some(state) = guard.state_mut()
+        {
+            state.invalidate();
+        }
         *guard = GateData::Revoked;
         // Remove the revoked gate from topology while still holding its write lock
         // (including on cancellation/error) so concurrent writers/admissions cannot

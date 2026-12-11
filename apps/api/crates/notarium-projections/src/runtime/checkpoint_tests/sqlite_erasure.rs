@@ -23,6 +23,186 @@ fn dir_contains_bytes(dir: &Path, needle: &[u8]) -> bool {
     false
 }
 
+async fn prepare_redaction(
+    canonical: &CanonicalStore,
+    ctx: &SpaceContext,
+    note: &NoteId,
+) -> (SpaceSeq, RedactChatEntry) {
+    let thread = ChatThreadId::from_bytes(entropy());
+    canonical
+        .create_chat(
+            ctx.clone(),
+            Mutation {
+                identity: command_identity(ctx),
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: ctx.auth().principal().clone(),
+                    project_folder: None,
+                    title: "Redaction fence test".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let entry = canonical
+        .append_chat(
+            ctx.clone(),
+            Mutation {
+                identity: command_identity(ctx),
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("Mentions survivor".into()),
+                    referenced_notes: vec![NoteRef {
+                        space_id: ctx.scope().space_id.clone(),
+                        note_id: note.clone(),
+                    }],
+                    tainted: false,
+                    compacts_through: None,
+                    egress_delta: None,
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let thread_head = canonical
+        .read_chat(
+            ctx.clone(),
+            notarium_core::ports::ChatRead {
+                thread: thread.clone(),
+                leaf: entry.value.seq,
+                before: None,
+                after: None,
+                max_entries: notarium_core::ports::PageLimit::new(10).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    (
+        entry.receipt.seq(),
+        RedactChatEntry {
+            thread,
+            entry: entry.value.seq,
+            expected_thread_revision: thread_head.thread.revision,
+        },
+    )
+}
+
+#[tokio::test]
+async fn rebind_waits_for_redaction_after_selecting_the_cut() {
+    use notarium_core::{
+        ports::{EventBusPort, SpaceEventKind},
+        receipt::ChangeCursor,
+    };
+
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (canonical, writer) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(entropy()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let ctx = owner(&canonical).await;
+    let scope = ctx.scope();
+    let note = create(&canonical, &ctx, "survivor", "# Survivor".into()).await;
+    let (seq, redaction) = prepare_redaction(&canonical, &ctx, &note.value.note).await;
+    let generation = ProjectionGeneration::new(GENERATION).unwrap();
+    let derived = DerivedStore::open_sqlite(&root, generation).await.unwrap();
+    let mut runtime = start(&canonical, &derived, &root).await;
+    let engine = runtime.engine();
+    engine
+        .wait_for_projected(scope, seq, &budget())
+        .await
+        .unwrap();
+    let mut stream = engine
+        .event_bus()
+        .subscribe(
+            ctx.clone(),
+            ChangeCursor {
+                scope: scope.clone(),
+                after: seq,
+            },
+        )
+        .await
+        .unwrap();
+    runtime
+        .rotate(generation.checked_next().unwrap(), &budget())
+        .await
+        .unwrap();
+    engine
+        .wait_for_projected(scope, seq, &budget())
+        .await
+        .unwrap();
+    let mut admission = engine
+        .pause_before_rebind_admission_for_test(scope)
+        .unwrap();
+    let mut rebind = tokio::spawn(async move { stream.next().await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        admission.reached_feed_boundary_for_test(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Freeze the selected cut while a pure redaction advances the live floor.
+    let mut held = engine.pause_before_catch_up_for_test(scope).unwrap();
+    create(&canonical, &ctx, "pending", "Pending".into()).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        held.reached_feed_boundary_for_test(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let redacted = canonical
+        .redact_chat_entry(
+            ctx.clone(),
+            Mutation {
+                identity: command_identity(&ctx),
+                preconditions: Preconditions::default(),
+                input: redaction,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        canonical
+            .live_visibility_fence()
+            .try_read(scope)
+            .unwrap()
+            .required_erasure_seq(),
+        redacted.receipt.seq()
+    );
+    admission.resume_for_test().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut rebind)
+            .await
+            .is_err(),
+        "the live lookup is still bound but its selected cut predates redaction"
+    );
+    held.resume_for_test().await.unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), rebind)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(event.kind, SpaceEventKind::ResyncRequired));
+    assert!(event.seq >= redacted.receipt.seq());
+    runtime.shutdown().await.unwrap();
+    writer.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn sqlite_purge_and_redaction_advance_required_erasure_seq_and_scrub_async() {
     let scratch = Scratch::new();
@@ -57,66 +237,9 @@ async fn sqlite_purge_and_redaction_advance_required_erasure_seq_and_scrub_async
 
     // Create a chat entry referencing survivor, then redact it to verify pure redaction
     // advances required_erasure_seq without retiring the live note dense lookup.
-    let thread = ChatThreadId::from_bytes(entropy());
-    canonical
-        .create_chat(
-            ctx.clone(),
-            Mutation {
-                identity: command_identity(&ctx),
-                preconditions: Preconditions::default(),
-                input: CreateChat {
-                    thread: thread.clone(),
-                    kind: ChatThreadKind::Personal,
-                    owner: ctx.auth().principal().clone(),
-                    project_folder: None,
-                    title: "Redaction fence test".into(),
-                },
-            },
-        )
-        .await
-        .unwrap();
-    let entry = canonical
-        .append_chat(
-            ctx.clone(),
-            Mutation {
-                identity: command_identity(&ctx),
-                preconditions: Preconditions::default(),
-                input: AppendChat {
-                    thread: thread.clone(),
-                    parent: ThreadEntrySeq::ZERO,
-                    kind: ChatEntryKind::Human,
-                    body: ChatInputBody::Text("Mentions survivor".into()),
-                    referenced_notes: vec![NoteRef {
-                        space_id: ctx.scope().space_id.clone(),
-                        note_id: survivor.value.note.clone(),
-                    }],
-                    tainted: false,
-                    compacts_through: None,
-                    egress_delta: None,
-                    tool_calls: Vec::new(),
-                    interruption: None,
-                    proposed_diff: None,
-                    proposed_effect: None,
-                },
-            },
-        )
-        .await
-        .unwrap();
+    let (seq, redaction) = prepare_redaction(&canonical, &ctx, &survivor.value.note).await;
     engine
-        .wait_for_projected(ctx.scope(), entry.receipt.seq(), &budget())
-        .await
-        .unwrap();
-    let thread_head = canonical
-        .read_chat(
-            ctx.clone(),
-            notarium_core::ports::ChatRead {
-                thread: thread.clone(),
-                leaf: entry.value.seq,
-                before: None,
-                after: None,
-                max_entries: notarium_core::ports::PageLimit::new(10).unwrap(),
-            },
-        )
+        .wait_for_projected(ctx.scope(), seq, &budget())
         .await
         .unwrap();
     // Retain a snapshot before redaction and verify it fails closed once
@@ -138,11 +261,7 @@ async fn sqlite_purge_and_redaction_advance_required_erasure_seq_and_scrub_async
             Mutation {
                 identity: command_identity(&ctx),
                 preconditions: Preconditions::default(),
-                input: RedactChatEntry {
-                    thread: thread.clone(),
-                    entry: entry.value.seq,
-                    expected_thread_revision: thread_head.thread.revision,
-                },
+                input: redaction,
             },
         )
         .await

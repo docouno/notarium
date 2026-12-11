@@ -529,10 +529,12 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                         done_ms,
                     ])
                     .unwrap();
-                // Digest 1 has a long completed history. Digest 398 has an old
-                // plan, a private discard, and a pending plan with its part done.
+                // Long histories with admission open (1) and retiring (394).
+                // Digest 398 has an old plan, a private discard, and a
+                // pending plan with its part done.
                 let target = match i {
-                    1..=199 => 1,
+                    1..=100 => 1,
+                    101..=199 => 394,
                     200 | 201 => 398,
                     _ => i,
                 };
@@ -1025,6 +1027,37 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                 assert_eq!(found.as_deref(), expected, "{phase} digest {id}");
             }
             assert!(probe.get_status(rusqlite::StatementStatus::VmStep) < 500);
+
+            let mut unlink = conn
+                .prepare(notarium_canonical::blobs::PENDING_LOCAL_TARGET_SQLITE_SQL)
+                .unwrap();
+            for (id, retirement, publication, expected) in [
+                (394i64, "ret_0394", "pub_0394", true),
+                (394, "ret_0101", "pub_0101", false),
+                (394, "ret_0394", "pub_0101", false),
+                (398, "ret_0398", "pub_0398", false),
+                (398, "ret_0201", "ret_0201", false),
+            ] {
+                sample_digest[0..8].copy_from_slice(&id.to_be_bytes());
+                let pending = unlink
+                    .query_row(
+                        rusqlite::params![
+                            scope.space_id.as_str(),
+                            scope.incarnation.as_bytes().as_slice(),
+                            &sample_digest[..],
+                            retirement,
+                            publication,
+                            0,
+                        ],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    pending, expected,
+                    "{phase} unlink {retirement} {publication}"
+                );
+            }
+            assert!(unlink.get_status(rusqlite::StatementStatus::VmStep) < 500);
 
             let retire_unused_details = conn
                 .prepare(&format!(

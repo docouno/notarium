@@ -165,10 +165,11 @@ impl PreparedRoomCommand {
             &self.final_carrier,
             self.head.doc_class,
         )?;
-        let info = analyze_and_prepare_carrier_opt_preparsed_async(
+        let info = analyze_and_prepare_carrier_async(
+            deadline,
+            budget,
             &self.final_carrier,
             self.head.doc_class,
-            &self.head.note_id,
             &self.head.slug,
             store.blob_codec(),
             header,
@@ -327,39 +328,38 @@ pub(super) async fn load_revision_metadata_opt_tx(
 }
 
 pub(crate) async fn analyze_and_prepare_carrier_async(
+    deadline: CommandDeadline,
+    budget: &notarium_core::ports::CallBudget,
     carrier: &str,
     class: DocClass,
-    note_id: &NoteId,
-    slug: &str,
-    codec: BlobCodecTag,
-) -> Result<PreparedCarrierInfo, PortError> {
-    analyze_and_prepare_carrier_opt_preparsed_async(carrier, class, note_id, slug, codec, None)
-        .await
-}
-
-pub(crate) async fn analyze_and_prepare_carrier_opt_preparsed_async(
-    carrier: &str,
-    class: DocClass,
-    _note_id: &NoteId,
     slug: &str,
     codec: BlobCodecTag,
     preparsed_hdr: Option<PreparsedHeaderTuple>,
 ) -> Result<PreparedCarrierInfo, PortError> {
     const ASYNC_CARRIER_THRESHOLD_BYTES: usize = 64 * 1024;
     if carrier.len() <= ASYNC_CARRIER_THRESHOLD_BYTES {
+        deadline.remaining(budget)?;
         return analyze_carrier_metadata(carrier, class, slug, preparsed_hdr, || {
             PreparedBlobSource::prepare(carrier.as_bytes(), codec)
         });
     }
-    let carrier_owned = carrier.to_owned();
-    let slug_owned = slug.to_owned();
-    tokio::task::spawn_blocking(move || {
-        analyze_carrier_metadata(&carrier_owned, class, &slug_owned, preparsed_hdr, || {
-            PreparedBlobSource::prepare(carrier_owned.as_bytes(), codec)
+    deadline
+        .prepare(budget, || async {
+            let carrier = carrier.to_owned();
+            let slug = slug.to_owned();
+            // Dropping the wait aborts work still queued in the blocking pool.
+            let mut task = tokio::task::JoinSet::new();
+            task.spawn_blocking(move || {
+                analyze_carrier_metadata(&carrier, class, &slug, preparsed_hdr, || {
+                    PreparedBlobSource::prepare(carrier.as_bytes(), codec)
+                })
+            });
+            task.join_next()
+                .await
+                .expect("one carrier preparation task")
+                .map_err(|err| internal_not_committed("carrier_prepare_join", err.to_string()))?
         })
-    })
-    .await
-    .map_err(|err| internal_not_committed("carrier_prepare_join", err.to_string()))?
+        .await
 }
 
 fn analyze_carrier_metadata(
@@ -707,11 +707,13 @@ pub(crate) async fn create_note_impl(
     let slug_fold = super::folder_cover::validate_create(&request.input)?;
 
     let info = analyze_and_prepare_carrier_async(
+        deadline,
+        &budget,
         &request.input.carrier,
         request.input.class,
-        &request.input.note,
         &request.input.slug,
         store.blob_codec(),
+        None,
     )
     .await?;
 
@@ -1278,11 +1280,13 @@ pub(crate) async fn create_note_at_impl(
     }
     let slug_fold = super::folder_cover::validate_create_at(&request.input)?;
     let info = analyze_and_prepare_carrier_async(
+        deadline,
+        &budget,
         &request.input.carrier,
         request.input.class,
-        &request.input.note,
         &request.input.slug,
         store.blob_codec(),
+        None,
     )
     .await?;
 
@@ -1685,10 +1689,11 @@ pub(crate) async fn edit_note_impl(
         }
     }
 
-    let info = analyze_and_prepare_carrier_opt_preparsed_async(
+    let info = analyze_and_prepare_carrier_async(
+        deadline,
+        &budget,
         &new_carrier,
         base_head.doc_class,
-        &request.input.note,
         &base_head.slug,
         store.blob_codec(),
         preparsed_hdr,
@@ -3694,11 +3699,13 @@ pub(crate) async fn rename_note_impl(
             let updated_carrier =
                 apply_title_surgery_to_carrier(&base_carrier, base_head.doc_class, trimmed)?;
             let info = analyze_and_prepare_carrier_async(
+                deadline,
+                &ctx.budget,
                 &updated_carrier,
                 base_head.doc_class,
-                &request.input.note,
                 &request.input.slug,
                 store.blob_codec(),
+                None,
             )
             .await?;
             let ticket = deadline
@@ -3795,10 +3802,11 @@ pub(crate) async fn rename_note_impl(
         } else {
             None
         };
-        let info = analyze_and_prepare_carrier_opt_preparsed_async(
+        let info = analyze_and_prepare_carrier_async(
+            deadline,
+            &ctx.budget,
             &updated_carrier,
             base_head.doc_class,
-            &request.input.note,
             &request.input.slug,
             store.blob_codec(),
             preparsed_hdr,
@@ -4313,11 +4321,13 @@ async fn prepare_batch_intents(
                     };
                     admitted.clone()?;
                     let info = analyze_and_prepare_carrier_async(
+                        *deadline,
+                        &ctx.budget,
                         &cr.carrier,
                         cr.class,
-                        &cr.note,
                         &cr.slug,
                         store.blob_codec(),
+                        None,
                     )
                     .await?;
                     sources
@@ -4948,7 +4958,7 @@ pub(crate) async fn link_impl(
 
     let intent = deadline
         .prepare(&ctx.budget, || {
-            prepare_link_intent(store, &ctx, request, &link_line, idemp, None)
+            prepare_link_intent(store, &ctx, request, &link_line, idemp, deadline)
         })
         .await?;
     let (stored, replayed) = deadline
@@ -5032,6 +5042,7 @@ async fn prepare_link_unstaged(
     link_line: &str,
     idemp: crate::writer::CommandIdentitySpec,
     expected_epoch: Option<notarium_core::ids::LeaseEpoch>,
+    deadline: CommandDeadline,
 ) -> Result<PreparedLinkUnstaged, PortError> {
     let (space_rec, base_head) = read_active_note_for_mutation(
         store,
@@ -5068,11 +5079,13 @@ async fn prepare_link_unstaged(
         link_line,
     )?;
     let info = analyze_and_prepare_carrier_async(
+        deadline,
+        &ctx.budget,
         &new_carrier,
         base_head.doc_class,
-        &request.input.source,
         &base_head.slug,
         store.blob_codec(),
+        None,
     )
     .await?;
     Ok(PreparedLinkUnstaged {
@@ -5090,10 +5103,10 @@ async fn prepare_link_intent(
     request: Mutation<Link>,
     link_line: &str,
     idemp: crate::writer::CommandIdentitySpec,
-    expected_epoch: Option<notarium_core::ids::LeaseEpoch>,
+    deadline: CommandDeadline,
 ) -> Result<PreparedWriteIntent, PortError> {
     let unstaged =
-        prepare_link_unstaged(store, ctx, request, link_line, idemp, expected_epoch).await?;
+        prepare_link_unstaged(store, ctx, request, link_line, idemp, None, deadline).await?;
     let ticket = store
         .stage_blob_for_batch(
             &unstaged.space_rec.scope,
@@ -5238,7 +5251,7 @@ pub(crate) async fn link_many_impl(
             let item = pending.next().expect("peeked");
             let result = deadline
                 .wait(&budget, || {
-                    prepare_link_batch_item_unstaged(store, &ctx, &space, item, &receipts)
+                    prepare_link_batch_item_unstaged(store, &ctx, &space, item, &receipts, deadline)
                 })
                 .await
                 .map_err(|error| batch_error(error, outcomes.iter().any(has_commit_outcome)))?;
@@ -5343,6 +5356,7 @@ async fn prepare_link_batch_item_unstaged(
     space: &crate::runtime::SpaceRecord,
     item: Mutation<Link>,
     receipts: &HashMap<String, Vec<u8>>,
+    deadline: CommandDeadline,
 ) -> Result<PreparedLinkBatchStep, PortError> {
     super::common::validate_confirmable_mutation_identity(ctx, &item.identity)?;
     let line = validate_and_format_link_line(&item.input)?;
@@ -5364,6 +5378,7 @@ async fn prepare_link_batch_item_unstaged(
             &line,
             spec.clone(),
             Some(space.active_epoch),
+            deadline,
         )
         .await
         {
@@ -6275,10 +6290,11 @@ pub(crate) async fn accept_external_observation_impl(
         }
     }
 
-    let info = analyze_and_prepare_carrier_opt_preparsed_async(
+    let info = analyze_and_prepare_carrier_async(
+        deadline,
+        &budget,
         &new_carrier,
         base_head.doc_class,
-        &request.input.note,
         &base_head.slug,
         store.blob_codec(),
         preparsed_hdr,
@@ -6776,11 +6792,13 @@ pub(crate) async fn update_space_schema_impl(
     let (descriptor_msgpack, descriptor_fp) =
         schema_descriptor_bytes_and_fingerprint(&request.input.schema)?;
     let info = analyze_and_prepare_carrier_async(
+        deadline,
+        &ctx.budget,
         &request.input.carrier,
         DocClass::UserDoc,
-        &request.input.schema_note,
         &request.input.slug,
         store.blob_codec(),
+        None,
     )
     .await?;
 

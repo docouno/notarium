@@ -1,16 +1,54 @@
 use super::{
     ControlStore, EXPORT_PAGE_BYTES, Transaction, encoded_size,
     lease::{LeasedTransaction, OperationBudget, TransactionLease},
-    statements::rows,
-    target::TargetRecord,
+    target::{ControlCommandsRow, TargetRecord},
 };
 use crate::error::{database, invalid};
+use futures_util::TryStreamExt;
 use notarium_core::{
     error::{CommitEffect, PortError, ValidationReason},
     ids::InstallationId,
     ports::{MaintenanceContext, ServicePurpose},
 };
 use std::sync::Arc;
+
+// A command and its operation may arrive on different pages in either order.
+// Read their payloads together only after the last page, one link at a time.
+async fn check_operation_links(
+    tx: &mut Transaction,
+    budget: &OperationBudget,
+) -> Result<(), PortError> {
+    #[derive(sqlx::FromRow)]
+    struct Link {
+        #[sqlx(flatten)]
+        command: ControlCommandsRow,
+        payload: Option<String>,
+    }
+    let mut links = match tx {
+        Transaction::Sqlite(conn) => sqlx::query_as::<_, Link>(
+            "SELECT c.*,o.payload FROM control_commands c
+             LEFT JOIN control_operations o ON o.operation_id=c.operation_id
+                AND o.kind=CASE c.target WHEN 'change-space-lifecycle' THEN 'lifecycle' ELSE 'create-space' END
+             WHERE c.operation_id IS NOT NULL",
+        )
+        .fetch(&mut **conn),
+        Transaction::Postgres(conn) => sqlx::query_as::<_, Link>(
+            "SELECT c.*,o.payload FROM v1_control.control_commands c
+             LEFT JOIN v1_control.control_operations o ON o.operation_id=c.operation_id
+                AND o.kind=CASE c.target WHEN 'change-space-lifecycle' THEN 'lifecycle' ELSE 'create-space' END
+             WHERE c.operation_id IS NOT NULL",
+        )
+        .fetch(&mut **conn),
+    };
+    while let Some(link) = links.try_next().await.map_err(database)? {
+        budget.check(CommitEffect::NotCommitted)?;
+        let payload = link
+            .payload
+            .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+        crate::service::validate_command_operation_ref(&link.command, Some(&payload))?;
+    }
+    Ok(())
+}
 
 /// An offline import transaction. Append bounded pages, then finish once all
 /// referenced rows are present. Dropping or abandoning it aborts the whole cut.
@@ -147,27 +185,8 @@ impl TargetImport {
             .budget
             .run(
                 async {
-                    // A command can precede its operation in the target stream.
-                    let orphan = rows!(
-                        active.tx.inner(),
-                        (i64,),
-                        fetch_optional,
-                        "SELECT CAST(1 AS BIGINT) FROM control_commands c
-                         WHERE c.operation_id IS NOT NULL AND NOT EXISTS (
-                             SELECT 1 FROM control_operations o
-                             WHERE o.operation_id=c.operation_id
-                               AND o.kind=CASE c.target WHEN 'change-space-lifecycle' THEN 'lifecycle' ELSE 'create-space' END
-                         ) LIMIT 1",
-                        "SELECT CAST(1 AS BIGINT) FROM v1_control.control_commands c
-                         WHERE c.operation_id IS NOT NULL AND NOT EXISTS (
-                             SELECT 1 FROM v1_control.control_operations o
-                             WHERE o.operation_id=c.operation_id
-                               AND o.kind=CASE c.target WHEN 'change-space-lifecycle' THEN 'lifecycle' ELSE 'create-space' END
-                         ) LIMIT 1";
-                    )?;
-                    if orphan.is_some() {
-                        return Err(invalid(ValidationReason::InvalidState));
-                    }
+                    check_operation_links(active.tx.inner(), &self.lease.budget).await?;
+                    super::state_validation::validate_schedule_slots(active.tx.inner()).await?;
                     match active.tx.inner() {
                         Transaction::Sqlite(conn) => sqlx::query_scalar::<_, i64>(
                             "SELECT EXISTS(\

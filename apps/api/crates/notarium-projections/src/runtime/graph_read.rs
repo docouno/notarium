@@ -212,16 +212,17 @@ impl ProjectionEngine {
             authorize_graph_entry(&permit, ctx, &cut)?;
             query.filter.validate_declared(&cut.fields)?;
             let universe = structural_universe(&index, permit.space(), ctx.auth())?;
-            let (authorized, permit) = current_bitmap(
-                &index,
-                &cut,
-                ctx,
-                permit,
-                universe,
-                LifecycleMask::Active,
-                true,
-            )
-            .await?;
+            let (authorized, permit) = self
+                .await_admission(current_bitmap(
+                    &index,
+                    &cut,
+                    ctx,
+                    permit,
+                    universe,
+                    LifecycleMask::Active,
+                    true,
+                ))
+                .await?;
             let (lens, tags_exact, lens_taint) =
                 lens_scope(&index, ctx, &permit, &query.tier, &authorized)?;
             (permit.head(), authorized, lens, tags_exact, lens_taint)

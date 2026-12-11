@@ -29,6 +29,7 @@ async fn exercise(pg: bool) {
         ExclusiveDataRoot::attest_open_writer(),
     );
     let ctx = fixture.personal_scope().await;
+    Box::pin(check_rollback_ancestors(&fixture, &supervisor, &ctx, 160)).await;
     Box::pin(check_missing_publication(&fixture, &supervisor, &ctx)).await;
     Box::pin(check_edit_before_rollback_admission(
         &fixture,
@@ -313,6 +314,185 @@ async fn check_missing_publication(
     );
 }
 
+async fn check_rollback_ancestors(
+    fixture: &RuntimeFixture,
+    supervisor: &AgentRunSupervisor,
+    ctx: &SpaceContext,
+    tag: u8,
+) {
+    use notarium_canonical::{CreateFolderSpec, codec::RevisionMetadataPayload};
+    use notarium_core::{classes::DocClass, model::Lifecycle};
+
+    let store = &fixture.canonical;
+    let scope = ctx.scope();
+    let actor = ctx.auth().principal();
+    let epoch = store
+        .read_space(&scope.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let folder = |id, parent| CreateFolderSpec {
+        scope: scope.clone(),
+        active_epoch: epoch,
+        folder_id: FolderId::from_bytes([id; 16]),
+        parent,
+        slug: format!("rollback-{id}"),
+        display_name: format!("Rollback {id}"),
+        is_project: false,
+        project_slug: None,
+        actor: actor.clone(),
+        timestamp: None,
+    };
+    let (outer, revision, _) = store.create_folder(folder(tag, None)).await.unwrap();
+    let (inner, _, _) = store
+        .create_folder(folder(tag + 1, Some(outer.folder_id.clone())))
+        .await
+        .unwrap();
+    let identity = |id| CommandIdentity {
+        scope: scope.clone(),
+        actor: actor.clone(),
+        key: CommandKey::from_bytes([id; 16]),
+        hash: ContentDigest::from_bytes([id; 32]),
+    };
+    let create = |id| Mutation {
+        identity: identity(id),
+        preconditions: Preconditions::default(),
+        input: CreateNote {
+            note: NoteId::from_bytes([id; 16]),
+            parent: Some(inner.folder_id.clone()),
+            slug: format!("inside-{id}"),
+            class: DocClass::UserDoc,
+            carrier: format!("# Inside {id}\n"),
+            folder_page: false,
+        },
+    };
+
+    // The first run's source stays inside the subtree.
+    let source = AgentRunId::from_bytes([tag; 16]);
+    let created = store
+        .create_note(run_context(ctx, &source), create(tag))
+        .await
+        .unwrap();
+
+    // Only the second run's destination is inside it. Restoring a pre-run
+    // tombstone must still check that the destination's ancestors are active.
+    let destination = AgentRunId::from_bytes([tag + 1; 16]);
+    let agent = run_context(ctx, &destination);
+    let note = store
+        .create_note(ctx.clone(), create(tag + 1))
+        .await
+        .unwrap()
+        .value
+        .note;
+    for (id, writer, disposition) in [
+        (tag + 2, ctx, DeleteDisposition::Trash),
+        (tag + 3, &agent, DeleteDisposition::Restore),
+    ] {
+        store
+            .delete_note(
+                writer.clone(),
+                Mutation {
+                    identity: identity(id),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: note.clone(),
+                        disposition,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .move_note(
+            agent,
+            Mutation {
+                identity: identity(tag + 4),
+                preconditions: Preconditions::default(),
+                input: MoveNote {
+                    note: note.clone(),
+                    parent: None,
+                    slug: format!("outside-{tag}"),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let rollback = |run: &AgentRunId, key| {
+        supervisor.rollback_run(
+            fixture.human.clone(),
+            scope.clone(),
+            run.clone(),
+            CommandKey::from_bytes([key; 16]),
+        )
+    };
+    let commands = [(&source, tag + 5), (&destination, tag + 6)];
+    let set_lifecycle = async |expected: &RevisionId, lifecycle| {
+        store
+            .set_folder_lifecycle(
+                scope,
+                epoch,
+                &outer.folder_id,
+                expected,
+                lifecycle,
+                actor,
+                None,
+            )
+            .await
+            .unwrap()
+    };
+    let assert_denied = async |cut| {
+        for (run, key) in commands {
+            assert_eq!(
+                rollback(run, key).await.unwrap_err(),
+                PortError::Domain(DomainError::ResourceNotFound)
+            );
+            assert_eq!(
+                store.read_space(&scope.space_id).await.unwrap().last_seq,
+                cut
+            );
+        }
+    };
+    let (hidden, before) = set_lifecycle(&revision, Lifecycle::Trashed).await;
+    assert_denied(before).await;
+
+    let (active, _) = set_lifecycle(&hidden, Lifecycle::Active).await;
+    for (run, key) in commands {
+        let first = rollback(run, key).await.unwrap();
+        assert!(!first.replayed);
+        if run == &source {
+            assert_eq!(first.value.trashed.len(), 1);
+            assert_eq!(first.value.trashed[0].note, created.value.note);
+        } else {
+            assert_eq!(first.value.restored.len(), 1);
+            assert_eq!(first.value.restored[0].note, note);
+            let restored = store
+                .read_entity_revision_at_cutoff(scope, "note", note.as_str(), None)
+                .await
+                .unwrap()
+                .unwrap();
+            let RevisionMetadataPayload::Note(meta) = restored.metadata.payload else {
+                panic!("expected a restored note");
+            };
+            assert_eq!(meta.parent_folder_id, inner.folder_id);
+            assert_eq!(meta.lifecycle, Lifecycle::Trashed);
+        }
+        let replay = rollback(run, key).await.unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.receipt, first.receipt);
+        assert_eq!(replay.value, first.value);
+        assert_eq!(
+            store.read_space(&scope.space_id).await.unwrap().last_seq,
+            first.receipt.seq()
+        );
+    }
+
+    // Hiding the ancestor again must also deny replay of both receipts.
+    let (_, cut) = set_lifecycle(&active, Lifecycle::Trashed).await;
+    assert_denied(cut).await;
+}
+
 async fn check_late_source_folder(
     fixture: &RuntimeFixture,
     supervisor: &AgentRunSupervisor,
@@ -386,6 +566,8 @@ async fn check_late_source_folder(
         Some(notarium_collab::SessionEvent::Binary(_))
     ));
     assert_eq!(fixture.collab.active_room_count(), 1);
+    // Exercise the same admission and replay rules through room planning.
+    Box::pin(check_rollback_ancestors(fixture, supervisor, ctx, 180)).await;
 
     // One copy already has a general plan when the other commits the receipt.
     let (waiting, release) = pause_guarded_admission(store);

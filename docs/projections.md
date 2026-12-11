@@ -86,8 +86,10 @@ If a write has an uncertain outcome or a visibility refresh fails, canonical
 storage invalidates the lookup and wakes its projection worker. The worker
 rebinds a usable checkpoint or recovers from storage, even if the write rolled
 back and no change event follows. A revoked admission cannot acknowledge a
-projected sequence. Shutdown interrupts waits for both publication and history
-verification.
+projected sequence. A running PostgreSQL worker can rebind after a drain and
+a new grant without waiting for a write. During event stream recovery, the
+projector checks the erasure floor again under the final owner permit.
+Shutdown interrupts waits for both publication and history verification.
 
 Startup can rebuild a recognized older layout into a new generation under the
 same single-owner control descriptor and reclaim obsolete schemas and cache files

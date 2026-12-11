@@ -1,5 +1,7 @@
 use super::{
-    lifecycle::ResultOperation, provisioning::personal_space_operation_id, spaces::CreatedSpace,
+    lifecycle::{PendingLifecycle, ResultOperation},
+    provisioning::{PendingSpace, personal_space_operation_id},
+    spaces::CreatedSpace,
 };
 use crate::{
     error::invalid,
@@ -26,23 +28,41 @@ pub(super) struct SavedResult<T> {
     pub events: Vec<RequestId>,
 }
 
-pub(crate) fn validate_command_operation_ref(row: &ControlCommandsRow) -> Result<(), PortError> {
+pub(crate) fn validate_command_operation_ref(
+    row: &ControlCommandsRow,
+    payload: Option<&str>,
+) -> Result<(), PortError> {
     let invalid_state = || invalid(ValidationReason::InvalidState);
     let result = || row.safe_result.as_deref().ok_or_else(invalid_state);
     let operation = match row.target.as_str() {
         "create-space" => {
-            closed_json::<SavedResult<CreatedSpace>>(result()?)?
-                .value
-                .operation
+            let saved = closed_json::<SavedResult<CreatedSpace>>(result()?)?;
+            if let Some(payload) = payload {
+                closed_json::<PendingSpace>(payload)?.check_command(
+                    row,
+                    &saved.value.space,
+                    None,
+                )?;
+            }
+            saved.value.operation
         }
         "change-space-lifecycle" => {
-            closed_json::<SavedResult<ResultOperation>>(result()?)?
-                .value
-                .operation
+            let saved = closed_json::<SavedResult<ResultOperation>>(result()?)?;
+            if let Some(payload) = payload {
+                closed_json::<PendingLifecycle>(payload)?.check_command(row, &saved.events)?;
+            }
+            saved.value.operation
         }
         "create-account" => {
             let account = closed_json::<SavedResult<AccountInfo>>(result()?)?.value;
             let space = account.personal_space.as_ref().ok_or_else(invalid_state)?;
+            if let Some(payload) = payload {
+                closed_json::<PendingSpace>(payload)?.check_command(
+                    row,
+                    space,
+                    Some(&account.id),
+                )?;
+            }
             personal_space_operation_id(&account.id, space)
         }
         _ if row.operation_id.is_none() => return Ok(()),
@@ -92,6 +112,15 @@ impl Command {
         }
         Ok(())
     }
+    pub(super) fn matches(&self, row: &ControlCommandsRow) -> bool {
+        row.owner == self.identity.owner.as_str()
+            && row.actor == self.identity.actor.as_str()
+            && row.command_key == self.identity.key.as_str()
+            && row.request_hash == self.hash
+            && row.target == self.operation
+            && row.expected == self.identity.expected.get() as i64
+    }
+
     pub async fn replay<T: serde::de::DeserializeOwned>(
         &self,
         tx: &mut Transaction,
@@ -100,10 +129,7 @@ impl Command {
             "SELECT * FROM control_commands WHERE owner=$1 AND actor=$2 AND command_key=$3",
             "SELECT * FROM v1_control.control_commands WHERE owner=$1 AND actor=$2 AND command_key=$3";self.identity.owner.as_str(),self.identity.actor.as_str(),self.identity.key.as_str())?;
         row.map(|row| {
-            if row.request_hash != self.hash
-                || row.target != self.operation
-                || row.expected != self.identity.expected.get() as i64
-            {
+            if !self.matches(&row) {
                 return Err(DomainError::IdempotencyKeyReused.into());
             }
             let result = serde_json::from_str(

@@ -267,7 +267,12 @@ async fn idle_projection_rebinds_after_unknown_rollback_without_another_write() 
 
 #[tokio::test]
 async fn closing_publication_interrupts_history_verification_behind_a_writer() {
+    use notarium_core::{
+        ports::{EventBusPort, PageLimit},
+        receipt::ChangeCursor,
+    };
     use std::{future::poll_fn, pin::pin, task::Poll};
+
     let scratch = Scratch::new();
     let root = scratch.root();
     let (canonical, writer) = CanonicalRuntime::open(CanonicalConfig::local_default(
@@ -297,21 +302,62 @@ async fn closing_publication_interrupts_history_verification_behind_a_writer() {
         };
         let request = budget();
         let mut wait = pin!(engine.wait_for_projected(&other, SpaceSeq::ZERO, &request));
+        let bus = engine.event_bus();
+        let mut subscription = bus.subscribe(
+            ctx.clone(),
+            ChangeCursor {
+                scope: ctx.scope().clone(),
+                after: SpaceSeq::ZERO,
+            },
+        );
+        let mut snapshot =
+            engine.acquire_snapshot(ctx.clone(), CausalBasis::Await(Default::default()));
+        let note = NoteId::from_bytes(entropy());
+        let mut backlinks = Box::pin(engine.chat_backlinks_page(
+            ctx.clone(),
+            &note,
+            CausalBasis::Await(Default::default()),
+            None,
+            PageLimit::new(1).unwrap(),
+        ));
+        let mut handle = pin!(engine.live_handle_async(ctx.scope(), &request));
+        let cut = engine.published_cut(ctx.scope()).unwrap();
+        let mut delivery = pin!(engine.finalize_delivery(
+            &cut.live,
+            &request,
+            super::DeliveryAdmission::Current,
+            None,
+        ));
         poll_fn(|cx| {
             assert!(suspend.as_mut().poll(cx).is_pending());
             assert!(fence.try_read(ctx.scope()).is_err());
             assert!(wait.as_mut().poll(cx).is_pending());
+            assert!(subscription.as_mut().poll(cx).is_pending());
+            assert!(snapshot.as_mut().poll(cx).is_pending());
+            assert!(backlinks.as_mut().poll(cx).is_pending());
+            assert!(handle.as_mut().poll(cx).is_pending());
+            assert!(delivery.as_mut().poll(cx).is_pending());
             Poll::Ready(())
         })
         .await;
         engine.close_publication_permanently();
-        let result = tokio::time::timeout(Duration::from_secs(1), wait)
-            .await
-            .unwrap();
-        assert!(
-            matches!(result, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-            if diagnostic.reason == ValidationReason::NotReady)
-        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for result in [
+                wait.await.map(|_| ()),
+                subscription.await.map(|_| ()),
+                snapshot.await.map(|_| ()),
+                backlinks.await.map(|_| ()),
+                handle.await.map(|_| ()),
+                delivery.await.map(|_| ()),
+            ] {
+                assert!(
+                    matches!(result, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == ValidationReason::NotReady)
+                );
+            }
+        })
+        .await
+        .expect("all admissions must finish before the writer releases the gate");
         drop(permit);
     }
     runtime.shutdown().await.unwrap();

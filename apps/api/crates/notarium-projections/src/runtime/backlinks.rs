@@ -62,9 +62,9 @@ impl BacklinkOwner {
             Self::Local => local.canonical(),
             Self::Peer { endpoint, .. } => &endpoint.canonical,
         };
-        let permit = canonical
-            .live_visibility_fence()
-            .read_verified_for_projection(scope, budget)
+        let fence = canonical.live_visibility_fence();
+        let permit = local
+            .await_admission(fence.read_verified_for_projection(scope, budget))
             .await?;
         if let Self::Peer { identity, .. } = self {
             let actual = permit.owner_witness();
@@ -92,7 +92,9 @@ impl BacklinkOwner {
             Self::Local => local.wait_for_projected(scope, seq, budget).await,
             Self::Peer { endpoint, .. } => {
                 let engine = endpoint.projector.upgrade().ok_or_else(owner_unavailable)?;
-                engine.wait_for_projected(scope, seq, budget).await
+                local
+                    .await_admission(engine.wait_for_projected(scope, seq, budget))
+                    .await
             }
         }
     }
@@ -129,7 +131,8 @@ impl ProjectionEngine {
     ) -> Result<BacklinkOwner, PortError> {
         match self.live_handle_async(scope, &projection.budget).await {
             Ok(_) => return Ok(BacklinkOwner::Local),
-            Err(error) if error == owner_unavailable() => (),
+            Err(error) if error == owner_unavailable() && !self.admissions_permanently_closed() => {
+            }
             Err(error) => return Err(error),
         }
         let resolver = self.backlink_owners.get().ok_or_else(owner_unavailable)?;
@@ -157,10 +160,9 @@ impl ProjectionEngine {
         }
         let staged = ctx.with_staged_taint();
         {
+            let fence = self.canonical.live_visibility_fence();
             let permit = self
-                .canonical
-                .live_visibility_fence()
-                .read_verified_for_projection(scope, &staged.budget)
+                .await_admission(fence.read_verified_for_projection(scope, &staged.budget))
                 .await?;
             super::read::can_view_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
             // Phase 0 (zero taint): validate target Space access, cursor scope/note/generation,
@@ -445,10 +447,9 @@ impl ProjectionEngine {
             validated_foreign.push((scope, seq, owner));
         }
         let required = {
+            let fence = self.canonical.live_visibility_fence();
             let permit = self
-                .canonical
-                .live_visibility_fence()
-                .read_verified_for_projection(target, &ctx.budget)
+                .await_admission(fence.read_verified_for_projection(target, &ctx.budget))
                 .await?;
             super::read::can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
             ctx.auth()

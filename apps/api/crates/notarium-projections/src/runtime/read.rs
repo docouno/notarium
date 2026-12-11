@@ -359,17 +359,16 @@ impl ProjectionEngine {
         if !ctx.auth().spaces().contains_key(&scope.space_id) {
             return Err(DomainError::ResourceNotFound.into());
         }
+        let fence = self.canonical.live_visibility_fence();
         match self
-            .canonical
-            .live_visibility_fence()
-            .read_verified_for_projection(scope, &ctx.budget)
+            .await_admission(fence.read_verified_for_projection(scope, &ctx.budget))
             .await
         {
             Ok(permit) => {
                 authorize(&permit)?;
                 Ok(Some(permit))
             }
-            Err(err) if registration_gap(&err) => Ok(None),
+            Err(err) if registration_gap(&err) && !self.admissions_permanently_closed() => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -869,16 +868,17 @@ impl ProjectionEngine {
             let universe = query::structural_universe(&index, permit.space(), ctx.auth())?;
             let candidates =
                 query::view_source_candidates(&index, source, folder.as_ref(), universe)?;
-            let (candidates, permit) = current_bitmap(
-                &index,
-                cut,
-                ctx,
-                permit,
-                candidates,
-                LifecycleMask::Active,
-                true,
-            )
-            .await?;
+            let (candidates, permit) = self
+                .await_admission(current_bitmap(
+                    &index,
+                    cut,
+                    ctx,
+                    permit,
+                    candidates,
+                    LifecycleMask::Active,
+                    true,
+                ))
+                .await?;
             (candidates, permit.head())
         };
         let mut exact = BTreeMap::new();
@@ -1040,7 +1040,9 @@ impl ProjectionEngine {
                         Err(error) => return Err(error),
                     };
                     let head = {
-                        let permit = initial.live.read(&staged.budget).await?;
+                        let permit = self
+                            .await_admission(initial.live.read(&staged.budget))
+                            .await?;
                         can_view_space_entry(&permit, &staged, &initial.root_folder_id, true)?;
                         staged
                             .auth()
@@ -1083,7 +1085,7 @@ impl ProjectionEngine {
                     // the project subtree bitmap directly equals project membership.
                     let mut members = query::folder_notes(&index, &project.folder_id, true)?;
                     {
-                        let permit = cut.live.read(&staged.budget).await?;
+                        let permit = self.await_admission(cut.live.read(&staged.budget)).await?;
                         ensure_active_head(&permit, seq)?;
                         can_view_entry(&permit, &staged, &project.folder_id)?;
                         members.and_inplace(&query::note_universe(
@@ -1224,9 +1226,17 @@ impl ProjectionEngine {
             let universe =
                 query::note_universe(&index, permit.space(), ctx.auth(), query.lifecycle)?;
             let candidates = query::note_source_candidates(&index, query, &entry, universe)?;
-            let (candidates, permit) =
-                current_bitmap(&index, cut, ctx, permit, candidates, query.lifecycle, false)
-                    .await?;
+            let (candidates, permit) = self
+                .await_admission(current_bitmap(
+                    &index,
+                    cut,
+                    ctx,
+                    permit,
+                    candidates,
+                    query.lifecycle,
+                    false,
+                ))
+                .await?;
             (candidates, permit.head(), entry)
         };
         let cover_note = if query.lifecycle.includes(Lifecycle::Active) {
@@ -1532,7 +1542,7 @@ impl ProjectionEngine {
                 .hydrate_current_cards(ctx.scope(), cut.cut.projected_seq, ids)
                 .await?
         {
-            let permit = cut.live.read(&ctx.budget).await?;
+            let permit = self.await_admission(cut.live.read(&ctx.budget)).await?;
             if let Some(expected_head) = require_head {
                 ensure_active_head(&permit, expected_head)?;
             } else if permit.space().lifecycle != SpaceLifecycle::Active {
@@ -1579,7 +1589,7 @@ impl ProjectionEngine {
             }
         }
         let planned = self.hydration_plan(ctx, cut, ids, overlay).await?;
-        let permit = cut.live.read(&ctx.budget).await?;
+        let permit = self.await_admission(cut.live.read(&ctx.budget)).await?;
         if let Some(expected_head) = require_head {
             ensure_active_head(&permit, expected_head)?;
         } else if permit.space().lifecycle != SpaceLifecycle::Active {
@@ -3184,7 +3194,7 @@ impl StructuralReadPort for ProjectionEngine {
                         .ok_or_else(not_ready)?;
                     let cut = self.choose_read(&staged, &causal, None).await?.cut;
                     let index = self.open_index_async(&cut).await?;
-                    let permit = cut.live.read(&staged.budget).await?;
+                    let permit = self.await_admission(cut.live.read(&staged.budget)).await?;
                     can_view_space_entry(&permit, &staged, &cut.root_folder_id, true)?;
                     staged
                         .auth()
@@ -3192,16 +3202,17 @@ impl StructuralReadPort for ProjectionEngine {
                         .commit(staged.auth());
                     let universe =
                         query::structural_universe(&index, permit.space(), staged.auth())?;
-                    let (visible, permit) = current_bitmap(
-                        &index,
-                        &cut,
-                        &staged,
-                        permit,
-                        universe,
-                        LifecycleMask::Active,
-                        true,
-                    )
-                    .await?;
+                    let (visible, permit) = self
+                        .await_admission(current_bitmap(
+                            &index,
+                            &cut,
+                            &staged,
+                            permit,
+                            universe,
+                            LifecycleMask::Active,
+                            true,
+                        ))
+                        .await?;
                     let _admission = self
                         .admit_delivery(super::DeliveryAdmission::Generation(cut.cut.generation))?;
                     let mut snapshot_cut = cut.cut.clone();
@@ -3340,13 +3351,12 @@ impl StructuralReadPort for ProjectionEngine {
                 let res: Result<Vec<Option<NoteCard>>, PortError> = async {
                     // A retained cut can use canonical hydration while this
                     // Space is still binding the newly selected generation.
+                    let fence = self.canonical.live_visibility_fence();
                     let live = self
-                        .canonical
-                        .live_visibility_fence()
-                        .read_space(staged.scope(), &staged.budget)
+                        .await_admission(fence.read_space(staged.scope(), &staged.budget))
                         .await?;
                     let head = {
-                        let permit = live.read(&staged.budget).await?;
+                        let permit = self.await_admission(live.read(&staged.budget)).await?;
                         can_view_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
                         // Stage Space-boundary taint immediately after Space admission and
                         // BEFORE comparing `snapshot.projected_seq` against `required_erasure_seq()`,
@@ -3442,7 +3452,8 @@ impl StructuralReadPort for ProjectionEngine {
                             })) if diagnostic.reason == ValidationReason::CursorStale => {
                                 // Never fall back to canonical hydration if the snapshot cut
                                 // predates a hard-purge erasure fence.
-                                let permit = live.read(&staged.budget).await?;
+                                let permit =
+                                    self.await_admission(live.read(&staged.budget)).await?;
                                 if snapshot.projected_seq < permit.required_erasure_seq() {
                                     return Err(stale());
                                 }

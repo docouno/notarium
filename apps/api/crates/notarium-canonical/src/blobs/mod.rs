@@ -2541,6 +2541,8 @@ impl crate::CanonicalStore {
                     let scope_chk = scope.clone();
                     let digest = target.digest;
                     let target_retirement = retirement_id.to_owned();
+                    let publication = target.publication_id.clone();
+                    let part = target.part_index;
                     let still_pending = self
                         .with_read_tx(|tx| {
                             Box::pin(async move {
@@ -2552,10 +2554,25 @@ impl crate::CanonicalStore {
                                     )
                                     .into());
                                 }
-                                let current =
-                                    pending_retirement_for_digest_tx(tx, &scope_chk, digest)
-                                        .await?;
-                                if current.as_deref() != Some(target_retirement.as_str()) {
+                                let BackendConn::Sqlite(conn) = tx else {
+                                    unreachable!("local unlink requires LocalSqlite profile");
+                                };
+                                let pending: bool = sqlx::query_scalar(PENDING_LOCAL_TARGET_SQL)
+                                    .bind(scope_chk.space_id.as_str())
+                                    .bind(scope_chk.incarnation.as_bytes().as_slice())
+                                    .bind(digest.as_bytes().as_slice())
+                                    .bind(target_retirement)
+                                    .bind(publication)
+                                    .bind(i64::from(part))
+                                    .fetch_one(&mut **conn)
+                                    .await
+                                    .map_err(|err| {
+                                        internal_not_committed(
+                                            "sqlite_pending_local_target",
+                                            err.to_string(),
+                                        )
+                                    })?;
+                                if !pending {
                                     return Ok(false);
                                 }
                                 ensure_no_backup_holds_tx(tx, &scope_chk.space_id).await?;
@@ -4812,6 +4829,22 @@ async fn disarm_publication_discard_tx(
     }
     Ok(())
 }
+
+// The unlink worker already knows the exact target. Looking it up by digest
+// would revisit every completed retirement of identical content.
+const PENDING_LOCAL_TARGET_SQL: &str =
+    "SELECT EXISTS (
+        SELECT 1 FROM blob_retirement_targets t
+        JOIN blob_retirements r ON r.space_id=t.space_id AND r.retirement_id=t.retirement_id
+        JOIN blob_catalog c ON c.space_id=t.space_id AND c.content_blake3=t.content_blake3
+        WHERE t.space_id=?1 AND r.history_incarnation=?2 AND t.content_blake3=?3
+          AND t.retirement_id=?4 AND t.publication_id=?5 AND t.part_index=?6
+          AND ?4<>?5 AND t.target_completed=0 AND r.status='pending' AND c.admission_state='retiring'
+    )";
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub const PENDING_LOCAL_TARGET_SQLITE_SQL: &str = PENDING_LOCAL_TARGET_SQL;
 
 // Admission closes atomically with a digest retirement and reopens at finalization.
 // Skip historical targets on a new retirement. A retry must still find a pending

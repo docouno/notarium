@@ -169,11 +169,13 @@ pub(super) async fn append(
             |head| head.slug.clone(),
         );
         let info = analyze_and_prepare_carrier_async(
+            deadline,
+            &budget,
             &carrier,
             DocClass::AgentMemory,
-            note,
             &slug,
             store.blob_codec(),
+            None,
         )
         .await?;
         let ticket = deadline

@@ -1091,11 +1091,13 @@ pub(crate) async fn move_board_card_impl(
         let carrier_changed = new_carrier != base_carrier;
         let prepared_info_opt = if carrier_changed {
             let info = analyze_and_prepare_carrier_async(
+                deadline,
+                &ctx.budget,
                 &new_carrier,
                 base_head.doc_class,
-                &request.input.note,
                 &base_head.slug,
                 store.blob_codec(),
+                None,
             )
             .await?;
             let ticket = deadline

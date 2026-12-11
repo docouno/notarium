@@ -154,6 +154,8 @@ Key schema invariants enforced directly in the v1 baseline:
   is open. Retries look up `blob_retirement_targets` by Space and digest,
   excluding private upload discards, and check the matching plans for pending
   work in the current history even after the last part has been deleted.
+  Before local unlink, the worker rechecks the exact retirement and publication
+  by primary key so earlier uploads of the same content do not slow deletion.
 - `payload_owners` (`WITHOUT ROWID` on SQLite) keys erasable overlays by
   `(space_id, note_id, payload_kind, payload_id)` with a partial job index for
   job-to-note lookups.
@@ -510,7 +512,8 @@ recoverable.
   stops waiting. An ambiguous acknowledgement returns `Unknown`; retrying with
   the same command identity recovers the durable outcome. Inside a single writer
   transaction, `rollback_agent_run_by_id` verifies live authorization on touched
-  notes and their pre-run destinations, skips notes with later manual edits or
+  notes and their pre-run destinations. Both execution and receipt replay
+  require active ancestor folders. Rollback skips notes with later manual edits or
   active rooms, locks closed-room fences, applies `Trash`-first slug
   deconfliction atomically, removes rank overlays for retired notes/views,
   synchronizes folder covers, and restores pre-run
