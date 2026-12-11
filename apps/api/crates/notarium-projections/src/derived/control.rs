@@ -57,6 +57,18 @@ struct PostgresControl {
     coordinator: Option<tokio::sync::Mutex<Option<PgConnection>>>,
 }
 
+// Keep one deadline across lock acquisition and SQL, even when the caller's
+// budget exceeds the clock range. Tokio rounds timer deadlines up to a millisecond.
+fn control_deadline(timeout: std::time::Duration) -> tokio::time::Instant {
+    tokio::time::Instant::now()
+        .checked_add(timeout)
+        .filter(|at| {
+            at.checked_add(std::time::Duration::from_millis(1))
+                .is_some()
+        })
+        .unwrap_or_else(|| tokio::time::sleep(std::time::Duration::MAX).deadline())
+}
+
 async fn lock_coordinator_bounded<'a>(
     session_lock: &'a tokio::sync::Mutex<Option<PgConnection>>,
     deadline: tokio::time::Instant,
@@ -119,7 +131,7 @@ impl PostgresControl {
         cancel: &Cancellation,
         operation: impl for<'a> FnOnce(SqlTransaction<'a>) -> SqlFuture<'a, T> + Send + 'static,
     ) -> Result<T, PortError> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = control_deadline(timeout);
         let commit_started = std::sync::atomic::AtomicBool::new(false);
         let interrupted_error = |is_deadline: bool, msg: &'static str| -> PortError {
             if commit_started.load(std::sync::atomic::Ordering::Acquire) {
@@ -431,7 +443,7 @@ impl GenerationControl {
             return Err(invalid_row());
         };
         let (pool, schema) = pg.database.postgres_config().ok_or_else(invalid_row)?;
-        let witness_deadline = tokio::time::Instant::now() + timeout;
+        let witness_deadline = control_deadline(timeout);
         let conn = tokio::time::timeout_at(witness_deadline, pool.acquire())
             .await
             .map_err(|_| internal("projection_control_witness_timeout"))?
@@ -512,7 +524,7 @@ impl GenerationControl {
             return Err(internal("projection_coordinator_missing"));
         };
         let (_, schema) = pg.database.postgres_config().ok_or_else(invalid_row)?;
-        let witness_deadline = tokio::time::Instant::now() + timeout;
+        let witness_deadline = control_deadline(timeout);
         let mut guard = lock_coordinator_bounded(
             session_lock,
             witness_deadline,

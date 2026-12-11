@@ -20537,15 +20537,50 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .structured_content;
     assert_eq!(unmuted_deleted["muted"], json!(false));
 
-    struct RevokeDuringTelemetryFinish {
-        inner: Arc<dyn notarium_core::ports::AgentTelemetryPort>,
+    #[derive(Default)]
+    struct FinishWait {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        polling: tokio::sync::Notify,
+        audits: std::sync::atomic::AtomicUsize,
+        call: std::sync::OnceLock<RequestId>,
+        deadline: bool,
+    }
+    struct RevokeAtFinish {
         control: Arc<ControlService>,
         owner: AccountContext,
         pat_id: notarium_core::ids::CredentialTokenId,
         identity: notarium_core::receipt::AccountCommandIdentity,
         revoked: std::sync::atomic::AtomicBool,
     }
-    impl notarium_core::ports::AgentTelemetryPort for RevokeDuringTelemetryFinish {
+    enum FinishAction {
+        Revoke(Box<RevokeAtFinish>),
+        Wait(Arc<FinishWait>),
+    }
+    struct InterceptTelemetryFinish {
+        inner: Arc<dyn AgentTelemetryPort>,
+        action: FinishAction,
+    }
+    impl RevokeAtFinish {
+        async fn revoke_once(&self) {
+            if !self.revoked.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                self.control
+                    .revoke_pat(
+                        self.owner.clone(),
+                        AccountMutation {
+                            identity: self.identity.clone(),
+                            input: RevokePat {
+                                account: self.owner.auth().principal().clone(),
+                                token: self.pat_id.clone(),
+                            },
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    impl AgentTelemetryPort for InterceptTelemetryFinish {
         fn telemetry_settings(
             &self,
             ctx: AccountContext,
@@ -20574,60 +20609,38 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             ctx: MaintenanceContext,
             request: notarium_core::ports::FinishAgentCall,
         ) -> notarium_core::ports::PortFuture<'_, ()> {
-            let inner = Arc::clone(&self.inner);
-            let control = Arc::clone(&self.control);
-            let owner = self.owner.clone();
-            let pat_id = self.pat_id.clone();
-            let identity = self.identity.clone();
-            let should_revoke = !self.revoked.swap(true, std::sync::atomic::Ordering::AcqRel);
             Box::pin(async move {
-                if should_revoke {
-                    control
-                        .revoke_pat(
-                            owner.clone(),
-                            AccountMutation {
-                                identity,
-                                input: notarium_core::ports::RevokePat {
-                                    account: owner.auth().principal().clone(),
-                                    token: pat_id,
-                                },
-                            },
-                        )
-                        .await
-                        .unwrap();
+                match &self.action {
+                    FinishAction::Revoke(action) => action.revoke_once().await,
+                    FinishAction::Wait(wait) => {
+                        wait.audits
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
-                inner.finish_agent_call(ctx, request).await
+                self.inner.finish_agent_call(ctx, request).await
             })
         }
         fn finish_external_agent_call(
             &self,
-            account: AccountContext,
+            mut account: AccountContext,
             maintenance: MaintenanceContext,
-            request: notarium_core::ports::FinishExternalAgentCall,
-        ) -> notarium_core::ports::PortFuture<'_, Result<(), PortError>> {
-            let inner = Arc::clone(&self.inner);
-            let control = Arc::clone(&self.control);
-            let owner = self.owner.clone();
-            let pat_id = self.pat_id.clone();
-            let identity = self.identity.clone();
-            let should_revoke = !self.revoked.swap(true, std::sync::atomic::Ordering::AcqRel);
+            request: FinishExternalAgentCall,
+        ) -> PortFuture<'_, Result<(), PortError>> {
             Box::pin(async move {
-                if should_revoke {
-                    control
-                        .revoke_pat(
-                            owner.clone(),
-                            AccountMutation {
-                                identity,
-                                input: notarium_core::ports::RevokePat {
-                                    account: owner.auth().principal().clone(),
-                                    token: pat_id,
-                                },
-                            },
-                        )
-                        .await
-                        .unwrap();
+                match &self.action {
+                    FinishAction::Revoke(action) => action.revoke_once().await,
+                    FinishAction::Wait(wait) => {
+                        assert_eq!(request.finish.outcome, AgentOutcome::Succeeded);
+                        wait.call.set(request.finish.call.clone()).unwrap();
+                        wait.entered.notify_one();
+                        wait.release.notified().await;
+                        if wait.deadline {
+                            account.budget.remaining = Duration::from_millis(50);
+                        }
+                        wait.polling.notify_one();
+                    }
                 }
-                inner
+                self.inner
                     .finish_external_agent_call(account, maintenance, request)
                     .await
             })
@@ -20668,13 +20681,15 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         other => panic!("expected PAT credential, got {other:?}"),
     };
     let revoke_identity = identity(&fixture, &human, 0xEF).await;
-    let revoking_telemetry = Arc::new(RevokeDuringTelemetryFinish {
+    let revoking_telemetry = Arc::new(InterceptTelemetryFinish {
         inner: fixture.control.clone(),
-        control: fixture.control.clone(),
-        owner: human.clone(),
-        pat_id: read_pat_id,
-        identity: revoke_identity,
-        revoked: std::sync::atomic::AtomicBool::new(false),
+        action: FinishAction::Revoke(Box::new(RevokeAtFinish {
+            control: fixture.control.clone(),
+            owner: human.clone(),
+            pat_id: read_pat_id,
+            identity: revoke_identity,
+            revoked: std::sync::atomic::AtomicBool::new(false),
+        })),
     });
     let revoking_registry = notarium_agents::mcp::ToolRegistry::new(
         fixture.control_plane.clone(),
@@ -20716,13 +20731,15 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         other => panic!("expected PAT credential, got {other:?}"),
     };
     let revoke_write_identity = identity(&fixture, &human, 0xCB).await;
-    let revoking_write_telemetry = Arc::new(RevokeDuringTelemetryFinish {
+    let revoking_write_telemetry = Arc::new(InterceptTelemetryFinish {
         inner: fixture.control.clone(),
-        control: fixture.control.clone(),
-        owner: human.clone(),
-        pat_id: write_pat_id,
-        identity: revoke_write_identity,
-        revoked: std::sync::atomic::AtomicBool::new(false),
+        action: FinishAction::Revoke(Box::new(RevokeAtFinish {
+            control: fixture.control.clone(),
+            owner: human.clone(),
+            pat_id: write_pat_id,
+            identity: revoke_write_identity,
+            revoked: std::sync::atomic::AtomicBool::new(false),
+        })),
     });
     let revoking_write_registry = notarium_agents::mcp::ToolRegistry::new(
         fixture.control_plane.clone(),
@@ -20968,13 +20985,15 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 fixture.canonical.clone(),
                 fixture.projections.clone(),
             )),
-            Arc::new(RevokeDuringTelemetryFinish {
+            Arc::new(InterceptTelemetryFinish {
                 inner: fixture.control.clone(),
-                control: fixture.control.clone(),
-                owner: human.clone(),
-                pat_id: search_pat_id,
-                identity: revoke_search_identity,
-                revoked: std::sync::atomic::AtomicBool::new(false),
+                action: FinishAction::Revoke(Box::new(RevokeAtFinish {
+                    control: fixture.control.clone(),
+                    owner: human.clone(),
+                    pat_id: search_pat_id,
+                    identity: revoke_search_identity,
+                    revoked: std::sync::atomic::AtomicBool::new(false),
+                })),
             }),
         );
         let revoked_search = revoking_search_registry
@@ -21025,6 +21044,117 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             Some(0),
             "pg={pg}: revoked search must record output_bytes == 0"
         );
+    })
+    .await;
+
+    // 25d. Interrupt release while the Control writer is blocked. A completed
+    // mutation still requires a same-key retry, even if its reply was withheld.
+    box_step(|| async {
+        use notarium_core::error::{CommitEffect, RetryAdvice};
+
+        for (tag, deadline, write) in [
+            (0xDA, false, false),
+            (0xDB, true, false),
+            (0xDC, false, true),
+        ] {
+            let wait = Arc::new(FinishWait {
+                deadline,
+                ..Default::default()
+            });
+            let registry = ToolRegistry::new(
+                fixture.control_plane.clone(),
+                Arc::new(SystemAbilityCatalog::new(Arc::new(
+                    fixture.canonical.clone(),
+                ))),
+                Arc::new(TestEngine(
+                    fixture.canonical.clone(),
+                    fixture.projections.clone(),
+                )),
+                Arc::new(InterceptTelemetryFinish {
+                    inner: fixture.control.clone(),
+                    action: FinishAction::Wait(wait.clone()),
+                }),
+            );
+            let mut account = human.clone();
+            account.budget = budget();
+            account.budget.request = RequestId::from_bytes([tag; 16]);
+            let cancellation = account.budget.cancellation.clone();
+            let ctx = McpInvocationContext {
+                account,
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([tag; 16]),
+            };
+            let (tool, args) = if write {
+                (
+                    "create_note",
+                    json!({"project": proj_handle, "title": "Interrupted", "body": "Committed"}),
+                )
+            } else {
+                ("search", json!({"query": "alpha", "project": proj_handle}))
+            };
+            let observer = &mut fixture.storage.observer;
+            let before = observer
+                .count("SELECT COUNT(*) FROM agent_retrievals")
+                .await;
+            let interrupt = async {
+                wait.entered.notified().await;
+                if pg {
+                    observer.execute("BEGIN").await;
+                    observer
+                        .execute("LOCK TABLE agent_calls IN SHARE MODE")
+                        .await;
+                } else {
+                    observer.execute("BEGIN IMMEDIATE").await;
+                }
+                wait.release.notify_one();
+                wait.polling.notified().await;
+                if !deadline {
+                    cancellation.cancel();
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                observer.execute("ROLLBACK").await;
+            };
+            let (result, ()) = timeout(Duration::from_secs(8), async {
+                tokio::join!(registry.call_tool(ctx, tool, args), interrupt)
+            })
+            .await
+            .expect("external release stalled");
+            let failure = match result {
+                Err(PortError::Cancelled(failure)) if !deadline => failure,
+                Err(PortError::DeadlineExceeded(failure)) if deadline => failure,
+                other => panic!("pg={pg} tag={tag}: unexpected release: {:?}", other.err()),
+            };
+            assert_eq!(
+                observer
+                    .count("SELECT COUNT(*) FROM agent_retrievals")
+                    .await,
+                before
+            );
+            assert_eq!(wait.audits.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let audit = fixture
+                .control
+                .get_agent_call(human.clone(), wait.call.get().unwrap().clone())
+                .await
+                .unwrap();
+            assert_eq!(audit.output_bytes, Some(0));
+            if write {
+                assert_eq!(failure.effect(), CommitEffect::Unknown);
+                assert_eq!(failure.retry(), RetryAdvice::RetrySameCommand);
+                assert_eq!(audit.outcome, Some(AgentOutcome::Unknown));
+                assert_eq!(audit.failure, Some(AgentFailure::Unknown));
+            } else {
+                assert_eq!(failure.effect(), CommitEffect::NotCommitted);
+                assert_eq!(audit.outcome, Some(AgentOutcome::Failed));
+                assert_eq!(
+                    audit.failure,
+                    Some(if deadline {
+                        AgentFailure::DeadlineExceeded
+                    } else {
+                        AgentFailure::Cancelled
+                    })
+                );
+            }
+        }
     })
     .await;
 

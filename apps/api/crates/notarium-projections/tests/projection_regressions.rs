@@ -2369,7 +2369,16 @@ async fn personal_chat_audience_isolation_and_deferred_backlink_taint() {
 
 #[tokio::test]
 async fn event_scrub_on_redact_chat_and_restricted_subscriber_floor() {
-    use notarium_core::ports::{ChatRead, RedactChatEntry};
+    use notarium_core::ports::{ChatRead, EntityId, PortStream, RedactChatEntry};
+
+    async fn next_data(stream: &mut dyn PortStream<SpaceEvent>) -> SpaceEvent {
+        loop {
+            let event = stream.next().await.unwrap().unwrap();
+            if !matches!(event.kind, SpaceEventKind::GraphSettled { .. }) {
+                return event;
+            }
+        }
+    }
 
     let scratch = Scratch::new();
     let root = scratch.root();
@@ -2507,7 +2516,8 @@ async fn event_scrub_on_redact_chat_and_restricted_subscriber_floor() {
         .await
         .unwrap();
 
-    store
+    let mut pause = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+    let redacted = store
         .redact_chat_entry(
             owner.clone(),
             mutation(
@@ -2521,16 +2531,52 @@ async fn event_scrub_on_redact_chat_and_restricted_subscriber_floor() {
         )
         .await
         .unwrap();
-    sync(&store, &runtime, &scope).await;
-
-    let first_event = tokio::time::timeout(Duration::from_secs(3), owner_stream.next())
+    let held = tokio::time::timeout(Duration::from_secs(3), pause.reached())
         .await
         .unwrap()
-        .unwrap()
         .unwrap();
+    assert_eq!(held.last_seq, redacted.receipt.seq());
+
+    // The append is queued, but the live erasure floor now exceeds the admitted cut.
+    let mut next = Box::pin(next_data(owner_stream.as_mut()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut next)
+            .await
+            .is_err(),
+        "a refresh must wait for the redaction to become readable"
+    );
+    let tail = tokio::time::timeout(
+        Duration::from_secs(3),
+        create_note(
+            &store,
+            &owner,
+            None,
+            "after-redaction",
+            DocClass::UserDoc,
+            "After".into(),
+        ),
+    )
+    .await
+    .expect("waiting for projection must release the live read permit");
+    pause.resume_for_test().await.unwrap();
+    sync(&store, &runtime, &scope).await;
+
+    let first_event = tokio::time::timeout(Duration::from_secs(3), next)
+        .await
+        .unwrap();
+    assert_eq!(first_event.seq, redacted.receipt.seq());
     assert!(
         matches!(first_event.kind, SpaceEventKind::ResyncRequired),
         "pure RedactChatEntry must scrub queued Changed events into ResyncRequired, got: {first_event:?}"
+    );
+
+    let following = tokio::time::timeout(Duration::from_secs(3), next_data(owner_stream.as_mut()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(following.kind, SpaceEventKind::Changed(change)
+            if change.entity == EntityId::Note(tail.note)),
+        "a refresh must not skip the following change"
     );
 
     let restricted_event = tokio::time::timeout(Duration::from_secs(3), restricted_stream.next())

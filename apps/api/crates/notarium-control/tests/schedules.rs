@@ -1575,12 +1575,10 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
             project_a2_grant,
         )]))
         .unwrap();
+    let project_reader =
+        ScheduleRunContext::Owner(Box::new(AccountContext::new(project_a2_pat, budget())));
     let old = control
-        .get_schedule_run(
-            ScheduleRunContext::Owner(Box::new(AccountContext::new(project_a2_pat, budget()))),
-            id,
-            run,
-        )
+        .get_schedule_run(project_reader.clone(), id, run)
         .await
         .unwrap();
     assert!(
@@ -1822,7 +1820,9 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
         .0
         .store(sys_slot.unix_seconds() * 1000, Ordering::SeqCst);
     let ScheduleClaim::Claimed {
-        context: sys_ctx, ..
+        run: sys_run,
+        context: sys_ctx,
+        ..
     } = control
         .claim_schedule(
             scheduler(),
@@ -1847,6 +1847,52 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
             .auth()
             .readonly_system_abilities()
             .contains("sys-role-collision-check")
+    );
+
+    check_keeper_log_restore(&mut fixture, pg, &old.run, &sys_run, &project_a2.folder_id).await;
+    let restored = control
+        .get_schedule_run(
+            ScheduleRunContext::Owner(Box::new(interactive)),
+            old.schedule.clone(),
+            old.run.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored.keeper_log, Some(log_a1));
+
+    // An already published snapshot may predate the import check. Mislabel
+    // the first run with A2 and verify both owner receipt paths hide its log.
+    fixture
+        .observer
+        .execute(
+            "UPDATE agent_schedule_runs SET keeper_project_folder_id=(
+                SELECT project_folder_id FROM agent_schedules s
+                WHERE s.schedule_id=agent_schedule_runs.schedule_id
+             ) WHERE status='succeeded'",
+        )
+        .await;
+    let hidden = control
+        .get_schedule_run(
+            project_reader.clone(),
+            old.schedule.clone(),
+            old.run.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hidden, old);
+    let page = control
+        .list_schedule_runs(
+            project_reader,
+            old.schedule.clone(),
+            ControlPageRequest::new(10, None).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[0], old);
+    assert_eq!(
+        page.items[1].keeper_log.as_ref(),
+        context.auth().keeper_log()
     );
 
     drop(control);
@@ -2194,21 +2240,17 @@ async fn terminal_slots_and_migrated_folds(pg: bool) {
     fixture.close().await;
 }
 
-async fn check_schedule_restore(
+async fn take_schedule_pages(
     fixture: &mut Fixture,
     pg: bool,
-    weekly: &ScheduleId,
-    issued: i64,
-    earlier: Timestamp,
-) {
-    let maintenance = |purpose| MaintenanceContext {
-        authority: ServiceAuthority::admit(purpose),
-        budget: budget(),
-    };
+) -> (Vec<TargetRecord>, Vec<TargetRecord>) {
     let mut export = fixture
         .store
         .export_target(
-            maintenance(ServicePurpose::Backup),
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Backup),
+                budget: budget(),
+            },
             BackupBudget {
                 deadline: budget().remaining,
                 retention: if pg {
@@ -2236,8 +2278,6 @@ async fn check_schedule_restore(
         .unwrap()
         .records;
     export.close().await.unwrap();
-    assert_eq!(schedules.len(), 2);
-    assert_eq!(runs.len(), 1);
     fixture
         .observer
         .execute("UPDATE v1_storage_epoch SET state='migrating'")
@@ -2251,6 +2291,81 @@ async fn check_schedule_restore(
         .execute("DELETE FROM agent_schedules")
         .await;
 
+    (schedules, runs)
+}
+
+async fn import_schedule_pages(
+    fixture: &Fixture,
+    schedules: &[TargetRecord],
+    runs: &[TargetRecord],
+) -> Result<(), PortError> {
+    let mut import = fixture
+        .store
+        .begin_target_import(MaintenanceContext {
+            authority: ServiceAuthority::admit(ServicePurpose::Restore),
+            budget: budget(),
+        })
+        .await
+        .unwrap();
+    import.append(schedules).await.unwrap();
+    import.append(runs).await.unwrap();
+    import.finish().await
+}
+
+async fn check_keeper_log_restore(
+    fixture: &mut Fixture,
+    pg: bool,
+    historical_run: &AgentRunId,
+    active_run: &AgentRunId,
+    current_project: &FolderId,
+) {
+    let (schedules, runs) = take_schedule_pages(fixture, pg).await;
+    // The deleted schedule moved from A1 to A2. Its terminal run still
+    // belongs to A1. A separate live schedule has an outstanding claim.
+    for target in [historical_run, active_run] {
+        let mut damaged = runs.clone();
+        let row = damaged
+            .iter_mut()
+            .find(|row| matches!(row, TargetRecord::AgentScheduleRuns { run_id, .. } if run_id == target.as_str()))
+            .unwrap();
+        let TargetRecord::AgentScheduleRuns {
+            keeper_log_id,
+            keeper_project_folder_id,
+            ..
+        } = row
+        else {
+            unreachable!()
+        };
+        if target == historical_run {
+            *keeper_project_folder_id = Some(current_project.to_string());
+        } else {
+            *keeper_log_id = Some(ChatThreadId::from_bytes([77; 16]).to_string());
+        }
+        assert!(matches!(
+            import_schedule_pages(fixture, &schedules, &damaged).await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidState
+        ));
+    }
+    import_schedule_pages(fixture, &schedules, &runs)
+        .await
+        .unwrap();
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='ready'")
+        .await;
+}
+
+async fn check_schedule_restore(
+    fixture: &mut Fixture,
+    pg: bool,
+    weekly: &ScheduleId,
+    issued: i64,
+    earlier: Timestamp,
+) {
+    let (schedules, runs) = take_schedule_pages(fixture, pg).await;
+    assert_eq!(schedules.len(), 2);
+    assert_eq!(runs.len(), 1);
     // Both pages are well-formed in isolation. Unpausing an older due would
     // advance into a retained slot. Losing the revision or clock guard would
     // make an issued slot reusable after its receipt expires.
@@ -2281,16 +2396,9 @@ async fn check_schedule_restore(
             "clock" => *updated_at = issued - 1,
             _ => unreachable!(),
         }
-        let mut import = fixture
-            .store
-            .begin_target_import(maintenance(ServicePurpose::Restore))
-            .await
-            .unwrap();
-        import.append(&damaged).await.unwrap();
-        import.append(&runs).await.unwrap();
         assert!(
             matches!(
-                import.finish().await,
+                import_schedule_pages(fixture, &damaged, &runs).await,
                 Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                     if diagnostic.reason == ValidationReason::InvalidState
             ),
@@ -2300,14 +2408,9 @@ async fn check_schedule_restore(
 
     // The failed imports rolled back both pages. Keep the genuine DST due
     // and the exhausted calendar whose terminal receipt was already pruned.
-    let mut import = fixture
-        .store
-        .begin_target_import(maintenance(ServicePurpose::Restore))
+    import_schedule_pages(fixture, &schedules, &runs)
         .await
         .unwrap();
-    import.append(&schedules).await.unwrap();
-    import.append(&runs).await.unwrap();
-    import.finish().await.unwrap();
     fixture
         .observer
         .execute("UPDATE v1_storage_epoch SET state='ready'")
@@ -4848,6 +4951,59 @@ async fn delete_schedule_replay_survives_short_compact_retention(pg: bool) {
         0,
         "pg={pg}: childless deleted schedule tombstone must prune once 30d receipt and revocations clear"
     );
+
+    // The registry has not restarted. Its old deletion notice must not
+    // cancel a Keeper for a new schedule that reuses the released ID.
+    let recreated = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 7).await,
+                input: CreateSchedule {
+                    id: created.id,
+                    definition: created.definition,
+                    approved_skills: vec![],
+                    next_slot: created.next_slot.unwrap(),
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    assert!(recreated.config_revision.get() > updated.config_revision.get() + 1);
+    assert_eq!(recreated.revision, recreated.config_revision);
+    let ScheduleClaim::Claimed { context, .. } = service
+        .claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: recreated.id,
+                slot: recreated.next_slot.unwrap(),
+                current_role: recreated.definition.approved_role,
+                expected: recreated.revision,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("recreated schedule did not issue its first slot");
+    };
+    let selectors = context
+        .auth()
+        .selectors_for_revocation([&context.scope().space_id])
+        .unwrap();
+    let _registration = fixture
+        .revoker
+        .register(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+                budget: budget(),
+            },
+            selectors,
+            Cancellation::default(),
+        )
+        .await
+        .unwrap();
 
     drop(service);
     fixture.close().await;

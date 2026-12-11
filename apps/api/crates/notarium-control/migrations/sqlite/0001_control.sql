@@ -604,6 +604,10 @@ CREATE TABLE mcp_dedup (
     CHECK (coalesce(length(CAST(owner AS BLOB)),0) + coalesce(length(CAST(actor AS BLOB)),0) + coalesce(length(CAST(request_key AS BLOB)),0) <= 2048)
 ) STRICT;
 CREATE INDEX dedup_expiry ON mcp_dedup(expires_at);
+CREATE TABLE schedule_revision_floor (
+    singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton=1),
+    retired_revision INTEGER NOT NULL CHECK (retired_revision>=0)
+) STRICT;
 CREATE TABLE agent_schedules (
     schedule_id TEXT NOT NULL PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(user_id), space_id TEXT NOT NULL,
     project_folder_id TEXT, title TEXT NOT NULL, init_prompt TEXT NOT NULL, cron_expr TEXT NOT NULL, timezone TEXT NOT NULL, approved_role TEXT NOT NULL,

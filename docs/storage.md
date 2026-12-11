@@ -315,7 +315,9 @@ publications: committed publications retain their `.zst` blob and clear their
 marker, while an uncatalogued marked publication is unlinked only when its
 recorded `open_session_id` matches the opened SQLite database's
 `schema_meta.open_session_id` (leaving unmarked, empty, backup-snapshot, or
-foreign-session blobs and markers intact fail-closed); startup then rotates
+foreign-session blobs and markers intact). An unlink or synchronization
+failure stops startup so the next open can retry under the same session.
+After a successful sweep, startup rotates
 `schema_meta.open_session_id` before opening writes (and hot SQLite backups
 clear `open_session_id` to `NULL`). A directory enters the shard cache only
 after its parent directory has been synced, and shutdown drains and permanently

@@ -5,7 +5,7 @@ mod provider;
 mod support;
 use notarium_control::{
     service::{AuthenticationMode, ControlService},
-    store::{TargetRecord, TargetTable},
+    store::{TargetPage, TargetRecord, TargetTable},
 };
 use notarium_core::{
     DomainError,
@@ -1510,6 +1510,7 @@ async fn reject_broken_operations(
         "malformed",
         "space",
         "history",
+        "space kind",
     ] {
         let mut bad = operation.clone();
         let TargetRecord::ControlOperations {
@@ -1546,6 +1547,10 @@ async fn reject_broken_operations(
             }
             "missing" => *canonical_receipt = None,
             "malformed" => *canonical_receipt = Some("{}".into()),
+            "space kind" => {
+                result[0]["kind"] = serde_json::json!(SpaceKind::Instance);
+                *canonical_receipt = Some(result.to_string());
+            }
             "space" | "history" => {
                 let other = serde_json::json!(SpaceId::from_bytes([99; 16]));
                 if case == "space" {
@@ -1568,6 +1573,23 @@ async fn reject_broken_operations(
         import.append(std::slice::from_ref(receipt)).await.unwrap();
         assert_invalid_state(import.append(&[bad]).await.unwrap_err());
     }
+
+    let mut stale = receipt.clone();
+    let TargetRecord::ControlCommands {
+        expected,
+        result_revision,
+        ..
+    } = &mut stale
+    else {
+        unreachable!()
+    };
+    *result_revision = Some(*expected);
+    let mut import = fixture
+        .store
+        .begin_target_import(restore_ctx())
+        .await
+        .unwrap();
+    assert_invalid_state(import.append(&[stale]).await.unwrap_err());
 
     // Both rows are valid on their own. Verify the cross-page binding as well.
     let mut mismatch = receipt.clone();
@@ -1600,6 +1622,42 @@ async fn reject_broken_operations(
         .unwrap();
     import.append(&[mismatch]).await.unwrap();
     assert_invalid_state(import.finish().await.unwrap_err());
+}
+
+async fn operation_cut(fixture: &Fixture, pg: bool) -> (TargetPage, TargetPage) {
+    let mut export = fixture
+        .store
+        .export_target(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Backup),
+                budget: budget(),
+            },
+            BackupBudget {
+                deadline: budget().remaining,
+                retention: if pg {
+                    BackupRetentionBudget::PostgresSnapshot {
+                        max_age: budget().remaining,
+                    }
+                } else {
+                    BackupRetentionBudget::SqliteWal {
+                        max_pinned_bytes: 64 * 1024 * 1024,
+                    }
+                },
+                max_spool_bytes: 8 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+    let commands = export
+        .page(TargetTable::ControlCommands, None, 200)
+        .await
+        .unwrap();
+    let operations = export
+        .page(TargetTable::ControlOperations, None, 200)
+        .await
+        .unwrap();
+    export.close().await.unwrap();
+    (commands, operations)
 }
 
 async fn check_operation_imports(
@@ -1649,38 +1707,7 @@ async fn check_operation_imports(
         .await
         .unwrap();
 
-    let mut export = fixture
-        .store
-        .export_target(
-            MaintenanceContext {
-                authority: ServiceAuthority::admit(ServicePurpose::Backup),
-                budget: budget(),
-            },
-            BackupBudget {
-                deadline: budget().remaining,
-                retention: if pg {
-                    BackupRetentionBudget::PostgresSnapshot {
-                        max_age: budget().remaining,
-                    }
-                } else {
-                    BackupRetentionBudget::SqliteWal {
-                        max_pinned_bytes: 64 * 1024 * 1024,
-                    }
-                },
-                max_spool_bytes: 8 * 1024 * 1024,
-            },
-        )
-        .await
-        .unwrap();
-    let commands = export
-        .page(TargetTable::ControlCommands, None, 200)
-        .await
-        .unwrap();
-    let operations = export
-        .page(TargetTable::ControlOperations, None, 200)
-        .await
-        .unwrap();
-    export.close().await.unwrap();
+    let (commands, operations) = operation_cut(fixture, pg).await;
 
     fixture
         .observer
@@ -1802,7 +1829,8 @@ async fn check_operation_imports(
             "pg={pg}: DB CHECK constraint must reject NULL operation_id on {target}"
         );
 
-        // A recoverable operation may precede its command and lack a receipt.
+        // The Space is already active or archived. A pending operation could
+        // never complete its admission transition after restore.
         let mut unfinished = operation.clone();
         let TargetRecord::ControlOperations {
             state,
@@ -1828,12 +1856,7 @@ async fn check_operation_imports(
             .unwrap();
         import.append(&[unfinished]).await.unwrap();
         import.append(std::slice::from_ref(receipt)).await.unwrap();
-        import.finish().await.unwrap();
-        fixture.observer.execute("DELETE FROM control_commands WHERE operation_id IN (SELECT operation_id FROM control_operations WHERE state='pending')").await;
-        fixture
-            .observer
-            .execute("DELETE FROM control_operations WHERE state='pending'")
-            .await;
+        assert_invalid_state(import.finish().await.unwrap_err());
 
         // Restore the committed cut in the opposite order, including a legacy receipt.
         let mut restored = operation.clone();
@@ -1891,6 +1914,207 @@ async fn check_operation_imports(
             .lifecycle,
         SpaceLifecycle::Archived
     );
+}
+
+async fn recover_pending_operations(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let mut fixture = Fixture::new(pg, "recover_pending_operations").await;
+    let owner = PrincipalId::from_bytes([1; 16]);
+    let perimeter = || PerimeterAttestation::attest_checked().with_human_management();
+    let mode = AuthenticationMode::TrustedNone {
+        owner: owner.clone(),
+    };
+    let control = fixture.service(mode.clone()).await.unwrap();
+    fixture
+        .catalog
+        .fail_after_create
+        .store(true, Ordering::SeqCst);
+    assert!(
+        control
+            .bootstrap(
+                empty(),
+                budget(),
+                BootstrapAccount {
+                    username: "owner".into(),
+                    email: None,
+                    display_name: "Owner".into(),
+                    password: None,
+                },
+            )
+            .await
+            .is_err()
+    );
+    drop(control);
+    fixture
+        .catalog
+        .fail_after_create
+        .store(false, Ordering::SeqCst);
+
+    // A real interrupted bootstrap leaves both Personal and Instance creation
+    // pending without command rows. Check both even when the join is empty.
+    let (commands, operations) = operation_cut(&fixture, pg).await;
+    assert!(commands.records.is_empty());
+    assert_eq!(operations.records.len(), 2);
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='migrating'")
+        .await;
+    fixture
+        .observer
+        .execute("DELETE FROM control_operations")
+        .await;
+    fixture
+        .observer
+        .execute("UPDATE space_admission SET state='active' WHERE space_id IN (SELECT space_id FROM instance_space)")
+        .await;
+    assert_invalid_state(
+        fixture
+            .store
+            .import_target_batch(restore_ctx(), &operations.records)
+            .await
+            .unwrap_err(),
+    );
+    fixture
+        .observer
+        .execute("UPDATE space_admission SET state='pending'")
+        .await;
+    fixture
+        .store
+        .import_target_batch(restore_ctx(), &operations.records)
+        .await
+        .unwrap();
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='ready'")
+        .await;
+    let control = fixture.service(mode.clone()).await.unwrap();
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM space_admission WHERE state='active'")
+            .await,
+        2
+    );
+
+    let auth = control.trusted_none(perimeter(), budget()).await.unwrap();
+    let shared = control
+        .create_space(
+            AccountContext::new(auth, budget()),
+            AccountMutation {
+                identity: command(&owner, &owner, 1, ControlRevision::ZERO),
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([2; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Shared".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let auth = control.trusted_none(perimeter(), budget()).await.unwrap();
+    let management = SpaceContext::new(auth, shared.value.history, budget()).unwrap();
+    let archive = SpaceLifecycleChange {
+        command: CommandKey::from_bytes([3; 16]),
+        lifecycle: SpaceLifecycle::Archived,
+        expected: ControlRevision::ZERO,
+    };
+    fixture
+        .catalog
+        .fail_after_lifecycle
+        .store(true, Ordering::SeqCst);
+    assert!(
+        control
+            .change_space_lifecycle(management.clone(), archive.clone())
+            .await
+            .is_err()
+    );
+    drop(control);
+    fixture
+        .catalog
+        .fail_after_lifecycle
+        .store(false, Ordering::SeqCst);
+
+    let (commands, mut operations) = operation_cut(&fixture, pg).await;
+    assert_eq!(commands.records.len(), 2);
+    let operation = operations
+        .records
+        .iter_mut()
+        .find_map(|row| match row {
+            TargetRecord::ControlOperations { kind, state, .. } if kind == "lifecycle" => {
+                Some(state)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(operation.as_str(), "pending");
+    *operation = "canonical".into();
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='migrating'")
+        .await;
+    fixture
+        .observer
+        .execute("DELETE FROM control_commands")
+        .await;
+    fixture
+        .observer
+        .execute("DELETE FROM control_operations")
+        .await;
+    for sql in [
+        "UPDATE space_admission SET revision=2,admission_epoch=1 WHERE state='closing'",
+        "UPDATE space_admission SET revision=1,admission_epoch=2 WHERE state='closing'",
+    ] {
+        fixture.observer.execute(sql).await;
+        assert_invalid_state(
+            fixture
+                .store
+                .import_target_batch(restore_ctx(), &operations.records)
+                .await
+                .unwrap_err(),
+        );
+    }
+    fixture
+        .observer
+        .execute("UPDATE space_admission SET admission_epoch=1 WHERE state='closing'")
+        .await;
+    let mut import = fixture
+        .store
+        .begin_target_import(restore_ctx())
+        .await
+        .unwrap();
+    import.append(&operations.records).await.unwrap();
+    import.append(&commands.records).await.unwrap();
+    import.finish().await.unwrap();
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='ready'")
+        .await;
+    let recovered = fixture.service(mode).await.unwrap();
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM control_operations WHERE state!='committed'")
+            .await,
+        0
+    );
+    let replay = recovered
+        .change_space_lifecycle(management, archive)
+        .await
+        .unwrap();
+    assert_eq!(replay.value.space.lifecycle, SpaceLifecycle::Archived);
+    assert_eq!(replay.revision.get(), 1);
+    drop(recovered);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_recover_pending_operations() {
+    recover_pending_operations(false).await;
+}
+
+#[tokio::test]
+async fn postgres_recover_pending_operations() {
+    recover_pending_operations(true).await;
 }
 
 #[tokio::test]

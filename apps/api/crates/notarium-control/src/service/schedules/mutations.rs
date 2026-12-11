@@ -282,14 +282,24 @@ impl ControlService {
                             .into());
                         }
                     }
-                    if rows!(tx.inner_mut(),(i64,),fetch_optional,"SELECT CAST(1 AS BIGINT) FROM agent_schedules WHERE schedule_id=$1","SELECT CAST(1 AS BIGINT) FROM v1_control.agent_schedules WHERE schedule_id=$1";input.id.as_str())?.is_some() {return Err(DomainError::IdempotencyKeyReused.into());}
+                    // Retention can free this ID while a registry still holds
+                    // its revocation. Sample the floor with the absence check.
+                    let (retired,) = rows!(
+                        tx.inner_mut(), (Option<i64>,), fetch_optional,
+                        "SELECT (SELECT retired_revision FROM schedule_revision_floor WHERE singleton=1)
+                         WHERE NOT EXISTS (SELECT 1 FROM agent_schedules WHERE schedule_id=$1)",
+                        "SELECT (SELECT retired_revision FROM v1_control.schedule_revision_floor WHERE singleton=1)
+                         WHERE NOT EXISTS (SELECT 1 FROM v1_control.agent_schedules WHERE schedule_id=$1)";
+                        input.id.as_str()
+                    )?.ok_or(DomainError::IdempotencyKeyReused)?;
+                    let initial = retired.map(next).transpose()?.unwrap_or(0);
                     let row = AgentSchedulesRow {
                         schedule_id:input.id.to_string(),owner_id:owner.user_id.clone(),space_id:input.definition.space.to_string(),
                         project_folder_id:input.definition.project.as_ref().map(|p|p.folder_id.to_string()),title:input.definition.title,init_prompt:input.definition.init_prompt,
                         cron_expr:input.definition.cron,timezone:input.definition.timezone,approved_role:json(&input.definition.approved_role)?,
                         approved_skills:json(&input.approved_skills)?,
                         paused_reason:input.paused.then(||"manual".into()),write_class_mask:1,budgets:json(&input.definition.limits)?,misfire_policy:"coalesce_latest".into(),
-                        next_slot_utc_ms:Some(ms(input.next_slot)?),deleted_at:None,revision:0,config_revision:0,created_at:now,updated_at:now,
+                        next_slot_utc_ms:Some(ms(input.next_slot)?),deleted_at:None,revision:initial,config_revision:initial,created_at:now,updated_at:now,
                     };
                     let info = schedule_info(&row)?;
                     let record = TargetRecord::from(row);

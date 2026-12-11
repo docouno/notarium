@@ -31,8 +31,12 @@ inside atomic `create_note_at` and `move_note_to` commands.
 The canonical writer checks the synchronous `AuthorityGuard` (covering live
 cancellation and the earlier of the call deadline and credential expiry) at
 mailbox admission, receipt replay, savepoints and immediately before outer SQL
-commit without holding cross-service revocation locks. Tool
-telemetry records typed operations, references and counters. Each result
+commit without holding cross-service revocation locks. External results use
+the caller's remaining budget through the final delivery decision, including
+the wait for the Control writer. The transaction records a successful call
+and its retrieval together. A cancellation before that decision rolls back
+the retrieval and leaves a separate budget to record the failure.
+Tool telemetry records typed operations, references and counters. Each result
 includes self-contained Markdown in `content[0].text` and machine-readable
 fields in `structuredContent`. The text contains the revision and cursor
 values needed for the next call and escapes untrusted control tags. Explicit

@@ -783,10 +783,19 @@ pub(super) async fn exercise(
         )
         .await
         .expect("subscribe in the old generation");
+    // Both storage profiles must accept a budget beyond Instant's range.
+    // Bound the test independently so a stalled handoff still fails promptly.
+    let mut rotation_budget = budget();
+    let watchdog = rotation_budget.remaining;
+    rotation_budget.remaining = std::time::Duration::MAX;
+    tokio::time::timeout(watchdog, runtime.rotate(generation, &rotation_budget))
+        .await
+        .expect("rotation completed within the test deadline")
+        .expect("activate a caught-up generation");
     runtime
         .rotate(generation, &budget())
         .await
-        .expect("activate a caught-up generation");
+        .expect("confirm the durable activation with an ordinary budget");
     let (tail_pause, tail_note, tail_seq) = {
         let mut pause = engine.pause_before_projection_for_test(&scope, 1).unwrap();
         let note = note(

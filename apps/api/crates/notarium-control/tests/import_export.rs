@@ -219,6 +219,66 @@ async fn export(
         .await
         .unwrap()
 }
+async fn verify_telemetry_owners(store: &ControlStore) {
+    let call_id = RequestId::from_bytes([91; 16]).to_string();
+    let episode = EpisodeId::from_bytes([1; 16]).to_string();
+    // Both referenced keys exist. Only the last chain belongs to one owner.
+    for (owner, link_episode) in [(2, true), (2, false), (1, true)] {
+        let principal = PrincipalId::from_bytes([owner; 16]).to_string();
+        let call = TargetRecord::AgentCalls {
+            call_id: call_id.clone(),
+            owner_id: principal.clone(),
+            principal,
+            agent: None,
+            transport: "internal".into(),
+            request_id: RequestId::from_bytes([92; 16]).to_string(),
+            episode_id: link_episode.then(|| episode.clone()),
+            tool: "search".into(),
+            effect: "read".into(),
+            domain: "control".into(),
+            started_at: 0,
+            finished_at: None,
+            duration_ms: None,
+            outcome: None,
+            reason: None,
+            input_bytes: 0,
+            output_bytes: None,
+            summaries: "null".into(),
+            fingerprint: vec![0; 32],
+            projection_version: 1,
+            redacted: 1,
+            truncated: 0,
+            detail_capture_failed: 0,
+        };
+        let mut import = store
+            .begin_target_import(ctx(ServicePurpose::Restore))
+            .await
+            .unwrap();
+        if owner == 2 {
+            import.append(&[user(2)]).await.unwrap();
+        }
+        import.append(&[call]).await.unwrap();
+        if !link_episode || owner == 1 {
+            let mut item = retrieval(5000, None);
+            let TargetRecord::AgentRetrievals {
+                call_id: parent, ..
+            } = &mut item
+            else {
+                unreachable!()
+            };
+            *parent = Some(call_id.clone());
+            import.append(&[item]).await.unwrap();
+        }
+        if owner == 2 {
+            assert!(matches!(import.finish().await,
+                Err(notarium_core::error::PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::ScopeMismatch));
+        } else {
+            import.finish().await.unwrap();
+        }
+    }
+}
+
 async fn verify(store: ControlStore, mut observer: Observer) {
     let mut expired = ctx(ServicePurpose::Restore);
     expired.budget.remaining = Duration::ZERO;
@@ -494,6 +554,7 @@ async fn verify(store: ControlStore, mut observer: Observer) {
         import.append(page).await.unwrap();
     }
     import.finish().await.unwrap();
+    verify_telemetry_owners(&store).await;
     assert_eq!(
         observer.count("SELECT count(*) FROM agent_sessions").await,
         2

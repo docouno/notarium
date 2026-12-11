@@ -87,7 +87,9 @@ storage invalidates the lookup and wakes its projection worker. The worker
 rebinds a usable checkpoint or recovers from storage, even if the write rolled
 back and no change event follows. A revoked admission cannot acknowledge a
 projected sequence. A running PostgreSQL worker can rebind after a drain and
-a new grant without waiting for a write. During event stream recovery, the
+a new grant without waiting for a write, even if the old lookup was suspended.
+Suspension releases the current gate. A running publisher can readmit it.
+During event stream recovery, the
 projector checks the erasure floor again under the final owner permit.
 Shutdown interrupts waits for both publication and history verification.
 

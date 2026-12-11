@@ -1738,8 +1738,9 @@ impl CanonicalStore {
         Ok(fence.bind(Arc::clone(gate), scope, epoch))
     }
 
-    /// Releases private lookup and fence state for an idle space. In Cloud
-    /// the durable owner is unchanged and must still confirm a transfer.
+    /// Releases private lookup and fence state for an idle space. A running
+    /// publisher may readmit it. In Cloud the durable owner is unchanged
+    /// and must still confirm a transfer.
     pub async fn suspend_projection_space(
         &self,
         ctx: &MaintenanceContext,
@@ -1752,7 +1753,7 @@ impl CanonicalStore {
         let (slot, mut guard) = fence
             .lock_current_gate(&scope.space_id, &ctx.budget, deadline)
             .await?;
-        if let Some(state) = guard.state() {
+        if let Some(state) = guard.state_mut() {
             if state.readable {
                 state.record.scope.check(scope)?;
             } else if !fence.closed.load(Ordering::Acquire) {
@@ -1786,6 +1787,9 @@ impl CanonicalStore {
                         },
                     );
             }
+            // This may be the last reference to the running publisher's
+            // lookup. A subsequent drain can only see the empty gate.
+            state.invalidate();
         }
         *guard = GateData::Revoked;
         fence.remove_gate_if_same(&scope.space_id, &slot.gate);

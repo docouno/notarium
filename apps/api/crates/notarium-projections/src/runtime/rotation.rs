@@ -567,7 +567,7 @@ pub(super) async fn commit_rotation(
     remaining: Duration,
     stop: &Cancellation,
 ) -> Result<Result<(), PortError>, PortError> {
-    let deadline = Instant::now() + remaining;
+    let started = Instant::now();
     let uncertain = match coordinator
         .compare_and_swap_bounded(Some(old), next, remaining, stop, &budget.cancellation)
         .await
@@ -579,7 +579,7 @@ pub(super) async fn commit_rotation(
     };
     loop {
         if engine.control.is_postgres() {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = remaining.saturating_sub(started.elapsed());
             if left.is_zero() || stop.is_cancelled() || budget.cancellation.is_cancelled() {
                 engine.close_publication_permanently();
                 return Err(unknown_switch());
@@ -594,7 +594,7 @@ pub(super) async fn commit_rotation(
                     engine.close_publication_permanently();
                     return Err(unknown_switch());
                 }
-                _ = tokio::time::sleep_until(deadline.into()) => {
+                _ = tokio::time::sleep(left) => {
                     engine.close_publication_permanently();
                     return Err(unknown_switch());
                 }
@@ -632,7 +632,7 @@ pub(super) async fn commit_rotation(
                 Err(_) => {}
             }
         }
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = remaining.saturating_sub(started.elapsed());
         if left.is_zero() || stop.is_cancelled() || budget.cancellation.is_cancelled() {
             engine.close_publication_permanently();
             return Err(unknown_switch());

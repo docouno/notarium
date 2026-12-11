@@ -1,7 +1,7 @@
 use super::{
     ControlStore, EXPORT_PAGE_BYTES, Transaction, encoded_size,
     lease::{LeasedTransaction, OperationBudget, TransactionLease},
-    target::{ControlCommandsRow, TargetRecord},
+    target::{ControlCommandsRow, ControlOperationsRow, SpaceAdmissionRow, TargetRecord},
 };
 use crate::error::{database, invalid};
 use futures_util::TryStreamExt;
@@ -46,6 +46,54 @@ async fn check_operation_links(
             .payload
             .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
         crate::service::validate_command_operation_ref(&link.command, Some(&payload))?;
+    }
+    Ok(())
+}
+
+// Startup resumes every unfinished operation, including bootstrap operations
+// without commands. Only one operation can own a Space's current transition.
+async fn check_pending_admissions(
+    tx: &mut Transaction,
+    budget: &OperationBudget,
+) -> Result<(), PortError> {
+    #[derive(sqlx::FromRow)]
+    struct Pending {
+        #[sqlx(flatten)]
+        operation: ControlOperationsRow,
+        admission_state: Option<String>,
+        revision: Option<i64>,
+        admission_epoch: Option<i64>,
+    }
+    let mut pending = match tx {
+        Transaction::Sqlite(conn) => sqlx::query_as::<_, Pending>(
+            "SELECT o.*,a.state AS admission_state,a.revision,a.admission_epoch
+             FROM control_operations o LEFT JOIN space_admission a ON a.space_id=o.target_space
+             WHERE o.state IN ('pending','canonical') ORDER BY o.target_space",
+        )
+        .fetch(&mut **conn),
+        Transaction::Postgres(conn) => sqlx::query_as::<_, Pending>(
+            "SELECT o.*,a.state AS admission_state,a.revision,a.admission_epoch
+             FROM v1_control.control_operations o
+             LEFT JOIN v1_control.space_admission a ON a.space_id=o.target_space
+             WHERE o.state IN ('pending','canonical') ORDER BY o.target_space",
+        )
+        .fetch(&mut **conn),
+    };
+    let invalid_state = || invalid(ValidationReason::InvalidState);
+    let mut previous = None;
+    while let Some(row) = pending.try_next().await.map_err(database)? {
+        budget.check(CommitEffect::NotCommitted)?;
+        if previous.as_ref() == Some(&row.operation.target_space) {
+            return Err(invalid_state());
+        }
+        let admission = SpaceAdmissionRow {
+            space_id: row.operation.target_space.clone(),
+            state: row.admission_state.ok_or_else(invalid_state)?,
+            revision: row.revision.ok_or_else(invalid_state)?,
+            admission_epoch: row.admission_epoch.ok_or_else(invalid_state)?,
+        };
+        row.operation.check_pending_admission(&admission)?;
+        previous = Some(admission.space_id);
     }
     Ok(())
 }
@@ -186,7 +234,10 @@ impl TargetImport {
             .run(
                 async {
                     check_operation_links(active.tx.inner(), &self.lease.budget).await?;
+                    check_pending_admissions(active.tx.inner(), &self.lease.budget).await?;
                     super::state_validation::validate_schedule_slots(active.tx.inner()).await?;
+                    // Foreign keys establish existence. Check the owning scope
+                    // on both telemetry links, including across page boundaries.
                     match active.tx.inner() {
                         Transaction::Sqlite(conn) => sqlx::query_scalar::<_, i64>(
                             "SELECT EXISTS(\
@@ -194,7 +245,13 @@ impl TargetImport {
                                 JOIN provider_attachments b \
                                   ON a.resource_id=b.resource_id AND a.target_space=b.target_space \
                                 WHERE a.target_kind='space' AND a.state<>'revoked' \
-                                  AND b.target_kind='project' AND b.state<>'revoked'\
+                                  AND b.target_kind='project' AND b.state<>'revoked' \
+                                UNION ALL SELECT 1 FROM agent_calls c \
+                                JOIN agent_sessions s ON s.session_id=c.episode_id \
+                                WHERE c.owner_id<>s.owner_id \
+                                UNION ALL SELECT 1 FROM agent_retrievals r \
+                                JOIN agent_calls c ON c.call_id=r.call_id \
+                                WHERE r.owner_id<>c.owner_id\
                             )",
                         )
                         .fetch_one(&mut **conn)
@@ -206,7 +263,13 @@ impl TargetImport {
                                 JOIN v1_control.provider_attachments b \
                                   ON a.resource_id=b.resource_id AND a.target_space=b.target_space \
                                 WHERE a.target_kind='space' AND a.state<>'revoked' \
-                                  AND b.target_kind='project' AND b.state<>'revoked'\
+                                  AND b.target_kind='project' AND b.state<>'revoked' \
+                                UNION ALL SELECT 1 FROM v1_control.agent_calls c \
+                                JOIN v1_control.agent_sessions s ON s.session_id=c.episode_id \
+                                WHERE c.owner_id<>s.owner_id \
+                                UNION ALL SELECT 1 FROM v1_control.agent_retrievals r \
+                                JOIN v1_control.agent_calls c ON c.call_id=r.call_id \
+                                WHERE r.owner_id<>c.owner_id\
                             )",
                         )
                         .fetch_one(&mut **conn)

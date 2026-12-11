@@ -2,8 +2,8 @@ use super::*;
 
 pub(crate) const DELETE_SCHEDULE_RUNS_RETENTION_SQLITE_SQL: &str = "DELETE FROM agent_schedule_runs WHERE run_id IN (SELECT r.run_id FROM agent_schedule_runs r WHERE r.status IN ('succeeded','failed','unknown') AND r.finished_at IS NOT NULL AND r.finished_at<=$1 AND NOT EXISTS(SELECT 1 FROM agent_schedules s WHERE s.schedule_id=r.schedule_id AND s.deleted_at IS NULL AND r.slot_utc_ms BETWEEN s.next_slot_utc_ms-$3 AND s.next_slot_utc_ms) ORDER BY r.finished_at,r.run_id LIMIT $2)";
 pub(crate) const DELETE_SCHEDULE_RUNS_RETENTION_POSTGRES_SQL: &str = "DELETE FROM v1_control.agent_schedule_runs WHERE run_id IN (SELECT r.run_id FROM v1_control.agent_schedule_runs r WHERE r.status IN ('succeeded','failed','unknown') AND r.finished_at IS NOT NULL AND r.finished_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.agent_schedules s WHERE s.schedule_id=r.schedule_id AND s.deleted_at IS NULL AND r.slot_utc_ms BETWEEN s.next_slot_utc_ms-$3 AND s.next_slot_utc_ms) ORDER BY r.finished_at,r.run_id LIMIT $2 FOR UPDATE OF r SKIP LOCKED)";
-pub(crate) const DELETE_SCHEDULES_RETENTION_SQLITE_SQL: &str = "DELETE FROM agent_schedules WHERE schedule_id IN (SELECT s.schedule_id FROM agent_schedules s WHERE s.deleted_at IS NOT NULL AND s.deleted_at<=$1 AND NOT EXISTS(SELECT 1 FROM agent_schedule_runs r WHERE r.schedule_id=s.schedule_id) ORDER BY s.deleted_at,s.schedule_id LIMIT $2)";
-pub(crate) const DELETE_SCHEDULES_RETENTION_POSTGRES_SQL: &str = "DELETE FROM v1_control.agent_schedules WHERE schedule_id IN (SELECT s.schedule_id FROM v1_control.agent_schedules s WHERE s.deleted_at IS NOT NULL AND s.deleted_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.agent_schedule_runs r WHERE r.schedule_id=s.schedule_id) ORDER BY s.deleted_at,s.schedule_id LIMIT $2 FOR UPDATE OF s SKIP LOCKED)";
+pub(crate) const DELETE_SCHEDULES_RETENTION_SQLITE_SQL: &str = "DELETE FROM agent_schedules WHERE schedule_id IN (SELECT s.schedule_id FROM agent_schedules s WHERE s.deleted_at IS NOT NULL AND s.deleted_at<=$1 AND NOT EXISTS(SELECT 1 FROM agent_schedule_runs r WHERE r.schedule_id=s.schedule_id) ORDER BY s.deleted_at,s.schedule_id LIMIT $2) RETURNING revision";
+pub(crate) const DELETE_SCHEDULES_RETENTION_POSTGRES_SQL: &str = "DELETE FROM v1_control.agent_schedules WHERE schedule_id IN (SELECT s.schedule_id FROM v1_control.agent_schedules s WHERE s.deleted_at IS NOT NULL AND s.deleted_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.agent_schedule_runs r WHERE r.schedule_id=s.schedule_id) ORDER BY s.deleted_at,s.schedule_id LIMIT $2 FOR UPDATE OF s SKIP LOCKED) RETURNING revision";
 
 pub(crate) const DELETE_CONTROL_OPERATIONS_RETENTION_SQLITE_SQL: &str = "DELETE FROM control_operations WHERE operation_id IN (SELECT o.operation_id FROM control_operations o WHERE o.state='committed' AND o.updated_at<=$1 AND NOT EXISTS(SELECT 1 FROM control_commands c WHERE c.operation_id IS NOT NULL AND c.operation_id=o.operation_id) ORDER BY o.updated_at,o.operation_id LIMIT $2)";
 pub(crate) const DELETE_CONTROL_OPERATIONS_RETENTION_POSTGRES_SQL: &str = "DELETE FROM v1_control.control_operations WHERE operation_id IN (SELECT o.operation_id FROM v1_control.control_operations o WHERE o.state='committed' AND o.updated_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.control_commands c WHERE c.operation_id IS NOT NULL AND c.operation_id=o.operation_id) ORDER BY o.updated_at,o.operation_id LIMIT $2 FOR UPDATE OF o SKIP LOCKED)";
@@ -371,12 +371,27 @@ impl ControlService {
                             schedule_tombstone_cutoff =
                                 schedule_tombstone_cutoff.min(command_floor);
                         }
-                        remaining -= execute!(
-                            tx.inner_mut(),
+                        // Keep one high-water mark, not a row per deleted ID. The
+                        // ordinary revision also covers the last config revocation.
+                        let retired = rows!(
+                            tx.inner_mut(), (i64,), fetch_all,
                             DELETE_SCHEDULES_RETENTION_SQLITE_SQL,
                             DELETE_SCHEDULES_RETENTION_POSTGRES_SQL;
                             schedule_tombstone_cutoff, remaining
-                        )? as i64;
+                        )?;
+                        remaining -= retired.len() as i64;
+                        if let Some((revision,)) = retired.into_iter().max() {
+                            execute!(
+                                tx.inner_mut(),
+                                "INSERT INTO schedule_revision_floor(singleton,retired_revision) VALUES(1,$1)
+                                 ON CONFLICT(singleton) DO UPDATE SET retired_revision=excluded.retired_revision
+                                 WHERE retired_revision<excluded.retired_revision",
+                                "INSERT INTO v1_control.schedule_revision_floor AS f(singleton,retired_revision) VALUES(1,$1)
+                                 ON CONFLICT(singleton) DO UPDATE SET retired_revision=excluded.retired_revision
+                                 WHERE f.retired_revision<excluded.retired_revision";
+                                revision
+                            )?;
+                        }
                     }
 
                     result.has_more = remaining == 0;

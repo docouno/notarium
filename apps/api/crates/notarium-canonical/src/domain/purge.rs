@@ -692,8 +692,18 @@ pub(crate) async fn mint_and_purge_impl(
     if let Some(explicit_slug) = &request.input.new_slug {
         let _ = normalize_slug_key(explicit_slug)?;
     }
-    // Validate age-armored carrier BEFORE staging or mutating anything!
-    notarium_syntax::encrypted::validate(&request.input.encrypted_carrier)?;
+    // Validate the age armor and prepare the blob under the same deadline as
+    // other note writes. The writer resolves an inherited slug from the old head.
+    let info = super::notes::analyze_and_prepare_carrier_async(
+        deadline,
+        &ctx.budget,
+        &request.input.encrypted_carrier,
+        DocClass::EncryptedNote,
+        request.input.new_slug.as_deref().unwrap_or_default(),
+        store.blob_codec(),
+        None,
+    )
+    .await?;
 
     deadline
         .prepare(&ctx.budget, || store.ensure_blob_backend_ready())
@@ -705,10 +715,8 @@ pub(crate) async fn mint_and_purge_impl(
         .await?;
     space_rec.scope.check(ctx.scope())?;
 
-    let prepared_blob = store
-        .prepare_blob_async(request.input.encrypted_carrier.as_bytes())
-        .await?;
-    let encrypted_byte_size = request.input.encrypted_carrier.len() as u64;
+    let prepared_blob = info.prepared_blob;
+    let encrypted_byte_size = info.byte_size;
     let encrypted_digest = prepared_blob.digest;
 
     let mut fp_hasher = blake3::Hasher::new();
@@ -865,8 +873,8 @@ pub(crate) async fn mint_and_purge_impl(
     let step1_capture_cl = Arc::clone(&step1_capture);
 
     let auth = ctx.auth().clone();
-    let preconditions = request.preconditions.clone();
-    let input = request.input.clone();
+    let preconditions = request.preconditions;
+    let input = request.input;
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
     let idemp_cl = idemp.clone();

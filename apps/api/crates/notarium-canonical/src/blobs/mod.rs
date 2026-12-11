@@ -1144,33 +1144,18 @@ impl crate::CanonicalStore {
         }
 
         let local_del = Arc::clone(local);
-        let removed = self
-            .run_local_cas_blocking("local_cas_orphan_delete_join", move || {
-                let mut count = 0usize;
-                let mut resolved_markers = to_clear_markers;
-                for (space_id, pub_id) in to_delete {
-                    match local_del.delete_physical_file(&space_id, &pub_id) {
-                        Ok(()) => {
-                            count += 1;
-                            resolved_markers.push((space_id, pub_id));
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                space_id = space_id.as_str(),
-                                publication_id = pub_id.as_str(),
-                                ?err,
-                                "local CAS orphan unlink skipped"
-                            );
-                        }
-                    }
-                }
-                if let Err(err) = local_del.clear_inflight_markers(&resolved_markers, true) {
-                    tracing::warn!(?err, "local CAS startup inflight marker cleanup skipped");
-                }
-                count
-            })
-            .await?;
-        Ok(removed)
+        self.run_local_cas_blocking("local_cas_orphan_delete_join", move || {
+            // Rotating the session would make a failed orphan look foreign on
+            // the next open. Keep its marker until the shard unlink is durable.
+            let removed = to_delete.len();
+            for (space_id, pub_id) in &to_delete {
+                local_del.delete_physical_file(space_id, pub_id)?;
+            }
+            to_clear_markers.extend(to_delete);
+            local_del.clear_inflight_markers(&to_clear_markers, true)?;
+            Ok(removed)
+        })
+        .await?
     }
 
     /// Rotates `schema_meta.open_session_id` on `LocalSqlite` startup AFTER

@@ -87,6 +87,25 @@ impl ControlOperationsRow {
         }
     }
 
+    pub(crate) fn check_pending_admission(
+        &self,
+        admission: &SpaceAdmissionRow,
+    ) -> Result<(), PortError> {
+        match self.kind.as_str() {
+            "create-space" => {
+                if admission.state != "pending"
+                    || admission.revision != 0
+                    || admission.admission_epoch != 0
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                Ok(())
+            }
+            "lifecycle" => self.decode_lifecycle()?.0.check_admission(admission),
+            _ => Err(invalid(ValidationReason::InvalidState)),
+        }
+    }
+
     pub(super) fn decode_operation<T: serde::de::DeserializeOwned + Serialize>(
         &self,
         kind: &str,
@@ -109,11 +128,6 @@ impl ControlOperationsRow {
                     closed_json::<(Space, HistoryScope, SpaceSeq)>(raw)
                         .map(|(space, history, seq)| SpaceReceipt(space, history, seq, None))
                 })?;
-                if receipt.0.id.as_str() != self.target_space
-                    || receipt.1.space_id.as_str() != self.target_space
-                {
-                    return Err(invalid_state());
-                }
                 Some(receipt)
             }
         };
@@ -125,9 +139,9 @@ impl ControlOperationsRow {
         if pending.version != 1
             || pending.space.as_str() != self.target_space
             || operation_id(&pending.identity()).as_str() != self.operation_id
-            || receipt.as_ref().is_some_and(|result| {
-                result.0.kind != pending.kind || result.0.lifecycle != SpaceLifecycle::Active
-            })
+            || receipt
+                .as_ref()
+                .is_some_and(|result| !pending.matches_result(&result.0, &result.1))
         {
             return Err(invalid(ValidationReason::InvalidState));
         }
@@ -136,6 +150,13 @@ impl ControlOperationsRow {
 }
 
 impl PendingSpace {
+    fn matches_result(&self, space: &Space, history: &HistoryScope) -> bool {
+        space.id == self.space
+            && history.space_id == self.space
+            && space.kind == self.kind
+            && space.lifecycle == SpaceLifecycle::Active
+    }
+
     fn identity(&self) -> AccountCommandIdentity {
         AccountCommandIdentity {
             owner: self.owner.clone(),
@@ -457,8 +478,8 @@ impl ControlService {
                 return self.load_space_receipt(budget, id, receipt).await;
             }
             let identity = pending.identity();
-            let catalog=budget.run(self.catalog.ensure_space(budget.context(id.clone()),EnsureCatalogSpace{identity,owner:pending.owner.clone(),space:CreateSpace{id:pending.space.clone(),kind:pending.kind,name:pending.name}}),CommitEffect::Unknown).await?;
-            if catalog.space.id!=pending.space || catalog.history.space_id!=pending.space || catalog.space.kind!=pending.kind || catalog.space.lifecycle!=SpaceLifecycle::Active {return Err(invalid(ValidationReason::InvalidState));}
+            let catalog=budget.run(self.catalog.ensure_space(budget.context(id.clone()),EnsureCatalogSpace{identity,owner:pending.owner.clone(),space:CreateSpace{id:pending.space.clone(),kind:pending.kind,name:pending.name.clone()}}),CommitEffect::Unknown).await?;
+            if !pending.matches_result(&catalog.space, &catalog.history) {return Err(invalid(ValidationReason::InvalidState));}
             let receipt=save_space_receipt(&catalog)?;
             let mut tx=self.store.write(budget.clone()).await?;
             budget.run(async {
@@ -467,8 +488,9 @@ impl ControlService {
                 let current=rows!(tx.inner_mut(),ControlOperationsRow,fetch_one,"SELECT * FROM control_operations WHERE operation_id=$1","SELECT * FROM v1_control.control_operations WHERE operation_id=$1 FOR UPDATE";id.as_str())?;
                 if current.payload_hash!=row.payload_hash {return Err(invalid(ValidationReason::InvalidState));}
                 if current.state=="committed" {return Ok(());}
-                let changed=execute!(tx.inner_mut(),"UPDATE space_admission SET state='active' WHERE space_id=$1 AND state='pending'","UPDATE v1_control.space_admission SET state='active' WHERE space_id=$1 AND state='pending'";pending.space.as_str())?;
-                if changed!=1 {return Err(invalid(ValidationReason::InvalidState));}
+                let admission = super::spaces::admission(tx.inner_mut(), &pending.space, true).await?;
+                current.check_pending_admission(&admission)?;
+                execute!(tx.inner_mut(),"UPDATE space_admission SET state='active' WHERE space_id=$1","UPDATE v1_control.space_admission SET state='active' WHERE space_id=$1";pending.space.as_str())?;
                 if pending.kind!=SpaceKind::Instance {
                     execute!(tx.inner_mut(),"UPDATE space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND admission='pending'","UPDATE v1_control.space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND admission='pending'";pending.space.as_str(),pending.owner.as_str())?;
                 }

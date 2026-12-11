@@ -813,6 +813,7 @@ impl ToolRegistry {
             result = Err(mapped);
         }
 
+        let mut needs_audit = true;
         // Single atomic transaction boundary for ExternalMcp: re-check live
         // credential/grant validity, commit any deferred `agent_retrievals`
         // row, and write-once finalize `agent_calls` together so a mid-call
@@ -864,6 +865,13 @@ impl ToolRegistry {
                     .finish_external_agent_call(account, maintenance, req)
             })
             .await;
+            // Only a known pre-commit interruption needs a separate failure audit.
+            // Classify it after accounting for any durable tool effects below.
+            needs_audit = matches!(
+                &ext,
+                Err(PortError::Cancelled(failure) | PortError::DeadlineExceeded(failure))
+                    if failure.effect() == CommitEffect::NotCommitted
+            );
             match ext {
                 Ok(Ok(())) => {
                     drop_guard.armed = false;
@@ -896,7 +904,8 @@ impl ToolRegistry {
                     result = Err(mapped);
                 }
             }
-        } else {
+        }
+        if needs_audit {
             if result.is_ok()
                 && let Some(retrieval) = call.take_pending_retrieval()
                 && let Err(error) = box_tool(|| {

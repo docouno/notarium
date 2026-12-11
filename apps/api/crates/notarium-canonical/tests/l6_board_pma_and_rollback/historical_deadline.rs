@@ -6,7 +6,9 @@ fn sqlite_note_reads_and_edits_preserve_the_budget_across_cas_and_writer_ack() {
         error::{CommitEffect, RetryAdvice},
         ids::ProjectionGeneration,
         model::SnapshotCut,
-        ports::{ChangeRead, CreateNoteAt, Link, LinkTarget, NoteDestination, PageLimit},
+        ports::{
+            ChangeRead, CreateNoteAt, Link, LinkTarget, MintAndPurge, NoteDestination, PageLimit,
+        },
     };
     use std::time::Duration;
 
@@ -122,6 +124,22 @@ fn sqlite_note_reads_and_edits_preserve_the_budget_across_cas_and_writer_ack() {
                     folder_page: false,
                 },
             );
+            let armor = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+            let padding = " ".repeat(72 * 1024);
+            let encrypted_carrier =
+                format!("---\nclass: encrypted-note\n---\n```age\n{armor}```\n{padding}\n");
+            notarium_syntax::encrypted::validate(&encrypted_carrier).unwrap();
+            let mint = next_mutation(
+                &scope,
+                &owner,
+                MintAndPurge {
+                    old_note: note.clone(),
+                    expected_revision: changed.value.revision.clone(),
+                    new_note: sample_note_id(80),
+                    new_slug: None,
+                    encrypted_carrier,
+                },
+            );
             let (occupied, ready) = tokio::sync::oneshot::channel();
             let (release, hold) = std::sync::mpsc::channel();
             let blocker = tokio::task::spawn_blocking(move || {
@@ -131,6 +149,8 @@ fn sqlite_note_reads_and_edits_preserve_the_budget_across_cas_and_writer_ack() {
             ready.await.unwrap();
             let cancellable = owner_ctx(&scope, owner.clone());
             let token = cancellable.budget.cancellation.clone();
+            let mut pending_mint = store.mint_and_purge(cancellable.clone(), mint.clone());
+            assert!(futures_util::poll!(pending_mint.as_mut()).is_pending());
             let mut pending = store.create_note_at(cancellable, create_at);
             assert!(futures_util::poll!(pending.as_mut()).is_pending());
             token.cancel();
@@ -139,6 +159,8 @@ fn sqlite_note_reads_and_edits_preserve_the_budget_across_cas_and_writer_ack() {
             let requests = async {
                 tokio::join!(
                     pending,
+                    pending_mint,
+                    store.mint_and_purge(limited.clone(), mint),
                     store.create_note(limited.clone(), create),
                     store.get_note(limited.clone(), historical.clone()),
                     store.edit_note(limited.clone(), edit.clone()),
@@ -151,18 +173,21 @@ fn sqlite_note_reads_and_edits_preserve_the_budget_across_cas_and_writer_ack() {
             };
             let result = tokio::time::timeout(Duration::from_millis(500), requests).await;
             let _ = release.send(());
-            let (cancelled, created, read_result, edit_result, link_result, cards, seed) =
+            let (cancelled, cancelled_mint, minted, created, read, edited, linked, cards, seed) =
                 result.expect("carrier waits exceeded the caller's deadline");
             blocker.await.unwrap();
-            assert!(matches!(
-                cancelled,
-                Err(PortError::Cancelled(f)) if f.effect() == CommitEffect::NotCommitted
-            ));
+            for error in [cancelled.unwrap_err(), cancelled_mint.unwrap_err()] {
+                assert!(matches!(
+                    error,
+                    PortError::Cancelled(f) if f.effect() == CommitEffect::NotCommitted
+                ));
+            }
             for error in [
+                minted.unwrap_err(),
                 created.unwrap_err(),
-                read_result.unwrap_err(),
-                edit_result.unwrap_err(),
-                link_result.unwrap_err(),
+                read.unwrap_err(),
+                edited.unwrap_err(),
+                linked.unwrap_err(),
                 cards.unwrap_err(),
                 seed.unwrap_err(),
             ] {

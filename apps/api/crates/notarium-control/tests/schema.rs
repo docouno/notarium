@@ -358,6 +358,11 @@ async fn both_dialects_have_the_same_schema_and_constraints() {
         .execute(&mut cloud)
         .await
         .expect("PostgreSQL must allow nullable reserved_next_slot and paired keeper_log_id/keeper_project_folder_id");
+    // These placeholders exercise SQL nullability only. Restore requires a
+    // real Keeper log ID derived from the schedule and its original project.
+    let remove_probe = "DELETE FROM agent_schedule_runs WHERE run_id='run_ok'";
+    sqlx::query(remove_probe).execute(&mut local).await.unwrap();
+    sqlx::query(remove_probe).execute(&mut cloud).await.unwrap();
     let names = sqlx::query("SELECT username FROM v1_control.users")
         .fetch_one(&mut cloud)
         .await
@@ -405,7 +410,16 @@ async fn both_dialects_have_the_same_schema_and_constraints() {
                 .is_err()
         );
         store
-            .import_target_batch(maintenance(ServicePurpose::Restore), &[user(4, "Importer")])
+            .import_target_batch(
+                maintenance(ServicePurpose::Restore),
+                &[
+                    user(4, "Importer"),
+                    TargetRecord::ScheduleRevisionFloor {
+                        singleton: 1,
+                        retired_revision: 42,
+                    },
+                ],
+            )
             .await
             .unwrap();
         // Deleted schedules in clean v1 must already have empty title and init_prompt on import.
@@ -581,6 +595,18 @@ async fn both_dialects_have_the_same_schema_and_constraints() {
             }
         }
         assert!(saw_importer);
+        let floor = export
+            .page(TargetTable::ScheduleRevisionFloor, None, 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            floor.records.as_slice(),
+            [TargetRecord::ScheduleRevisionFloor {
+                singleton: 1,
+                retired_revision: 42,
+            }]
+        ));
+        assert!(floor.continuation.is_none());
         cancel.cancel();
         assert!(export.page(TargetTable::Users, None, 1).await.is_err());
         export.close().await.unwrap();

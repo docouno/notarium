@@ -814,6 +814,33 @@ mod tests {
     }
 
     #[test]
+    fn append_and_prepend_keep_setext_headings_across_line_endings() {
+        let route = note_route();
+        for eol in ["\n", "\r", "\r\n"] {
+            for ending in ["", "\r", "\n", "\r\n", "\n\r"] {
+                let source = format!("Next{eol}===={eol}keep{ending}");
+                let prefix = format!("new{ending}");
+                for (operation, content) in [("prepend", prefix.as_str()), ("append", "---")] {
+                    let edit: EditInput = decode(json!({
+                        "ref": route.note, "operation": operation, "content": content,
+                    }))
+                    .unwrap();
+                    let plan = edit
+                        .plan(&source, DocClass::UserDoc, &route, &BTreeMap::new())
+                        .unwrap();
+                    let changed = patch::apply(&source, &plan).unwrap();
+                    assert!(changed.contains(&source));
+                    assert!(changed.contains(content));
+                    let body = Carrier::scan(&changed).unwrap().body;
+                    let parsed = markdown::analyze(&changed, body).unwrap();
+                    assert_eq!(parsed.headings.len(), 1, "{changed:?}");
+                    assert_eq!(parsed.headings[0].title, "Next", "{changed:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn adding_body_to_header_only_note_keeps_distinct_splices() {
         let source = "---\r\ntitle: Heading\r\n---";
         let route = note_route();

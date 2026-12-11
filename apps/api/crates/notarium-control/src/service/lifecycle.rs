@@ -53,6 +53,11 @@ fn lifecycle_digest(
     ))
 }
 
+fn allows_lifecycle(kind: SpaceKind, lifecycle: SpaceLifecycle) -> bool {
+    lifecycle == SpaceLifecycle::Active
+        || (kind == SpaceKind::Shared && lifecycle == SpaceLifecycle::Archived)
+}
+
 impl ControlOperationsRow {
     pub(super) fn decode_lifecycle(
         &self,
@@ -61,10 +66,12 @@ impl ControlOperationsRow {
         if pending.version != 1
             || pending.scope.space_id.as_str() != self.target_space
             || pending.lifecycle == SpaceLifecycle::Closing
+            || pending.revision != next(pending.expected.get() as i64)?
+            || pending.epoch <= 0
             || pending.hash != lifecycle_digest(&pending.scope, pending.lifecycle)?
-            || receipt.as_ref().is_some_and(|result| {
-                result.1 != pending.scope || result.0.lifecycle != pending.lifecycle
-            })
+            || receipt
+                .as_ref()
+                .is_some_and(|result| !pending.matches_result(&result.0, &result.1))
         {
             return Err(invalid(ValidationReason::InvalidState));
         }
@@ -73,6 +80,23 @@ impl ControlOperationsRow {
 }
 
 impl PendingLifecycle {
+    fn matches_result(&self, space: &Space, history: &HistoryScope) -> bool {
+        history == &self.scope
+            && space.id == self.scope.space_id
+            && space.lifecycle == self.lifecycle
+            && allows_lifecycle(space.kind, space.lifecycle)
+    }
+
+    pub(super) fn check_admission(&self, current: &SpaceAdmissionRow) -> Result<(), PortError> {
+        if current.state != "closing"
+            || current.revision != self.revision
+            || current.admission_epoch != self.epoch
+        {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        Ok(())
+    }
+
     fn identity(&self) -> AccountCommandIdentity {
         AccountCommandIdentity {
             owner: self.owner.clone(),
@@ -171,12 +195,7 @@ impl ControlService {
         if catalog.space.id != ctx.scope().space_id {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        // Personal and Instance Spaces cannot be archived or closed.
-        if matches!(
-            catalog.space.kind,
-            SpaceKind::Personal | SpaceKind::Instance
-        ) && request.lifecycle != SpaceLifecycle::Active
-        {
+        if !allows_lifecycle(catalog.space.kind, request.lifecycle) {
             return Err(access_denied());
         }
         let mut tx = self.store.write(budget.clone()).await?;
@@ -267,8 +286,7 @@ impl ControlService {
             }
             let identity = pending.identity();
             let result=budget.run(self.catalog.change_lifecycle(budget.context(id.clone()),identity,pending.scope.clone(),pending.lifecycle),CommitEffect::Unknown).await?;
-            result.history.check(&pending.scope)?;
-            if result.space.id!=pending.scope.space_id || result.space.lifecycle!=pending.lifecycle {return Err(invalid(ValidationReason::InvalidState));}
+            if !pending.matches_result(&result.space, &result.history) {return Err(invalid(ValidationReason::InvalidState));}
             let receipt=save_space_receipt(&result)?;
             let mut tx=self.store.write(budget.clone()).await?;
             budget.run(async {
@@ -277,7 +295,7 @@ impl ControlService {
                 if current.state=="committed" {return Ok(());}
                 let op_updated_at = current.updated_at;
                 let current=admission(tx.inner_mut(),&pending.scope.space_id,true).await?;
-                if current.state!="closing" || current.revision!=pending.revision || current.admission_epoch!=pending.epoch {return Err(invalid(ValidationReason::InvalidState));}
+                pending.check_admission(&current)?;
                 let state=if pending.lifecycle==SpaceLifecycle::Active {"active"} else {"archived"};
                 execute!(tx.inner_mut(),"UPDATE space_admission SET state=$1 WHERE space_id=$2","UPDATE v1_control.space_admission SET state=$1 WHERE space_id=$2";state,pending.scope.space_id.as_str())?;
                 let updated_at = op_updated_at.max(self.clock.now_ms()?);

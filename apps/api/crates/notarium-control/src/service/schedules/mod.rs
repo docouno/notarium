@@ -164,13 +164,24 @@ fn scoped_receipt(
         .as_deref()
         .map(FolderId::parse)
         .transpose()?;
-    if !schedule_scope_readable(auth, space, keeper_project.as_ref()) {
+    // Already published snapshots can predate validation of the log binding
+    // at import. Never expose a log under a different historical project.
+    if !schedule_scope_readable(auth, space, keeper_project.as_ref())
+        || value.keeper_log.as_ref().is_some_and(|log| {
+            *log != schedule_log_id(
+                &value.schedule,
+                auth.principal().as_str(),
+                space,
+                keeper_project.as_ref(),
+            )
+        })
+    {
         value.keeper_log = None;
     }
     Ok(value)
 }
 
-fn schedule_log_id(
+pub(crate) fn schedule_log_id(
     schedule: &ScheduleId,
     owner: &str,
     space: &SpaceId,

@@ -1172,6 +1172,52 @@ async fn local_shutdown_does_not_deadlock_with_held_staged_blob_ticket() {
 }
 
 #[tokio::test]
+async fn local_cas_startup_retries_blocked_orphan_before_rotating_session() {
+    let temp = TempDataRoot::new("l2-orphan-retry");
+    let cfg = CanonicalConfig::local_default(sample_installation_id(0x94), temp.data_root());
+    let (store, runtime) = CanonicalRuntime::open(cfg.clone()).await.unwrap();
+    let (scope, epoch) = init_test_space(&store, 0x94).await;
+    let prepared = store
+        .prepare_blob(b"uncommitted local publication")
+        .unwrap();
+    let ticket = store.stage_blob(&scope, epoch, &prepared).await.unwrap();
+    let publication = ticket.publication_id();
+    let blob = temp.data_root().blob(&scope.space_id, publication);
+    let marker = temp.path().join(format!(
+        "blobs/.staging/pub.{}.{publication}.inflight",
+        scope.space_id.as_str()
+    ));
+    let session = fs::read_to_string(&marker).unwrap();
+    assert!(!session.is_empty());
+    drop(ticket);
+    runtime.shutdown().await.unwrap();
+    drop(store);
+
+    // A directory blocks unlink even when the test runs with elevated privileges.
+    let saved = blob.with_extension("saved");
+    fs::rename(&blob, &saved).unwrap();
+    fs::create_dir(&blob).unwrap();
+    let error = CanonicalRuntime::open(cfg.clone())
+        .await
+        .expect_err("orphan cleanup must finish before session rotation");
+    assert!(matches!(error, PortError::Unavailable(_)));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), session);
+    let current: String =
+        sqlx::query_scalar("SELECT open_session_id FROM schema_meta WHERE singleton_id = 1")
+            .fetch_one(&mut temp.open_raw_sqlite().await)
+            .await
+            .unwrap();
+    assert_eq!(current, session);
+
+    fs::remove_dir(&blob).unwrap();
+    fs::rename(&saved, &blob).unwrap();
+    let (_store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    assert!(!blob.exists());
+    assert!(!marker.exists());
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn local_cas_mismatched_sqlite_pair_refuses_open_without_deleting_blobs() {
     use notarium_canonical::BlobBackendConfig;
     use notarium_core::{

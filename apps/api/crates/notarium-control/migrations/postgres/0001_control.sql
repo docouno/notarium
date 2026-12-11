@@ -420,6 +420,10 @@ CREATE TABLE v1_control.mcp_dedup (
     CHECK (coalesce(octet_length(owner),0) + coalesce(octet_length(actor),0) + coalesce(octet_length(request_key),0) <= 2048)
 );
 CREATE INDEX dedup_expiry ON v1_control.mcp_dedup(expires_at);
+CREATE TABLE v1_control.schedule_revision_floor (
+    singleton BIGINT NOT NULL PRIMARY KEY CHECK (singleton=1),
+    retired_revision BIGINT NOT NULL CHECK (retired_revision>=0)
+);
 CREATE TABLE v1_control.agent_schedules (
     schedule_id TEXT COLLATE "C" NOT NULL PRIMARY KEY, owner_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id), space_id TEXT COLLATE "C" NOT NULL,
     project_folder_id TEXT COLLATE "C", title TEXT COLLATE "C" NOT NULL, init_prompt TEXT COLLATE "C" NOT NULL, cron_expr TEXT COLLATE "C" NOT NULL, timezone TEXT COLLATE "C" NOT NULL, approved_role TEXT COLLATE "C" NOT NULL,

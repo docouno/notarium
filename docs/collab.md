@@ -22,7 +22,9 @@ and room settlement. An authenticated
 transport calls `hub.connect` with its `SpaceContext`, the note ID and a
 `CollabSessionAuth`. The latter carries the same registration lease,
 cancellation signal and optional absolute expiry issued by the authentication
-owner. Autonomous agent and keeper edits enter through canonical commands.
+owner. Initial admission reads the room and its history in one snapshot
+within the caller's budget. After handoff, the peer has its own handshake
+timeout. Autonomous agent and keeper edits enter through canonical commands.
 
 Send binary payloads with `CollabPeerSession::send` and read authorized events
 with `recv`, or call `CollabPeerSession::split` to obtain independent

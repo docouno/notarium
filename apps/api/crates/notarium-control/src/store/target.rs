@@ -1206,6 +1206,16 @@ target_tables! {
         ]
         indexes(|r| { validate_index(r.owner.len() + r.actor.len() + r.request_key.len())?; })
     },
+    ScheduleRevisionFloor (ScheduleRevisionFloorRow, "schedule_revision_floor") {
+        cols("singleton,retired_revision", "$1,$2"): [
+            singleton: i64 => num,
+            retired_revision: i64 => num,
+        ]
+        pk(sqlite_order: "singleton", pg_order: "singleton", sqlite_gt: "singleton > $1", pg_gt: "singleton > $1", limit_param: "$2"): [
+            singleton: i64,
+        ]
+        indexes(|_r| { validate_index(8)?; })
+    },
     AgentSchedules (AgentSchedulesRow, "agent_schedules") {
         cols("schedule_id,owner_id,space_id,project_folder_id,title,init_prompt,config_revision,cron_expr,timezone,approved_role,approved_skills,paused_reason,write_class_mask,budgets,misfire_policy,next_slot_utc_ms,deleted_at,revision,created_at,updated_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20"): [
             schedule_id: String => id(ScheduleId),

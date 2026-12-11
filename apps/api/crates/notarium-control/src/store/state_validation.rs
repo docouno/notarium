@@ -1,7 +1,11 @@
 //! Typed account-state payloads have the same import and service invariants.
 use super::values::{closed_json as parse, schedule_timestamp};
-use super::{Transaction, statements::rows, target::TargetRecord};
-use crate::{error::invalid, service::validate_stored_calendar};
+use super::{Transaction, target::TargetRecord};
+use crate::{
+    error::{database_not_committed, invalid},
+    service::{schedule_log_id, validate_stored_calendar},
+};
+use futures_util::TryStreamExt;
 use notarium_core::{
     error::{PortError, ValidationReason},
     ids::*,
@@ -15,21 +19,57 @@ use serde::{Serialize, de::DeserializeOwned};
 /// guard after retention removes the receipt. An exhausted calendar has no
 /// due, and an overdue catch-up may legitimately precede the last edit.
 pub(super) async fn validate_schedule_slots(tx: &mut Transaction) -> Result<(), PortError> {
-    let conflict = rows!(
-        tx,
-        (i64,),
-        fetch_optional,
-        "SELECT CAST(1 AS BIGINT) FROM agent_schedules s
-         JOIN agent_schedule_runs r ON r.schedule_id=s.schedule_id
-         WHERE s.deleted_at IS NULL AND (s.revision=s.config_revision
-             OR r.slot_utc_ms>s.updated_at OR r.slot_utc_ms>=s.next_slot_utc_ms) LIMIT 1",
-        "SELECT CAST(1 AS BIGINT) FROM v1_control.agent_schedules s
-         JOIN v1_control.agent_schedule_runs r ON r.schedule_id=s.schedule_id
-         WHERE s.deleted_at IS NULL AND (s.revision=s.config_revision
-             OR r.slot_utc_ms>s.updated_at OR r.slot_utc_ms>=s.next_slot_utc_ms) LIMIT 1";
-    )?;
-    if conflict.is_some() {
-        return Err(invalid(ValidationReason::InvalidState));
+    #[derive(sqlx::FromRow)]
+    struct Run {
+        schedule_id: String,
+        owner_id: String,
+        space_id: String,
+        keeper_log_id: Option<String>,
+        keeper_project_folder_id: Option<String>,
+        slot_conflict: bool,
+    }
+
+    // Stream one join, including tombstones whose audit is still readable.
+    // The owner and Space are immutable. The project belongs to the run.
+    let mut runs = match tx {
+        Transaction::Sqlite(conn) => sqlx::query_as::<_, Run>(
+            "SELECT s.schedule_id,s.owner_id,s.space_id,r.keeper_log_id,r.keeper_project_folder_id,
+                s.deleted_at IS NULL AND (s.revision=s.config_revision OR r.slot_utc_ms>s.updated_at
+                    OR (s.next_slot_utc_ms IS NOT NULL AND r.slot_utc_ms>=s.next_slot_utc_ms)) AS slot_conflict
+             FROM agent_schedules s JOIN agent_schedule_runs r ON r.schedule_id=s.schedule_id",
+        )
+        .fetch(&mut **conn),
+        Transaction::Postgres(conn) => sqlx::query_as::<_, Run>(
+            "SELECT s.schedule_id,s.owner_id,s.space_id,r.keeper_log_id,r.keeper_project_folder_id,
+                s.deleted_at IS NULL AND (s.revision=s.config_revision OR r.slot_utc_ms>s.updated_at
+                    OR (s.next_slot_utc_ms IS NOT NULL AND r.slot_utc_ms>=s.next_slot_utc_ms)) AS slot_conflict
+             FROM v1_control.agent_schedules s JOIN v1_control.agent_schedule_runs r ON r.schedule_id=s.schedule_id",
+        )
+        .fetch(&mut **conn),
+    };
+    while let Some(run) = runs.try_next().await.map_err(database_not_committed)? {
+        tokio::task::consume_budget().await;
+        if run.slot_conflict {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        let Some(log) = run.keeper_log_id else {
+            // Historical runs without logs have no project binding.
+            continue;
+        };
+        let project = run
+            .keeper_project_folder_id
+            .as_deref()
+            .map(FolderId::parse)
+            .transpose()?;
+        let expected = schedule_log_id(
+            &ScheduleId::parse(&run.schedule_id)?,
+            &run.owner_id,
+            &SpaceId::parse(&run.space_id)?,
+            project.as_ref(),
+        );
+        if log != expected.as_str() {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
     }
     Ok(())
 }

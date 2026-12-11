@@ -533,6 +533,7 @@ impl CollabHub {
         note: NoteId,
         auth: CollabSessionAuth,
     ) -> Result<CollabPeerSession, PortError> {
+        let started = Instant::now();
         if self.0.accept_closed.is_cancelled() {
             return Err(operation_error(
                 b"collab_hub_shutting_down",
@@ -569,7 +570,10 @@ impl CollabHub {
             },
         );
         guard.attach_hub_registration(Arc::downgrade(&self.0), id);
-        tokio::select! {
+        // Room facts verify the history incarnation in the same SQL snapshot.
+        let mut admission = ctx.budget.clone();
+        admission.remaining = admission.remaining.saturating_sub(started.elapsed());
+        let facts = tokio::select! {
             biased;
             () = self.0.accept_closed.cancelled() => {
                 return Err(operation_error(
@@ -578,12 +582,27 @@ impl CollabHub {
                 ));
             }
             () = guard.stopped().cancelled() => return Err(DomainError::AccessDenied.into()),
-            admission = self.0.initial_admission(&ctx, &note) => admission?,
+            facts = self.0.store.read_room_resource_facts(Some(&admission), ctx.scope(), &note) => facts?,
         };
         guard.check().map_err(|_| DomainError::AccessDenied)?;
-        let deadline = Instant::now() + self.0.config.handshake_timeout;
+        let taint = ctx.auth().check_read(&facts)?;
+        if facts.class != DocClass::UserDoc {
+            taint.discard();
+            return Err(DomainError::validation(ValidationReason::ClassMismatch).into());
+        }
         let (session, outbound, ingress) =
             CollabPeerSession::pair(self.0.store.clone(), ctx.clone(), note.clone(), guard);
+        // The caller owns admission until handoff. The peer has its own lifetime.
+        if ctx.budget.cancellation.is_cancelled() {
+            taint.discard();
+            return Err(cancelled_error(b"collab_connect"));
+        }
+        if started.elapsed() >= ctx.budget.remaining {
+            taint.discard();
+            return Err(deadline_error(b"collab_connect"));
+        }
+        taint.commit(ctx.auth());
+        let deadline = Instant::now() + self.0.config.handshake_timeout;
         tokio::spawn(serve_peer(
             Arc::downgrade(&self.0),
             registration,
@@ -1445,25 +1464,6 @@ impl HubInner {
             }
         }
         affected
-    }
-
-    async fn initial_admission(&self, ctx: &SpaceContext, note: &NoteId) -> Result<(), PortError> {
-        let current = self
-            .store
-            .read_current_history_scope(Some(&ctx.budget), &ctx.scope().space_id)
-            .await?;
-        ctx.check_current(&current)?;
-        let facts = self
-            .store
-            .read_room_resource_facts(Some(&ctx.budget), &current, note)
-            .await?;
-        let taint = ctx.auth().check_read(&facts)?;
-        if facts.class != DocClass::UserDoc {
-            taint.discard();
-            return Err(DomainError::validation(ValidationReason::ClassMismatch).into());
-        }
-        taint.commit(ctx.auth());
-        Ok(())
     }
 
     fn clear_unsettled(&self, scope: &HistoryScope, note: &NoteId) {

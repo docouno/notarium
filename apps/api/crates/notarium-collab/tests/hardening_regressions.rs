@@ -1344,6 +1344,68 @@ async fn room_error_exit_drains_buffered_intercept_and_shutdown_reports_stop_tim
 }
 
 #[tokio::test]
+async fn connect_budget_ends_at_peer_handoff() {
+    use std::sync::atomic::AtomicBool;
+
+    const LIMIT: Duration = Duration::from_millis(50);
+    struct EndCallOnRecheck {
+        checked: AtomicBool,
+        cancel: Option<Cancellation>,
+    }
+    impl RevocationLease for EndCallOnRecheck {
+        fn check(&self) -> Result<(), PortError> {
+            if self.checked.swap(true, Ordering::Relaxed) {
+                // Finish the call budget synchronously after the SQL read.
+                if let Some(token) = &self.cancel {
+                    token.cancel();
+                } else {
+                    std::thread::sleep(LIMIT);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut cfg = fast_config();
+    cfg.max_total_peers = 1;
+    let (_root, store, runtime, hub, owner) = open_sqlite_env("connect-budget", cfg).await;
+    let note = create_note(&store, &owner, 1, "Initial text.\n", None)
+        .await
+        .note;
+    for cancel in [true, false] {
+        let mut ctx = owner.clone();
+        ctx.budget = budget();
+        if !cancel {
+            ctx.budget.remaining = LIMIT;
+        }
+        let lease = EndCallOnRecheck {
+            checked: AtomicBool::new(false),
+            cancel: cancel.then(|| ctx.budget.cancellation.clone()),
+        };
+        let auth = CollabSessionAuth::new(Box::new(lease), Cancellation::default(), None);
+        let result = hub.connect(ctx, note.clone(), auth).await;
+        match (cancel, result) {
+            (true, Err(PortError::Cancelled(f))) | (false, Err(PortError::DeadlineExceeded(f))) => {
+                assert_eq!(f.effect(), CommitEffect::NotCommitted);
+            }
+            _ => panic!("connect must stop before handing off an expired or cancelled call"),
+        }
+    }
+
+    // Both failed attempts released the sole permit. Cancelling after a
+    // successful handoff must leave the registered peer free to handshake.
+    let mut peer = Client::new(open(&hub, &owner, &note).await, 901);
+    owner.budget.cancellation.cancel();
+    peer.ready(LineageHello::Fresh).await;
+    peer.sync().await;
+    assert_eq!(peer.text(), "Initial text.\n");
+    drop(peer);
+    hub.shutdown(&budget()).await.unwrap();
+    drop(hub);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn search_indexing_principal_rejected_and_local_capacity_caps_enforced() {
     let mut cfg = fast_config();
     cfg.max_total_peers = 3;

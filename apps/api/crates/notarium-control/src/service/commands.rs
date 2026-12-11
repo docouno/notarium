@@ -1,4 +1,5 @@
 use super::{
+    authority::next,
     lifecycle::{PendingLifecycle, ResultOperation},
     provisioning::{PendingSpace, personal_space_operation_id},
     spaces::CreatedSpace,
@@ -37,6 +38,9 @@ pub(crate) fn validate_command_operation_ref(
     let operation = match row.target.as_str() {
         "create-space" => {
             let saved = closed_json::<SavedResult<CreatedSpace>>(result()?)?;
+            if !saved.events.is_empty() {
+                return Err(invalid_state());
+            }
             if let Some(payload) = payload {
                 closed_json::<PendingSpace>(payload)?.check_command(
                     row,
@@ -54,7 +58,15 @@ pub(crate) fn validate_command_operation_ref(
             saved.value.operation
         }
         "create-account" => {
-            let account = closed_json::<SavedResult<AccountInfo>>(result()?)?.value;
+            let saved = closed_json::<SavedResult<AccountInfo>>(result()?)?;
+            let account = saved.value;
+            if !saved.events.is_empty()
+                || account.revision != ControlRevision::ZERO
+                || account.is_admin
+                || account.disabled
+            {
+                return Err(invalid_state());
+            }
             let space = account.personal_space.as_ref().ok_or_else(invalid_state)?;
             if let Some(payload) = payload {
                 closed_json::<PendingSpace>(payload)?.check_command(
@@ -68,7 +80,12 @@ pub(crate) fn validate_command_operation_ref(
         _ if row.operation_id.is_none() => return Ok(()),
         _ => return Err(invalid_state()),
     };
-    if row.operation_id.as_deref() != Some(operation.as_str()) || row.result_revision.is_none() {
+    if row.operation_id.as_deref() != Some(operation.as_str())
+        || row.state != "committed"
+        || row.owner != row.actor
+        || CommandKey::parse(&row.command_key).is_err()
+        || row.result_revision != Some(next(row.expected)?)
+    {
         return Err(invalid_state());
     }
     Ok(())
@@ -132,6 +149,7 @@ impl Command {
             if !self.matches(&row) {
                 return Err(DomainError::IdempotencyKeyReused.into());
             }
+            validate_command_operation_ref(&row, None)?;
             let result = serde_json::from_str(
                 row.safe_result
                     .as_deref()

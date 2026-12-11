@@ -80,7 +80,10 @@ receipt must match the target Space and, for lifecycle changes, its history
 incarnation. Older receipts may omit the slug. At finish, a streaming join
 checks the operation ID, kind, Space and command identity, including the
 derived personal Space identity for account creation. Either side may arrive
-first on separate pages. Refresh-rotation
+first on separate pages. An unfinished operation needs the corresponding
+pending or closing Space admission so startup can resume it. Calls referencing
+episodes and retrievals referencing calls must have the same owner as their
+parent. Refresh-rotation
 references are checked at commit so primary-key export order can be restored
 without loading the corpus into memory. Settled provider calls and terminal
 schedule runs require completion timestamps. Unfinished rows omit them.
@@ -105,6 +108,8 @@ import and receipt projection: whole UTC seconds within the core Timestamp range
 For a live or paused schedule with retained runs, the revision must reflect
 issuance and the last update must cover all issued slots. A saved next slot
 must be strictly later than every retained run, even when it is overdue.
+Keeper log IDs are checked against the owner, Space and project of the
+original run. Inspection hides inconsistent log IDs in older snapshots.
 
 Target export pins a real read transaction and returns keyset pages of at most
 200 records, bounded to 8 MiB including record envelopes. The source snapshot
@@ -758,6 +763,11 @@ calculation and validation share the same civil-time rules. A nonexistent local
 time is skipped and a repeated local time maps to its earlier UTC instant.
 Trusted scheduling reads floor sub-millisecond timestamps to whole milliseconds.
 Soft-deleting a schedule clears both `title` and `init_prompt` on the tombstone row.
+Retention records the highest revision of all removed schedules in one
+`schedule_revision_floor` row in the same transaction. New schedules start
+both revisions above that value. This lets a client reuse an ID after cleanup
+without inheriting a stale revocation, even if the registry is still running.
+Clients use the returned revisions for later updates.
 
 Run limits default to 25 steps, 100,000 tokens and 300 seconds. The composition sets
 `ControlConfig.schedule_limits` within hard ceilings of 1,000 steps, 10,000,000 tokens

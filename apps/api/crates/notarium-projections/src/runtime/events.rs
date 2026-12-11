@@ -10,7 +10,7 @@ use notarium_canonical::{
 };
 use notarium_core::{
     DomainError,
-    auth::{ChatAudience, SpaceKind, SpaceLifecycle},
+    auth::{ChatAudience, PendingTaint, SpaceKind, SpaceLifecycle},
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{NoteId, ProjectionGeneration, SpaceSeq},
@@ -459,6 +459,7 @@ impl EventStream {
                 let Some(verified) = result? else {
                     continue;
                 };
+                verified.change_taint.commit(self.ctx.auth());
                 let seq = verified.seq;
                 let kind = verified.kind;
                 // Only sequential Change / Resync events certify that all changes up to `seq`
@@ -941,8 +942,15 @@ struct EventDelivery<'engine> {
     seq: SpaceSeq,
     floor: SpaceSeq,
     kind: SpaceEventKind,
-    _permit: Option<LiveReadPermit>,
+    permit: LiveReadPermit,
+    change_taint: PendingTaint,
     _admission: DeliveryGuard<'engine>,
+}
+
+impl EventDelivery<'_> {
+    fn discard(self) {
+        self.change_taint.discard();
+    }
 }
 
 enum PendingEvent {
@@ -988,6 +996,53 @@ impl PendingCommandRefresh {
 }
 
 async fn pending_delivery<'engine>(
+    engine: &'engine ProjectionEngine,
+    ctx: &SpaceContext,
+    generation: ProjectionGeneration,
+    delivered: SpaceSeq,
+    pending: &mut PendingEvent,
+) -> Result<Option<EventDelivery<'engine>>, PortError> {
+    loop {
+        let Some(delivery) = prepare_delivery(engine, ctx, generation, delivered, pending).await?
+        else {
+            return Ok(None);
+        };
+        if matches!(delivery.kind, SpaceEventKind::ResyncRequired) {
+            // A redaction can raise the live floor without replacing the lookup.
+            // Only initial sync and recovery promise a specific projected cut.
+            // An external transport cursor may still be ahead of projection.
+            let through = match pending {
+                PendingEvent::Initial(seq) | PendingEvent::RecoveryReady(seq) => *seq,
+                _ => SpaceSeq::ZERO,
+            };
+            let required = through.max(delivery.permit.required_erasure_seq());
+            if admitted_seq(engine, ctx.scope()).is_none_or(|seq| seq < required) {
+                // Release both gates before waiting. Recompute the event and
+                // its authority under the original receive deadline.
+                delivery.discard();
+                let cut = engine
+                    .wait_for_cut(ctx.scope(), required, &ctx.budget, ctx.budget.remaining)
+                    .await?;
+                if cut.cut.generation != generation {
+                    return Ok(None);
+                }
+                continue;
+            }
+        }
+        if matches!(
+            delivery.kind,
+            SpaceEventKind::Lifecycle(SpaceLifecycle::Closing | SpaceLifecycle::Archived)
+        ) && delivery.permit.space().lifecycle != SpaceLifecycle::Active
+        {
+            can_view_lifecycle_entry(ctx, &delivery.permit)?;
+        } else {
+            authorize_entry(ctx, &delivery.permit)?;
+        }
+        return Ok(Some(delivery));
+    }
+}
+
+async fn prepare_delivery<'engine>(
     engine: &'engine ProjectionEngine,
     ctx: &SpaceContext,
     generation: ProjectionGeneration,
@@ -1152,7 +1207,7 @@ async fn space_delivery<'engine>(
             return Ok(None);
         }
 
-        let mut pending_change_taint: Option<notarium_core::auth::PendingTaint> = None;
+        let mut pending_change_taint = PendingTaint::CLEAN;
         let kind = if let SpaceEventKind::Changed(change) = &event.kind {
             let floor = engine.erasure_floor(&event.scope);
             if event.seq <= floor {
@@ -1194,14 +1249,14 @@ async fn space_delivery<'engine>(
                         continue;
                     }
                     if can_confirm_change_at_current_head(ctx, &permit, &change)? {
-                        pending_change_taint = Some(change_taint);
+                        pending_change_taint = change_taint;
                         SpaceEventKind::ResyncRequired
                     } else {
                         change_taint.discard();
                         return Ok(None);
                     }
                 } else {
-                    pending_change_taint = Some(change_taint);
+                    pending_change_taint = change_taint;
                     SpaceEventKind::Changed(change)
                 }
             }
@@ -1257,24 +1312,9 @@ async fn space_delivery<'engine>(
             event.kind.clone()
         };
         let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation)) else {
-            if let Some(change_taint) = pending_change_taint.take() {
-                change_taint.discard();
-            }
+            pending_change_taint.discard();
             continue;
         };
-        // Only record cross-space/secret branch taint once the full event is admitted.
-        if lifecycle_closing {
-            if permit.space().lifecycle == SpaceLifecycle::Active {
-                authorize_entry(ctx, &permit)?;
-            } else {
-                can_view_lifecycle_entry(ctx, &permit)?;
-            }
-        } else {
-            authorize_entry(ctx, &permit)?;
-        }
-        if let Some(change_taint) = pending_change_taint.take() {
-            change_taint.commit(ctx.auth());
-        }
         let seq = if matches!(kind, SpaceEventKind::Lifecycle(_) | SpaceEventKind::Job(_))
             && !has_full_space_access(ctx)
         {
@@ -1286,7 +1326,8 @@ async fn space_delivery<'engine>(
             seq,
             floor: event.seq,
             kind,
-            _permit: Some(permit),
+            permit,
+            change_taint: pending_change_taint,
             _admission: admission,
         }));
     }
@@ -1310,7 +1351,6 @@ async fn transport_refresh<'engine>(
         let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation)) else {
             continue;
         };
-        authorize_entry(ctx, &permit)?;
         // A transport notification may lead projection. Refreshing at a newer
         // canonical cursor would suppress the delivery when its cut catches up.
         let projected = admitted_seq(engine, ctx.scope()).unwrap_or(delivered);
@@ -1328,7 +1368,8 @@ async fn transport_refresh<'engine>(
             seq,
             floor,
             kind: SpaceEventKind::ResyncRequired,
-            _permit: Some(permit),
+            permit,
+            change_taint: PendingTaint::CLEAN,
             _admission: admission,
         }));
     }
@@ -1364,18 +1405,12 @@ async fn direct_refresh<'engine>(
         let Ok(admission) = engine.admit_delivery(DeliveryAdmission::Generation(generation)) else {
             continue;
         };
-        if ready_through.is_some_and(|through| {
-            let required = through.max(permit.required_erasure_seq());
-            admitted_seq(engine, ctx.scope()).is_none_or(|projected| projected < required)
-        }) {
-            continue;
-        }
-        authorize_entry(ctx, &permit)?;
         return Ok(Some(EventDelivery {
             seq,
             floor: floor.max(seq),
             kind: SpaceEventKind::ResyncRequired,
-            _permit: Some(permit),
+            permit,
+            change_taint: PendingTaint::CLEAN,
             _admission: admission,
         }));
     }
@@ -1435,13 +1470,12 @@ async fn command_refresh<'engine>(
                 change_taint.discard();
                 continue;
             };
-            authorize_entry(ctx, &permit)?;
-            change_taint.commit(ctx.auth());
             return Ok(Some(EventDelivery {
                 seq: command.range.last_seq,
                 floor: command.range.last_seq,
                 kind: SpaceEventKind::ResyncRequired,
-                _permit: Some(permit),
+                permit,
+                change_taint,
                 _admission: admission,
             }));
         }
@@ -1624,12 +1658,12 @@ async fn board_delivery<'engine>(
                             return Ok(None);
                         }
                         let kind = SpaceEventKind::Board(delta);
-                        authorize_entry(ctx, &permit)?;
                         return Ok(Some(EventDelivery {
                             seq: notice.seq,
                             floor: notice.seq,
                             kind,
-                            _permit: Some(permit),
+                            permit,
+                            change_taint: PendingTaint::CLEAN,
                             _admission: admission,
                         }));
                     }
@@ -1639,12 +1673,12 @@ async fn board_delivery<'engine>(
                         else {
                             continue;
                         };
-                        authorize_entry(ctx, &permit)?;
                         return Ok(Some(EventDelivery {
                             seq: notice.seq,
                             floor: notice.seq,
                             kind: SpaceEventKind::ResyncRequired,
-                            _permit: Some(permit),
+                            permit,
+                            change_taint: PendingTaint::CLEAN,
                             _admission: admission,
                         }));
                     }
@@ -1711,12 +1745,12 @@ async fn board_delivery<'engine>(
                 }
                 _ => SpaceEventKind::ResyncRequired,
             };
-            authorize_entry(ctx, &permit)?;
             return Ok(Some(EventDelivery {
                 seq: notice.seq,
                 floor: notice.seq,
                 kind,
-                _permit: Some(permit),
+                permit,
+                change_taint: PendingTaint::CLEAN,
                 _admission: admission,
             }));
         }
@@ -1788,12 +1822,12 @@ async fn board_delivery<'engine>(
         else {
             continue;
         };
-        authorize_entry(ctx, &permit)?;
         return Ok(Some(EventDelivery {
             seq: notice.seq,
             floor: notice.seq,
             kind: SpaceEventKind::ResyncRequired,
-            _permit: Some(permit),
+            permit,
+            change_taint: PendingTaint::CLEAN,
             _admission: admission,
         }));
     }

@@ -648,6 +648,8 @@ fn separator_after(text: &str, eol: &str) -> &'static str {
         (2.., _) => "",
         (1, "\r\n") => "\r\n",
         (1, "\r") => "\r",
+        // Keep a trailing CR and the blank line's LF from merging into one CRLF.
+        (1, "\n") if text.ends_with('\r') => " \n",
         (1, _) => "\n",
         (0, "\r\n") => "\r\n\r\n",
         (0, "\r") => "\r\r",
