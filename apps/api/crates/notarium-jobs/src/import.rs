@@ -147,9 +147,38 @@ pub(crate) fn prepare_import(
 ) -> Result<(), PreflightError> {
     limits.check()?;
     check_cancelled(cancellation)?;
-    let source = RangeSource::new(source)
-        .map_err(|_| zip_error(cancellation))?
+    let source = RangeSource::new(source);
+    check_cancelled(cancellation)?;
+    let mut source = source
+        .map_err(io_error)?
         .with_cancellation(cancellation.clone());
+    let result = index_zip(
+        &mut source,
+        path,
+        scope,
+        job,
+        source_digest,
+        limits,
+        cancellation,
+    );
+    // ZIP readers can translate a raw file error into a format or CRC
+    // failure. Only reject input if the materialized file was readable.
+    check_cancelled(cancellation)?;
+    if let Some(kind) = source.source_error() {
+        return Err(io_error(kind.into()).into());
+    }
+    result
+}
+
+fn index_zip(
+    source: impl Read + Seek,
+    path: &Path,
+    scope: &HistoryScope,
+    job: &JobId,
+    source_digest: ContentDigest,
+    limits: ImportLimits,
+    cancellation: &Cancellation,
+) -> Result<(), PreflightError> {
     let opened = open_zip(
         source,
         ZipLimits {
@@ -158,8 +187,6 @@ pub(crate) fn prepare_import(
             entries: limits.entries,
         },
     );
-    // The layout parser maps I/O failures to InvalidArchive. A stopped
-    // attempt must not reject the input or create a plan.
     check_cancelled(cancellation)?;
     let (mut zip, _) = opened?;
     let mut plan = create_plan(
@@ -174,7 +201,9 @@ pub(crate) fn prepare_import(
     let mut remaining_entries = limits.entries;
     for index in 0..zip.len() {
         check_cancelled(cancellation)?;
-        let mut entry = zip.by_index(index).map_err(|_| zip_error(cancellation))?;
+        let mut entry = zip
+            .by_index(index)
+            .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
         let name = std::str::from_utf8(entry.name_raw())
             .map_err(|_| invalid(ValidationReason::InvalidUtf8))?;
         if entry
@@ -466,12 +495,6 @@ fn use_entry(remaining: &mut usize) -> Result<(), PortError> {
     Ok(())
 }
 
-fn zip_error(cancellation: &Cancellation) -> PortError {
-    check_cancelled(cancellation)
-        .err()
-        .unwrap_or_else(|| invalid(ValidationReason::InvalidArchive))
-}
-
 fn read_carrier(
     reader: &mut impl Read,
     declared: u64,
@@ -486,7 +509,7 @@ fn read_carrier(
             ((limit + 1).saturating_sub(bytes.len() as u64)).min(buffer.len() as u64) as usize;
         let read = reader
             .read(&mut buffer[..max_read])
-            .map_err(|_| zip_error(cancellation))?;
+            .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
         if read == 0 {
             break;
         }
@@ -693,7 +716,7 @@ fn plan_error(error: rusqlite::Error) -> PortError {
 }
 
 fn io_error(error: std::io::Error) -> PortError {
-    codec::internal_not_committed("archive_plan_io", error.kind().to_string())
+    codec::internal_not_committed("archive_import_io", error.kind().to_string())
 }
 
 #[cfg(test)]
@@ -762,6 +785,139 @@ mod tests {
             &Cancellation::default(),
         )
         .map_err(|failure| failure.error)
+    }
+
+    #[tokio::test]
+    async fn materialized_source_faults_allow_retry_with_the_same_locator() {
+        use notarium_core::{epoch::DataRoot, error::CommitEffect, ids::InstallationId};
+        use std::io::{self, ErrorKind, SeekFrom};
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Fault {
+            Seek(SeekFrom),
+            Read(u64),
+            Eof(u64),
+            Interrupt(u64),
+        }
+
+        struct FaultOnce {
+            file: File,
+            fault: Option<Fault>,
+        }
+
+        impl Seek for FaultOnce {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                if self.fault == Some(Fault::Seek(pos)) {
+                    self.fault = None;
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                self.file.seek(pos)
+            }
+        }
+
+        impl Read for FaultOnce {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let at = self.file.stream_position()?;
+                if self.fault == Some(Fault::Read(at)) {
+                    self.fault = None;
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                if self.fault == Some(Fault::Interrupt(at)) {
+                    self.fault = None;
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                if self.fault == Some(Fault::Eof(at)) {
+                    self.fault = None;
+                    return Ok(0);
+                }
+                self.file.read(buf)
+            }
+        }
+
+        let root = Scratch::new();
+        let storage = ArchiveStorage::local(
+            &DataRoot::new(root.0.clone()),
+            InstallationId::from_bytes([4; 16]),
+        )
+        .unwrap();
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([1; 16]),
+            incarnation: HistoryIncarnation::from_bytes([2; 16]),
+        };
+        let job = JobId::from_bytes([3; 16]);
+        let cancel = Cancellation::default();
+        let bytes = zip(&[("a.md", "# A"), ("b.md", "# B"), ("c.md", "# C")]);
+        let limits = ImportLimits::default();
+        let source = storage
+            .stage_source(
+                &scope,
+                bytes.as_slice(),
+                limits.compressed_bytes,
+                &cancel,
+                |_, _| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        let (_, spans) = open_zip(
+            Cursor::new(&bytes),
+            ZipLimits {
+                bytes: limits.compressed_bytes,
+                metadata_bytes: MIB,
+                entries: 3,
+            },
+        )
+        .unwrap();
+        for fault in [
+            Some(Fault::Seek(SeekFrom::End(0))),
+            Some(Fault::Seek(SeekFrom::Start(0))),
+            Some(Fault::Read(0)),
+            Some(Fault::Read(spans[0].offset)),
+            Some(Fault::Seek(SeekFrom::Start(spans[1].offset))),
+            Some(Fault::Read(spans[2].offset)),
+            Some(Fault::Eof(spans[2].offset)),
+            Some(Fault::Interrupt(0)),
+            None,
+        ] {
+            let scratch = storage.scratch().unwrap();
+            let file = storage
+                .materialize(&source, &scratch, "source.zip", &cancel)
+                .await
+                .unwrap()
+                .into_std()
+                .await;
+            let mut reader = FaultOnce { file, fault };
+            let path = scratch.file("plan.sqlite");
+            let result = prepare_import(
+                &mut reader,
+                &path,
+                &scope,
+                &job,
+                source.digest,
+                limits,
+                &cancel,
+            );
+            assert!(reader.fault.is_none(), "fault not exercised: {fault:?}");
+            if matches!(fault, None | Some(Fault::Interrupt(_))) {
+                result.unwrap();
+                validate_plan(&path, &scope, &job, source.digest, 3).unwrap();
+                continue;
+            }
+            assert!(
+                matches!(result.unwrap_err().outcome(),
+                    Err(PortError::Internal(error)) if error.effect() == CommitEffect::NotCommitted
+                ),
+                "{fault:?}"
+            );
+            // An error in a later payload must roll back earlier entries too.
+            if path.exists() {
+                let db =
+                    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+                let count: i64 = db
+                    .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(count, 0, "{fault:?}");
+            }
+        }
     }
 
     #[test]
@@ -1262,6 +1418,11 @@ mod tests {
             );
         }
         for (name, bytes) in [
+            ("truncated", {
+                let mut bytes = zip(&[("first.md", "# A")]);
+                bytes.pop();
+                bytes
+            }),
             ("header", {
                 let mut bytes = zip(&[("first.md", "# A")]);
                 bytes[30] ^= 1;

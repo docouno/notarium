@@ -52,6 +52,28 @@ impl RevocationLease for LiveRegistration {
     }
 }
 
+async fn archive_space(store: &CanonicalStore) -> (PrincipalId, HistoryScope) {
+    let owner = sample_principal_id(239);
+    let scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(239),
+            incarnation: sample_incarnation(239),
+            root_folder_id: sample_folder_id(239),
+            slug: "original-lease".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            // A new Space can start at zero even though the first job
+            // lease it grants already has a positive epoch.
+            active_epoch: LeaseEpoch::ZERO,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    (owner, scope)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_commit_rechecks_the_original_lease_at_admission() {
     let fixtures = StorageTestFixtures::load_required();
@@ -67,24 +89,7 @@ async fn archive_commit_rechecks_the_original_lease_at_admission() {
             "SQLite"
         };
         let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
-        let owner = sample_principal_id(239);
-        let scope = store
-            .create_space(CreateSpaceSpec {
-                space_id: sample_space_id(239),
-                incarnation: sample_incarnation(239),
-                root_folder_id: sample_folder_id(239),
-                slug: "original-lease".into(),
-                kind: SpaceKind::Personal,
-                owner: owner.clone(),
-                // A new Space can start at zero even though the first job
-                // lease it grants already has a positive epoch.
-                active_epoch: LeaseEpoch::ZERO,
-                initial_last_seq: SpaceSeq::ZERO,
-                created_at: None,
-            })
-            .await
-            .unwrap()
-            .scope;
+        let (owner, scope) = archive_space(&store).await;
         let ctx = || owner_ctx(&scope, owner.clone());
         let namespace = ContentDigest::from_bytes([42; 32]);
         let expired = ArtifactId::from_bytes([17; 16]);
@@ -518,6 +523,169 @@ async fn archive_commit_rechecks_the_original_lease_at_admission() {
             .unwrap();
         assert_eq!(taken.job.id, pending.id);
         assert_eq!(taken.attempts, 1);
+        runtime.shutdown().await.unwrap();
+    }
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn archive_cleanup_continues_across_unreadable_registry_keys() {
+    use notarium_canonical::{
+        codec::encode_msgpack,
+        peers::{archive_export::StoredExport, archive_import::ArchiveObject},
+    };
+    use sqlx::{AssertSqlSafe, Connection};
+
+    let fixtures = StorageTestFixtures::load_required();
+    let local = TempDataRoot::new("archive-cleanup-keys");
+    let schema = fixtures.fresh_pg_schema();
+    let installation = sample_installation_id(240);
+    let sqlite = CanonicalConfig::local_default(installation.clone(), local.data_root());
+    let pg = fixtures.open_pg_s3_config(installation, &schema).await;
+    for (config, cloud) in [(sqlite, false), (pg, true)] {
+        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+        let (owner, scope) = archive_space(&store).await;
+        let job = store
+            .create_job(
+                owner_ctx(&scope, owner.clone()),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    ContentJobKind::ExportSpace { encrypted: false },
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+        let namespace = ContentDigest::from_bytes([32; 32]);
+        let id = |n| ArtifactId::from_bytes([n; 16]);
+
+        // Damage the first and last row, the page boundary and a whole page.
+        // PostgreSQL guarantees UTF-8 so use an invalid but readable ID there.
+        macro_rules! seed {
+            ($db:expr) => {{
+                let mut tx = $db.begin().await.unwrap();
+                for n in 1..=35 {
+                    let key = match n {
+                        1 | 16..=32 | 35 if cloud => "'!' || $2",
+                        18 => "CAST($2 AS BLOB)",
+                        1 | 16 | 19..=32 | 35 => "CAST(X'FF' || $2 AS TEXT)",
+                        _ => "$2",
+                    };
+                    let time = if !cloud && n == 17 { "$3 + 0.5" } else { "$3" };
+                    let artifact = id(n);
+                    let descriptor = StoredExport {
+                        object: ArchiveObject {
+                            installation: store.installation_id().clone(),
+                            namespace,
+                            scope: scope.clone(),
+                            id: artifact.clone(),
+                            kind: ArchiveObjectKind::Export,
+                            digest: ContentDigest::from_bytes([n; 32]),
+                            bytes: 1,
+                            segments: Vec::new(),
+                        },
+                        chat_taint_mask: 0,
+                    };
+                    sqlx::query(AssertSqlSafe(format!(
+                        "INSERT INTO archive_artifacts(space_id,artifact_id,expires_at_ms,object_namespace,
+                              job_id,privacy_generation,object_msgpack)
+                         VALUES($1,{key},{time},$4,$5,0,$6)"
+                    )))
+                    .bind(scope.space_id.as_str())
+                    .bind(artifact.as_str())
+                    .bind(i64::from(n))
+                    .bind(namespace.as_bytes().as_slice())
+                    .bind(job.id.as_str())
+                    .bind(encode_msgpack(&descriptor).unwrap())
+                    .execute(&mut *tx).await.unwrap();
+                    sqlx::query(AssertSqlSafe(format!(
+                        "INSERT INTO archive_uploads(space_id,artifact_id,created_at_ms,object_namespace,
+                              history_incarnation,object_kind,object_bytes,state,source_deadline_ms,source_owner)
+                         VALUES($1,{key},{time},$4,$5,'input',1,'pending',0,$6)"
+                    )))
+                    .bind(scope.space_id.as_str())
+                    .bind(artifact.as_str())
+                    .bind(i64::from(n))
+                    .bind(namespace.as_bytes().as_slice())
+                    .bind(scope.incarnation.as_bytes().as_slice())
+                    .bind(owner.as_str())
+                    .execute(&mut *tx).await.unwrap();
+                }
+                tx.commit().await.unwrap();
+            }};
+        }
+        if cloud {
+            let mut db = fixtures.open_raw_pg().await;
+            sqlx::query(AssertSqlSafe(format!("SET search_path TO \"{schema}\"")))
+                .execute(&mut db)
+                .await
+                .unwrap();
+            seed!(db);
+        } else {
+            let mut db = local.open_raw_sqlite().await;
+            seed!(db);
+            assert_eq!(
+                sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+                    .fetch_one(&mut db)
+                    .await
+                    .unwrap(),
+                "ok"
+            );
+        }
+
+        // A second sweep should encounter all 19 damaged rows, and only those.
+        for pages in [
+            vec![(16, 2..16), (16, 0..0), (3, 33..35)],
+            vec![(16, 0..0), (3, 0..0)],
+        ] {
+            let mut exports = None;
+            let mut uploads = None;
+            for (size, valid) in pages {
+                let expected = valid.map(id).collect::<Vec<_>>();
+                let expired = store
+                    .expired_export_objects(&make_budget(), namespace, exports.as_ref())
+                    .await
+                    .unwrap();
+                assert_eq!(expired.len(), size);
+                let mut retired = Vec::new();
+                for (cursor, descriptor) in expired {
+                    assert!(exports.as_ref().is_none_or(|last| last < &cursor));
+                    exports = Some(cursor);
+                    if let Ok(descriptor) = descriptor {
+                        store
+                            .forget_expired_export(&make_budget(), &descriptor)
+                            .await
+                            .unwrap();
+                        retired.push(descriptor.object.id);
+                    }
+                }
+                assert_eq!(retired, expected);
+                let page = store
+                    .take_abandoned_archive_uploads(&make_budget(), namespace, uploads.as_ref())
+                    .await
+                    .unwrap();
+                assert!(page.failure.is_some());
+                assert_eq!(page.next.is_some(), size == 16);
+                uploads = page.next;
+                let mut retired = Vec::new();
+                for upload in page.uploads {
+                    retired.push(upload.id.clone());
+                    store
+                        .finish_archive_upload_cleanup(&make_budget(), upload)
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(retired, expected);
+            }
+            assert!(
+                store
+                    .expired_export_objects(&make_budget(), namespace, exports.as_ref())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
         runtime.shutdown().await.unwrap();
     }
     fixtures.drop_pg_schema(&schema).await;

@@ -225,7 +225,6 @@ async fn s3_confirmation_recovers_missing_put_versions_and_pins_the_held_read() 
     let reused = stage().await.unwrap();
     assert_eq!(reused.publication_id(), ticket.publication_id());
     assert!(!reused.discard_armed_for_test());
-    drop(reused);
     let id = BackupId::from_bytes([57; 16]);
     let ctx = maintenance_ctx(ServicePurpose::Backup);
     let mut source = store
@@ -244,12 +243,19 @@ async fn s3_confirmation_recovers_missing_put_versions_and_pins_the_held_read() 
     hold.release().await.unwrap();
     source.abort().await.unwrap();
 
-    // A later publication of this digest must reach GC without a lease change.
+    // The ticket was issued while the publication still had a reference.
     store
         .release_blob_owner_references(&scope, epoch, BlobOwnerKind::NoteRevision, owner.as_str())
         .await
         .unwrap();
     let sweep = || store.sweep_blob_gc(&ctx.budget, &scope, epoch, None);
+    let page = sweep().await.unwrap();
+    assert!(page.failure.is_none());
+    assert_eq!(
+        (page.inspected, page.quarantined, page.retirements),
+        (1, 0, 0)
+    );
+    drop(reused);
     assert_eq!(sweep().await.unwrap().quarantined, 1);
     mature(&store).await;
     assert_eq!(sweep().await.unwrap().retirements, 1);
@@ -267,6 +273,90 @@ async fn s3_confirmation_recovers_missing_put_versions_and_pins_the_held_read() 
                 ticket.publication_id(),
                 prepared.digest(),
                 prepared.raw_size(),
+            )
+            .await
+            .unwrap()
+    );
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn s3_reused_ticket_clones_survive_gc_until_confirmed_bind() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let config = fixtures
+        .open_pg_s3_config(sample_installation_id(62), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let (scope, epoch) = init_test_space(&store, 62).await;
+    let prepared = orphan(&store, &scope, epoch, 62).await;
+    let budget = maintenance_ctx(ServicePurpose::Backup).budget;
+    let sweep = || store.sweep_blob_gc(&budget, &scope, epoch, None);
+    assert_eq!(sweep().await.unwrap().quarantined, 1);
+    let stage = || store.stage_blob(&scope, epoch, &prepared);
+    let first = stage().await.unwrap();
+    let retained = first.clone();
+    let second = store
+        .stage_batch_blob_for_test(&scope, epoch, &prepared)
+        .await
+        .unwrap();
+    assert_eq!(first.publication_id(), second.publication_id());
+    drop((first, second));
+    let page = sweep().await.unwrap();
+    assert!(page.failure.is_none());
+    assert_eq!(
+        (page.inspected, page.quarantined, page.retirements),
+        (1, 0, 0)
+    );
+
+    // A failed bind must not release the retry's pin, even past the grace period.
+    let owner = NoteId::from_bytes([63; 16]);
+    store
+        .writer_faults()
+        .unwrap()
+        .rollback_commit_response_once
+        .store(true, Ordering::SeqCst);
+    let error = store
+        .commit_blob_reference_claim(&scope, epoch, claim(&owner, retained.clone()), None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PortError::Internal(e) if e.effect() == CommitEffect::Unknown));
+    mature(&store).await;
+    let page = sweep().await.unwrap();
+    assert!(page.failure.is_none());
+    assert_eq!(
+        (page.inspected, page.quarantined, page.retirements),
+        (1, 0, 0)
+    );
+    bind(&store, &scope, epoch, &owner, retained.clone()).await;
+    store
+        .release_blob_owner_references(&scope, epoch, BlobOwnerKind::NoteRevision, owner.as_str())
+        .await
+        .unwrap();
+    assert_eq!(sweep().await.unwrap().quarantined, 1);
+
+    // A fresh pin protects against the sweep only. Privacy erasure takes priority.
+    let pinned = stage().await.unwrap();
+    assert_eq!(pinned.publication_id(), retained.publication_id());
+    let retired = store
+        .retire_zero_ref_digests(
+            &scope,
+            epoch,
+            &[pinned.digest()],
+            RetirementReason::Purge,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retired.len(), 1);
+    assert!(
+        store
+            .blob_publication_physically_removed_for_test(
+                &scope.space_id,
+                pinned.publication_id(),
+                pinned.digest(),
+                pinned.raw_size()
             )
             .await
             .unwrap()
@@ -301,8 +391,9 @@ async fn s3_live_ticket_holds_back_gc_only_until_writer_takeover() {
     assert_eq!((page.inspected, page.quarantined), (1, 0));
     assert!(page.failure.is_none());
 
-    // A crashed caller cannot drop its ticket. The new lease recovers its
-    // exact part keys and permits quarantine of the separate active winner.
+    // The new lease recovers the private keys and ignores stale pins on the winner.
+    let reused = store.stage_blob(&scope, epoch, &active).await.unwrap();
+    assert_ne!(reused.publication_id(), held.publication_id());
     let next = store
         .advance_space_lease(&revocation, &scope, epoch.checked_next().unwrap())
         .await
@@ -326,6 +417,12 @@ async fn s3_live_ticket_holds_back_gc_only_until_writer_takeover() {
         ValidationReason::InvalidAuthority,
     );
     assert_eq!(sweep(next).await.unwrap().quarantined, 1);
+    assert_validation_err(
+        &store
+            .commit_blob_reference_claim(&scope, next, claim(&owner, reused), None, None)
+            .await,
+        ValidationReason::InvalidAuthority,
+    );
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }

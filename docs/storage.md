@@ -186,9 +186,10 @@ Key schema invariants enforced directly in the v1 baseline:
 - `blob_catalog` (`WITHOUT ROWID` on SQLite) tracks per-Space active publication
   IDs, ref counts and admission state; `blob_references` indexes owners by
   `(space_id, content_blake3)` and `(space_id, owner_kind, owner_id)`;
-  `blob_retirements` indexes pending work by `(status, space_id)` for backup
-  and recovery. A new retirement skips earlier plans while digest admission
-  is open. Retries look up `blob_retirement_targets` by Space and digest,
+  `blob_retirements` indexes work by `(status, space_id)` for recovery.
+  Backup uses a separate partial index on `space_id` for pending retirements
+  that can affect live CAS data. A new retirement skips earlier plans while
+  digest admission is open. Retries look up `blob_retirement_targets` by Space and digest,
   excluding private upload discards, and check the matching plans for pending
   work in the current history even after the last part has been deleted.
   Before local unlink, the worker rechecks the exact retirement and publication

@@ -258,6 +258,14 @@ async fn restore_local(
     };
 
     let expected_revisions = verified.report.revisions;
+    let expected_blobs = verified.report.blobs;
+    let provisioned_keys = keyring.is_provisioned().then(|| {
+        verified
+            .keys
+            .iter()
+            .map(|key| format!("{}.json", key.key))
+            .collect::<Vec<_>>()
+    });
     let recovery = if let Phase::Build { directory } = journal.phase {
         check_cancelled(&ctx.budget.cancellation)?;
         require_empty_target(&root, journal.existing)?;
@@ -321,32 +329,43 @@ async fn restore_local(
             let histories = journal.histories.clone();
             crate::maintenance::read_source(&ctx.budget.cancellation, move || {
                 let _lock = worker_lock;
-                if let Some(archive) = recovery {
+                let (parent, name) = open_parent(pending.root())?;
+                let dir = parent.open_dir_nofollow(name).map_err(io_error)?;
+                let check_files =
+                    || layout::check_files(&dir, provisioned_keys.as_deref(), &budget);
+                check_files()?;
+                let fresh = if let Some(archive) = recovery {
                     let keys = match keyring {
                         RestoreKeyring::External(path) => path,
                         RestoreKeyring::ProvisionDefault { .. } => pending.keyring(),
                     };
-                    return verify_pending(
-                        &pending, &archive, &histories, &keys, &verifier, &budget,
-                    );
-                }
-                // Recovery checks receipts inside the isolated verifier.
-                // Check the fresh generation after rotation, before publication.
-                let control = Connection::open_with_flags(
-                    pending.control(),
-                    OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )
-                .map_err(sql_error)?;
-                verify_sqlite_operations(&control, &histories, &budget.cancellation)?;
-                let db = Connection::open_with_flags(
-                    pending.canonical(),
-                    OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )
-                .map_err(sql_error)?;
-                let count = db
-                    .query_row("SELECT count(*) FROM revisions", [], |row| row.get(0))
+                    verify_pending(
+                        &pending, &dir, &archive, &histories, &keys, &verifier, &budget,
+                    )?;
+                    None
+                } else {
+                    // Recovery checks receipts inside the isolated verifier.
+                    // Check the fresh generation after rotation, before publication.
+                    let control = Connection::open_with_flags(
+                        pending.control(),
+                        OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
                     .map_err(sql_error)?;
-                verify_revision_count(count, expected_revisions)
+                    verify_sqlite_operations(&control, &histories, &budget.cancellation)?;
+                    let db = Connection::open_with_flags(
+                        pending.canonical(),
+                        OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .map_err(sql_error)?;
+                    let count = db
+                        .query_row("SELECT count(*) FROM revisions", [], |row| row.get(0))
+                        .map_err(sql_error)?;
+                    verify_revision_count(count, expected_revisions)?;
+                    Some(db)
+                };
+                layout::check_blobs(&dir, expected_blobs, fresh.as_ref(), &budget)?;
+                // Checking the CAS can take much longer than checking the fixed files.
+                check_files()
             })
             .await
         };
@@ -709,11 +728,16 @@ fn require_empty_target(root: &DataRoot, expected: Option<Identity>) -> Result<(
     Ok(())
 }
 
-fn pending_file(dir: &Dir, name: &str) -> Result<File, PortError> {
+fn pending_file_len(dir: &Dir, name: &str) -> Result<u64, PortError> {
     let meta = dir.symlink_metadata(name).map_err(io_error)?;
     if !meta.is_file() || meta.nlink() != 1 {
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
+    Ok(meta.len())
+}
+
+fn pending_file(dir: &Dir, name: &str) -> Result<File, PortError> {
+    pending_file_len(dir, name)?;
     let mut options = CapOpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     Ok(dir.open_with(name, &options).map_err(io_error)?.into_std())
@@ -723,20 +747,15 @@ fn pending_file(dir: &Dir, name: &str) -> Result<File, PortError> {
 // archive's complete data set. A live target may already have advanced.
 fn verify_pending(
     root: &DataRoot,
+    dir: &Dir,
     archive: &VerifiedArchive,
     histories: &[ChangeCursor],
     keys: &Path,
     verifier: &SqliteVerifier,
     budget: &CallBudget,
 ) -> Result<(), PortError> {
-    let dir = Dir::open_ambient_dir(root.root(), ambient_authority()).map_err(io_error)?;
     let db = dir.open_dir_nofollow("v1").map_err(io_error)?;
     let image = |name| -> Result<ArchiveRange, PortError> {
-        for suffix in ["-wal", "-shm", "-journal"] {
-            if exists(&root.root().join("v1").join(format!("{name}{suffix}")))? {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-        }
         let file = pending_file(&db, name)?;
         ArchiveRange::new(Box::new(file)).map_err(io_error)
     };
@@ -1312,6 +1331,7 @@ fn sync_dir(path: &Path) -> Result<(), PortError> {
 }
 
 mod cloud;
+mod layout;
 pub use cloud::CloudRestoreTarget;
 
 #[cfg(test)]

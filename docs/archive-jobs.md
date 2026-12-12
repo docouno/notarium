@@ -68,7 +68,9 @@ The importer seals the path and link plan and
 pins that plan to the job before its first content mutation. Successive
 leases use the plan's original IDs and committed ordinal. A concurrent write
 that claims a planned path can cause a conflict after a valid prefix has been
-committed. A rejected preflight commits zero content items. The submitting
+committed. A rejected preflight commits zero content items. An I/O failure
+while reading the staged ZIP leaves the source available for a retry.
+A malformed ZIP or a CRC mismatch fails validation. The submitting
 credential can read the validation reason and normalized relative entry path
 through `get_job`. Invalid names and archive-wide failures omit the path. Job
 lists and change notifications carry only the shared job summary.
@@ -123,7 +125,9 @@ descriptor and invalidates exports that captured it.
 An encrypted note requires explicit ciphertext opt-in. Exports use an owned CAS
 hold and bounded buffers. The ZIP worker starts before the first CAS read, so
 waiting for a worker slot does not consume the transfer budget.
-The runner limits blob transfer separately from SQL.
+The runner limits blob transfer separately from SQL. A Cloud export reserves
+the expected compressed frame size before reading a part, so a frame just
+over 4 MiB fits alongside the decoder and output buffers.
 It allows three seconds of processing per 4 MiB of raw content plus one S3
 request timeout per remote part. Lease loss or shutdown cancels the transfer.
 A privacy mutation invalidates the export generation
@@ -178,11 +182,16 @@ them for inspection. Stopping a worker can interrupt bucket-mode checks as
 well as the object requests that follow.
 
 The runner scans zero-reference catalog entries in indexed pages, including
-outstanding work in archived Spaces. The first
+outstanding work in archived Spaces. It allows one S3 request timeout for
+the bucket check outside the page's SQL budget. Direct callers of
+`sweep_blob_gc` retain one deadline across both phases. The first
 pass stamps the current publication's quarantine age. The second can schedule
 retirement after 24 hours and 5 minutes. The canonical transaction checks the
 publication identity, active writer epoch, staged tickets, references and holds
-again. Reacquisition of a reference resets its quarantine. Canonical retirement
+again. When staging reuses an active S3 publication, the current writer
+protects it from GC until each ticket is bound or its last clone is dropped.
+A new writer epoch fences the old tickets. Reacquisition of a reference
+resets its quarantine. Canonical retirement
 workers own the physical operation and recover durable work after interruption.
 Each store admits up to four physical sweep attempts at once. When all four
 slots are in use, mature entries stay eligible for the next sweep. A failed
@@ -218,7 +227,9 @@ hold is released.
   against the note ID, carrier digest and uncompressed carrier size.
   Each retained revision must decode as its declared entity and owner within
   the Space's captured history and sequence ceiling. The verifier checks
-  revision pointers for folders, notes and threads, including Skill notes.
+  timestamps and revision pointers for folders, notes and threads, including
+  Skill notes. Each chat entry must resolve to the thread event and revision
+  that supply its timestamp at export.
   It checks the current chat tip and allocation sequence across branches,
   active room carriers and the owners of retained collaboration snapshots.
   A fenced room must have no live owner. A purged note cannot retain a
@@ -302,6 +313,8 @@ databases, keys and CAS, even after an interruption between loading Control
 and loading Canonical. Local restore assigns fresh publication IDs and updates
 all references, pairing each database with its own blob directory. It checks
 the staged components and exact installation manifest before publication.
+Unexpected files inside the pending generation stop publication. Recovery
+leaves those files and the journal in place.
 In Cloud, normal schema bootstrap
 and restore coordinate through a PostgreSQL advisory lock. Opening a restored
 database requires both schemas to belong to the ready installation.

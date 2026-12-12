@@ -180,6 +180,11 @@ impl PausedBackup for Paused {
     fn resume(mut self: Box<Self>) -> PortFuture<'static, ()> {
         Box::pin(async move {
             self.client.request(Command::Resume).await?;
+            if !self.opened {
+                // Without a snapshot this is the last owner. The writer ACK
+                // precedes cleanup of staging files and the admission permit.
+                self.client.session.closed().await?;
+            }
             self.owns = false;
             Ok(())
         })

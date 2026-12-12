@@ -90,6 +90,65 @@ fn incomplete(data: &DataRoot) -> usize {
 }
 
 #[tokio::test]
+async fn resume_without_a_cut_waits_for_cleanup_before_readmission() {
+    use crate::store::fence::FileFence;
+    use std::task::{Context, Waker};
+
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    for pg in [false, true] {
+        let (fixture, participant, data) = fixture(pg, "backup_no_cut").await;
+        let limits = participant.default_budget();
+        let backup = BackupId::from_bytes([60; 16]);
+        for cancelled in [false, true] {
+            let ctx = context(ServicePurpose::Backup);
+            let cancel = ctx.budget.cancellation.clone();
+            let mut prepared = participant
+                .prepare(ctx, backup.clone(), limits)
+                .await
+                .unwrap();
+            let hold = prepared.acquire_hold().await.unwrap();
+            let pause = prepared.pause_writes().await.unwrap();
+
+            let metrics = participant.metrics.clone();
+            let owner = data.staging().join("control/owner.lock");
+            let resume = tokio::task::spawn_blocking(move || {
+                // Stop cleanup before the permit is released. Taking the artifact
+                // lock proves the worker has already processed the resume or abort.
+                let _metrics = metrics.lock().unwrap();
+                if cancelled {
+                    cancel.cancel();
+                }
+                let mut resume = pause.resume();
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(resume.as_mut().poll(&mut cx).is_pending());
+                let deadline = OperationBudget::new(budget());
+                let _owner =
+                    FileFence::acquire(&owner, true, || deadline.check(CommitEffect::NotCommitted))
+                        .unwrap();
+                assert!(resume.as_mut().poll(&mut cx).is_pending());
+                resume
+            })
+            .await
+            .unwrap();
+            if cancelled {
+                assert!(matches!(resume.await, Err(PortError::Cancelled(_))));
+            } else {
+                resume.await.unwrap();
+            }
+            assert_eq!(participant.admission.available_permits(), 1);
+            assert_eq!(incomplete(&data), 0);
+            prepared.abort().await.unwrap();
+            hold.release().await.unwrap();
+        }
+        drop(participant);
+        fixture.close().await;
+        if pg {
+            fs::remove_dir_all(data.root()).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn temporary_spool_outlives_its_worker_and_is_reclaimed_by_the_last_reader() {
     let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
     for pg in [false, true] {
@@ -848,10 +907,10 @@ async fn faults(pg: bool) {
     tx.commit().await.unwrap();
     let mut pause = prepared.pause_writes().await.unwrap();
     assert!(pause.open_cut().await.is_err());
-    drop(pause);
-    drop(prepared);
+    assert_eq!(participant.admission.available_permits(), 1);
+    assert!(pause.resume().await.is_err());
+    prepared.abort().await.unwrap();
     hold.release().await.unwrap();
-    idle(&participant).await;
     assert_eq!(incomplete(&data), 0);
     update(fixture.store.clone(), "witness-cleaned").await;
     drop(participant);

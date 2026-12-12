@@ -475,6 +475,9 @@ fn target_value(value: TargetValue<'_>) -> ValueRef<'_> {
 }
 
 fn parse_chat_note_refs(stored: &str, hidden: bool) -> Result<Vec<NoteRef>, PortError> {
+    if stored == "[]" {
+        return Ok(Vec::new());
+    }
     // Each persisted reference contains only the two bounded ASCII IDs and
     // JSON field names. Cap the input before deserializing an untrusted array.
     const MAX_JSON_BYTES: usize = 128 * AppendChat::MAX_REFERENCED_NOTES;
@@ -489,7 +492,10 @@ fn parse_chat_note_refs(stored: &str, hidden: bool) -> Result<Vec<NoteRef>, Port
     Ok(refs)
 }
 
-fn check_sqlite_chat_refs(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
+fn check_sqlite_chat_entries(
+    db: &Connection,
+    cancellation: &Cancellation,
+) -> Result<(), PortError> {
     // Forks can move the tip back to any entry (or zero). Allocation still
     // advances past the largest entry on any branch of this thread.
     let bad: bool = db.query_row(
@@ -504,15 +510,32 @@ fn check_sqlite_chat_refs(db: &Connection, cancellation: &Cancellation) -> Resul
     if bad {
         return Err(invalid(ValidationReason::InvalidArchive));
     }
+    // Both direct and queued appends commit one thread edit. Its revision
+    // supplies the export timestamp. The revision scan checks the leaf and
+    // the Space cutoff. Keep missing witnesses visible through the joins.
     let mut entries = db
         .prepare(
             "SELECT e.space_id,e.thread_id,e.entry_seq,e.created_space_seq,
-            e.referenced_notes_json,e.kind='redacted' OR e.checkpoint_stale<>0
+            e.referenced_notes_json,e.kind='redacted' OR e.checkpoint_stale<>0,
+            e.revision_id,e.author_id,e.agent_run_id,e.tool_call_id,e.branch_depth,
+            e.ext_space_tainted,t.ext_space_tainted_mask,e.inline_text,
+            r.rev_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM change_commands c INDEXED BY uq_change_commands_last_seq
+              WHERE c.space_id=l.space_id AND c.history_incarnation=l.history_incarnation
+                AND c.command_id=l.command_id AND c.first_seq=l.space_seq AND c.last_seq=l.space_seq
+                AND c.command_kind IN ('append_chat','consume_chat_input'))
+              AND e.revision_id<>r.rev_id AND e.created_space_seq>t.created_seq
+              AND e.created_space_seq<=t.updated_seq AND (e.redacted_at_seq IS NULL OR
+                (typeof(e.redacted_at_seq)='integer' AND e.redacted_at_seq>e.created_space_seq
+                 AND e.redacted_at_seq<=t.updated_seq))
          FROM chat_entries e
-         WHERE e.referenced_notes_json<>'[]' OR EXISTS (
-             SELECT 1 FROM chat_entry_note_refs r WHERE r.space_id=e.space_id
-                   AND r.thread_id=e.thread_id AND r.entry_seq=e.entry_seq
-         )",
+         LEFT JOIN chat_threads t ON t.space_id=e.space_id AND t.thread_id=e.thread_id
+         LEFT JOIN change_log l ON l.space_id=e.space_id AND l.space_seq=e.created_space_seq
+           AND l.entity_type='thread' AND l.entity_id=e.thread_id AND l.op_kind='edit'
+           AND l.command_first_seq=l.command_last_seq
+         LEFT JOIN revisions r ON r.space_id=l.space_id AND r.rev_id=l.rev_id
+           AND r.entity_type='thread' AND r.entity_key=e.thread_id AND r.space_seq=e.created_space_seq
+           AND r.visibility_seq=e.created_space_seq",
         )
         .map_err(sql_error)?;
     let mut occurrences = db
@@ -525,16 +548,34 @@ fn check_sqlite_chat_refs(db: &Connection, cancellation: &Cancellation) -> Resul
     let mut entries = entries.query([]).map_err(sql_error)?;
     while let Some(entry) = entries.next().map_err(sql_error)? {
         check_cancelled(cancellation)?;
-        let space: String = entry.get(0).map_err(sql_error)?;
-        let thread: String = entry.get(1).map_err(sql_error)?;
+        if !entry.get::<_, bool>(14).map_err(sql_error)? {
+            return Err(invalid(ValidationReason::InvalidArchive));
+        }
+        let text = |index: usize| {
+            entry
+                .get_ref(index)
+                .map_err(sql_error)?
+                .as_str()
+                .map_err(|_| invalid(ValidationReason::InvalidArchive))
+        };
+        let optional = |index: usize| {
+            revisions::sqlite_optional_text(entry.get_ref(index).map_err(sql_error)?)
+        };
+        revisions::chat_entry(
+            text(6)?,
+            text(7)?,
+            optional(8)?,
+            optional(9)?,
+            entry.get(10).map_err(sql_error)?,
+            entry.get(11).map_err(sql_error)?,
+            entry.get(12).map_err(sql_error)?,
+        )?;
+        let _ = optional(13)?; // Validate inline UTF-8 without copying the body.
+        let space = text(0)?;
+        let thread = text(1)?;
         let entry_seq: i64 = entry.get(2).map_err(sql_error)?;
         let created: i64 = entry.get(3).map_err(sql_error)?;
-        let stored = entry
-            .get_ref(4)
-            .map_err(sql_error)?
-            .as_str()
-            .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
-        let refs = parse_chat_note_refs(stored, entry.get(5).map_err(sql_error)?)?;
+        let refs = parse_chat_note_refs(text(4)?, entry.get(5).map_err(sql_error)?)?;
         let mut rows = occurrences
             .query(params![space, thread, entry_seq])
             .map_err(sql_error)?;
@@ -646,7 +687,7 @@ pub(crate) fn check_sqlite_blob_owners(
         return Err(invalid(ValidationReason::InvalidDigest));
     }
     let revisions = revisions::sqlite(db, cancellation)?;
-    check_sqlite_chat_refs(db, cancellation)?;
+    check_sqlite_chat_entries(db, cancellation)?;
     check_sqlite_collab_lineage(db)?;
     let mut proposals = db
         .prepare("SELECT envelope_json, envelope_blake3 FROM chat_proposals")
@@ -1623,14 +1664,29 @@ mod tests {
             note_id: NoteId::from_bytes([id; 16]),
         };
         let refs = [target(2), target(2), target(3)];
+        db.execute_batch(
+            "INSERT INTO chat_threads
+                (space_id,history_incarnation,thread_id,kind,owner_id,title,head_leaf_seq,
+                 head_rev_id,next_entry_seq,ext_space_tainted_mask,created_seq,updated_seq,
+                 created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec)
+             VALUES ('s',zeroblob(16),'t','personal','a','',1,'r',2,0,1,4,0,0,0,0);
+             INSERT INTO revisions
+                (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
+                 metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
+             VALUES ('s',zeroblob(16),'r','thread','t',4,4,x'00','a',0,0);
+             INSERT INTO change_commands VALUES ('s',zeroblob(16),'c',4,4,'append_chat',NULL,0);
+             INSERT INTO change_log VALUES
+                ('s',4,zeroblob(16),'c',4,4,'thread','t','edit','r','active',NULL,NULL,0);",
+        )
+        .unwrap();
         db.execute(
             "INSERT INTO chat_entries
                 (space_id,thread_id,entry_seq,revision_id,kind,author_id,inline_text,
                  referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,created_space_seq)
-             VALUES ('s','t',1,'r','human','a','text',?1,0,1,0,4)",
+             VALUES ('s','t',1,'legacyEntry1','human','legacyActor1','text',?1,0,1,0,4)",
             [serde_json::to_string(&refs).unwrap()],
         ).unwrap();
-        let check = || check_sqlite_chat_refs(&db, &Cancellation::default());
+        let check = || check_sqlite_chat_entries(&db, &Cancellation::default());
         assert!(check().is_err());
         for ordinal in [0, 2] {
             db.execute(

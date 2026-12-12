@@ -188,6 +188,7 @@ pub(crate) struct CanonicalInner {
         std::collections::HashMap<(HistoryScope, LeaseEpoch), lease::RecoveryWaiters>,
     >,
     pub gc_retirements: Arc<tokio::sync::Semaphore>,
+    pub reused_publications: Arc<crate::blobs::ReusedPublications>,
     pub retirement_workers: crate::blobs::retirement_worker::RetirementWorkers,
     pub backup_cleanups: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     pub backup_cleanups_closed: AtomicBool,
@@ -897,6 +898,7 @@ impl CanonicalRuntime {
             gc_retirements: Arc::new(tokio::sync::Semaphore::new(
                 crate::blobs::gc::MAX_GC_RETIREMENTS,
             )),
+            reused_publications: Default::default(),
             retirement_workers: Default::default(),
             backup_cleanups: std::sync::Mutex::new(Vec::new()),
             backup_cleanups_closed: AtomicBool::new(false),

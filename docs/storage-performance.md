@@ -77,12 +77,16 @@ snapshot retains its own time limit.
 
 ### Pending CAS retirements
 
-Backup checks the entire installation for pending retirements before accepting
-a cut. Completed retirement records can accumulate, so `blob_retirements` is
-indexed status-first on `(status, space_id)` to keep both global and per-Space
-pending lookups O(1). The canonical SQLite backup participant also prepares its
-schema, history and retirement queries on the source connection during
-preparation with zero lock wait.
+Backup checks each Space when acquiring a hold and the entire installation
+before accepting a cut. Both databases index pending retirements that can
+affect live CAS data by `space_id`. The partial index excludes completed
+records and private upload discards. SQLite uses `INDEXED BY` for both probes
+so statistics from `ANALYZE` cannot switch them to a scan of unrelated rows.
+The regression test limits each probe to fewer than 100 SQLite VM steps
+before and after `ANALYZE` with 100,000 completed retirements and up to 10,000
+pending private discards. The SQLite backup participant also prepares its
+schema, history and retirement queries on the source connection with zero lock
+wait before pausing writers.
 
 ### Ordinary edits and interaction measurements
 

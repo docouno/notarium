@@ -7,7 +7,7 @@ use notarium_canonical::codec::{
 };
 use notarium_core::{
     classes::DocClass,
-    ids::{AgentRunId, NoteId, PrincipalId, RevisionId},
+    ids::{AgentRunId, CommandKey, NoteId, PrincipalId, RevisionId},
     model::Lifecycle,
 };
 
@@ -115,6 +115,31 @@ fn stored_ids(
     Ok(())
 }
 
+fn timestamp(sec: i64, nsec: i64) -> Result<(), PortError> {
+    let nsec = i32::try_from(nsec).map_err(|_| invalid_history())?;
+    decode_timestamp_parts(sec, nsec).map_err(|_| invalid_history())?;
+    Ok(())
+}
+
+// The projection reads the entry's own revision. The branch reader also
+// decodes the author, optional run, tool key and depth, even without links.
+pub(super) fn chat_entry(
+    rev: &str,
+    author: &str,
+    run: Option<&str>,
+    tool: Option<&str>,
+    depth: i64,
+    tainted: bool,
+    live_mask: i64,
+) -> Result<(), PortError> {
+    stored_ids(rev, author, run, None)?;
+    if let Some(id) = tool {
+        CommandKey::parse(id).map_err(|_| invalid_history())?;
+    }
+    u32::try_from(depth).map_err(|_| invalid_history())?;
+    check_taint(live_mask, 0, tainted)
+}
+
 // A purge keeps a readable head, even when no revision remains to witness it.
 fn note_head(
     note: &str,
@@ -132,11 +157,8 @@ fn note_head(
     if let Some(id) = successor {
         NoteId::parse(id).map_err(malformed)?;
     }
-    for (sec, nsec) in [created, updated] {
-        let nsec = i32::try_from(nsec).map_err(|_| invalid_history())?;
-        decode_timestamp_parts(sec, nsec).map_err(malformed)?;
-    }
-    Ok(())
+    timestamp(created.0, created.1)?;
+    timestamp(updated.0, updated.1)
 }
 
 // Both sequences must fit the Space cut. The initial root can start at zero.
@@ -294,7 +316,7 @@ fn sqlite_schemas(db: &Connection, cancellation: &Cancellation) -> Result<(), Po
     Ok(())
 }
 
-fn sqlite_optional_text(value: ValueRef<'_>) -> Result<Option<&str>, PortError> {
+pub(super) fn sqlite_optional_text(value: ValueRef<'_>) -> Result<Option<&str>, PortError> {
     match value {
         ValueRef::Null => Ok(None),
         value => value.as_str().map(Some).map_err(|_| invalid_history()),
@@ -366,9 +388,13 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                  WHEN 'agent_run' THEN EXISTS(SELECT 1 FROM agent_run_heads a WHERE a.space_id=r.space_id AND a.run_id=r.entity_key)
                  ELSE 1 END,
                 CASE WHEN r.entity_type='thread' THEN (SELECT t.ext_space_tainted_mask FROM chat_threads t
-                  WHERE t.space_id=r.space_id AND t.thread_id=r.entity_key) END
+                  WHERE t.space_id=r.space_id AND t.thread_id=r.entity_key) END,
+                r.created_at_sec,r.created_at_nsec,e.entry_seq
          FROM revisions r LEFT JOIN spaces s ON s.space_id=r.space_id
-         LEFT JOIN blob_catalog c ON r.entity_type='note' AND c.space_id=r.space_id AND c.content_blake3=r.content_blake3",
+         LEFT JOIN blob_catalog c ON r.entity_type='note' AND c.space_id=r.space_id AND c.content_blake3=r.content_blake3
+         LEFT JOIN chat_entries e INDEXED BY idx_chat_entries_created_change
+           ON e.space_id=r.space_id AND e.created_space_seq=r.space_seq
+             AND e.thread_id=CASE WHEN r.entity_type='thread' THEN r.entity_key END",
     ).map_err(sql_error)?;
     let mut revision_count = 0;
     let mut rows = all.query([]).map_err(sql_error)?;
@@ -382,6 +408,10 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         }
         let rev: String = row.get(2).map_err(sql_error)?;
         let actor: String = row.get(4).map_err(sql_error)?;
+        timestamp(
+            row.get(14).map_err(sql_error)?,
+            row.get(15).map_err(sql_error)?,
+        )?;
         stored_ids(
             &rev,
             &actor,
@@ -403,6 +433,13 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         match value {
             RevisionMetadataPayload::Thread(t) => {
                 check_taint(row.get(13).map_err(sql_error)?, t.taint_mask, t.tainted)?;
+                // A fork can later select another leaf. At creation the new
+                // entry itself was the leaf, even if it has since been erased.
+                if let Some(seq) = row.get::<_, Option<i64>>(16).map_err(sql_error)?
+                    && u64::try_from(seq).ok() != Some(t.head_leaf_seq.get())
+                {
+                    return Err(invalid_history());
+                }
             }
             RevisionMetadataPayload::Note(_) => {
                 let digest: Option<Vec<u8>> = row.get(9).map_err(sql_error)?;
@@ -575,6 +612,7 @@ pub(super) struct Histories {
     entities: BTreeMap<Key, Entity>,
     schemas: BTreeMap<Key, SchemaWitness>,
     threads: BTreeMap<Key, ThreadEntries>,
+    thread_changes: BTreeMap<Key, ThreadChange>,
     // Each Space and its room and revision sequence bounds meet in one
     // partition. Room rows have a Space ID but no incarnation of their own.
     cuts: BTreeMap<Key, SpaceCut>,
@@ -589,7 +627,7 @@ enum SchemaWitness {
     Command([u8; 16]),
 }
 
-fn schema_key(space: &str, sequence: i64) -> Key {
+fn sequence_key(space: &str, sequence: i64) -> Key {
     let mut hash = blake3::Hasher::new();
     scalar(&mut hash, b't', space.as_bytes());
     scalar(&mut hash, b'i', &sequence.to_be_bytes());
@@ -603,6 +641,25 @@ struct ThreadEntries {
     largest: i64,
     required_mask: u32,
     tainted: bool,
+    live_mask: i64,
+    created: i64,
+    updated: i64,
+}
+
+// Only an append can bind an entry to a thread revision. A fork can
+// select an old leaf without creating an entry. Some queue commands
+// record an event without a revision. Follow the spool order, retaining
+// only fixed-size witnesses partitioned by Space and sequence.
+struct ThreadChange {
+    revision: Key,
+    leaf: i64,
+    event: ChatEvent,
+}
+
+enum ChatEvent {
+    RevisionOnly,
+    AppendCommand(Key),
+    LoggedThread(Key),
 }
 
 #[derive(Default)]
@@ -638,6 +695,7 @@ impl Histories {
         self.entities.len()
             + self.schemas.len()
             + self.threads.len()
+            + self.thread_changes.len()
             + self.cuts.len()
             + self.collab.len()
     }
@@ -754,7 +812,7 @@ impl Partition<'_> {
         }
         self.check_cut(table, row)?;
         if table == "space_field_schemas" {
-            let id = schema_key(string(&row[0])?, int(&row[6])?);
+            let id = sequence_key(string(&row[0])?, int(&row[6])?);
             if self.includes(&id) {
                 let schema = schema_descriptor(
                     string(&row[1])?,
@@ -775,15 +833,41 @@ impl Partition<'_> {
             return Ok(None);
         }
         if table == "change_commands"
-            && !self.history.schemas.is_empty()
             && row[3] == row[4]
-            && string(&row[5])? == "update_space_schema"
+            && (!self.history.schemas.is_empty() || !self.history.thread_changes.is_empty())
         {
-            let id = schema_key(string(&row[0])?, int(&row[4])?);
-            if let Some(SchemaWitness::Command(history)) = self.history.schemas.get(&id)
-                && history.as_slice() == bytes(&row[1])?
+            match string(&row[5])? {
+                "update_space_schema" => {
+                    let id = sequence_key(string(&row[0])?, int(&row[4])?);
+                    if let Some(SchemaWitness::Command(history)) = self.history.schemas.get(&id)
+                        && history.as_slice() == bytes(&row[1])?
+                    {
+                        self.history.schemas.remove(&id);
+                    }
+                }
+                "append_chat" | "consume_chat_input" => {
+                    let id = sequence_key(string(&row[0])?, int(&row[4])?);
+                    if let Some(change) = self.history.thread_changes.get_mut(&id) {
+                        change.event = ChatEvent::AppendCommand(key(&[string(&row[2])?]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if table == "change_log"
+            && row[4] == row[5]
+            && string(&row[6])? == "thread"
+            && string(&row[8])? == "edit"
+        {
+            let space = string(&row[0])?;
+            let thread = string(&row[7])?;
+            let id = sequence_key(space, int(&row[1])?);
+            if let Some(change) = self.history.thread_changes.get_mut(&id)
+                && let ChatEvent::AppendCommand(command) = &change.event
+                && *command == key(&[string(&row[3])?])
+                && change.revision == key(&[thread, string(&row[9])?])
             {
-                self.history.schemas.remove(&id);
+                change.event = ChatEvent::LoggedThread(key(&[space, "thread", thread]));
             }
         }
         if matches!(
@@ -805,14 +889,48 @@ impl Partition<'_> {
         // The spool orders thread revisions, heads and entries. Accumulate
         // taint first, then check the tip and allocation boundary.
         if table == "chat_entries" {
-            let id = key(&[string(&row[0])?, "thread", string(&row[1])?]);
+            let space = string(&row[0])?;
+            let owner = string(&row[1])?;
+            let rev = string(&row[4])?;
+            let id = key(&[space, "thread", owner]);
+            let seq = int(&row[2])?;
+            let created = int(&row[17])?;
+            let event = sequence_key(space, created);
+            if self.includes(&event) {
+                let change = self
+                    .history
+                    .thread_changes
+                    .remove(&event)
+                    .ok_or_else(invalid_history)?;
+                if !matches!(change.event, ChatEvent::LoggedThread(thread) if thread == id)
+                    || change.leaf != seq
+                    || change.revision == key(&[owner, rev])
+                {
+                    return Err(invalid_history());
+                }
+            }
             if self.includes(&id) {
                 let thread = self
                     .history
                     .threads
                     .get_mut(&id)
                     .ok_or_else(invalid_history)?;
-                let seq = int(&row[2])?;
+                chat_entry(
+                    rev,
+                    string(&row[7])?,
+                    optional(&row[8])?,
+                    optional(&row[6])?,
+                    int(&row[14])?,
+                    int(&row[12])? != 0,
+                    thread.live_mask,
+                )?;
+                if created <= thread.created
+                    || created > thread.updated
+                    || matches!(&row[18], PostgresSpoolValue::Int(redacted)
+                        if *redacted <= created || *redacted > thread.updated)
+                {
+                    return Err(invalid_history());
+                }
                 thread.largest = thread.largest.max(seq);
                 if thread.missing_tip == seq {
                     thread.missing_tip = 0;
@@ -829,14 +947,21 @@ impl Partition<'_> {
             );
             let id = key(&[space, kind, owner]);
             let included = self.includes(&id);
-            let carrier = if kind == "note" && !self.history.schemas.is_empty() {
-                self.history
-                    .schemas
-                    .get_mut(&schema_key(space, int(&row[5])?))
+            let change = if kind == "thread" && row[5] == row[6] {
+                let sequence = sequence_key(space, int(&row[5])?);
+                self.includes(&sequence).then_some(sequence)
             } else {
                 None
             };
-            if included || carrier.is_some() {
+            let carrier = if kind == "note" && !self.history.schemas.is_empty() {
+                self.history
+                    .schemas
+                    .get_mut(&sequence_key(space, int(&row[5])?))
+            } else {
+                None
+            };
+            if included || carrier.is_some() || change.is_some() {
+                timestamp(int(&row[17])?, int(&row[18])?)?;
                 stored_ids(
                     rev,
                     string(&row[13])?,
@@ -844,6 +969,23 @@ impl Partition<'_> {
                     optional(&row[9])?,
                 )?;
                 let value = metadata(kind, owner, bytes(&row[11])?)?;
+                if let Some(sequence) = change
+                    && let RevisionMetadataPayload::Thread(t) = &value
+                {
+                    let change = ThreadChange {
+                        revision: key(&[owner, rev]),
+                        leaf: t.head_leaf_seq.get() as i64,
+                        event: ChatEvent::RevisionOnly,
+                    };
+                    if self
+                        .history
+                        .thread_changes
+                        .insert(sequence, change)
+                        .is_some()
+                    {
+                        return Err(invalid_history());
+                    }
+                }
                 if let Some(carrier) = carrier {
                     let SchemaWitness::Carrier(schema) = carrier else {
                         return Err(invalid_history());
@@ -940,7 +1082,10 @@ impl Partition<'_> {
                     .threads
                     .get_mut(&id)
                     .ok_or_else(invalid_history)?;
-                check_taint(int(&row[11])?, thread.required_mask, thread.tainted)?;
+                thread.live_mask = int(&row[11])?;
+                check_taint(thread.live_mask, thread.required_mask, thread.tainted)?;
+                thread.created = int(&row[12])?;
+                thread.updated = int(&row[13])?;
                 thread.missing_tip = int(&row[7])?;
                 thread.next = int(&row[9])?;
             }

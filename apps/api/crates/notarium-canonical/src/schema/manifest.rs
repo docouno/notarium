@@ -425,7 +425,10 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_at_ms", Int, false),
             col("completed_at_ms", Int, true),
         ],
-        indexes: &["idx_blob_retirements_status"],
+        indexes: &[
+            "idx_blob_retirements_status",
+            "idx_blob_retirements_pending_live",
+        ],
         history_incarnation: HistoryIncarnationPolicy::RebindOnRestore,
     },
     TableSpec {

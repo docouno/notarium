@@ -11,6 +11,7 @@ pub(crate) struct RangeSource<R> {
     start: u64,
     length: u64,
     position: u64,
+    source_error: Option<io::ErrorKind>,
     cancellation: Option<Cancellation>,
 }
 
@@ -28,6 +29,7 @@ impl<R> RangeSource<R> {
             start: 0,
             length,
             position: 0,
+            source_error: None,
             cancellation: None,
         }
     }
@@ -60,8 +62,14 @@ impl<R> RangeSource<R> {
             start: self.start + start,
             length,
             position: 0,
+            source_error: None,
             cancellation: self.cancellation.clone(),
         })
+    }
+
+    /// Only faults on the underlying reader, never view bounds or decoder errors.
+    pub(crate) fn source_error(&self) -> Option<io::ErrorKind> {
+        self.source_error
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -76,6 +84,7 @@ impl<R> Clone for RangeSource<R> {
             start: self.start,
             length: self.length,
             position: 0,
+            source_error: None,
             cancellation: self.cancellation.clone(),
         }
     }
@@ -94,9 +103,23 @@ impl<R: Read + Seek> Read for RangeSource<R> {
             .lock()
             .map_err(|_| io::Error::other("archive source closed"))?;
         self.check_cancellation()?;
-        source.seek(SeekFrom::Start(self.start + self.position))?;
-        self.check_cancellation()?;
-        let found = source.read(&mut bytes[..len])?;
+        let read = match source.seek(SeekFrom::Start(self.start + self.position)) {
+            Ok(_) => {
+                self.check_cancellation()?;
+                source.read(&mut bytes[..len])
+            }
+            Err(error) => Err(error),
+        };
+        // read_exact can recover from Interrupted. A physical EOF inside a
+        // known range is distinct from reaching the end of the view above.
+        if matches!(self.source_error, None | Some(io::ErrorKind::Interrupted)) {
+            self.source_error = match &read {
+                Ok(0) => Some(io::ErrorKind::UnexpectedEof),
+                Ok(_) => None,
+                Err(error) => Some(error.kind()),
+            };
+        }
+        let found = read?;
         self.position += found as u64;
         Ok(found)
     }

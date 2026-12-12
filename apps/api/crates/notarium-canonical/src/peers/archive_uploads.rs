@@ -57,7 +57,7 @@ impl AbandonedArchiveUpload {
         namespace: ContentDigest,
     ) -> Result<Self, PortError> {
         let scope = HistoryScope {
-            space_id: notarium_core::ids::SpaceId::parse(&cursor.1)?,
+            space_id: notarium_core::ids::SpaceId::parse(&cursor.space)?,
             incarnation: HistoryIncarnation::from_bytes(
                 history
                     .try_into()
@@ -76,7 +76,7 @@ impl AbandonedArchiveUpload {
         }
         Ok(Self {
             scope,
-            id: ArtifactId::parse(&cursor.2)?,
+            id: ArtifactId::parse(&cursor.artifact)?,
             kind,
             bytes,
             namespace,
@@ -216,7 +216,7 @@ impl CanonicalStore {
     ) -> Result<ArchiveUploadCleanupPage, PortError> {
         use sqlx::{AssertSqlSafe, Row};
         let deadline = CommandDeadline::start(budget, "claim_archive_storage_cleanup");
-        let ArchiveCleanupCursor(created, space, artifact) = ArchiveCleanupCursor::after(after);
+        let mut cursor = ArchiveCleanupCursor::after(after);
         let visited = deadline.prepare(budget, || {
             self.with_read_tx_budget(Some(budget), |tx| {
                 Box::pin(async move {
@@ -226,28 +226,27 @@ impl CanonicalStore {
                                 history_incarnation,object_kind,object_bytes
                          FROM (SELECT * FROM archive_uploads WHERE object_namespace=$2
                                AND (created_at_ms,space_id,artifact_id)>($3,$4,$5)
-                               ORDER BY created_at_ms,space_id,artifact_id LIMIT {UPLOAD_CLEANUP_PAGE}) a
+                               ORDER BY created_at_ms,space_id,artifact_id LIMIT {UPLOAD_CLEANUP_PAGE} OFFSET $6) a
                          ORDER BY created_at_ms,space_id,artifact_id"
                     );
                     macro_rules! read {
                         ($conn:expr) => {{
                             let rows = sqlx::query(AssertSqlSafe(scan))
                                 .bind(now).bind(namespace.as_bytes().as_slice())
-                                .bind(created).bind(&space).bind(&artifact)
+                                .bind(cursor.time).bind(&cursor.space).bind(&cursor.artifact).bind(cursor.skipped)
                                 .fetch_all(&mut **$conn).await.map_err(sql_error)?;
                             rows.into_iter().map(|row| {
-                                let cursor = ArchiveCleanupCursor(row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
-                                let due: bool = row.try_get(3)?;
-                                // Keep the cursor even if SQLite stored a value of the wrong type.
-                                let fields = || -> Result<(Vec<u8>, String, i64), sqlx::Error> {
-                                    Ok((row.try_get(4)?, row.try_get(5)?, row.try_get(6)?))
-                                };
-                                Ok((cursor, due.then(fields)))
-                            }).collect::<Result<Vec<_>, sqlx::Error>>()
+                                let fields = cursor.advance(sqlx::FromRow::from_row(&row)).and_then(|_| {
+                                    if !row.try_get::<bool, _>(3)? {
+                                        return Ok(None);
+                                    }
+                                    Ok(Some((row.try_get(4)?, row.try_get::<String, _>(5)?, row.try_get(6)?)))
+                                });
+                                (cursor.clone(), fields.transpose())
+                            }).collect::<Vec<_>>()
                         }};
                     }
-                    match tx { BackendConn::Sqlite(conn) => read!(conn), BackendConn::Postgres(conn) => read!(conn) }
-                        .map_err(sql_error)
+                    Ok(match tx { BackendConn::Sqlite(conn) => read!(conn), BackendConn::Postgres(conn) => read!(conn) })
                 })
             })
         }).await?;

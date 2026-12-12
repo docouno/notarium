@@ -301,11 +301,8 @@ async fn reject_corrupt_skills(
     scratch: &Path,
     target: &RestoreTarget,
 ) {
-    use notarium_canonical::{backup::PostgresSpoolValue, build_pg_connect_options};
-    use notarium_core::error::{PortError, ValidationReason};
-    use sqlx::{Connection, PgConnection};
+    use notarium_canonical::backup::PostgresSpoolValue;
 
-    let (options, keyring) = backup_parameters(target);
     // Reject forged note ownership for the historical revision and the active tip.
     for revision in [&history.original.revision, &history.restored] {
         let invalid = match target {
@@ -338,41 +335,6 @@ async fn reject_corrupt_skills(
                 })
             }
         };
-        let fsck = run_fsck(
-            authority(ServicePurpose::Fsck),
-            FsckInput::Archive(ArchiveInput::new(invalid.clone()).unwrap()),
-            keyring,
-            options.clone(),
-        )
-        .await;
-        let restore = run_restore(
-            authority(ServicePurpose::Restore),
-            ArchiveInput::new(invalid).unwrap(),
-            target.clone(),
-            options.clone(),
-        )
-        .await;
-        for error in [fsck.unwrap_err(), restore.unwrap_err()] {
-            assert!(
-                matches!(error, PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic })
-                if diagnostic.reason == ValidationReason::InvalidArchive)
-            );
-        }
-    }
-    match target {
-        RestoreTarget::Local { root, .. } => assert!(!root.root().exists()),
-        RestoreTarget::Cloud(cloud) => {
-            let mut db = PgConnection::connect_with(&build_pg_connect_options(&cloud.database))
-                .await
-                .unwrap();
-            let empty: bool = sqlx::query_scalar(
-                "SELECT NOT EXISTS (SELECT 1 FROM pg_namespace
-                WHERE nspname IN ('notarium_restore','v1_canonical','v1_control'))",
-            )
-            .fetch_one(&mut db)
-            .await
-            .unwrap();
-            assert!(empty);
-        }
+        revision_integrity::reject_archive(target, invalid, revision).await;
     }
 }

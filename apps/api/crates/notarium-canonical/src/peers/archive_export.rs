@@ -304,40 +304,48 @@ impl CanonicalStore {
         namespace: ContentDigest,
         after: Option<&ArchiveCleanupCursor>,
     ) -> Result<Vec<ExpiredExport>, PortError> {
-        let ArchiveCleanupCursor(created, space, artifact) = ArchiveCleanupCursor::after(after);
+        use sqlx::Row;
+        let mut cursor = ArchiveCleanupCursor::after(after);
         self.with_read_tx_budget(Some(budget), |tx| {
             Box::pin(async move {
                 let now = job_clock_ms(tx).await?;
                 let sql = "SELECT expires_at_ms,space_id,artifact_id,object_msgpack FROM archive_artifacts
                     WHERE object_namespace=$2 AND expires_at_ms <= $1
                     AND (expires_at_ms,space_id,artifact_id)>($3,$4,$5)
-                    ORDER BY expires_at_ms,space_id,artifact_id LIMIT 16";
+                    ORDER BY expires_at_ms,space_id,artifact_id LIMIT 16 OFFSET $6";
                 macro_rules! get {
-                    ($conn:expr) => {
-                        sqlx::query_as(sql).bind(now).bind(namespace.as_bytes().as_slice())
-                            .bind(created).bind(&space).bind(&artifact).fetch_all(&mut **$conn).await
-                    };
+                    ($conn:expr) => {{
+                        let rows = sqlx::query(sql).bind(now).bind(namespace.as_bytes().as_slice())
+                            .bind(cursor.time).bind(&cursor.space).bind(&cursor.artifact).bind(cursor.skipped)
+                            .fetch_all(&mut **$conn).await.map_err(sql_error)?;
+                        rows.into_iter().map(|row| {
+                            let bytes = cursor.advance(sqlx::FromRow::from_row(&row))
+                                .and_then(|_| row.try_get::<Vec<u8>, _>(3));
+                            (cursor.clone(), bytes)
+                        }).collect::<Vec<_>>()
+                    }};
                 }
-                let rows: Vec<(i64, String, String, Vec<u8>)> = match tx {
+                let rows = match tx {
                     BackendConn::Sqlite(conn) => get!(conn),
                     BackendConn::Postgres(conn) => get!(conn),
-                }.map_err(sql_error)?;
+                };
                 // Keep the cursor even for an unreadable row. No descriptor may
                 // authorize retirement of an object owned by another registry key.
-                Ok(rows.into_iter().map(|(expires, space, id, bytes)| {
-                    let descriptor = decode_msgpack_bounded(&bytes, MAX_MSGPACK_DECODE_BYTES)
+                Ok(rows.into_iter().map(|(cursor, bytes)| {
+                    let descriptor = bytes.map_err(sql_error)
+                        .and_then(|bytes| decode_msgpack_bounded(&bytes, MAX_MSGPACK_DECODE_BYTES))
                         .and_then(|export: StoredExport| {
                             let object = &export.object;
                             if object.namespace != namespace
-                                || object.scope.space_id.as_str() != space
-                                || object.id.as_str() != id
+                                || object.scope.space_id.as_str() != cursor.space
+                                || object.id.as_str() != cursor.artifact
                                 || object.kind != ArchiveObjectKind::Export
                             {
                                 return Err(invalid(ValidationReason::InvalidDigest));
                             }
                             Ok(export)
                         });
-                    (ArchiveCleanupCursor(expires, space, id), descriptor)
+                    (cursor, descriptor)
                 }).collect())
             })
         }).await

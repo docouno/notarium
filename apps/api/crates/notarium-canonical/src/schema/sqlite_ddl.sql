@@ -428,6 +428,10 @@ CREATE TABLE IF NOT EXISTS blob_retirements (
 CREATE INDEX IF NOT EXISTS idx_blob_retirements_status
     ON blob_retirements (status, space_id);
 
+CREATE INDEX IF NOT EXISTS idx_blob_retirements_pending_live
+    ON blob_retirements (space_id)
+    WHERE status = 'pending' AND (reason <> 'gc' OR substr(retirement_id,1,4) <> 'pub_');
+
 CREATE TABLE IF NOT EXISTS blob_gc_retries (
     space_id TEXT NOT NULL,
     retirement_id TEXT NOT NULL,

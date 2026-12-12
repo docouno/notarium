@@ -312,13 +312,38 @@ pub enum ArchiveJobClass {
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct ArchiveCleanupCursor(i64, String, String);
+pub struct ArchiveCleanupCursor {
+    time: i64,
+    space: String,
+    artifact: String,
+    skipped: i64,
+}
 
 impl ArchiveCleanupCursor {
     fn after(cursor: Option<&Self>) -> Self {
-        cursor
-            .cloned()
-            .unwrap_or_else(|| Self(i64::MIN, String::new(), String::new()))
+        cursor.cloned().unwrap_or_else(|| Self {
+            time: i64::MIN,
+            space: String::new(),
+            artifact: String::new(),
+            skipped: 0,
+        })
+    }
+
+    // Both queues sort by the first three columns. Only offset past unreadable
+    // keys since the last usable key. Those rows stay in the journal even when
+    // the worker deletes every healthy row on this page.
+    fn advance(
+        &mut self,
+        key: Result<(i64, String, String), sqlx::Error>,
+    ) -> Result<(), sqlx::Error> {
+        let (time, space, artifact) = key.inspect_err(|_| self.skipped += 1)?;
+        *self = Self {
+            time,
+            space,
+            artifact,
+            skipped: 0,
+        };
+        Ok(())
     }
 }
 

@@ -206,9 +206,27 @@ pub(super) async fn interrupted_install(
 
     let backups = stage.staging().join("backups");
     fs::create_dir_all(&backups).unwrap();
-    let mut unexpected = vec![stage.migration_journal(), backups.join("foreign")];
+    let space = &report.histories[0].scope.space_id;
+    let blob = data.blob(space, publication);
+    let blobs = data.root().join("blobs");
+    let extra_blob = (0..65536)
+        .map(|n| data.blob(space, &format!("pub_{n:032x}")))
+        .find(|path| path.parent() == blob.parent() && !path.exists())
+        .unwrap();
+    let external_file = source.keyring().join("operator.txt");
+    let mut unexpected = vec![
+        stage.migration_journal(),
+        backups.join("foreign"),
+        data.active_projection_generation(),
+        blobs.join(".staging/foreign"),
+        extra_blob,
+    ];
     if existing {
         unexpected.push(root.migration_journal());
+        unexpected.push(data.keyring().join("foreign"));
+        unexpected.push(data.keyring().join("keys/foreign.json"));
+    } else {
+        fs::write(&external_file, b"external").unwrap();
     }
     for path in unexpected {
         fs::write(&path, b"preserve").unwrap();
@@ -219,10 +237,36 @@ pub(super) async fn interrupted_install(
         assert_eq!(root.restore_guard().exists(), existing);
         fs::remove_file(path).unwrap();
     }
-    let mut files = vec![
-        data.blob(&report.histories[0].scope.space_id, publication),
-        data.root().join("blobs/.pairing.json"),
-    ];
+    let empty_shard = (0..256)
+        .map(|n| blobs.join(space.as_str()).join(format!("{n:02x}")))
+        .find(|path| !path.exists())
+        .unwrap();
+    for path in [
+        empty_shard,
+        blobs.join(SpaceId::from_bytes([97; 16]).as_str()),
+    ] {
+        fs::create_dir(&path).unwrap();
+        assert!(retry().await.is_err(), "published with empty {path:?}");
+        assert!(journal.exists());
+        assert!(!root.manifest().exists());
+        assert_eq!(root.restore_guard().exists(), existing);
+        fs::remove_dir(path).unwrap();
+    }
+
+    // An empty directory behind a link is not part of this generation.
+    let staging = blobs.join(".staging");
+    let saved = parent.join("saved-staging");
+    fs::rename(&staging, &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, &staging).unwrap();
+    assert!(retry().await.is_err());
+    assert_eq!(fs::read_link(&staging).unwrap(), saved);
+    assert!(journal.exists());
+    assert!(!root.manifest().exists());
+    assert_eq!(root.restore_guard().exists(), existing);
+    fs::remove_file(&staging).unwrap();
+    fs::rename(saved, staging).unwrap();
+
+    let mut files = vec![blob.clone(), blobs.join(".pairing.json")];
     if existing {
         files.push(data.keyring().join("active.json"));
     }
@@ -266,7 +310,6 @@ pub(super) async fn interrupted_install(
         assert!(retry().await.is_err());
         assert!(root.restore_guard().exists());
         fs::write(stage.manifest(), expected).unwrap();
-        let blob = data.blob(&report.histories[0].scope.space_id, publication);
         let mut bytes = fs::read(&blob).unwrap();
         bytes[0] ^= 1;
         fs::write(&blob, &bytes).unwrap();
@@ -288,6 +331,10 @@ pub(super) async fn interrupted_install(
     }
     let result = retry().await.unwrap();
     assert_eq!(result.histories, report.histories);
+    if !existing {
+        assert_eq!(fs::read(&external_file).unwrap(), b"external");
+        fs::remove_file(external_file).unwrap();
+    }
     assert!(root.manifest().exists());
     assert!(!root.restore_guard().exists());
     assert!(!journal.exists());

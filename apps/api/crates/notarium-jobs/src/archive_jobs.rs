@@ -193,7 +193,7 @@ impl ArchiveJobs {
                     loop {
                         let page = self
                             .store
-                            .sweep_blob_gc(
+                            .sweep_archive_blob_gc(
                                 &command_budget(shutdown)?,
                                 &scope,
                                 space.active_epoch,

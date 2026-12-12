@@ -517,6 +517,72 @@ impl Drop for PublicationDiscard {
     }
 }
 
+type PublicationKey = (HistoryScope, LeaseEpoch, String);
+
+/// Only the runtime that acquired this epoch can stage or sweep. Both operations
+/// check the epoch under the same Space row lock. A successor ignores stale pins.
+#[derive(Default)]
+pub(crate) struct ReusedPublications(std::sync::Mutex<HashMap<PublicationKey, usize>>);
+
+impl ReusedPublications {
+    fn pin(
+        self: &Arc<Self>,
+        scope: &HistoryScope,
+        epoch: LeaseEpoch,
+        publication: &str,
+    ) -> Arc<ReusePin> {
+        let key = (scope.clone(), epoch, publication.to_owned());
+        *self
+            .0
+            .lock()
+            .expect("publication pins")
+            .entry(key.clone())
+            .or_default() += 1;
+        Arc::new(ReusePin {
+            registry: Arc::downgrade(self),
+            key,
+            released: AtomicBool::new(false),
+        })
+    }
+
+    fn contains(&self, scope: &HistoryScope, epoch: LeaseEpoch, publication: String) -> bool {
+        self.0
+            .lock()
+            .expect("publication pins")
+            .contains_key(&(scope.clone(), epoch, publication))
+    }
+}
+
+/// Independent stage calls each own one pin. Clones share it until a confirmed
+/// bind or the last drop, including across command retries and rollbacks.
+#[derive(Debug)]
+struct ReusePin {
+    registry: std::sync::Weak<ReusedPublications>,
+    key: PublicationKey,
+    released: AtomicBool,
+}
+
+impl ReusePin {
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::AcqRel)
+            && let Some(registry) = self.registry.upgrade()
+        {
+            let mut pins = registry.0.lock().expect("publication pins");
+            let count = pins.get_mut(&self.key).expect("live publication pin");
+            *count -= 1;
+            if *count == 0 {
+                pins.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl Drop for ReusePin {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StagedBlobTicket {
     pub(crate) space_id: SpaceId,
@@ -528,6 +594,7 @@ pub struct StagedBlobTicket {
     pub(crate) publication_id: String,
     pub(crate) codec: BlobCodecTag,
     discard: Option<Arc<PublicationDiscard>>,
+    reuse: Option<Arc<ReusePin>>,
     pub(crate) local_pending_dirs: PendingDirSyncs,
     /// Taken once across ticket clones when the writer publishes retained local files.
     pub(crate) deferred_local_publish: Option<Arc<std::sync::Mutex<Option<DeferredLocalStaging>>>>,
@@ -540,9 +607,12 @@ impl StagedBlobTicket {
         self.discard.clone()
     }
 
-    /// Only a confirmed outer commit can settle a winning private upload.
+    /// Only a confirmed outer commit can release a pin or settle a winning private upload.
     /// A successful command may have bound another publication of this digest.
     pub(crate) fn confirm_publication(&self) {
+        if let Some(pin) = &self.reuse {
+            pin.release();
+        }
         if let Some(discard) = &self.discard
             && discard.selected_for_bind.load(Ordering::Acquire)
         {
@@ -1872,7 +1942,8 @@ impl crate::CanonicalStore {
 
     /// Stages a prepared CAS payload durably before metadata commit, honoring Space epoch & admission.
     /// Keep the ticket until the writer takes ownership. Releasing the last copy
-    /// schedules cleanup of an unbound private S3 upload.
+    /// schedules cleanup of an unbound private S3 upload or releases the GC pin
+    /// on a reused S3 publication.
     pub async fn stage_blob(
         &self,
         scope: &HistoryScope,
@@ -1995,6 +2066,7 @@ impl crate::CanonicalStore {
                     publication_id: pub_id,
                     codec: BlobCodecTag::LocalZstdV1,
                     discard: None,
+                    reuse: None,
                     local_pending_dirs: PendingDirSyncs::default(),
                     deferred_local_publish: Some(Arc::new(std::sync::Mutex::new(Some(deferred)))),
                     local_reused: Arc::new(AtomicBool::new(false)),
@@ -2056,6 +2128,7 @@ impl crate::CanonicalStore {
             publication_id: pub_id,
             codec: BlobCodecTag::LocalZstdV1,
             discard: None,
+            reuse: None,
             local_pending_dirs: pending_dirs,
             deferred_local_publish: None,
             local_reused: Arc::new(AtomicBool::new(false)),
@@ -2144,6 +2217,7 @@ impl crate::CanonicalStore {
         let prepared_cl = prepared.clone();
         let pub_id_cl = pub_id.clone();
         let app_prefix = s3.application_prefix().to_owned();
+        let reused = self.inner.reused_publications.clone();
 
         // Step 1: Under Space lock + active_epoch, either reuse an Active publication OR durably
         // register the Staging publication and ALL part keys BEFORE sending any HTTP PUT!
@@ -2152,11 +2226,12 @@ impl crate::CanonicalStore {
                 lock_and_check_space_tx(tx, &scope_cl, active_epoch).await?;
                 let registration = register_s3_staging_or_reuse_tx(
                     tx,
-                    &scope_cl.space_id,
+                    &scope_cl,
                     active_epoch,
                     &prepared_cl,
                     &pub_id_cl,
                     &app_prefix,
+                    &reused,
                 )
                 .await?;
                 if matches!(registration, S3StageRegistration::NewStaging { .. }) {
@@ -2171,7 +2246,10 @@ impl crate::CanonicalStore {
         let registration = run_blob_io_with_budget(sql_budget, registration).await?;
 
         let registered_parts = match registration {
-            S3StageRegistration::ReusedActive { publication_id } => {
+            S3StageRegistration::ReusedActive {
+                publication_id,
+                pin,
+            } => {
                 return Ok(StagedBlobTicket {
                     space_id: scope.space_id.clone(),
                     incarnation: scope.incarnation,
@@ -2182,6 +2260,7 @@ impl crate::CanonicalStore {
                     publication_id,
                     codec: BlobCodecTag::S3ChunkedV1,
                     discard: None,
+                    reuse: Some(pin),
                     local_pending_dirs: PendingDirSyncs::default(),
                     deferred_local_publish: None,
                     local_reused: Arc::new(AtomicBool::new(false)),
@@ -2228,6 +2307,7 @@ impl crate::CanonicalStore {
             publication_id: pub_id,
             codec: BlobCodecTag::S3ChunkedV1,
             discard: None,
+            reuse: None,
             local_pending_dirs: PendingDirSyncs::default(),
             deferred_local_publish: None,
             local_reused: Arc::new(AtomicBool::new(false)),
@@ -2739,9 +2819,14 @@ impl crate::CanonicalStore {
     }
 }
 
-pub(crate) enum S3StageRegistration {
-    ReusedActive { publication_id: String },
-    NewStaging { parts: Vec<String> },
+enum S3StageRegistration {
+    ReusedActive {
+        publication_id: String,
+        pin: Arc<ReusePin>,
+    },
+    NewStaging {
+        parts: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -2994,12 +3079,14 @@ async fn ensure_local_catalog_open_tx(
 
 async fn register_s3_staging_or_reuse_tx(
     tx: &mut BackendConn<'_>,
-    space_id: &SpaceId,
+    scope: &HistoryScope,
     active_epoch: LeaseEpoch,
     prepared: &PreparedBlobSource,
     publication_id: &str,
     app_prefix: &str,
+    reused: &Arc<ReusedPublications>,
 ) -> Result<S3StageRegistration, PortError> {
+    let space_id = &scope.space_id;
     let now_ms = now_unix_ms()?;
     let existing = ensure_local_catalog_open_tx(
         tx,
@@ -3030,6 +3117,7 @@ async fn register_s3_staging_or_reuse_tx(
         }
         .map_err(|err| internal_not_committed("reset_gc_on_stage_reuse", err.to_string()))?;
         return Ok(S3StageRegistration::ReusedActive {
+            pin: reused.pin(scope, active_epoch, &active_pub_id),
             publication_id: active_pub_id,
         });
     }

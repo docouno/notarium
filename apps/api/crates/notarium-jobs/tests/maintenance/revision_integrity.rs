@@ -1,6 +1,5 @@
 use super::{
-    authority, change_note_metadata, change_sqlite_archive, repackage_database,
-    sqlite_backup_options, stale_carrier,
+    authority, change_note_metadata, change_sqlite_archive, repackage_database, stale_carrier,
 };
 use notarium_canonical::{
     backup::{PG_SLICE_MAX_BYTES, PostgresSpoolValue, scan_postgres_spool_v1},
@@ -14,7 +13,7 @@ use notarium_core::{
     ids::{FolderId, RevisionId},
     ports::ServicePurpose,
 };
-use notarium_jobs::{ArchiveInput, BackupOptions, FsckInput, run_fsck};
+use notarium_jobs::{ArchiveInput, BackupOptions, FsckInput, RestoreTarget, run_fsck, run_restore};
 use std::{io::Cursor, path::Path};
 
 pub(super) fn foreign_folder_owner(bytes: &[u8]) -> Vec<u8> {
@@ -176,9 +175,17 @@ enum HistoryCase {
     LostTaint,
     ReplacedTaint,
     AddedTaint,
-    EmptyHeadId(&'static str, &'static str),
+    InlineWithoutRefs,
+    MissingAppend,
+    WrongAppendKind,
+    StaleAppendRevision,
+    LostEntryTaint,
+    InvalidToolCall,
+    ExcessiveDepth,
+    InvalidRevisionTime(&'static str),
+    EmptyId(&'static str, &'static str),
     InvalidHeadTime(&'static str),
-    FutureHeadSequence(&'static str, &'static str),
+    FutureSequence(&'static str, &'static str),
     EmptyCover,
     WrongCover,
     StaleCarrier,
@@ -212,6 +219,23 @@ impl HistoryCase {
         })
     }
 
+    fn archive(
+        self,
+        path: &Path,
+        scratch: &Path,
+        target: &RestoreTarget,
+        carrier: &[u8],
+    ) -> Cursor<Vec<u8>> {
+        match target {
+            RestoreTarget::Local { .. } => {
+                change_sqlite_archive(path, scratch, "canonical", |db| self.sqlite(db, carrier))
+            }
+            RestoreTarget::Cloud(_) => {
+                repackage_database(path, "canonical", |spool| self.postgres(spool, carrier))
+            }
+        }
+    }
+
     fn sqlite(self, db: &rusqlite::Connection, carrier: &[u8]) {
         use HistoryCase::*;
         match self {
@@ -233,11 +257,45 @@ impl HistoryCase {
                     "UPDATE chat_threads SET ext_space_tainted_mask=?1", [self.live_mask()],
                 ).unwrap(), 1);
             }
-            EmptyHeadId(table, column) => db.execute_batch(&format!("UPDATE {table} SET {column}=''")).unwrap(),
+            InlineWithoutRefs => {
+                assert_eq!(db.execute("DELETE FROM chat_entry_note_refs", []).unwrap(), 1);
+                assert_eq!(db.execute(
+                    "UPDATE chat_entries SET referenced_notes_json='[]'
+                     WHERE inline_text IS NOT NULL AND revision_id<>(SELECT head_rev_id FROM chat_threads)",
+                    [],
+                ).unwrap(), 1);
+            }
+            MissingAppend | WrongAppendKind | StaleAppendRevision => {
+                let action = match self {
+                    MissingAppend => "DELETE FROM change_log",
+                    WrongAppendKind => "UPDATE change_log SET op_kind='create'",
+                    _ => "UPDATE change_log SET rev_id=(SELECT rev_id FROM change_log
+                          WHERE entity_type='thread' AND op_kind='create')",
+                };
+                assert_eq!(db.execute(
+                    &format!("{action} WHERE space_seq=(SELECT created_space_seq FROM chat_entries)"),
+                    [],
+                ).unwrap(), 1);
+            }
+            LostEntryTaint => assert_eq!(db.execute(
+                "UPDATE chat_entries SET ext_space_tainted=1 WHERE ext_space_tainted=0", [],
+            ).unwrap(), 1),
+            InvalidToolCall => db.execute_batch(
+                "UPDATE chat_entries SET kind='tool',tool_call_id=''",
+            ).unwrap(),
+            ExcessiveDepth => db.execute_batch(
+                "UPDATE chat_entries SET branch_depth=4294967296",
+            ).unwrap(),
+            InvalidRevisionTime(kind) => assert_eq!(db.execute(
+                "UPDATE revisions SET created_at_sec=?1 WHERE rev_id=(
+                 SELECT rev_id FROM revisions WHERE entity_type=?2 ORDER BY space_seq LIMIT 1)",
+                rusqlite::params![i64::MAX, kind],
+            ).unwrap(), 1),
+            EmptyId(table, column) => db.execute_batch(&format!("UPDATE {table} SET {column}=''")).unwrap(),
             InvalidHeadTime(column) => assert!(db.execute(
                 &format!("UPDATE note_heads SET {column}=?1"), [i64::MAX],
             ).unwrap() > 0),
-            FutureHeadSequence(table, column) => assert!(db.execute(
+            FutureSequence(table, column) => assert!(db.execute(
                 &format!("UPDATE {table} SET {column}=(SELECT last_seq+1 FROM spaces)"),
                 [],
             ).unwrap() > 0),
@@ -320,7 +378,7 @@ impl HistoryCase {
     fn postgres(self, spool: &mut Vec<u8>, carrier: &[u8]) {
         use HistoryCase::*;
         use PostgresSpoolValue::{Bytes, Int, Null, Text};
-        fn set_head(spool: &mut Vec<u8>, table: &str, column: &str, value: PostgresSpoolValue) {
+        fn set_column(spool: &mut Vec<u8>, table: &str, column: &str, value: PostgresSpoolValue) {
             let index = CANONICAL_TABLES
                 .iter()
                 .find(|t| t.name == table)
@@ -352,15 +410,75 @@ impl HistoryCase {
                     rows[0][11] = Int(self.live_mask())
                 });
             }
-            EmptyHeadId(table, column) => {
-                return set_head(spool, table, column, Text(String::new()));
+            InlineWithoutRefs => {
+                let head = table_rows(spool, "chat_threads")[0][8].clone();
+                change_table(spool, "chat_entry_note_refs", |rows| {
+                    assert_eq!(rows.len(), 1);
+                    rows.clear();
+                });
+                return change_table(spool, "chat_entries", |rows| {
+                    assert_eq!(rows.len(), 1);
+                    assert!(matches!(rows[0][9], Text(_)));
+                    assert_ne!(rows[0][4], head);
+                    rows[0][11] = Text("[]".into());
+                });
             }
-            InvalidHeadTime(column) => return set_head(spool, "note_heads", column, Int(i64::MAX)),
-            FutureHeadSequence(table, column) => {
+            MissingAppend | WrongAppendKind | StaleAppendRevision => {
+                let seq = table_rows(spool, "chat_entries")[0][17].clone();
+                return change_table(spool, "change_log", |rows| {
+                    let event = rows.iter().position(|row| row[1] == seq).unwrap();
+                    match self {
+                        MissingAppend => {
+                            rows.remove(event);
+                        }
+                        WrongAppendKind => rows[event][8] = Text("create".into()),
+                        _ => {
+                            let create = rows
+                                .iter()
+                                .find(|row| {
+                                    matches!(&row[6], Text(t) if t == "thread")
+                                        && matches!(&row[8], Text(op) if op == "create")
+                                })
+                                .unwrap();
+                            rows[event][9] = create[9].clone();
+                        }
+                    }
+                });
+            }
+            LostEntryTaint => {
+                return set_column(spool, "chat_entries", "ext_space_tainted", Int(1));
+            }
+            InvalidToolCall => {
+                return change_table(spool, "chat_entries", |rows| {
+                    rows[0][5] = Text("tool".into());
+                    rows[0][6] = Text(String::new());
+                });
+            }
+            ExcessiveDepth => unreachable!("PostgreSQL limits branch depth to int4"),
+            InvalidRevisionTime(kind) => {
+                return change_table(spool, "revisions", |rows| {
+                    let revision = rows
+                        .iter_mut()
+                        .filter(|row| matches!(&row[3], Text(t) if t == kind))
+                        .min_by_key(|row| match row[5] {
+                            Int(seq) => seq,
+                            _ => unreachable!(),
+                        })
+                        .unwrap();
+                    revision[17] = Int(i64::MAX);
+                });
+            }
+            EmptyId(table, column) => {
+                return set_column(spool, table, column, Text(String::new()));
+            }
+            InvalidHeadTime(column) => {
+                return set_column(spool, "note_heads", column, Int(i64::MAX));
+            }
+            FutureSequence(table, column) => {
                 let Int(last) = table_rows(spool, "spaces")[0][9] else {
                     unreachable!()
                 };
-                return set_head(spool, table, column, Int(last + 1));
+                return set_column(spool, table, column, Int(last + 1));
             }
             EmptyCover | WrongCover => {
                 let cover = if self == EmptyCover {
@@ -487,26 +605,27 @@ impl HistoryCase {
 
 pub(super) async fn check_chats_and_rooms(
     path: &Path,
-    keyring: &Path,
-    sqlite_scratch: Option<&Path>,
+    scratch: &Path,
+    target: &RestoreTarget,
     carrier: &[u8],
 ) {
     use HistoryCase::*;
+    let (options, keyring) = super::backup_parameters(target);
     for case in [
         MissingTip,
         OccupiedNext,
         LostTaint,
         ReplacedTaint,
         AddedTaint,
-        EmptyHeadId("note_heads", "last_actor_id"),
-        EmptyHeadId("note_heads", "settlement_successor_id"),
-        EmptyHeadId("chat_threads", "active_run_id"),
+        EmptyId("note_heads", "last_actor_id"),
+        EmptyId("note_heads", "settlement_successor_id"),
+        EmptyId("chat_threads", "active_run_id"),
         InvalidHeadTime("created_at_sec"),
         InvalidHeadTime("updated_at_sec"),
-        FutureHeadSequence("note_heads", "created_seq"),
-        FutureHeadSequence("note_heads", "updated_seq"),
-        FutureHeadSequence("folder_heads", "created_seq"),
-        FutureHeadSequence("chat_threads", "created_seq"),
+        FutureSequence("note_heads", "created_seq"),
+        FutureSequence("note_heads", "updated_seq"),
+        FutureSequence("folder_heads", "created_seq"),
+        FutureSequence("chat_threads", "created_seq"),
         EmptyCover,
         WrongCover,
         StaleCarrier,
@@ -519,30 +638,22 @@ pub(super) async fn check_chats_and_rooms(
         WrongDigest,
         WrongRevision,
     ] {
-        let (archive, options) = match sqlite_scratch {
-            Some(scratch) => (
-                change_sqlite_archive(path, scratch, "canonical", |db| case.sqlite(db, carrier)),
-                sqlite_backup_options(),
-            ),
-            None => (
-                repackage_database(path, "canonical", |spool| case.postgres(spool, carrier)),
-                BackupOptions::default(),
-            ),
-        };
+        let archive = case.archive(path, scratch, target, carrier);
         let checked = run_fsck(
             authority(ServicePurpose::Fsck),
             FsckInput::Archive(ArchiveInput::new(archive).unwrap()),
             keyring,
-            options,
+            options.clone(),
         )
         .await;
         if matches!(case, SharedSnapshot | Fenced | AddedTaint) {
             checked.unwrap();
         } else {
-            let reason = match (sqlite_scratch, case) {
-                (Some(_), MissingRoom | WrongResource | WrongDigest | WrongRevision) => {
-                    ValidationReason::InvalidDigest
-                }
+            let reason = match (target, case) {
+                (
+                    RestoreTarget::Local { .. },
+                    MissingRoom | WrongResource | WrongDigest | WrongRevision,
+                ) => ValidationReason::InvalidDigest,
                 _ => ValidationReason::InvalidArchive,
             };
             assert!(
@@ -555,40 +666,100 @@ pub(super) async fn check_chats_and_rooms(
             );
         }
     }
+
+    // Prove the inline message is valid without a blob or reference rows
+    // before corrupting any single field. Neither join can catch these faults.
+    let inline = scratch.join("inline-chat.zip");
+    let archive = InlineWithoutRefs.archive(path, scratch, target, carrier);
+    std::fs::write(&inline, archive.get_ref()).unwrap();
+    run_fsck(
+        authority(ServicePurpose::Fsck),
+        FsckInput::Archive(ArchiveInput::new(archive).unwrap()),
+        keyring,
+        options,
+    )
+    .await
+    .unwrap();
+    for case in [
+        // The first folder is the root at zero. The first thread revision
+        // was superseded by the append and is no longer the head.
+        InvalidRevisionTime("folder"),
+        InvalidRevisionTime("thread"),
+        InvalidRevisionTime("note"),
+        FutureSequence("chat_entries", "created_space_seq"),
+        MissingAppend,
+        WrongAppendKind,
+        StaleAppendRevision,
+        LostEntryTaint,
+        EmptyId("chat_entries", "revision_id"),
+        EmptyId("chat_entries", "author_id"),
+        EmptyId("chat_entries", "agent_run_id"),
+        InvalidToolCall,
+        ExcessiveDepth,
+    ] {
+        if case == ExcessiveDepth && matches!(target, RestoreTarget::Cloud(_)) {
+            continue;
+        }
+        let forged = case.archive(&inline, scratch, target, carrier);
+        reject_archive(target, forged, case).await;
+    }
+    assert_uninstalled(target).await;
 }
 
-pub(super) async fn reject_corrupt_history(
-    path: &Path,
-    scratch: &Path,
-    target: &notarium_jobs::RestoreTarget,
+pub(super) async fn reject_archive(
+    target: &RestoreTarget,
+    archive: Cursor<Vec<u8>>,
+    case: impl std::fmt::Debug,
 ) {
-    use PostgresSpoolValue::{Bytes, Int, Text};
-    use notarium_jobs::{RestoreTarget, run_restore};
-
     let (options, keyring) = super::backup_parameters(target);
-    let reject = async |archive: Cursor<Vec<u8>>| {
-        let checked = run_fsck(
-            authority(ServicePurpose::Fsck),
-            FsckInput::Archive(ArchiveInput::new(archive.clone()).unwrap()),
-            keyring,
-            options.clone(),
-        )
-        .await;
-        let restored = run_restore(
-            authority(ServicePurpose::Restore),
-            ArchiveInput::new(archive).unwrap(),
-            target.clone(),
-            options.clone(),
-        )
-        .await;
-        for error in [checked.unwrap_err(), restored.unwrap_err()] {
-            assert!(
-                matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                if diagnostic.reason == ValidationReason::InvalidArchive),
-                "{error:?}"
-            );
+    let checked = run_fsck(
+        authority(ServicePurpose::Fsck),
+        FsckInput::Archive(ArchiveInput::new(archive.clone()).unwrap()),
+        keyring,
+        options.clone(),
+    )
+    .await;
+    let restored = run_restore(
+        authority(ServicePurpose::Restore),
+        ArchiveInput::new(archive).unwrap(),
+        target.clone(),
+        options,
+    )
+    .await;
+    for result in [checked.map(|_| ()), restored.map(|_| ())] {
+        assert!(
+            matches!(&result, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidArchive),
+            "{case:?}: {result:?}"
+        );
+    }
+}
+
+async fn assert_uninstalled(target: &RestoreTarget) {
+    use notarium_canonical::build_pg_connect_options;
+    use sqlx::{Connection, PgConnection};
+
+    match target {
+        RestoreTarget::Local { root, .. } => assert!(!root.root().exists()),
+        RestoreTarget::Cloud(cloud) => {
+            let mut db = PgConnection::connect_with(&build_pg_connect_options(&cloud.database))
+                .await
+                .unwrap();
+            let empty: bool = sqlx::query_scalar(
+                "SELECT NOT EXISTS (SELECT 1 FROM pg_namespace
+                WHERE nspname IN ('notarium_restore','v1_canonical','v1_control'))",
+            )
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+            assert!(empty);
         }
-    };
+    }
+}
+
+pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: &RestoreTarget) {
+    use PostgresSpoolValue::{Bytes, Int, Text};
+
     // The writer's purged skill has no carrier. Its head still needs a revision ID.
     let archive = match target {
         RestoreTarget::Local { .. } => change_sqlite_archive(path, scratch, "canonical", |db| {
@@ -611,7 +782,7 @@ pub(super) async fn reject_corrupt_history(
             });
         }),
     };
-    reject(archive).await;
+    reject_archive(target, archive, "purged skill ID").await;
 
     // Both changes preserve the partial unique index. Neither agrees with
     // the latest installation visible to the projection reader.
@@ -645,7 +816,7 @@ pub(super) async fn reject_corrupt_history(
                 });
             }),
         };
-        reject(archive).await;
+        reject_archive(target, archive, ("inactive schema", reinstate_old)).await;
     }
 
     // Forge a matching digest for undecodable bytes on the current row.
@@ -704,6 +875,7 @@ pub(super) async fn reject_corrupt_history(
                 });
             }),
         };
-        reject(archive).await;
+        reject_archive(target, archive, ("schema descriptor", current, fingerprint)).await;
     }
+    assert_uninstalled(target).await;
 }

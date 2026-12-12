@@ -1,7 +1,7 @@
 use std::{
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -528,12 +528,22 @@ struct SlowCas {
     origin: ReqwestS3Transport,
     method: http::Method,
     requests: AtomicUsize,
+    slow_bucket_check: OnceLock<tokio::sync::Notify>,
 }
 
 impl S3Transport for SlowCas {
     fn send(&self, request: S3RawRequest) -> PortFuture<'_, S3RawResponse> {
         Box::pin(async move {
-            if request.method == self.method
+            if request.method == http::Method::GET
+                && request.key.is_none()
+                && request.query.iter().any(|(key, _)| key == "versioning")
+                && let Some(started) = self.slow_bucket_check.get()
+            {
+                self.requests.fetch_add(1, Ordering::Relaxed);
+                started.notify_one();
+                // Longer than a worker command, shorter than the CAS request timeout.
+                tokio::time::sleep(Duration::from_millis(3200)).await;
+            } else if request.method == self.method
                 && request.key.as_ref().is_some_and(|k| k.contains("/cas-v1/"))
             {
                 self.requests.fetch_add(1, Ordering::Relaxed);
@@ -550,16 +560,29 @@ impl S3Transport for SlowCas {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_multipart_export_renews_a_single_lease_with_one_blocking_slot() {
-    slow_multipart_transfer(http::Method::GET).await;
+    with_slow_cas(http::Method::GET, slow_multipart_transfer).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_multipart_import_renews_a_single_lease_with_one_blocking_slot() {
-    slow_multipart_transfer(http::Method::PUT).await;
+    with_slow_cas(http::Method::PUT, slow_multipart_transfer).await;
 }
 
-async fn slow_multipart_transfer(method: http::Method) {
-    let import = method == http::Method::PUT;
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gc_quarantines_after_a_slow_bucket_check_and_respects_caller_deadlines() {
+    with_slow_cas(http::Method::GET, slow_gc_probe).await;
+}
+
+async fn with_slow_cas(
+    method: http::Method,
+    exercise: impl AsyncFnOnce(
+        &CanonicalStore,
+        &Arc<ArchiveJobs>,
+        &SpaceContext,
+        &mut PgConnection,
+        &SlowCas,
+    ),
+) {
     let fixture = StorageFixture::load();
     let mut pg = fixture.database();
     let mut admin = PgConnection::connect_with(&build_pg_connect_options(&pg))
@@ -592,6 +615,7 @@ async fn slow_multipart_transfer(method: http::Method) {
         origin: ReqwestS3Transport::new(&content).unwrap(),
         method,
         requests: AtomicUsize::new(0),
+        slow_bucket_check: OnceLock::new(),
     });
     let (canonical, runtime) = CanonicalRuntime::open_with_s3_transport(
         cloud_config(installation.clone(), pg.clone(), content),
@@ -610,6 +634,150 @@ async fn slow_multipart_transfer(method: http::Method) {
     let jobs = Arc::new(
         ArchiveJobs::new(canonical.clone(), control, storage, ImportLimits::default()).unwrap(),
     );
+    exercise(&canonical, &jobs, &ctx, &mut sql, &transport).await;
+    sql.close().await.unwrap();
+    db.close().await;
+    runtime.shutdown().await.unwrap();
+    QueryBuilder::<Postgres>::new("DROP DATABASE ")
+        .push(&pg.database)
+        .build()
+        .execute(&mut admin)
+        .await
+        .unwrap();
+}
+
+async fn gc_candidate(canonical: &CanonicalStore) -> (HistoryScope, LeaseEpoch, ContentDigest) {
+    use notarium_canonical::blobs::{BlobOwnerKind, BlobReferenceClaim};
+
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let scope = canonical
+        .create_space(CreateSpaceSpec {
+            space_id: SpaceId::from_bytes([61; 16]),
+            incarnation: HistoryIncarnation::from_bytes([61; 16]),
+            root_folder_id: FolderId::from_bytes([61; 16]),
+            slug: "gc-page".into(),
+            kind: SpaceKind::Shared,
+            owner: PrincipalId::from_bytes([90; 16]),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let owner = NoteId::from_bytes([61; 16]);
+    let prepared = canonical.prepare_blob(b"gc candidate").unwrap();
+    let ticket = canonical
+        .stage_blob(&scope, epoch, &prepared)
+        .await
+        .unwrap();
+    let claim = BlobReferenceClaim {
+        owner_kind: BlobOwnerKind::NoteRevision,
+        owner_id: owner.to_string(),
+        owner_rev_id: "rev".into(),
+        resource_key: "carrier".into(),
+        ticket,
+    };
+    canonical
+        .commit_blob_reference_claim(&scope, epoch, claim, None, None)
+        .await
+        .unwrap();
+    canonical
+        .release_blob_owner_references(&scope, epoch, BlobOwnerKind::NoteRevision, owner.as_str())
+        .await
+        .unwrap();
+    (scope, epoch, prepared.digest())
+}
+
+#[tokio::test]
+async fn local_archive_gc_keeps_the_sql_page_deadline() {
+    let scratch = Scratch::new();
+    let root = DataRoot::new(scratch.0.clone());
+    let config = CanonicalConfig::local_default(InstallationId::from_bytes([32; 16]), root);
+    let (canonical, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let (scope, epoch, _) = gc_candidate(&canonical).await;
+    let expired = CallBudget {
+        remaining: Duration::ZERO,
+        ..budget()
+    };
+    assert!(matches!(
+        canonical
+            .sweep_archive_blob_gc(&expired, &scope, epoch, None)
+            .await,
+        Err(notarium_core::error::PortError::DeadlineExceeded(_))
+    ));
+    let page = canonical
+        .sweep_archive_blob_gc(&budget(), &scope, epoch, None)
+        .await
+        .unwrap();
+    assert_eq!(page.quarantined, 1);
+    runtime.shutdown().await.unwrap();
+}
+
+async fn slow_gc_probe(
+    canonical: &CanonicalStore,
+    jobs: &Arc<ArchiveJobs>,
+    _: &SpaceContext,
+    sql: &mut PgConnection,
+    transport: &SlowCas,
+) {
+    use notarium_core::error::PortError;
+
+    let (scope, epoch, digest) = gc_candidate(canonical).await;
+    transport.requests.store(0, Ordering::Relaxed);
+    let started = transport
+        .slow_bucket_check
+        .get_or_init(tokio::sync::Notify::new);
+    let stop = Cancellation::default();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(jobs.sweep_maintenance(&stop), async {
+            started.notified().await;
+            stop.cancel();
+        })
+    })
+    .await
+    .expect("shutdown interrupts the pending mode check");
+    assert!(matches!(result, Err(PortError::Cancelled(_))));
+
+    let short = CallBudget {
+        remaining: Duration::from_millis(500),
+        ..budget()
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        canonical.sweep_blob_gc(&short, &scope, epoch, None),
+    )
+    .await
+    .expect("the direct sweep must not borrow the S3 timeout");
+    assert!(matches!(result, Err(PortError::DeadlineExceeded(_))));
+
+    let quarantined = async |db: &mut PgConnection| -> bool {
+        sqlx::query_scalar(
+            "SELECT quarantined_at_ms IS NOT NULL FROM v1_canonical.blob_catalog
+             WHERE space_id=$1 AND content_blake3=$2 AND ref_count=0",
+        )
+        .bind(scope.space_id.as_str())
+        .bind(digest.as_bytes().as_slice())
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    assert!(!quarantined(sql).await);
+    jobs.sweep_maintenance(&Cancellation::default())
+        .await
+        .unwrap();
+    assert!(quarantined(sql).await);
+    assert_eq!(transport.requests.load(Ordering::Relaxed), 3);
+}
+
+async fn slow_multipart_transfer(
+    canonical: &CanonicalStore,
+    jobs: &Arc<ArchiveJobs>,
+    ctx: &SpaceContext,
+    sql: &mut PgConnection,
+    transport: &SlowCas,
+) {
+    let import = transport.method == http::Method::PUT;
     let carrier = format!("# Multipart\n\n{}", "x".repeat(S3_MAX_RAW_CHUNK_BYTES));
     let job = if import {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -621,9 +789,9 @@ async fn slow_multipart_transfer(method: http::Method) {
         .unwrap();
         zip.write_all(carrier.as_bytes()).unwrap();
         let bytes = zip.finish().unwrap().into_inner();
-        enqueue_import(&jobs, &ctx, &bytes).await
+        enqueue_import(jobs, ctx, &bytes).await
     } else {
-        enqueue_multipart_export(&canonical, &jobs, &ctx, carrier).await
+        enqueue_multipart_export(canonical, jobs, ctx, carrier).await
     };
     transport.requests.store(0, Ordering::Relaxed);
     let stop = Cancellation::default();
@@ -641,7 +809,7 @@ async fn slow_multipart_transfer(method: http::Method) {
     );
     let done = tokio::time::timeout(
         Duration::from_secs(15),
-        wait_for(&mut sql, &ctx.scope().space_id, &job.id, 1, true),
+        wait_for(sql, &ctx.scope().space_id, &job.id, 1, true),
     )
     .await;
     stop.cancel();
@@ -653,18 +821,9 @@ async fn slow_multipart_transfer(method: http::Method) {
     )
     .bind(ctx.scope().space_id.as_str())
     .bind(job.id.as_str())
-    .fetch_one(&mut sql)
+    .fetch_one(sql)
     .await
     .unwrap();
-    sql.close().await.unwrap();
-    db.close().await;
-    runtime.shutdown().await.unwrap();
-    QueryBuilder::<Postgres>::new("DROP DATABASE ")
-        .push(&pg.database)
-        .build()
-        .execute(&mut admin)
-        .await
-        .unwrap();
     assert_eq!(
         done.expect("both CAS parts must finish within the same renewable lease"),
         ("succeeded".into(), 1)

@@ -927,8 +927,11 @@ async fn sqlite_archive_verification_restore_and_rejection() {
     .await;
     Box::pin(revision_integrity::check_chats_and_rooms(
         &destination,
-        &root.keyring(),
-        Some(&scratch.0),
+        &scratch.0,
+        &RestoreTarget::Local {
+            root: DataRoot::new(scratch.0.join("rejected-history")),
+            keyring: RestoreKeyring::External(root.keyring()),
+        },
         body.as_bytes(),
     ))
     .await;
@@ -2018,19 +2021,19 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     assert!(paired_load::artifact_files(&root.staging().join("control")).is_empty());
     Box::pin(check_cloud_archive(&store, &adapter, &root, &path, &backup)).await;
     eprintln!("Verified live and archived cloud data");
-    Box::pin(revision_integrity::check_chats_and_rooms(
-        &path,
-        &root.keyring(),
-        None,
-        carrier.as_bytes(),
-    ))
-    .await;
     let cloud_target = CloudRestoreTarget {
         database: target.clone(),
         object_store: target_s3.clone(),
         scratch: root.clone(),
         external_keyring: root.keyring(),
     };
+    Box::pin(revision_integrity::check_chats_and_rooms(
+        &path,
+        &scratch.0,
+        &RestoreTarget::Cloud(Box::new(cloud_target.clone())),
+        carrier.as_bytes(),
+    ))
+    .await;
     Box::pin(reject_corrupt_cloud_archives(
         &path,
         &cloud_target,

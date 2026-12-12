@@ -778,8 +778,18 @@ macro_rules! pending_live_retirement {
     };
 }
 
-const SQLITE_CUT_RETIREMENTS: &str =
-    pending_live_retirement!("SELECT EXISTS (SELECT 1 FROM blob_retirements WHERE ", ")");
+// Pin both SQLite probes to the partial index. With skewed status counts,
+// ANALYZE can favor a table scan or a scan of all private upload discards.
+const SQLITE_CUT_RETIREMENTS: &str = pending_live_retirement!(
+    "SELECT EXISTS (SELECT 1 FROM blob_retirements INDEXED BY idx_blob_retirements_pending_live
+     WHERE ",
+    ")"
+);
+const SQLITE_SPACE_RETIREMENTS: &str = pending_live_retirement!(
+    "SELECT EXISTS (SELECT 1 FROM blob_retirements INDEXED BY idx_blob_retirements_pending_live
+     WHERE space_id = $1 AND ",
+    ")"
+);
 
 fn warm_sqlite_backup_schema(
     conn: &rusqlite::Connection,
@@ -4319,19 +4329,19 @@ async fn has_pending_blob_retirements_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
 ) -> Result<bool, PortError> {
-    const CHECK: &str = pending_live_retirement!(
+    const PG_SPACE_RETIREMENTS: &str = pending_live_retirement!(
         "SELECT EXISTS (SELECT 1 FROM blob_retirements WHERE space_id = $1 AND ",
         ")"
     );
     match tx {
         BackendConn::Sqlite(conn) => {
-            sqlx::query_scalar(CHECK)
+            sqlx::query_scalar(SQLITE_SPACE_RETIREMENTS)
                 .bind(space_id.as_str())
                 .fetch_one(&mut **conn)
                 .await
         }
         BackendConn::Postgres(conn) => {
-            sqlx::query_scalar(CHECK)
+            sqlx::query_scalar(PG_SPACE_RETIREMENTS)
                 .bind(space_id.as_str())
                 .fetch_one(&mut **conn)
                 .await
@@ -4887,6 +4897,75 @@ mod sqlite_sync_tests {
     use crate::dialect::sqlite::{
         open_rusqlite_checkpoint_connection, open_sqlite_writer_connection,
     };
+
+    #[test]
+    fn backup_probes_skip_completed_retirements_and_private_upload_discards() {
+        for spaces in [1, 64] {
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+                .unwrap();
+            db.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i+1<?1)
+                 INSERT INTO spaces SELECT 's'||i,zeroblob(16),'root','s'||i,'s'||i,
+                    'shared','owner','active',1,0,0,'{}',0,0 FROM n",
+                [spaces],
+            )
+            .unwrap();
+            db.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
+                 INSERT INTO blob_retirements SELECT 's'||(i%?1),'ret_'||i,zeroblob(16),
+                    1,'gc',NULL,'completed',0,1 FROM n",
+                [spaces],
+            )
+            .unwrap();
+            if spaces > 1 {
+                db.execute_batch(
+                    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+                     INSERT INTO blob_retirements SELECT 's0','pub_'||i,zeroblob(16),
+                        1,'gc',NULL,'pending',0,NULL FROM n",
+                )
+                .unwrap();
+            }
+            for analyzed in [false, true] {
+                if analyzed {
+                    db.execute_batch("ANALYZE").unwrap();
+                }
+                let check = |pending| {
+                    for (sql, space, expected) in [
+                        (SQLITE_CUT_RETIREMENTS, None, pending),
+                        (SQLITE_SPACE_RETIREMENTS, Some("s0"), pending),
+                        (SQLITE_SPACE_RETIREMENTS, Some("s1"), false),
+                    ] {
+                        let mut probe = db.prepare(sql).unwrap();
+                        let found: bool = probe
+                            .query_row(rusqlite::params_from_iter(space), |row| row.get(0))
+                            .unwrap();
+                        assert_eq!(found, expected);
+                        let steps = probe.get_status(rusqlite::StatementStatus::VmStep);
+                        assert!(
+                            steps < 100,
+                            "{steps} steps for {space:?}, {spaces} Spaces, analyzed={analyzed}"
+                        );
+                    }
+                };
+                check(false);
+                for (id, reason) in [("ret_live", "gc"), ("pub_purge", "purge")] {
+                    db.execute(
+                        "INSERT INTO blob_retirements VALUES
+                         ('s0',?1,zeroblob(16),1,?2,NULL,'pending',0,NULL)",
+                        [id, reason],
+                    )
+                    .unwrap();
+                    check(true);
+                    db.execute(
+                        "DELETE FROM blob_retirements WHERE space_id='s0' AND retirement_id=?1",
+                        [id],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn cancellation_stops_hold_checks_and_inserts_before_the_next_space() {

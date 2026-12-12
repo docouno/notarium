@@ -302,10 +302,15 @@ impl S3Transport for ReqwestS3Transport {
                 Bytes::new()
             } else if limit != usize::MAX {
                 let exceeded = || DomainError::validation(ValidationReason::BudgetExceeded);
-                if resp.content_length().is_some_and(|len| len > limit as u64) {
+                let expected = resp.content_length().unwrap_or(limit as u64);
+                if expected > limit as u64 {
                     return Err(exceeded().into());
                 }
-                let mut bytes = bytes::BytesMut::new();
+                // A compressed part can be just over 4 MiB. Growing the buffer
+                // geometrically can consume the whole 8 MiB export budget
+                // before decoding starts. Cap reservations for other callers.
+                let frame = zstd::zstd_safe::compress_bound(super::S3_MAX_RAW_CHUNK_BYTES);
+                let mut bytes = bytes::BytesMut::with_capacity((expected as usize).min(frame));
                 while let Some(chunk) = resp.chunk().await.map_err(read_error)? {
                     if chunk.len() > limit.saturating_sub(bytes.len()) {
                         return Err(exceeded().into());
@@ -1854,6 +1859,56 @@ mod tests {
             normalized_prefix: "app/".into(),
             bucket_mode: S3BucketMode::NeverVersioned,
             transport,
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_part_get_retains_only_the_requested_frame() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let size = crate::blobs::S3_MAX_RAW_CHUNK_BYTES + 1;
+        for with_length in [true, false] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let store = http_store(&listener, 5_000);
+            let serve = async {
+                let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+                let mut line = String::new();
+                while socket.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let mut header = "HTTP/1.1 200 OK\r\nConnection: close\r\n".to_owned();
+                if with_length {
+                    header.push_str(&format!("Content-Length: {size}\r\n"));
+                }
+                header.push_str("\r\n");
+                socket.get_mut().write_all(header.as_bytes()).await.unwrap();
+                let chunk = [1; 16 * 1024];
+                for pos in (0..size).step_by(chunk.len()) {
+                    socket
+                        .get_mut()
+                        .write_all(&chunk[..(size - pos).min(chunk.len())])
+                        .await
+                        .unwrap();
+                }
+            };
+            let request = S3RawRequest {
+                method: Method::GET,
+                key: Some("app/spaces/sp_1/cas-v1/pub_1/0".into()),
+                query: Vec::new(),
+                headers: Vec::new(),
+                body: Bytes::new(),
+            };
+            let ((), response) = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(serve, store.request_bounded(request, size))
+            })
+            .await
+            .unwrap();
+            let body = response.unwrap().body;
+            assert_eq!(body.len(), size);
+            let allocation = body.try_into_mut().unwrap();
+            assert_eq!(allocation.capacity(), size);
         }
     }
 
