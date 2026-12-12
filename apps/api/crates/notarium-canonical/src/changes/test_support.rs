@@ -1313,7 +1313,7 @@ async fn seed_metadata_budget_counts_only_visible_page_items_across_phases() {
         .await
         .unwrap();
     let scope = space.scope;
-    let title = "n".repeat(4096);
+    let title = "я".repeat(2048);
     store
         .commit_synthetic_note_batch_for_test(
             &scope,
@@ -1413,23 +1413,37 @@ async fn seed_metadata_budget_counts_only_visible_page_items_across_phases() {
         false,
     ));
     let limited = SpaceContext::new(restricted, scope.clone(), ctx.budget.clone()).unwrap();
-    for (reader, expected) in [(limited, None), (ctx.clone(), Some(title.as_str()))] {
-        let (cards, taint) = crate::domain::notes::hydrate_cards_impl(
+    // Charge each occurrence in UTF-8 bytes, including the preview read from CAS.
+    let preview = format!("# {}", "я".repeat(318));
+    let bytes = 2 * (title.len() + "seed.md".len() + preview.len());
+    let hydrate = |reader, limit| {
+        crate::domain::notes::hydrate_cards_impl(
             &store,
             reader,
             cut.clone(),
             vec![NoteId::from_bytes(id); 2],
             &deadline,
             0,
+            limit,
         )
-        .await
-        .unwrap();
-        taint.discard();
-        assert_eq!(cards.len(), 2);
-        for card in cards {
-            assert_eq!(card.as_ref().map(|c| c.title.as_str()), expected);
-        }
+    };
+    let (hidden, taint) = hydrate(limited, 0).await.unwrap();
+    taint.discard();
+    assert!(matches!(hidden.as_slice(), [None, None]));
+    let (cards, taint) = hydrate(ctx.clone(), bytes).await.unwrap();
+    taint.discard();
+    assert_eq!(cards.len(), 2);
+    for card in cards {
+        let card = card.unwrap();
+        assert_eq!(card.title, title);
+        assert_eq!(card.path, "seed.md");
+        assert_eq!(card.preview, preview);
     }
+    assert!(matches!(
+        hydrate(ctx.clone(), bytes - 1).await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    ));
     runtime.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&path);
     assert!(

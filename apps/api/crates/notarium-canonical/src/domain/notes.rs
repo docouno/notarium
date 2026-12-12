@@ -7,7 +7,7 @@ use notarium_core::{
     classes::{
         ClassEgressFence, ClassifiedDocument, ClassifiedMetadata, DocClass, authorize_field_key,
     },
-    document::{MAX_BATCH_METADATA_BYTES, charge_metadata},
+    document::charge_metadata,
     error::{Diagnostic, PortError, ValidationReason},
     ids::{
         BodyIdentity, ContentDigest, HeaderIdentity, LeaseEpoch, LineageEpoch, NoteId, RevisionId,
@@ -8599,6 +8599,7 @@ pub(crate) async fn hydrate_cards_impl(
     notes: Vec<NoteId>,
     deadline: &super::common::CommandDeadline,
     preload_bytes: usize,
+    result_bytes: usize,
 ) -> Result<(Vec<Option<NoteCard>>, notarium_core::auth::PendingTaint), PortError> {
     ctx.scope().check(&cut.scope)?;
     ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
@@ -8632,11 +8633,7 @@ pub(crate) async fn hydrate_cards_impl(
         return Ok((Vec::new(), boundary));
     }
 
-    #[allow(clippy::type_complexity)]
-    let (tx_result, boundary): (
-        Result<Vec<Option<(NoteId, SearchMetadataPlan)>>, PortError>,
-        notarium_core::auth::PendingTaint,
-    ) = store
+    let (tx_result, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             let scope = ctx.scope().clone();
             let auth = ctx.auth().clone();
@@ -8649,7 +8646,7 @@ pub(crate) async fn hydrate_cards_impl(
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 let boundary = auth.check_space_boundary(&space_rec.space)?;
-                let inner = async {
+                let inner: Result<_, PortError> = async {
                     let valid_cut = validate_snapshot_cutoff_tx(tx, &scope, Some(cut_seq)).await?;
                     let mut folder_cache = FolderAncestryCache::default();
                     let mut historical = FolderAncestryCache::at_cut(&scope, valid_cut);
@@ -8699,7 +8696,7 @@ pub(crate) async fn hydrate_cards_impl(
                     )
                     .await?;
 
-                    let mut output_remaining = MAX_BATCH_METADATA_BYTES;
+                    let mut output_remaining = result_bytes;
                     let mut out = Vec::with_capacity(notes_in.len());
                     for nid in notes_in {
                         if fenced.contains(&nid) {
@@ -8825,7 +8822,7 @@ pub(crate) async fn hydrate_cards_impl(
                             },
                         )));
                     }
-                    Ok(out)
+                    Ok((out, output_remaining))
                 }
                 .await;
                 Ok((inner, boundary))
@@ -8833,7 +8830,7 @@ pub(crate) async fn hydrate_cards_impl(
         })
         .await?;
 
-    let planned_slots = match tx_result {
+    let (planned_slots, mut output_remaining) = match tx_result {
         Ok(found) => found,
         Err(err) => {
             if let Err(deadline_err) = deadline.remaining(&ctx.budget) {
@@ -8898,7 +8895,12 @@ pub(crate) async fn hydrate_cards_impl(
     let post_res: Result<(Vec<Option<NoteCard>>, notarium_core::auth::PendingTaint), PortError> =
         async {
             while let Some(item) = fetched.next().await {
-                loaded_slots.push(item?);
+                let slot = item?;
+                if let Some((_, _, preview)) = &slot {
+                    // The SQL read already reserved the title and path for this slot.
+                    charge_metadata(&mut output_remaining, preview.len())?;
+                }
+                loaded_slots.push(slot);
             }
 
             // Batch post-blob live authorization recheck in one read transaction.
