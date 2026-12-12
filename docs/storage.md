@@ -371,9 +371,10 @@ Irreversible erasure executes as a crash-recoverable 3-phase protocol:
 1. Commit durable `revision_purge_fences` and `pending_purges` (plus the atomic
    encrypted replacement note in `MintAndPurge`) while rejecting active backup
    holds in the same Space lock, and immediately advance `LiveLifecycleFence`'s
-   `required_erasure_seq` (as well as on replay and recovery) so derived
-   projection readers fail closed until asynchronous catch-up passes the
-   erasure cut.
+   `required_erasure_seq` so derived readers wait for asynchronous catch-up.
+   On restart, replay before projection admission can only establish a lower
+   bound from the receipt. Admission loads the durable batch tail from
+   `spaces.erasure_batch_seq` before permitting delivery.
 2. Physically erase owned rows and blobs across `revisions`, `note_aliases`,
    `collab_sessions`, `collab_update_log`, note-derived `content_jobs`,
    `materialized_observations`, `change_payloads` (`erased_by_purge = 1`, which

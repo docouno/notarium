@@ -1,13 +1,18 @@
 use super::*;
 use crate::{
     keyring::KeyringLocation,
+    service::AuthenticationMode,
     store::{statements::execute, target::TargetRecord},
-    test_support::{Fixture, budget},
+    test_support::{Fixture, budget, command, empty},
 };
-use notarium_core::model::HistoryScope;
+use notarium_core::{
+    auth::{SpaceKind, SpaceLifecycle},
+    model::HistoryScope,
+};
 use std::{
     fs,
     path::PathBuf,
+    sync::atomic::Ordering,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -339,6 +344,141 @@ async fn sqlite_backup_phases_cut_and_restore() {
 async fn postgres_backup_phases_cut_and_restore() {
     let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
     exercise(true).await;
+}
+
+async fn reject_unfinished_cut(mut prepared: Box<dyn PreparedBackup>, data: &DataRoot) {
+    let hold = prepared.acquire_hold().await.unwrap();
+    let mut pause = prepared.pause_writes().await.unwrap();
+    assert!(matches!(
+        pause.open_cut().await,
+        Err(PortError::Unavailable(error))
+            if error.effect() == CommitEffect::NotCommitted
+                && matches!(error.retry(), RetryAdvice::After(delay) if !delay.is_zero())
+    ));
+    hold.release().await.unwrap();
+    assert_eq!(incomplete(data), 0);
+}
+
+async fn unfinished_space_operations(pg: bool) {
+    let (mut fixture, participant, data) = fixture(pg, "backup_operations").await;
+    fixture.observer.execute("DELETE FROM users").await;
+    let owner = PrincipalId::from_bytes([1; 16]);
+    let mode = AuthenticationMode::TrustedNone {
+        owner: owner.clone(),
+    };
+    let control = fixture.service(mode.clone()).await.unwrap();
+    let limits = participant.default_budget();
+    let prepare = |id| {
+        participant.prepare(
+            context(ServicePurpose::Backup),
+            BackupId::from_bytes([id; 16]),
+            limits,
+        )
+    };
+
+    // Warm up before the first operation. Only the pinned read can see it.
+    let prepared = prepare(1).await.unwrap();
+    let gate = &fixture.catalog.create_gate;
+    gate.enabled.store(true, Ordering::SeqCst);
+    let mut bootstrap = Box::pin(control.bootstrap(
+        empty(),
+        budget(),
+        BootstrapAccount {
+            username: "owner".into(),
+            email: None,
+            display_name: "Owner".into(),
+            password: None,
+        },
+    ));
+    tokio::select! {
+        _ = &mut bootstrap => panic!("bootstrap returned before the catalog callback"),
+        entered = gate.entered.acquire() => entered.unwrap().forget(),
+    }
+    reject_unfinished_cut(prepared, &data).await;
+    gate.release.add_permits(1);
+    bootstrap.await.unwrap();
+
+    let perimeter = || PerimeterAttestation::attest_checked().with_human_management();
+    let auth = control.trusted_none(perimeter(), budget()).await.unwrap();
+    let shared = control
+        .create_space(
+            AccountContext::new(auth, budget()),
+            AccountMutation {
+                identity: command(&owner, &owner, 1, ControlRevision::ZERO),
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([2; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Shared".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let auth = control.trusted_none(perimeter(), budget()).await.unwrap();
+    let management = SpaceContext::new(auth, shared.value.history, budget()).unwrap();
+    let archive = SpaceLifecycleChange {
+        command: CommandKey::from_bytes([3; 16]),
+        lifecycle: SpaceLifecycle::Archived,
+        expected: ControlRevision::ZERO,
+    };
+    let fail = &fixture.catalog.fail_after_lifecycle;
+    fail.store(true, Ordering::SeqCst);
+    assert!(
+        control
+            .change_space_lifecycle(management, archive)
+            .await
+            .is_err()
+    );
+    drop(control);
+    fail.store(false, Ordering::SeqCst);
+    // Model the recoverable canonical state after the catalog saved its receipt.
+    fixture
+        .observer
+        .execute(
+            "UPDATE control_operations SET state='canonical' WHERE kind='lifecycle' AND state='pending'",
+        )
+        .await;
+    reject_unfinished_cut(prepare(2).await.unwrap(), &data).await;
+
+    // Reopening Control must be able to write the completion after the failed pin.
+    let recovered = fixture.service(mode).await.unwrap();
+    assert_eq!(
+        fixture
+            .observer
+            .text("SELECT state FROM control_operations WHERE kind='lifecycle'")
+            .await,
+        "committed"
+    );
+    let mut prepared = prepare(3).await.unwrap();
+    let hold = prepared.acquire_hold().await.unwrap();
+    let mut pause = prepared.pause_writes().await.unwrap();
+    let mut snapshot = pause.open_cut().await.unwrap();
+    pause.resume().await.unwrap();
+    let receipt = snapshot
+        .spool(limits, Cancellation::default())
+        .await
+        .unwrap();
+    snapshot.close().await.unwrap();
+    hold.release().await.unwrap();
+    assert!(receipt.bytes > 0);
+    assert_eq!(incomplete(&data), 0);
+    drop(recovered);
+    drop(participant);
+    fixture.close().await;
+    if pg {
+        fs::remove_dir_all(data.root()).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_backup_retries_unfinished_space_operations() {
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    unfinished_space_operations(false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_backup_retries_unfinished_space_operations() {
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    unfinished_space_operations(true).await;
 }
 
 async fn faults(pg: bool) {

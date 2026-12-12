@@ -1052,8 +1052,161 @@ async fn exercise_purge_publication(
     );
     assert!(!path.exists());
     assert!(find_checkpoint_file(root, generation, &scope.space_id, q).is_none());
+    exercise_late_candidate_publication(&recovered, &ctx, &second.value.note).await;
     drop(recovered_engine);
     recovered.shutdown().await.unwrap();
+}
+
+async fn exercise_late_candidate_publication(
+    runtime: &ProjectorRuntime,
+    ctx: &SpaceContext,
+    victim: &NoteId,
+) {
+    use notarium_core::ports::{ChatPort, PageLimit};
+    use std::sync::Arc;
+
+    let engine = runtime.engine();
+    let canonical = engine.canonical();
+    let scope = ctx.scope();
+    let (entry, redaction) = sqlite_erasure::prepare_redaction(canonical, ctx, victim).await;
+    engine
+        .wait_for_projected(scope, entry, &budget())
+        .await
+        .unwrap();
+    let active = &runtime.descriptor;
+    let generation = active.generation.checked_next().unwrap();
+    let reservation = crate::derived::GenerationDescriptor {
+        generation,
+        publication_epoch: active.publication_epoch + 1,
+        cut_fingerprint: active.cut_fingerprint,
+    };
+    assert!(
+        runtime
+            .control
+            .reserve_candidate(Some(active), &reservation)
+            .await
+            .unwrap()
+    );
+    let store = engine
+        .generation
+        .load_full()
+        .store
+        .related_generation(&engine.cache_root, generation)
+        .await
+        .unwrap();
+    let candidate = Arc::new(super::Generation::new(store));
+    engine
+        .known_generations
+        .write()
+        .unwrap()
+        .insert(generation, Arc::clone(&candidate));
+    let (slot, _) = candidate.ensure_slot_for_scope(scope);
+    let store = &candidate.store;
+    let seeded = apply::seed(&engine, store, scope, &slot, None, &Cancellation::default())
+        .await
+        .unwrap();
+    let seq = seeded.cut.projected_seq;
+    assert!(
+        store
+            .note_by_id(scope, seq, victim)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let prepare = || {
+        FastIndexBuilder::default()
+            .prepare(seeded.base.identity().clone())
+            .unwrap()
+    };
+    // Keep the candidate at its seed cut while the serving generation catches
+    // up. A chat redaction advances delivery but leaves this checkpoint valid.
+    let refs = || store.chat_ref_page(scope, victim, None, PageLimit::new(1).unwrap());
+    assert_eq!(refs().await.unwrap().len(), 1);
+    let redacted = canonical
+        .redact_chat_entry(
+            ctx.clone(),
+            Mutation {
+                identity: command_identity(ctx),
+                preconditions: Preconditions::default(),
+                input: redaction,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(redacted.receipt.seq() > seq);
+    engine
+        .wait_for_projected(scope, redacted.receipt.seq(), &budget())
+        .await
+        .unwrap();
+    assert!(refs().await.unwrap().is_empty());
+    let (pending, _, _) = apply::publish_checkpoint_file(&engine, store, prepare())
+        .await
+        .unwrap();
+    let late = prepare();
+    let mut held = engine.pause_before_catch_up_for_test(scope).unwrap();
+    let purged = canonical
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: command_identity(ctx),
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: victim.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        held.reached_feed_boundary_for_test(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // The local checkpoint floor has not moved yet.
+    store
+        .validate_checkpoint_publication(scope, seq)
+        .await
+        .unwrap();
+    assert!(matches!(
+        apply::publish_checkpoint_file(&engine, store, prepare()).await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::CursorStale
+    ));
+    held.resume_for_test().await.unwrap();
+    engine
+        .wait_for_projected(scope, purged.receipt.seq(), &budget())
+        .await
+        .unwrap();
+    assert!(!pending.path().exists());
+    assert!(!seeded.base.path().exists());
+    assert!(
+        store
+            .note_by_id(scope, seq, victim)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        apply::publish_checkpoint_file(&engine, store, late).await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::CursorStale
+    ));
+    assert!(find_checkpoint_file(&engine.cache_root, generation, &scope.space_id, seq).is_none());
+    engine
+        .known_generations
+        .write()
+        .unwrap()
+        .remove(&generation);
+    assert!(
+        runtime
+            .control
+            .cancel_candidate(&reservation)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -1169,12 +1322,15 @@ async fn unpublished_checkpoint_replays_and_compacts_on_postgres() {
     for schema in [
         canonical_schema,
         format!("{prefix}_g1"),
+        format!("{prefix}_g2"),
         format!("{prefix}_ctrl"),
     ] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {schema} CASCADE"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
     }
 }
 

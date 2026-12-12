@@ -88,6 +88,10 @@ impl ControlOperationsRow {
         }
     }
 
+    pub(crate) fn creates_instance(&self) -> Result<bool, PortError> {
+        Ok(self.kind == "create-space" && self.decode_creation()?.0.kind == SpaceKind::Instance)
+    }
+
     pub(crate) fn check_pending_transition(
         &self,
         admission: &SpaceAdmissionRow,

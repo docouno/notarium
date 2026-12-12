@@ -16,7 +16,9 @@ use crate::{
 use notarium_core::{
     DomainError,
     epoch::DataRoot,
-    error::{BudgetKind, CommitEffect, PortError, ValidationReason},
+    error::{
+        BudgetKind, CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason,
+    },
     ids::*,
     ports::*,
     receipt::ChangeCursor,
@@ -30,6 +32,22 @@ use std::{
 use tokio::sync::Semaphore;
 fn failure() -> PortError {
     unavailable("control backup operation", CommitEffect::NotCommitted)
+}
+
+// A paired restore rotates Space histories. An unfinished operation may still
+// need a catalog receipt bound to the old history to finish in Control.
+fn pending_space_operation() -> PortError {
+    let label = b"control backup pending space operation";
+    let digest = ContentDigest::from_bytes(*blake3::hash(label).as_bytes());
+    PortError::Unavailable(
+        OperationalFailure::new(
+            digest,
+            CommitEffect::NotCommitted,
+            RetryAdvice::After(Duration::from_millis(100)),
+            true,
+        )
+        .expect("a failed pin publishes no snapshot"),
+    )
 }
 
 /// Operator ceilings. Each coordinator request may lower these limits.

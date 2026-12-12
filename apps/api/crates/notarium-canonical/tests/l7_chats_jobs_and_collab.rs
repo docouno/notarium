@@ -4220,13 +4220,14 @@ async fn l7_sqlite_chats_jobs_collab_and_crash_fenced_recovery() {
             .await
             .expect("open SQLite canonical runtime");
 
-        stale = run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
+        // Keep the large independent scenario futures off the test thread stack.
+        stale = Box::pin(run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
             &store,
             QueuePhysical::Local(temp.data_root()),
-        )
+        ))
         .await;
-        run_ten_thousand_entry_chat_dag_read_suite(&store).await;
-        run_jobs_and_collab_lifecycle_suite(&store, true).await;
+        Box::pin(run_ten_thousand_entry_chat_dag_read_suite(&store)).await;
+        Box::pin(run_jobs_and_collab_lifecycle_suite(&store, true)).await;
 
         // Leave an active collaborative session open and shut down WITHOUT closing the room
         // to simulate a single-writer SQLite process restart after an unclean termination!
@@ -4492,13 +4493,13 @@ async fn l7_postgres_s3_chats_jobs_and_collab_parity() {
         )
         .await
         .unwrap();
-    let stale = run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
+    let stale = Box::pin(run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         &store,
         QueuePhysical::S3(&audit),
-    )
+    ))
     .await;
-    run_ten_thousand_entry_chat_dag_read_suite(&store).await;
-    run_jobs_and_collab_lifecycle_suite(&store, false).await;
+    Box::pin(run_ten_thousand_entry_chat_dag_read_suite(&store)).await;
+    Box::pin(run_jobs_and_collab_lifecycle_suite(&store, false)).await;
 
     let (successor, successor_runtime) = CanonicalRuntime::open(config).await.unwrap();
     successor

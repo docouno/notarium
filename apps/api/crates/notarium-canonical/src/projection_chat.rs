@@ -225,7 +225,9 @@ pub struct ProjectionChatRedactionPosition {
 #[derive(Clone, Copy, Debug)]
 pub struct ProjectionErasureHead {
     pub at: SpaceSeq,
-    pub has_purges: bool,
+    /// Oldest valid structural checkpoint, independent of chat redactions
+    /// and the end of a batch that contains a purge.
+    pub purge_floor: SpaceSeq,
     pub has_chat_redactions: bool,
 }
 
@@ -447,14 +449,14 @@ impl CanonicalStore {
         self.with_projection_read(ctx, move |tx| {
             Box::pin(async move {
                 const HEAD: &str = "SELECT s.history_incarnation, s.last_seq,
-                    EXISTS (SELECT 1 FROM revision_purge_fences p
-                        WHERE p.space_id=s.space_id AND p.history_incarnation=s.history_incarnation),
+                    COALESCE((SELECT MAX(p.purge_seq) FROM revision_purge_fences p
+                        WHERE p.space_id=s.space_id AND p.history_incarnation=s.history_incarnation), 0),
                     EXISTS (SELECT 1 FROM chat_entries e WHERE e.space_id=s.space_id
                         AND e.redacted_at_seq IS NOT NULL)
                     FROM spaces s WHERE s.space_id=$1";
-                let record: Option<(Vec<u8>, i64, bool, bool)> =
+                let record: Option<(Vec<u8>, i64, i64, bool)> =
                     chat_fetch_optional!(tx, HEAD, scope.space_id.as_str());
-                let (incarnation, at, has_purges, has_chat_redactions) =
+                let (incarnation, at, purge_floor, has_chat_redactions) =
                     record.ok_or(DomainError::ResourceNotFound)?;
                 scope.check(&HistoryScope {
                     space_id: scope.space_id.clone(),
@@ -466,7 +468,7 @@ impl CanonicalStore {
                 })?;
                 Ok(ProjectionErasureHead {
                     at: SpaceSeq::new(stored_sequence(at)?)?,
-                    has_purges,
+                    purge_floor: SpaceSeq::new(stored_sequence(purge_floor)?)?,
                     has_chat_redactions,
                 })
             })

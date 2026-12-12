@@ -53,12 +53,12 @@ async fn check_operation_links(
 
 // Startup resumes every unfinished operation, including bootstrap operations
 // without commands. Only one operation can own a Space's current transition.
-async fn check_pending_admissions(
+async fn check_space_admissions(
     tx: &mut Transaction,
     budget: &OperationBudget,
 ) -> Result<(), PortError> {
     #[derive(sqlx::FromRow)]
-    struct Pending {
+    struct Operation {
         #[sqlx(flatten)]
         operation: ControlOperationsRow,
         admission_state: Option<String>,
@@ -69,11 +69,11 @@ async fn check_pending_admissions(
         member: Option<String>,
         initial_owner: bool,
     }
-    // A creation starts with exactly one pending owner, except for Instance
-    // which has no memberships. Joining every member makes extras duplicates.
-    // Lifecycle changes preserve the existing membership set.
-    let mut pending = match tx {
-        Transaction::Sqlite(conn) => sqlx::query_as::<_, Pending>(
+    // Include retained operations against the singleton and creations without
+    // a command (bootstrap). check_operation_links already ruled out Instance
+    // for every linked command. Only pending creations need a membership join.
+    let mut operations = match tx {
+        Transaction::Sqlite(conn) => sqlx::query_as::<_, Operation>(
             "SELECT o.*,a.state AS admission_state,a.revision,a.admission_epoch,
                     i.space_id IS NOT NULL AS instance,p.user_id AS personal_owner,m.user_id AS member,
                     coalesce(m.role='owner' AND m.admission='pending' AND m.revision=0,false) AS initial_owner
@@ -81,11 +81,14 @@ async fn check_pending_admissions(
              LEFT JOIN space_admission a ON a.space_id=o.target_space
              LEFT JOIN instance_space i ON i.space_id=o.target_space
              LEFT JOIN users p ON p.personal_space_id=o.target_space
-             LEFT JOIN space_members m ON m.space_id=o.target_space AND o.kind='create-space'
-             WHERE o.state IN ('pending','canonical') ORDER BY o.target_space",
+             LEFT JOIN space_members m ON m.space_id=o.target_space AND o.kind='create-space' AND o.state<>'committed'
+             WHERE o.state IN ('pending','canonical') OR i.space_id IS NOT NULL
+                OR (o.kind='create-space' AND NOT EXISTS (
+                    SELECT 1 FROM control_commands c WHERE c.operation_id=o.operation_id))
+             ORDER BY o.target_space",
         )
         .fetch(&mut **conn),
-        Transaction::Postgres(conn) => sqlx::query_as::<_, Pending>(
+        Transaction::Postgres(conn) => sqlx::query_as::<_, Operation>(
             "SELECT o.*,a.state AS admission_state,a.revision,a.admission_epoch,
                     i.space_id IS NOT NULL AS instance,p.user_id AS personal_owner,m.user_id AS member,
                     coalesce(m.role='owner' AND m.admission='pending' AND m.revision=0,false) AS initial_owner
@@ -93,16 +96,30 @@ async fn check_pending_admissions(
              LEFT JOIN v1_control.space_admission a ON a.space_id=o.target_space
              LEFT JOIN v1_control.instance_space i ON i.space_id=o.target_space
              LEFT JOIN v1_control.users p ON p.personal_space_id=o.target_space
-             LEFT JOIN v1_control.space_members m ON m.space_id=o.target_space AND o.kind='create-space'
-             WHERE o.state IN ('pending','canonical') ORDER BY o.target_space",
+             LEFT JOIN v1_control.space_members m ON m.space_id=o.target_space AND o.kind='create-space' AND o.state<>'committed'
+             WHERE o.state IN ('pending','canonical') OR i.space_id IS NOT NULL
+                OR (o.kind='create-space' AND NOT EXISTS (
+                    SELECT 1 FROM v1_control.control_commands c WHERE c.operation_id=o.operation_id))
+             ORDER BY o.target_space",
         )
         .fetch(&mut **conn),
     };
     let invalid_state = || invalid(ValidationReason::InvalidState);
     let mut previous = None;
     let mut transitions = 0_i64;
-    while let Some(row) = pending.try_next().await.map_err(database)? {
+    let mut committed_instance = false;
+    while let Some(row) = operations.try_next().await.map_err(database)? {
         budget.check(CommitEffect::NotCommitted)?;
+        if row.operation.state == "committed" {
+            if row.operation.creates_instance()? != row.instance
+                || (row.instance
+                    && (committed_instance || row.admission_state.as_deref() != Some("active")))
+            {
+                return Err(invalid_state());
+            }
+            committed_instance |= row.instance;
+            continue;
+        }
         if previous.as_ref() == Some(&row.operation.target_space)
             || (row.member.is_some() && !row.initial_owner)
         {
@@ -123,15 +140,39 @@ async fn check_pending_admissions(
         previous = Some(admission.space_id);
         transitions += 1;
     }
-    drop(pending);
+    drop(operations);
     // Each operation matched a distinct transition. Equal cardinality rules
     // out the reverse orphan without a per-Space probe of control_operations.
-    let (admissions,) = rows!(
-        tx, (i64,), fetch_one,
-        "SELECT count(*) FROM space_admission WHERE state IN ('pending','closing')",
-        "SELECT count(*) FROM v1_control.space_admission WHERE state IN ('pending','closing')";
+    // The creation receipt can expire. The singleton must remain independent
+    // of personal Spaces and memberships even after retention removes it.
+    let (admissions, invalid_instance) = rows!(
+        tx, (i64, bool), fetch_one,
+        "SELECT count(*), EXISTS (
+             SELECT 1 FROM instance_space i
+             LEFT JOIN space_admission a ON a.space_id=i.space_id
+             WHERE a.space_id IS NULL OR a.state NOT IN ('active','pending')
+                OR a.revision<>0 OR a.admission_epoch<>0
+                OR EXISTS (SELECT 1 FROM users p WHERE p.personal_space_id=i.space_id)
+                OR EXISTS (SELECT 1 FROM space_members m WHERE m.space_id=i.space_id))
+             OR EXISTS (SELECT 1 FROM space_admission a
+                WHERE a.state='active'
+                  AND NOT EXISTS (SELECT 1 FROM instance_space i WHERE i.space_id=a.space_id)
+                  AND NOT EXISTS (SELECT 1 FROM space_members m WHERE m.space_id=a.space_id))
+         FROM space_admission WHERE state IN ('pending','closing')",
+        "SELECT count(*), EXISTS (
+             SELECT 1 FROM v1_control.instance_space i
+             LEFT JOIN v1_control.space_admission a ON a.space_id=i.space_id
+             WHERE a.space_id IS NULL OR a.state NOT IN ('active','pending')
+                OR a.revision<>0 OR a.admission_epoch<>0
+                OR EXISTS (SELECT 1 FROM v1_control.users p WHERE p.personal_space_id=i.space_id)
+                OR EXISTS (SELECT 1 FROM v1_control.space_members m WHERE m.space_id=i.space_id))
+             OR EXISTS (SELECT 1 FROM v1_control.space_admission a
+                WHERE a.state='active'
+                  AND NOT EXISTS (SELECT 1 FROM v1_control.instance_space i WHERE i.space_id=a.space_id)
+                  AND NOT EXISTS (SELECT 1 FROM v1_control.space_members m WHERE m.space_id=a.space_id))
+         FROM v1_control.space_admission WHERE state IN ('pending','closing')";
     )?;
-    if transitions != admissions {
+    if transitions != admissions || invalid_instance {
         return Err(invalid_state());
     }
     Ok(())
@@ -273,7 +314,7 @@ impl TargetImport {
             .run(
                 async {
                     check_operation_links(active.tx.inner(), &self.lease.budget).await?;
-                    check_pending_admissions(active.tx.inner(), &self.lease.budget).await?;
+                    check_space_admissions(active.tx.inner(), &self.lease.budget).await?;
                     super::state_validation::validate_schedule_slots(active.tx.inner()).await?;
                     // Foreign keys establish existence. Check the owning scope
                     // on both telemetry links, including across page boundaries.

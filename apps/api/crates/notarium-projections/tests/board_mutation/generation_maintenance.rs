@@ -120,6 +120,23 @@ async fn sqlite_purge_unlinks_old_checkpoints_while_another_space_pins_the_gener
     assert!(!old_a.exists());
     assert!(old_b.is_file());
     assert!(root.derived(initial).is_file());
+    let retained = rusqlite::Connection::open_with_flags(
+        root.derived(initial),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let count = |id: &NoteId| {
+        retained
+            .query_row(
+                "SELECT COUNT(*) FROM projected_notes WHERE note_id = ?1",
+                [id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(count(&victim.note), 0);
+    assert_eq!(count(&survivor.note), 1);
+    drop(retained);
     assert!(held.lookup(&survivor.note).unwrap().is_some());
     drop((held, current));
     runtime.shutdown().await.unwrap();

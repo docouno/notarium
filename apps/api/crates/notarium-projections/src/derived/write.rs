@@ -2170,7 +2170,7 @@ async fn delete_chat_refs_ordered(
     Ok(())
 }
 
-async fn erase_guarded(
+pub(super) async fn erase_guarded(
     tx: &mut SqlTransaction<'_>,
     scope: &HistoryScope,
     through: SpaceSeq,

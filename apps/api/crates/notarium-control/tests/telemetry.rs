@@ -1933,7 +1933,9 @@ async fn reject_transition(fixture: &Fixture, records: &[TargetRecord]) {
         .begin_target_import(restore_ctx())
         .await
         .unwrap();
-    import.append(records).await.unwrap();
+    if !records.is_empty() {
+        import.append(records).await.unwrap();
+    }
     assert_invalid_state(import.finish().await.unwrap_err());
 }
 
@@ -2255,6 +2257,176 @@ async fn sqlite_recover_pending_operations() {
 #[tokio::test]
 async fn postgres_recover_pending_operations() {
     recover_pending_operations(true).await;
+}
+
+async fn restore_instance_space(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let mut fixture = Fixture::new(pg, "restore_instance_space").await;
+    let owner = PrincipalId::from_bytes([1; 16]);
+    let mode = AuthenticationMode::TrustedNone {
+        owner: owner.clone(),
+    };
+    let control = fixture.service(mode.clone()).await.unwrap();
+    let perimeter = || PerimeterAttestation::attest_checked().with_human_management();
+    let boot = control
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "owner".into(),
+                email: None,
+                display_name: "Owner".into(),
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+    let auth = control.trusted_none(perimeter(), budget()).await.unwrap();
+    let instance = auth.instance_space().unwrap().clone();
+    let singleton = TargetRecord::InstanceSpace {
+        singleton: 1,
+        space_id: instance.to_string(),
+    };
+    let (_, operations) = operation_cut(&fixture, pg).await;
+    assert_eq!(operations.records.len(), 2);
+    drop(control);
+
+    // A resumed import must also check operations from an earlier page.
+    // A different active Space satisfies the FK but contradicts the receipt.
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='migrating'")
+        .await;
+    fixture.observer.execute("DELETE FROM instance_space").await;
+    let other = SpaceId::from_bytes([2; 16]).to_string();
+    reject_transition(
+        &fixture,
+        &[
+            TargetRecord::SpaceAdmission {
+                space_id: other.clone(),
+                state: "active".into(),
+                revision: 0,
+                admission_epoch: 0,
+            },
+            TargetRecord::InstanceSpace {
+                singleton: 1,
+                space_id: other,
+            },
+        ],
+    )
+    .await;
+    fixture
+        .observer
+        .execute("DELETE FROM control_operations")
+        .await;
+    reject_transition(&fixture, &operations.records).await;
+    let mut import = fixture
+        .store
+        .begin_target_import(restore_ctx())
+        .await
+        .unwrap();
+    import.append(&operations.records).await.unwrap();
+    import
+        .append(std::slice::from_ref(&singleton))
+        .await
+        .unwrap();
+    import.finish().await.unwrap();
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='ready'")
+        .await;
+    let control = fixture.service(mode.clone()).await.unwrap();
+    let auth = control.trusted_none(perimeter(), budget()).await.unwrap();
+    assert_eq!(auth.instance_space(), Some(&instance));
+
+    // Retention removes creation receipts. The singleton still has no
+    // members, cannot be personal and must keep its initial admission.
+    fixture.clock.0.fetch_add(31 * 86_400_000, Ordering::SeqCst);
+    control.cleanup_telemetry(maintenance(), 200).await.unwrap();
+    drop(control);
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT count(*) FROM control_operations")
+            .await,
+        0
+    );
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='migrating'")
+        .await;
+    fixture.observer.execute("DELETE FROM instance_space").await;
+    reject_transition(&fixture, &[]).await;
+    let member = |space_id| TargetRecord::SpaceMembers {
+        space_id,
+        user_id: owner.to_string(),
+        role: "owner".into(),
+        admission: "active".into(),
+        revision: 0,
+        created_at: fixture.clock.0.load(Ordering::SeqCst),
+    };
+    reject_transition(&fixture, &[singleton.clone(), member(instance.to_string())]).await;
+    let personal = boot.account.personal_space.unwrap().to_string();
+    fixture.observer.execute("DELETE FROM space_members").await;
+    reject_transition(
+        &fixture,
+        &[TargetRecord::InstanceSpace {
+            singleton: 1,
+            space_id: personal.clone(),
+        }],
+    )
+    .await;
+    fixture
+        .observer
+        .execute("UPDATE space_admission SET state='archived'")
+        .await;
+    reject_transition(&fixture, std::slice::from_ref(&singleton)).await;
+    fixture
+        .observer
+        .execute("UPDATE space_admission SET state='active'")
+        .await;
+    fixture
+        .store
+        .import_target_batch(restore_ctx(), &[member(personal), singleton])
+        .await
+        .unwrap();
+
+    // An installation predating Instance has neither a receipt nor the
+    // corresponding Space. Startup can provision its first singleton.
+    fixture.observer.execute("DELETE FROM instance_space").await;
+    fixture
+        .observer
+        .execute(
+            "DELETE FROM space_admission WHERE space_id NOT IN (SELECT personal_space_id FROM users)",
+        )
+        .await;
+    fixture.catalog.entries.lock().unwrap().remove(&instance);
+    let import = fixture
+        .store
+        .begin_target_import(restore_ctx())
+        .await
+        .unwrap();
+    import.finish().await.unwrap();
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='ready'")
+        .await;
+    let control = fixture.service(mode).await.unwrap();
+    let auth = control.trusted_none(perimeter(), budget()).await.unwrap();
+    assert!(auth.instance_space().is_some());
+    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 2);
+    drop(control);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_restore_instance_space() {
+    restore_instance_space(false).await;
+}
+
+#[tokio::test]
+async fn postgres_restore_instance_space() {
+    restore_instance_space(true).await;
 }
 
 #[tokio::test]

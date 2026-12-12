@@ -24,18 +24,7 @@ pub(super) async fn initialize(
         tx.batch("SELECT pg_advisory_xact_lock(hashtextextended(current_schema(), 272014));")
             .await?;
     }
-    let meta_exists_sql = if tx.postgres() {
-        "SELECT CAST(1 AS BIGINT) FROM pg_catalog.pg_class c
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = current_schema() AND c.relname = 'derived_schema_meta' AND c.relkind IN ('r', 'p')"
-    } else {
-        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'derived_schema_meta'"
-    };
-    let meta_exists = !tx
-        .select(meta_exists_sql, Vec::new(), &[Kind::Integer])
-        .await?
-        .is_empty();
-    if meta_exists {
+    if metadata_present(tx).await? {
         match metadata_state(tx, "derived_schema_meta", generation).await? {
             MetadataState::Current => return Ok(true),
             MetadataState::Obsolete => return Ok(false),
@@ -116,6 +105,20 @@ pub(super) enum MetadataState {
     Empty,
     Current,
     Obsolete,
+}
+
+pub(super) async fn metadata_present(tx: &mut SqlTransaction<'_>) -> Result<bool, PortError> {
+    let meta_exists_sql = if tx.postgres() {
+        "SELECT CAST(1 AS BIGINT) FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema() AND c.relname = 'derived_schema_meta' AND c.relkind IN ('r', 'p')"
+    } else {
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'derived_schema_meta'"
+    };
+    Ok(!tx
+        .select(meta_exists_sql, Vec::new(), &[Kind::Integer])
+        .await?
+        .is_empty())
 }
 
 pub(super) async fn metadata_state(

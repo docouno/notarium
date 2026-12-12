@@ -1358,22 +1358,20 @@ async fn mixed_batch_retires_lookups_at_the_purge_but_waits_for_the_tail_on_deli
         _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("writer did not reach safe point"),
     }
     assert!(!store.has_active_sqlite_writes_for_test().unwrap());
-    let mut purge = pin!(store.delete_note(
-        owner_ctx(&space),
-        Mutation {
-            identity: CommandIdentity {
-                scope: space.scope.clone(),
-                actor: space.owner.clone(),
-                key: CommandKey::from_bytes([76; 16]),
-                hash: ContentDigest::from_bytes([76; 32]),
-            },
-            preconditions: Preconditions::default(),
-            input: DeleteNote {
-                note,
-                disposition: DeleteDisposition::Purge,
-            },
+    let mutation = Mutation {
+        identity: CommandIdentity {
+            scope: space.scope.clone(),
+            actor: space.owner.clone(),
+            key: CommandKey::from_bytes([76; 16]),
+            hash: ContentDigest::from_bytes([76; 32]),
         },
-    ));
+        preconditions: Preconditions::default(),
+        input: DeleteNote {
+            note,
+            disposition: DeleteDisposition::Purge,
+        },
+    };
+    let mut purge = pin!(store.delete_note(owner_ctx(&space), mutation.clone()));
     poll_fn(|cx| {
         assert!(purge.as_mut().poll(cx).is_pending());
         if store.has_active_sqlite_writes_for_test().unwrap() {
@@ -1447,6 +1445,15 @@ async fn mixed_batch_retires_lookups_at_the_purge_but_waits_for_the_tail_on_deli
     runtime.shutdown().await.unwrap();
 
     let (fresh, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let replay = fresh
+        .delete_note(owner_ctx(&space), mutation)
+        .await
+        .unwrap();
+    assert_eq!(replay.receipt.seq(), purge_seq);
+    let floor = fresh
+        .live_visibility_fence()
+        .required_erasure_seq(&space.scope);
+    assert!((purge_seq..=through).contains(&floor));
     let cold = fresh
         .admit_projection_space_with_lookup(&projection, &space.scope, lookup(purge_seq))
         .await

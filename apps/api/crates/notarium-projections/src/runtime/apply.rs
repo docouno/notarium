@@ -4,7 +4,7 @@ use std::{
 };
 
 use notarium_canonical::{
-    LiveDenseLookup, LiveSpaceHandle, ProjectionErasures,
+    LiveDenseLookup, LiveSpaceHandle, ProjectionErasures, ProjectionRedactedEntry,
     codec::now_unix_ms,
     projection_chat::{ProjectionChatHead, ProjectionChatRef, ProjectionChatRefLimits},
     projection_read::{ProjectionAlias, ProjectionDelta, ProjectionNote},
@@ -580,7 +580,7 @@ async fn hydrate_visibility(
         .await?;
     let cutoff = cutoff.unwrap_or(head.at);
     let mut purge_floor = SpaceSeq::ZERO;
-    if head.has_purges {
+    if head.purge_floor > SpaceSeq::ZERO {
         let mut after = None;
         loop {
             check_stop(stop)?;
@@ -1229,13 +1229,19 @@ pub(super) async fn command_with_folders(
         }
         cut = checkpoint(engine, &cut, !purged.is_empty(), stop).await?;
     }
-    if !purged.is_empty() {
-        engine
-            .erase_purged_checkpoints(store, scope, cutoff)
-            .await?;
-    }
-    if !purged.is_empty() || chat_redacted {
+    if !purged.is_empty() || !chat_redacted.is_empty() {
         engine.scrub_space_events(scope, cutoff);
+        engine
+            .erase_retained(
+                store,
+                &ProjectionErasures {
+                    scope: scope.clone(),
+                    through: cutoff,
+                    purged: purged.iter().cloned().collect(),
+                    redacted: chat_redacted,
+                },
+            )
+            .await?;
     }
     let mut events = Vec::new();
     if !purged.is_empty() && cut.watermark.graph_settled_seq > current.watermark.graph_settled_seq {
@@ -1564,11 +1570,11 @@ async fn delta_chats(
     cutoff: SpaceSeq,
     sink: &mut CommandSink<'_>,
     stop: &Cancellation,
-) -> Result<(bool, bool), PortError> {
+) -> Result<(bool, Vec<ProjectionRedactedEntry>), PortError> {
     let ctx = engine.projection_context();
     let mut position = None;
     let mut changed = false;
-    let mut redacted = false;
+    let mut redacted = Vec::new();
     loop {
         check_stop(stop)?;
         let page = engine
@@ -1585,7 +1591,11 @@ async fn delta_chats(
         for change in page.changes {
             changed = true;
             if change.removed {
-                redacted = true;
+                redacted.push(ProjectionRedactedEntry {
+                    thread: change.entry.thread.clone(),
+                    entry: change.entry.seq,
+                    redacted_at: change.at,
+                });
                 sink.push(vec![DerivedMutation::RedactChatEntry(
                     change.entry.thread,
                     change.entry.seq,
@@ -2017,9 +2027,20 @@ pub(super) async fn publish_checkpoint_file(
         return Err(visibility_cursor_stale());
     }
     store.validate_checkpoint_publication(scope, *seq).await?;
+    // A candidate can finish preparing an old image after the serving
+    // generation has swept this history. Check the canonical purge floor
+    // under the sweep lock, even if the candidate's SQL cut is unchanged.
+    let ctx = engine.projection_context();
+    let head = engine
+        .canonical
+        .read_projection_erasure_head(&ctx, scope)
+        .await?;
+    if *seq < head.purge_floor {
+        return Err(visibility_cursor_stale());
+    }
     engine
         .canonical
-        .check_projection_writer_candidate(&engine.projection_context(), &scope.space_id)?;
+        .check_projection_writer_candidate(&ctx, &scope.space_id)?;
     let mut nonce_bytes = [0u8; 16];
     getrandom::fill(&mut nonce_bytes).map_err(checkpoint_error)?;
     let file_nonce = hex::encode(nonce_bytes);

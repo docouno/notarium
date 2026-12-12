@@ -83,6 +83,9 @@ derived personal Space identity for account creation. Either side may arrive
 first on separate pages. Each pending or closing Space admission needs
 exactly one matching unfinished operation and vice versa. A new Space also
 needs its pending owner or the Instance record so startup can finish creation.
+The Instance record must match any retained bootstrap operation. Its admission
+has no memberships and cannot be a personal Space. Each other active Space
+must have a member, so losing the singleton after receipt expiry is detectable.
 Calls referencing episodes and retrievals referencing calls must have the same
 owner as their parent. Refresh-rotation references are checked at commit so primary-key export order can be restored
 without loading the corpus into memory. Settled provider calls and terminal

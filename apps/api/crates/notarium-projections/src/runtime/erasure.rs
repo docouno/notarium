@@ -5,7 +5,6 @@ use notarium_core::{
     epoch::DataRoot,
     error::PortError,
     ids::{ProjectionGeneration, SpaceSeq},
-    model::HistoryScope,
 };
 
 use crate::{
@@ -53,23 +52,6 @@ impl ProjectionEngine {
         .map_err(checkpoint_error)?
     }
 
-    pub(super) async fn erase_purged_checkpoints(
-        &self,
-        store: &DerivedStore,
-        scope: &HistoryScope,
-        through: SpaceSeq,
-    ) -> Result<(), PortError> {
-        let maintenance = Arc::new(Arc::clone(&self.generation_cleanup).lock_owned().await);
-        erase_scoped_checkpoints(
-            &self.cache_root,
-            store,
-            &CheckpointRange::exact(scope, through),
-            self.postgres_cache_owner.as_ref(),
-            &maintenance,
-        )
-        .await
-    }
-
     /// Reconciles canonical purge/redaction markers for the exact generation
     /// and history being hydrated asynchronously.
     pub(super) async fn hydrate_erasure(
@@ -86,7 +68,6 @@ impl ProjectionEngine {
             self.reads
                 .invalidate_history_before(&erasures.scope, erasures.through);
         }
-        let maintenance = Arc::new(Arc::clone(&self.generation_cleanup).lock_owned().await);
         let redacted = erasures
             .redacted
             .iter()
@@ -99,6 +80,18 @@ impl ProjectionEngine {
                 &erasures.purged,
                 &redacted,
             )
+            .await?;
+        self.erase_retained(store, erasures).await
+    }
+
+    pub(super) async fn erase_retained(
+        &self,
+        store: &DerivedStore,
+        erasures: &ProjectionErasures,
+    ) -> Result<(), PortError> {
+        let maintenance = Arc::new(Arc::clone(&self.generation_cleanup).lock_owned().await);
+        store
+            .erase_related(&self.cache_root, erasures, Arc::clone(&maintenance))
             .await?;
         if !erasures.purged.is_empty() {
             erase_scoped_checkpoints(

@@ -17,7 +17,8 @@ use std::{io::Write, time::Duration};
 const LOCK_SQL: &str = "SELECT pg_advisory_lock($1)";
 const UNLOCK_SQL: &str = "SELECT pg_advisory_unlock($1)";
 const PIN_SQL: &str =
-    "SELECT k.key_id,k.key_hash,k.generation,k.state,k.canary,k.created_at,k.retired_at
+    "SELECT k.key_id,k.key_hash,k.generation,k.state,k.canary,k.created_at,k.retired_at,
+        EXISTS (SELECT 1 FROM v1_control.control_operations WHERE state IN ('pending','canonical')) AS pending
     FROM v1_control.secret_keyring k
     WHERE k.retired_at IS NULL AND EXISTS (
         SELECT 1 FROM v1_control.v1_storage_epoch
@@ -170,7 +171,13 @@ impl PostgresCut {
         session.mark_pinned()?;
         // inspect() requires one active key. A missing or mismatched epoch therefore
         // yields no rows and cannot be mistaken for a matching keyring.
-        let rows: Vec<SecretKeyringRow> = session
+        #[derive(sqlx::FromRow)]
+        struct PinRow {
+            #[sqlx(flatten)]
+            key: SecretKeyringRow,
+            pending: bool,
+        }
+        let rows: Vec<PinRow> = session
             .operation
             .run(
                 async {
@@ -184,8 +191,16 @@ impl PostgresCut {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        if rows.len() != keys.len() || !rows.iter().zip(keys).all(|(row, key)| key.matches(row)) {
+        if rows.len() != keys.len()
+            || !rows
+                .iter()
+                .zip(keys)
+                .all(|(row, key)| key.matches(&row.key))
+        {
             return Err(failure());
+        }
+        if rows.first().is_some_and(|row| row.pending) {
+            return Err(super::pending_space_operation());
         }
         Ok(expected.clone())
     }

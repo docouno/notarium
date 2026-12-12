@@ -236,13 +236,16 @@ derived cleanup callbacks. Projection reads, continuations, causal waits and
 backlink checks refuse any derived cut with `projected_seq < required_erasure_seq`
 until asynchronous catch-up applies the erasure, scrubs derived rows and
 in-memory event queues, and (for note `Purge`/`MintAndPurge`) unlinks obsolete
-local `.mmap` checkpoints in the current history incarnation (both online and
-across restarts after offline erasures). Portable backups carry canonical data and exclude
+local `.mmap` checkpoints. Cleanup covers the same history in current, candidate
+and retained generations, including generations pinned by another Space.
+It also runs on recovery after offline erasures. Portable backups carry canonical data and exclude
 installation-local projection cache bindings.
 
 A batch with a purge or redaction records its last sequence in
 `spaces.erasure_batch_seq` alongside the head update. Delivery waits for
-that sequence even after an ownership transfer or restart. Recovery can
+that sequence even after an ownership transfer or restart. Before admission,
+a replayed receipt establishes a lower bound in the local fence. Admission
+loads the durable batch tail before a reader can use the fence. Recovery can
 bind a replacement checkpoint at the last purge and apply the remaining
 commands from there. Later ordinary writes leave the delivery barrier intact.
 A delayed receipt from an older history cannot replace the restored history's

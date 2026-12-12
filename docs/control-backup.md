@@ -24,6 +24,13 @@ registrations before serving restored state.
    metadata. It checks installation, schema version and the complete prepared
    keyring witness. SQLite first drains its native writer lock with a prepared
    write connection, covering driver cleanup after an async runtime disappears.
+   The same snapshot must contain no Space creation or lifecycle operation in
+   `pending` or `canonical` state. A paired restore rotates Space histories and
+   could invalidate the catalog receipt needed to complete such an operation.
+   In this case Control aborts the cut, releases its writer pause and returns
+   `Unavailable` with `NotCommitted` and `RetryAdvice::After`. The coordinator
+   releases the remaining gates and holds, lets the operation finish and starts
+   a fresh backup attempt.
 5. `resume` releases the writer pause while retaining the source snapshot.
    PostgreSQL confirms the advisory unlock and releases local writer admission.
    The worker owns the source transaction and the unlocked private socket until

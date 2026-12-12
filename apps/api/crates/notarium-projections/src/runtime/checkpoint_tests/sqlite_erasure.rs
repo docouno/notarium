@@ -23,7 +23,7 @@ fn dir_contains_bytes(dir: &Path, needle: &[u8]) -> bool {
     false
 }
 
-async fn prepare_redaction(
+pub(super) async fn prepare_redaction(
     canonical: &CanonicalStore,
     ctx: &SpaceContext,
     note: &NoteId,

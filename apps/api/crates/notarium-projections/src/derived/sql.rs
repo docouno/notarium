@@ -640,25 +640,37 @@ impl Database {
     }
 
     pub(super) async fn open_sqlite(path: PathBuf) -> Result<Self, PortError> {
+        Self::sqlite_connections(path, true).await
+    }
+
+    pub(super) async fn existing_sqlite_writer(path: PathBuf) -> Result<Self, PortError> {
+        Self::sqlite_connections(path, false).await
+    }
+
+    async fn sqlite_connections(path: PathBuf, initialize: bool) -> Result<Self, PortError> {
         tokio::task::spawn_blocking(move || {
             let directory = path.parent().ok_or_else(invalid_row)?;
-            std::fs::create_dir_all(directory)
-                .map_err(|_| internal("projection_sqlite_directory"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|_| internal("projection_sqlite_permissions"))?;
-            }
-            #[cfg(target_os = "linux")]
-            suppress_access_times(directory);
-            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
+            let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+            if initialize {
+                flags |= OpenFlags::SQLITE_OPEN_CREATE;
+                std::fs::create_dir_all(directory)
+                    .map_err(|_| internal("projection_sqlite_directory"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|_| internal("projection_sqlite_permissions"))?;
+                }
+                #[cfg(target_os = "linux")]
+                suppress_access_times(directory);
+            } else if !sqlite_main_present(&path)? {
+                return Err(super::not_ready());
+            }
             let writer = Connection::open_with_flags(&path, flags).map_err(sqlite_error)?;
             #[cfg(unix)]
-            {
+            if initialize {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
                     .map_err(|_| internal("projection_sqlite_permissions"))?;
@@ -687,8 +699,9 @@ impl Database {
             if mode != "wal" || secure_delete != 1 {
                 return Err(internal("projection_sqlite_pragmas"));
             }
-            let mut readers = Vec::with_capacity(READERS);
-            for _ in 0..READERS {
+            let count = if initialize { READERS } else { 0 };
+            let mut readers = Vec::with_capacity(count);
+            for _ in 0..count {
                 readers.push(open_reader(&path)?);
             }
             let wal = sqlite_sidecar(&path, "-wal");
@@ -709,13 +722,18 @@ impl Database {
                 path,
                 writer: Mutex::new(writer),
                 readers: Mutex::new(readers),
-                permits: Arc::new(Semaphore::new(READERS)),
+                permits: Arc::new(Semaphore::new(count)),
                 checkpoint: Arc::new(CheckpointGate::default()),
                 wal,
             }))))
         })
         .await
         .map_err(join_error)?
+    }
+
+    pub(super) fn existing_postgres(pool: PgPool, schema: &str) -> Result<Self, PortError> {
+        let schema = validate_identifier(schema)?.to_owned();
+        Ok(Self(Backend::Postgres { pool, schema }))
     }
 
     pub(super) async fn open_postgres(pool: PgPool, schema: &str) -> Result<Self, PortError> {
