@@ -82,18 +82,41 @@ impl DerivedStore {
         cut: SpaceSeq,
         folder_ids: &[FolderId],
     ) -> Result<BTreeMap<FolderId, ProjectedFolder>, PortError> {
-        if folder_ids.is_empty() {
-            self.check_cut(scope, cut).await?;
-            return Ok(BTreeMap::new());
-        }
-        check_batch(folder_ids.len())?;
-        let keys: Vec<String> = folder_ids.iter().map(|id| id.as_str().to_owned()).collect();
         Ok(self
-            .at_cut_in_text::<ProjectedFolder>(scope, cut, "folder_id", keys)
+            .folder_rows::<ProjectedFolder>(scope, cut, folder_ids)
             .await?
             .into_iter()
             .map(|row| (row.folder_id.clone(), row))
             .collect())
+    }
+
+    pub(crate) async fn card_folders(
+        &self,
+        scope: &HistoryScope,
+        cut: SpaceSeq,
+        folder_ids: &[FolderId],
+    ) -> Result<BTreeMap<FolderId, CardFolder>, PortError> {
+        Ok(self
+            .folder_rows::<CardFolder>(scope, cut, folder_ids)
+            .await?
+            .into_iter()
+            .map(|row| (row.folder_id.clone(), row))
+            .collect())
+    }
+
+    async fn folder_rows<R: SqlRecord + Send + 'static>(
+        &self,
+        scope: &HistoryScope,
+        cut: SpaceSeq,
+        folder_ids: &[FolderId],
+    ) -> Result<Vec<R>, PortError> {
+        if folder_ids.is_empty() {
+            self.check_cut(scope, cut).await?;
+            return Ok(Vec::new());
+        }
+        check_batch(folder_ids.len())?;
+        let keys = folder_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        self.at_cut_in_text(scope, cut, "folder_id", keys).await
     }
 
     pub async fn notes_page(

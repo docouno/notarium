@@ -1274,3 +1274,127 @@ impl CanonicalStore {
         .await
     }
 }
+
+#[tokio::test]
+async fn seed_metadata_budget_counts_only_visible_page_items_across_phases() {
+    use super::ChangeCaller;
+    use crate::{
+        CanonicalConfig, CanonicalRuntime, CreateSpaceSpec, domain::common::CommandDeadline,
+    };
+    use notarium_core::{
+        auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
+        epoch::DataRoot,
+        ids::{GrantId, InstallationId, SpaceId},
+        ports::{PageLimit, SpaceContext},
+    };
+
+    let id = crate::codec::csprng_16().unwrap();
+    let path = std::env::temp_dir().join(format!("notarium-seed-budget-{}", hex::encode(id)));
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(id),
+        DataRoot::new(&path),
+    ))
+    .await
+    .unwrap();
+    let owner = PrincipalId::from_bytes([2; 16]);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let space = store
+        .create_space(CreateSpaceSpec {
+            space_id: SpaceId::from_bytes(id),
+            incarnation: HistoryIncarnation::from_bytes(id),
+            root_folder_id: FolderId::from_bytes(id),
+            slug: "seed-budget".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let scope = space.scope;
+    let title = "n".repeat(4096);
+    store
+        .commit_synthetic_note_batch_for_test(
+            &scope,
+            epoch,
+            &owner,
+            vec![SyntheticNoteSpec {
+                note_id: NoteId::from_bytes(id),
+                parent_folder: None,
+                slug: "seed".into(),
+                title: title.clone(),
+                doc_class: DocClass::UserDoc,
+                lifecycle: Lifecycle::Active,
+                carrier: format!("# {title}\n"),
+                fields: BTreeMap::new(),
+            }],
+        )
+        .await
+        .unwrap();
+    let other = PrincipalId::from_bytes([1; 16]);
+    for (index, actor) in [(1, &other), (2, &owner)] {
+        store
+            .commit_synthetic_thread_for_test(
+                &scope,
+                epoch,
+                &ChatThreadId::from_bytes([index; 16]),
+                actor,
+                &"t".repeat(4096),
+                0,
+            )
+            .await
+            .unwrap();
+    }
+    let grant = SpaceGrant {
+        role: SpaceRole::Owner,
+        read_classes: DocClass::all(),
+        write_classes: DocClass::all(),
+        project_root: None,
+    };
+    let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner,
+        GrantId::from_bytes(id),
+        BTreeMap::from([(scope.space_id.clone(), grant)]),
+        true,
+    ));
+    let ctx = SpaceContext::new(
+        auth,
+        scope.clone(),
+        CallBudget {
+            request: RequestId::from_bytes(id),
+            remaining: Duration::from_secs(10),
+            cancellation: Cancellation::default(),
+        },
+    )
+    .unwrap();
+    let caller = ChangeCaller::Space(&ctx);
+    let deadline = CommandDeadline::start(&ctx.budget, "seed");
+    // Use a small metadata allowance so the same page scan runs well inside the
+    // snapshot deadline. The note body is read separately from the page budget.
+    let read = |limit, after| {
+        store.read_seed_page::<6144>(
+            &caller,
+            scope.clone(),
+            None,
+            after,
+            PageLimit::new(limit).unwrap(),
+            &deadline,
+        )
+    };
+    let (first, taint) = read(1, None).await.unwrap();
+    taint.discard();
+    assert_eq!(first.notes[0].provenance.as_ref().unwrap().title, title);
+    let (last, taint) = read(1, Some(first.next.unwrap().after)).await.unwrap();
+    taint.discard();
+    assert_eq!(last.threads[0].id, ChatThreadId::from_bytes([2; 16]));
+    assert_eq!(last.threads[0].title, "t".repeat(4096));
+    assert!(last.next.is_none());
+    let mixed = read(2, None).await;
+    runtime.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&path);
+    assert!(
+        matches!(mixed, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+        if diagnostic.reason == ValidationReason::BudgetExceeded)
+    );
+}

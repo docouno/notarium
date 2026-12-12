@@ -987,6 +987,34 @@ async fn check_seed_page_budget(store: &CanonicalStore) {
             .await
             .unwrap();
     }
+    // A card retains the title and path at the requested cut, including
+    // repeated slots. The 4 MiB + 1 historical title fits once but not 32 times.
+    let cut = SnapshotCut {
+        scope: scope.clone(),
+        generation: ProjectionGeneration::new(1).unwrap(),
+        projected_seq: batch.last_seq,
+        canonical_seq: batch.last_seq,
+    };
+    let cards = store
+        .hydrate_cards(
+            human.clone(),
+            cut.clone(),
+            vec![sample_note_id(3), sample_note_id(0), sample_note_id(3)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cards.len(), 3);
+    for (card, index) in cards.iter().zip([3, 0, 3]) {
+        let card = card.as_ref().unwrap();
+        assert!(card.title == titles[index]);
+        assert_eq!(card.path, format!("old-{index}.md"));
+    }
+    let oversized = store
+        .hydrate_cards(human, cut, vec![sample_note_id(3); 32])
+        .await
+        .map(|cards| cards.len());
+    assert_validation_err(&oversized, ValidationReason::BudgetExceeded);
+
     let head = store.read_space(&scope.space_id).await.unwrap().last_seq;
     let limit = PageLimit::new(200).unwrap();
     let mut notes_after = None;

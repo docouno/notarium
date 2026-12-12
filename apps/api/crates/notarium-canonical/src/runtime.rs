@@ -3919,7 +3919,6 @@ pub(crate) async fn purge_fenced_note_ids_tx(
     Ok(out)
 }
 
-#[allow(clippy::type_complexity)]
 pub(crate) async fn read_immutable_revision_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
@@ -3927,6 +3926,22 @@ pub(crate) async fn read_immutable_revision_tx(
     entity_key: &str,
     valid_cutoff: SpaceSeq,
 ) -> Result<Option<StoredRevisionRecord>, PortError> {
+    Ok(
+        read_immutable_revision_with_size_tx(tx, scope, entity_type, entity_key, valid_cutoff)
+            .await?
+            .map(|(record, _)| record),
+    )
+}
+
+/// Return the stored envelope size without re-encoding a decoded revision.
+#[allow(clippy::type_complexity)]
+pub(crate) async fn read_immutable_revision_with_size_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    entity_type: &str,
+    entity_key: &str,
+    valid_cutoff: SpaceSeq,
+) -> Result<Option<(StoredRevisionRecord, usize)>, PortError> {
     if entity_type == "note" && is_note_purge_fenced_tx(tx, &scope.space_id, entity_key).await? {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -4026,7 +4041,7 @@ pub(crate) async fn read_immutable_revision_tx(
         return Ok(None);
     };
 
-    Ok(Some(decode_stored_revision_row(
+    let record = decode_stored_revision_row(
         &rev_raw,
         s_seq_raw,
         v_seq_raw,
@@ -4037,7 +4052,8 @@ pub(crate) async fn read_immutable_revision_tx(
         restored_opt.as_deref(),
         sec,
         nsec,
-    )?))
+    )?;
+    Ok(Some((record, meta_bytes.len())))
 }
 
 #[allow(clippy::too_many_arguments)]

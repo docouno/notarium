@@ -1,15 +1,16 @@
 use super::{EgressTarget, ToolCallContext, corpus, invalid, session};
 use notarium_core::{
     DomainError,
-    document::{ViewBlock, ViewState},
+    document::{MAX_BATCH_METADATA_BYTES, ViewBlock, ViewState, charge_metadata},
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::{ContentDigest, NoteId, SpaceSeq},
     ports::{
-        GetNote, GraphNodeId, GraphQuery, GraphTier, PageLimit, SpaceContext, ViewQuery, ViewRef,
+        GetNote, GraphNodeId, GraphQuery, GraphTier, GroupKey, PageLimit, SpaceContext, ViewQuery,
+        ViewRef,
     },
     query::{FieldFilterAstV1, Predicate, ReadRequest},
     receipt::{AwaitWatermarks, CausalBasis},
-    value::YamlValue,
+    value::{ScalarValue, YamlValue},
 };
 use notarium_syntax::{frontmatter, markdown, nota};
 use serde_json::{Map, Value, json};
@@ -139,7 +140,8 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
         let mut display_body = String::new();
         let mut offset = header.carrier.body.start();
         let mut views_out = Vec::with_capacity(views.len());
-        let mut view_budget = MAX_VIEW_ROWS;
+        let mut view_rows = MAX_VIEW_ROWS;
+        let mut view_bytes = MAX_BATCH_METADATA_BYTES;
         let mut view_rows_truncated = false;
         for (index, view) in views.into_iter().enumerate() {
             display_body.push_str(&carrier[offset..view.span.start()]);
@@ -150,20 +152,17 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
                 &view,
                 index,
                 head,
-                &mut view_budget,
+                (&mut view_rows, view_bytes),
             )
             .await?;
             view_rows_truncated |= result["rowsTruncated"] == true;
-            display_body.push_str("\n[nota view] ");
-            display_body.push_str(
-                &serde_json::to_string(&result)
-                    .map_err(|_| invalid(ValidationReason::InvalidState))?,
-            );
-            display_body.push('\n');
+            append_view(
+                &mut display_body,
+                detailed.then_some(&mut views_out),
+                &mut view_bytes,
+                result,
+            )?;
             offset = view.span.end();
-            if detailed {
-                views_out.push(result);
-            }
         }
         display_body.push_str(&carrier[offset..header.carrier.body.end()]);
         if let Some(head) = head {
@@ -220,6 +219,36 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
     outcome
 }
 
+fn append_view(
+    display: &mut String,
+    views: Option<&mut Vec<Value>>,
+    remaining: &mut usize,
+    result: Value,
+) -> Result<(), PortError> {
+    let encoded =
+        serde_json::to_string(&result).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    let framing = match &views {
+        Some(items) if items.is_empty() => 2, // Array brackets.
+        Some(_) => 1,                         // Separator.
+        None => 0,
+    };
+    charge_metadata(remaining, encoded.len() + framing)?;
+    display.push_str("\n[nota view] ");
+    display.push_str(&encoded);
+    display.push('\n');
+    if let Some(views) = views {
+        views.push(result);
+    }
+    Ok(())
+}
+
+fn charge_group_text(remaining: &mut usize, group: &GroupKey) -> Result<(), PortError> {
+    if let GroupKey::Value(ScalarValue::String(text)) = group {
+        charge_metadata(remaining, text.len())?;
+    }
+    Ok(())
+}
+
 async fn describe_view(
     call: &mut ToolCallContext<'_>,
     ctx: &SpaceContext,
@@ -227,7 +256,7 @@ async fn describe_view(
     view: &ViewBlock,
     index: usize,
     head: Option<SpaceSeq>,
-    remaining: &mut usize,
+    (remaining, mut bytes): (&mut usize, usize),
 ) -> Result<Value, PortError> {
     let mut item = json!({"block": index + 1});
     let Some(key) = &view.id else {
@@ -273,7 +302,6 @@ async fn describe_view(
     let mut page_incomplete = false;
     let mut projected_seq = head;
     let mut canonical_seq = head;
-    let mut groups = None;
     let Some(narrowed) = call
         .narrowed_space(call.space(ctx.scope().clone())?)
         .await?
@@ -307,8 +335,18 @@ async fn describe_view(
         if page_idx == 0 {
             projected_seq = page.rows.projected_seq;
             canonical_seq = page.rows.canonical_seq;
+            // Bound large strings while building a single block. Only append_view
+            // charges the exact encoded size against the note's shared budget.
             if external {
-                groups = Some(page.groups);
+                if page.groups.len() > MAX_VIEW_ROWS {
+                    item["groupsTruncated"] = json!(true);
+                }
+                let mut groups = Vec::new();
+                for group in page.groups.into_iter().take(MAX_VIEW_ROWS) {
+                    charge_group_text(&mut bytes, &group.group)?;
+                    groups.push(json!({"group": group.group, "count": group.count}));
+                }
+                item["groups"] = Value::Array(groups);
             }
         }
         page_incomplete |= page.rows.incomplete;
@@ -326,12 +364,12 @@ async fn describe_view(
             }
             match corpus::note_metadata(call, ctx, proof).await {
                 Ok(()) => {
-                    rows.push(json!({
-                        "id": proof.reference().note_id,
-                        "title": row.card.title,
-                        "filePath": row.card.path,
-                        "group": row.group,
-                    }));
+                    charge_metadata(&mut bytes, row.card.title.len() + row.card.path.len())?;
+                    charge_group_text(&mut bytes, &row.group)?;
+                    let mut fields = json!({"id": proof.reference().note_id, "group": row.group});
+                    fields["title"] = Value::String(row.card.title);
+                    fields["filePath"] = Value::String(row.card.path);
+                    rows.push(fields);
                     *remaining -= 1;
                 }
                 Err(error) if corpus::hidden(&error) => (),
@@ -361,23 +399,6 @@ async fn describe_view(
     item["rows"] = Value::Array(rows);
     if rows_truncated {
         item["rowsTruncated"] = json!(true);
-    }
-    if let Some(page_groups) = groups {
-        let total_groups = page_groups.len();
-        item["groups"] = Value::Array(
-            page_groups
-                .into_iter()
-                .take(MAX_VIEW_ROWS)
-                .map(|group| {
-                    json!({
-                        "group": group.group, "count": group.count,
-                    })
-                })
-                .collect(),
-        );
-        if total_groups > MAX_VIEW_ROWS {
-            item["groupsTruncated"] = json!(true);
-        }
     }
     Ok(item)
 }
@@ -602,4 +623,45 @@ fn unconstrained() -> FieldFilterAstV1 {
         version: 1,
         predicate: Predicate::All(Vec::new()),
     }
+}
+
+#[test]
+fn get_note_view_budget_counts_repeated_rows_and_escaped_groups_across_blocks() {
+    let row = json!({"title": "α\"β", "filePath": "shelf/book.md"});
+    let first = json!({"block": 1, "rows": [row]});
+    let second = json!({"block": 2, "rows": [row], "groups": [{"group": "a\nb", "count": 1}]});
+    let mut remaining = json!([first, second]).to_string().len();
+    let mut views = Vec::new();
+    let mut display = String::from("Reading list");
+    append_view(
+        &mut display,
+        Some(&mut views),
+        &mut remaining,
+        first.clone(),
+    )
+    .unwrap();
+
+    let mut short = remaining - 1;
+    let rejected = append_view(&mut display, Some(&mut views), &mut short, second.clone());
+    assert!(matches!(
+        rejected,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    ));
+    assert_eq!(views, std::slice::from_ref(&first));
+    assert_eq!(display, format!("Reading list\n[nota view] {first}\n"));
+
+    append_view(
+        &mut display,
+        Some(&mut views),
+        &mut remaining,
+        second.clone(),
+    )
+    .unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(
+        display,
+        format!("Reading list\n[nota view] {first}\n\n[nota view] {second}\n")
+    );
+    assert_eq!(views, [first, second]);
 }

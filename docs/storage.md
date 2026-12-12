@@ -114,6 +114,15 @@ page at its current folder and reserved stem. Activity omits erased note
 metadata and can still report other changes in the same window. Delta
 consumers crossing an erased command payload must resync.
 
+The Rust `recent_activity` reader allows 128 MiB for titles and paths
+across the returned changes. The ordinary change log skips those strings.
+Each `ChangeRead::Seed` page shares a 128 MiB allowance for encoded revision
+metadata across visible notes and chat threads. The extra row used to detect
+another page is excluded. Card hydration checks the batch before retaining
+large historical titles and counts repeated positions in the result. Across
+pages in one structural read, titles, paths and previews share 128 MiB.
+Exceeding a budget returns `BudgetExceeded` without a partial result.
+
 Search uses read-only carriers for paged seeds, complete-command increments,
 exact receipt revisions, and current authorized hydration. Chat search reads
 the active reachable branch and hydrates ranked candidates against live facts.

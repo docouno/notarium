@@ -231,6 +231,16 @@ async fn metadata_snapshot(
     Ok(found)
 }
 
+fn stable_alias(title: &str) -> Option<&str> {
+    // A historical title can be larger than any newly authored title.
+    // The stable ID is sufficient without a display label.
+    let title = title.trim();
+    if title.len() > notarium_core::document::MAX_NOTE_TITLE_BYTES {
+        return None;
+    }
+    notarium_syntax::extract::validate_link_label(title).ok()
+}
+
 async fn resolve(
     call: &ToolCallContext<'_>,
     provider: Option<&ToolCallContext<'_>>,
@@ -274,11 +284,9 @@ async fn resolve(
                 current
                     .provenance
                     .as_ref()
-                    .filter(|data| {
-                        notarium_syntax::extract::validate_link_label(&data.title).is_ok()
-                    })
-                    .map(|data| TargetAlias {
-                        title: data.title.trim().to_owned(),
+                    .and_then(|data| stable_alias(&data.title))
+                    .map(|title| TargetAlias {
+                        title: title.to_owned(),
                         revision: current.metadata.revision().clone(),
                     })
             } else {
@@ -1133,6 +1141,24 @@ mod tests {
         .unwrap();
         assert!(NoteId::parse(&batch.links[0].source).is_err());
         assert_eq!(NoteId::parse(&batch.links[1].source).unwrap(), source);
+    }
+
+    #[test]
+    fn stable_alias_skips_oversized_historical_titles_without_truncating() {
+        let title = "é".repeat(notarium_core::document::MAX_NOTE_TITLE_BYTES / 2);
+        assert_eq!(stable_alias(&format!("  {title} ")), Some(title.as_str()));
+        assert!(stable_alias(&format!("{title}x")).is_none());
+        assert!(stable_alias("A|B").is_none());
+        let target = NoteId::from_bytes([2; 16]);
+        assert_eq!(
+            format_link_line(
+                "related",
+                &LinkTarget::Note(target.clone()),
+                stable_alias(&format!("{title}x"))
+            )
+            .unwrap(),
+            format!("- related: [[{target}]]\n"),
+        );
     }
 
     #[test]

@@ -31,7 +31,7 @@ use notarium_core::{
 };
 
 use crate::{
-    derived::{ListCardRow, ProjectedNote, ProjectedViewRank},
+    derived::{CardFields, CardFolder, CardRow, ProjectedNote, ProjectedViewRank},
     index::{IndexView, PostingKey},
     nota::{NotaDescriptor, SourceFolder, ViewKind, ViewSource, compile_projected_views},
     query::{self, BoardRank, WindowInput},
@@ -1336,7 +1336,9 @@ impl ProjectionEngine {
             .iter()
             .map(|row| row.dense_id)
             .collect::<Vec<_>>();
-        let planned = self.hydration_list_plan(ctx, cut, &ids, &exact).await?;
+        let planned = self
+            .hydration_plan(ctx, cut, &ids, &exact, CardFields::List)
+            .await?;
         let page = if let Some(cover_id) = cover_note {
             let cover_row = exact.values().find(|row| row.note_id == cover_id).cloned();
             let cover_row = match cover_row {
@@ -1389,8 +1391,7 @@ impl ProjectionEngine {
         ensure_active_head(&permit, head)?;
         let mut rows = Vec::new();
         for planned in planned.into_iter().flatten() {
-            if let Some((metadata, path, row)) =
-                planned.admit(&permit, ctx, query.lifecycle, false)?
+            if let Some((metadata, row)) = planned.admit(&permit, ctx, query.lifecycle, false)?
                 && let Ok(document) = metadata.listing(ctx.auth())
             {
                 rows.push(NoteListCard {
@@ -1398,7 +1399,7 @@ impl ProjectionEngine {
                     title: row.title,
                     tags: row.tags,
                     view_type: row.view_type,
-                    path,
+                    path: row.path,
                 });
             }
         }
@@ -1413,13 +1414,13 @@ impl ProjectionEngine {
         })
     }
 
-    async fn load_folder_catalog(
+    async fn load_card_folders(
         &self,
         scope: &HistoryScope,
         cut: &PublishedCut,
         mut pending: BTreeSet<FolderId>,
-    ) -> Result<records::FolderCatalog, PortError> {
-        let mut folders = records::FolderCatalog::default();
+    ) -> Result<BTreeMap<FolderId, CardFolder>, PortError> {
+        let mut folders = BTreeMap::new();
         for _ in 0..=MAX_FOLDER_DEPTH {
             if pending.is_empty() {
                 break;
@@ -1428,7 +1429,7 @@ impl ProjectionEngine {
             for batch in ids.chunks(200) {
                 let loaded = cut
                     .store
-                    .hydrate_folders(scope, cut.cut.projected_seq, batch)
+                    .card_folders(scope, cut.cut.projected_seq, batch)
                     .await?;
                 if loaded.len() != batch.len() {
                     return Err(stale());
@@ -1437,44 +1438,58 @@ impl ProjectionEngine {
                     if let Some(parent) = folder
                         .parent_folder_id
                         .as_ref()
-                        .filter(|parent| !folders.rows.contains_key(*parent))
+                        .filter(|parent| !folders.contains_key(*parent))
                     {
                         pending.insert(parent.clone());
                     }
-                    folders.rows.insert(id, folder);
+                    folders.insert(id, folder);
                 }
             }
-            pending.retain(|id| !folders.rows.contains_key(id));
+            pending.retain(|id| !folders.contains_key(id));
         }
         Ok(folders)
     }
 
-    async fn hydration_list_plan(
+    async fn hydration_plan(
         &self,
         ctx: &SpaceContext,
         cut: &PublishedCut,
         ids: &[u32],
         overlay: &BTreeMap<u32, ProjectedNote>,
-    ) -> Result<Vec<Option<ListCardPlan>>, PortError> {
+        fields: CardFields,
+    ) -> Result<Vec<Option<CardPlan>>, PortError> {
         let scope = ctx.scope();
+        let preview = fields == CardFields::Preview;
         let mut remaining = MAX_BATCH_METADATA_BYTES;
         let mut base_ids = Vec::with_capacity(ids.len());
         for dense in ids {
             if let Some(row) = overlay.get(dense) {
-                charge_list_metadata(&mut remaining, row)?;
+                if preview {
+                    charge_metadata(&mut remaining, row.title.len())?;
+                    charge_metadata(&mut remaining, row.slug.len())?;
+                    charge_metadata(&mut remaining, row.preview.len())?;
+                } else {
+                    charge_list_metadata(&mut remaining, row)?;
+                }
             } else {
                 base_ids.push(*dense);
             }
         }
         let mut base = cut
             .store
-            .hydrate_list_rows(scope, cut.cut.projected_seq, &base_ids, &mut remaining)
+            .hydrate_card_rows(
+                scope,
+                cut.cut.projected_seq,
+                &base_ids,
+                &mut remaining,
+                fields,
+            )
             .await?
             .into_iter();
         let mut rows = Vec::with_capacity(ids.len());
         for dense in ids {
             if let Some(row) = overlay.get(dense) {
-                rows.push(Some(ListCardRow {
+                rows.push(Some(CardRow {
                     space_id: row.space_id.clone(),
                     note_id: row.note_id.clone(),
                     rev_id: row.rev_id.clone(),
@@ -1484,8 +1499,18 @@ impl ProjectionEngine {
                     content_digest: row.content_digest,
                     title: row.title.clone(),
                     slug: row.slug.clone(),
-                    tags: row_tags(row)?,
-                    view_type: crate::nota::first_view_type(&row.view_blocks_msgpack)?,
+                    tags: if preview { Vec::new() } else { row_tags(row)? },
+                    view_type: if preview {
+                        None
+                    } else {
+                        crate::nota::first_view_type(&row.view_blocks_msgpack)?
+                    },
+                    preview: if preview {
+                        row.preview.clone()
+                    } else {
+                        String::new()
+                    },
+                    path: String::new(),
                 }));
             } else {
                 rows.push(base.next().ok_or_else(stale)?);
@@ -1496,45 +1521,11 @@ impl ProjectionEngine {
             .flatten()
             .map(|row| row.parent_folder_id.clone())
             .collect::<BTreeSet<_>>();
-        let folders = self.load_folder_catalog(scope, cut, pending).await?;
+        let folders = self.load_card_folders(scope, cut, pending).await?;
         rows.into_iter()
             .map(|row| {
-                row.map(|row| {
-                    let location = folders.location(&row.parent_folder_id)?;
-                    Ok(ListCardPlan { row, location })
-                })
-                .transpose()
-            })
-            .collect()
-    }
-
-    async fn hydration_plan(
-        &self,
-        ctx: &SpaceContext,
-        cut: &PublishedCut,
-        ids: &[u32],
-        overlay: &BTreeMap<u32, ProjectedNote>,
-    ) -> Result<Vec<Option<CardPlan>>, PortError> {
-        let scope = ctx.scope();
-        let mut rows = cut.store.hydrate(scope, cut.cut.projected_seq, ids).await?;
-        for (slot, dense) in rows.iter_mut().zip(ids) {
-            if let Some(row) = overlay.get(dense) {
-                *slot = Some(row.clone());
-            }
-        }
-        let pending = rows
-            .iter()
-            .flatten()
-            .map(|row| row.parent_folder_id.clone())
-            .collect::<BTreeSet<_>>();
-        let folders = self.load_folder_catalog(scope, cut, pending).await?;
-        rows.into_iter()
-            .map(|row| {
-                row.map(|row| {
-                    let location = folders.location(&row.parent_folder_id)?;
-                    Ok(CardPlan { row, location })
-                })
-                .transpose()
+                row.map(|row| CardPlan::new(row, &folders, preview, &mut remaining))
+                    .transpose()
             })
             .collect()
     }
@@ -1578,23 +1569,26 @@ impl ProjectionEngine {
                         let Some(card) = card else {
                             return Ok(None);
                         };
+                        let Some(digest) = card.content_digest else {
+                            return Ok(None);
+                        };
                         let LiveNoteStatus::ActiveVisible(facts) =
-                            permit.classify(ctx, &card.note, true)?
+                            permit.classify(ctx, &card.note_id, true)?
                         else {
                             return Ok(None);
                         };
-                        if card.class != facts.class || card.lifecycle != Lifecycle::Active {
+                        if card.doc_class != facts.class || card.lifecycle != Lifecycle::Active {
                             return Err(stale());
                         }
                         let metadata = ClassifiedMetadata::from_canonical(
                             NoteRef {
                                 space_id: ctx.scope().space_id.clone(),
-                                note_id: card.note,
+                                note_id: card.note_id,
                             },
-                            card.revision,
+                            card.rev_id,
                             facts,
                             Lifecycle::Active,
-                            card.digest,
+                            digest,
                         )?;
                         Ok(ClassEgressFence::search_metadata(metadata, ctx.auth())
                             .ok()
@@ -1608,7 +1602,9 @@ impl ProjectionEngine {
                     .collect();
             }
         }
-        let planned = self.hydration_plan(ctx, cut, ids, overlay).await?;
+        let planned = self
+            .hydration_plan(ctx, cut, ids, overlay, CardFields::Preview)
+            .await?;
         let permit = self.await_admission(cut.live.read(&ctx.budget)).await?;
         if let Some(expected_head) = require_head {
             ensure_active_head(&permit, expected_head)?;
@@ -1621,7 +1617,7 @@ impl ProjectionEngine {
                 let Some(plan) = plan else {
                     return Ok(None);
                 };
-                let Some((metadata, path, row)) =
+                let Some((metadata, row)) =
                     plan.admit(&permit, ctx, LifecycleMask::Active, true)?
                 else {
                     return Ok(None);
@@ -1631,7 +1627,7 @@ impl ProjectionEngine {
                     .map(|document| NoteCard {
                         document,
                         title: row.title,
-                        path,
+                        path: row.path,
                         preview: row.preview,
                     }))
             })
@@ -1639,19 +1635,70 @@ impl ProjectionEngine {
     }
 }
 
-struct ListCardPlan {
-    row: ListCardRow,
-    location: records::FolderLocation,
+struct CardPlan {
+    row: CardRow,
+    ancestors: Vec<FolderId>,
+    project: Option<FolderId>,
+    trashed: bool,
+    write_locked: bool,
 }
 
-impl ListCardPlan {
+impl CardPlan {
+    fn new(
+        mut row: CardRow,
+        folders: &BTreeMap<FolderId, CardFolder>,
+        preview: bool,
+        remaining: &mut usize,
+    ) -> Result<Self, PortError> {
+        let mut ancestors = Vec::new();
+        let mut project = None;
+        let mut trashed = false;
+        let mut write_locked = false;
+        let mut path = Vec::new();
+        let mut parent = Some(&row.parent_folder_id);
+        while let Some(id) = parent {
+            if ancestors.len() > MAX_FOLDER_DEPTH || ancestors.contains(id) {
+                return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            }
+            let folder = folders.get(id).ok_or_else(stale)?;
+            ancestors.push(id.clone());
+            if folder.is_project && project.is_none() {
+                project = Some(id.clone());
+            }
+            trashed |= folder.lifecycle != Lifecycle::Active;
+            write_locked |= folder.write_locked;
+            if row.path.is_empty() && folder.parent_folder_id.is_some() {
+                path.push(folder.slug.as_str());
+            }
+            parent = folder.parent_folder_id.as_ref();
+        }
+        if row.path.is_empty() {
+            if preview {
+                // Receipt overlays don't have a SQL path prefix. The slug
+                // was counted above, leaving the ancestors and ".md".
+                let prefix = path.iter().map(|p| p.len() + 1).sum::<usize>();
+                charge_metadata(remaining, prefix + 3)?;
+            }
+            path.reverse();
+            path.push(&row.slug);
+            row.path = format!("{}.md", path.join("/"));
+        }
+        Ok(Self {
+            row,
+            ancestors,
+            project,
+            trashed,
+            write_locked,
+        })
+    }
+
     fn admit(
         self,
         permit: &LiveReadPermit,
         ctx: &SpaceContext,
         mask: LifecycleMask,
         plain: bool,
-    ) -> Result<Option<(ClassifiedMetadata, String, ListCardRow)>, PortError> {
+    ) -> Result<Option<(ClassifiedMetadata, CardRow)>, PortError> {
         let Some((current, live_cycle)) =
             current_facts(permit, ctx, &self.row.note_id, mask, plain)?
         else {
@@ -1663,12 +1710,12 @@ impl ListCardPlan {
         let recorded = ResourceFacts {
             space: permit.space().clone(),
             class: self.row.doc_class,
-            project: self.location.project,
-            ancestor_folders: self.location.ids,
-            folder_write_locked: self.location.write_locked,
+            project: self.project,
+            ancestor_folders: self.ancestors,
+            folder_write_locked: self.write_locked,
             note: Some(self.row.note_id.clone()),
         };
-        let lifecycle = if self.location.trashed {
+        let lifecycle = if self.trashed {
             Lifecycle::Trashed
         } else {
             self.row.lifecycle
@@ -1689,18 +1736,8 @@ impl ListCardPlan {
         if metadata.bind_current(current, live_cycle).is_err() {
             return Ok(None);
         }
-        let path = if self.location.display_path.is_empty() {
-            format!("{}.md", self.row.slug)
-        } else {
-            format!("{}/{}.md", self.location.display_path, self.row.slug)
-        };
-        Ok(Some((metadata, path, self.row)))
+        Ok(Some((metadata, self.row)))
     }
-}
-
-struct CardPlan {
-    row: ProjectedNote,
-    location: records::FolderLocation,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1713,60 +1750,6 @@ pub(super) async fn pause_after_read_payload(cut: &PublishedCut, ctx: &SpaceCont
                 &ctx.budget.cancellation,
             )
             .await;
-    }
-}
-
-impl CardPlan {
-    fn admit(
-        self,
-        permit: &LiveReadPermit,
-        ctx: &SpaceContext,
-        mask: LifecycleMask,
-        plain: bool,
-    ) -> Result<Option<(ClassifiedMetadata, String, ProjectedNote)>, PortError> {
-        let Some((current, live_cycle)) =
-            current_facts(permit, ctx, &self.row.note_id, mask, plain)?
-        else {
-            return Ok(None);
-        };
-        let Some(digest) = self.row.content_digest else {
-            return Ok(None);
-        };
-        let recorded = ResourceFacts {
-            space: permit.space().clone(),
-            class: self.row.doc_class,
-            project: self.location.project,
-            ancestor_folders: self.location.ids,
-            folder_write_locked: self.location.write_locked,
-            note: Some(self.row.note_id.clone()),
-        };
-        let lifecycle = if self.location.trashed {
-            Lifecycle::Trashed
-        } else {
-            self.row.lifecycle
-        };
-        if !mask.includes(lifecycle) || (plain && recorded.class == DocClass::EncryptedNote) {
-            return Ok(None);
-        }
-        let mut metadata = ClassifiedMetadata::from_canonical(
-            NoteRef {
-                space_id: self.row.space_id.clone(),
-                note_id: self.row.note_id.clone(),
-            },
-            self.row.rev_id.clone(),
-            recorded,
-            lifecycle,
-            digest,
-        )?;
-        if metadata.bind_current(current, live_cycle).is_err() {
-            return Ok(None);
-        }
-        let path = if self.location.display_path.is_empty() {
-            format!("{}.md", self.row.slug)
-        } else {
-            format!("{}/{}.md", self.location.display_path, self.row.slug)
-        };
-        Ok(Some((metadata, path, self.row)))
     }
 }
 
@@ -2060,7 +2043,7 @@ pub(super) async fn verify_keeper_pins(
         drop(permit);
         if !parents.is_empty() {
             let ids = parents.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
-            let folders = cut.store.hydrate_folders(ctx.scope(), seq, &ids).await?;
+            let folders = cut.store.card_folders(ctx.scope(), seq, &ids).await?;
             for (dense, id) in parents {
                 let folder = folders.get(&id).ok_or_else(stale)?;
                 if folder
@@ -3295,6 +3278,22 @@ impl StructuralSnapshot for Snapshot {
     }
 }
 
+// A structural hydration may span several SQL or canonical pages. Keep
+// a single result budget across the pages, including repeated positions.
+fn append_cards(
+    cards: &mut Vec<Option<NoteCard>>,
+    batch: Vec<Option<NoteCard>>,
+    remaining: &mut usize,
+) -> Result<(), PortError> {
+    for card in batch.iter().flatten() {
+        charge_metadata(remaining, card.title.len())?;
+        charge_metadata(remaining, card.path.len())?;
+        charge_metadata(remaining, card.preview.len())?;
+    }
+    cards.extend(batch);
+    Ok(())
+}
+
 impl StructuralReadPort for ProjectionEngine {
     fn acquire_snapshot(
         &self,
@@ -3505,8 +3504,10 @@ impl StructuralReadPort for ProjectionEngine {
                                 .collect::<Vec<_>>();
                             let keys = slots.iter().filter_map(|slot| *slot).collect::<Vec<_>>();
                             let mut cards = Vec::with_capacity(keys.len());
+                            let mut remaining = MAX_BATCH_METADATA_BYTES;
                             for batch in keys.chunks(200) {
-                                cards.extend(
+                                append_cards(
+                                    &mut cards,
                                     self.hydrate_cards_at(
                                         &fast_staged,
                                         &current,
@@ -3515,7 +3516,8 @@ impl StructuralReadPort for ProjectionEngine {
                                         None,
                                     )
                                     .await?,
-                                );
+                                    &mut remaining,
+                                )?;
                                 #[cfg(any(test, feature = "test-support"))]
                                 if cards.len() < keys.len() {
                                     pause_after_read_payload(&current, &fast_staged).await;
@@ -3585,12 +3587,15 @@ impl StructuralReadPort for ProjectionEngine {
                     let mut historical = snapshot;
                     historical.canonical_seq = historical.projected_seq;
                     let mut cards = Vec::with_capacity(notes.len());
+                    let mut remaining = MAX_BATCH_METADATA_BYTES;
                     for batch in notes.chunks(200) {
-                        cards.extend(
+                        append_cards(
+                            &mut cards,
                             self.canonical
                                 .hydrate_cards(staged.clone(), historical.clone(), batch.to_vec())
                                 .await?,
-                        );
+                            &mut remaining,
+                        )?;
                     }
                     let (permit, _admission) = self
                         .finalize_delivery(

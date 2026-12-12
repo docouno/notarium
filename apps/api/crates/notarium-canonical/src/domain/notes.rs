@@ -7,6 +7,7 @@ use notarium_core::{
     classes::{
         ClassEgressFence, ClassifiedDocument, ClassifiedMetadata, DocClass, authorize_field_key,
     },
+    document::{MAX_BATCH_METADATA_BYTES, charge_metadata},
     error::{Diagnostic, PortError, ValidationReason},
     ids::{
         BodyIdentity, ContentDigest, HeaderIdentity, LeaseEpoch, LineageEpoch, NoteId, RevisionId,
@@ -8667,10 +8668,35 @@ pub(crate) async fn hydrate_cards_impl(
                     let live_heads =
                         super::common::load_note_heads_batch_tx(tx, &scope.space_id, &unfenced)
                             .await?;
-                    let historical_notes =
-                        crate::projection_read::notes_at_batch(tx, &scope, valid_cut, &unfenced)
-                            .await?;
+                    // Keep the historical placement and card fields only. Schema
+                    // observations and raw fields can dwarf the card itself.
+                    let mut input_remaining = MAX_BATCH_METADATA_BYTES;
+                    let historical_notes = crate::projection_read::map_notes_at_batch(
+                        tx,
+                        &scope,
+                        valid_cut,
+                        &unfenced,
+                        |revision| {
+                            let meta = revision.metadata;
+                            charge_metadata(
+                                &mut input_remaining,
+                                meta.title.len() + meta.slug.len(),
+                            )?;
+                            Ok(CardRevision {
+                                revision_id: revision.revision_id,
+                                parent_folder_id: meta.parent_folder_id,
+                                lifecycle: meta.lifecycle,
+                                doc_class: meta.doc_class,
+                                content_digest: meta.content_digest,
+                                byte_size: meta.byte_size,
+                                title: Arc::new(meta.title),
+                                slug: meta.slug,
+                            })
+                        },
+                    )
+                    .await?;
 
+                    let mut output_remaining = MAX_BATCH_METADATA_BYTES;
                     let mut out = Vec::with_capacity(notes_in.len());
                     for nid in notes_in {
                         if fenced.contains(&nid) {
@@ -8708,11 +8734,10 @@ pub(crate) async fn hydrate_cards_impl(
                             Err(err) => return Err(err),
                         };
 
-                        let Some(historical_note) = historical_notes.get(&nid) else {
+                        let Some(nm) = historical_notes.get(&nid) else {
                             out.push(None);
                             continue;
                         };
-                        let nm = &historical_note.metadata;
                         if nm.lifecycle != Lifecycle::Active
                             || nm.doc_class == DocClass::EncryptedNote
                         {
@@ -8757,7 +8782,7 @@ pub(crate) async fn hydrate_cards_impl(
                                 space_id: scope.space_id.clone(),
                                 note_id: nid.clone(),
                             },
-                            historical_note.revision_id.clone(),
+                            nm.revision_id.clone(),
                             snap_facts,
                             Lifecycle::Active,
                             digest,
@@ -8770,11 +8795,13 @@ pub(crate) async fn hydrate_cards_impl(
                         } else {
                             format!("{}/{}.md", ancestors.folder_path, nm.slug)
                         };
+                        // Count each visible slot, even when titles are shared until delivery.
+                        charge_metadata(&mut output_remaining, nm.title.len() + path.len())?;
                         out.push(Some((
                             nid,
                             SearchMetadataPlan {
                                 metadata: cmeta,
-                                title: nm.title.clone(),
+                                title: Arc::clone(&nm.title),
                                 path,
                                 digest,
                                 doc_class: nm.doc_class,
@@ -8949,7 +8976,7 @@ pub(crate) async fn hydrate_cards_impl(
                 item_taints.merge(item_taint);
                 hydrated.push(Some(NoteCard {
                     document,
-                    title: plan.title,
+                    title: Arc::unwrap_or_clone(plan.title),
                     path: plan.path,
                     preview,
                 }));
@@ -8972,9 +8999,20 @@ pub(crate) async fn hydrate_cards_impl(
     }
 }
 
+struct CardRevision {
+    revision_id: RevisionId,
+    parent_folder_id: notarium_core::ids::FolderId,
+    lifecycle: Lifecycle,
+    doc_class: DocClass,
+    content_digest: Option<ContentDigest>,
+    byte_size: u64,
+    title: Arc<String>,
+    slug: String,
+}
+
 struct SearchMetadataPlan {
     metadata: ClassifiedMetadata,
-    title: String,
+    title: Arc<String>,
     path: String,
     digest: ContentDigest,
     doc_class: DocClass,

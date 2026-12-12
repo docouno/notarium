@@ -46,6 +46,11 @@ The detailed `get_note` response includes the first 1024 headings in
 `outline` and sets `outlineTruncated` to `true` if more headings follow.
 The complete Markdown remains available in `structuredContent.content`.
 Concise responses omit the outline and its flag.
+The detailed response allows 128 MiB of compact JSON for the entire
+`views` array. Repeated rows and escaped characters count each time they
+appear. If the array exceeds the budget, the call fails with
+`BudgetExceeded`. Use a concise read to retrieve the original Markdown
+without expanding the rows.
 
 List cards and ability catalogs each have a 128 MiB budget for batched
 metadata. Cards count the encoded title, slug, tags, raw fields and view
@@ -66,6 +71,10 @@ receipt lookup extract the required facts from each revision as it
 arrives. Raw and evaluated fields do not accumulate across the batch.
 Provider checks also retain only the fields needed to verify each source.
 Checking a search candidate for provider access does not load the note body.
+
+When linking by stable ID, `link` and `link_many` can add the target title
+as a display label. If a historical title exceeds 64 KiB after trimming,
+a new link uses the ID alone. Retries preserve the original decision.
 
 `create_note` creates missing intermediate folders atomically with the note in
 one canonical command (`create_note_at`), requires an unused destination and

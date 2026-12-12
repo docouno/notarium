@@ -2166,14 +2166,11 @@ impl FolderAncestryCache {
         }
     }
 
-    pub(crate) fn insert_preloaded_row(
-        &mut self,
-        space_id: SpaceId,
-        row: crate::runtime::FolderHeadRow,
-    ) {
+    pub(crate) fn insert_preloaded_row(&mut self, space_id: SpaceId, row: impl Into<AncestryRow>) {
+        let row = row.into();
         let key = (space_id, row.folder_id.clone());
         self.missing.remove(&key);
-        self.rows.insert(key, row.into());
+        self.rows.insert(key, row);
     }
 
     pub(crate) fn cached_ability_scope(
@@ -2499,7 +2496,7 @@ impl FolderAncestryCache {
         }
 
         let mut chain: Vec<AncestryRow> = Vec::new();
-        let mut visited = BTreeSet::new();
+        let mut visited = HashSet::new();
         let mut current = folder_id.clone();
 
         let mut acc = loop {
@@ -2515,13 +2512,6 @@ impl FolderAncestryCache {
             {
                 break cached.clone();
             }
-            if !visited.insert(current.clone()) {
-                return Err(internal_not_committed(
-                    "folder_cycle_detected",
-                    "corrupt cycle in folder_heads",
-                ));
-            }
-
             let Some(row) = self.get_or_load_row_opt_tx(tx, space_id, &current).await? else {
                 return Err(DomainError::ResourceNotFound.into());
             };
@@ -2548,6 +2538,12 @@ impl FolderAncestryCache {
                 break root_facts;
             }
 
+            if !visited.insert(row.folder_id.clone()) {
+                return Err(internal_not_committed(
+                    "folder_cycle_detected",
+                    "corrupt cycle in folder_heads",
+                ));
+            }
             let next_parent = row.parent_folder_id.clone().ok_or_else(|| {
                 internal_not_committed(
                     "non_root_missing_parent",
@@ -2558,52 +2554,57 @@ impl FolderAncestryCache {
             current = next_parent;
         };
 
-        for child_row in chain.into_iter().rev() {
-            if acc.ancestors.len() > MAX_FOLDER_DEPTH {
-                return Err(internal_not_committed(
-                    "folder_depth_exceeded",
-                    "folder tree exceeded MAX_FOLDER_DEPTH",
-                ));
-            }
-            if acc.ancestors.contains(&child_row.folder_id) {
-                return Err(internal_not_committed(
-                    "folder_cycle_detected",
-                    "corrupt cycle in folder_heads",
-                ));
-            }
-            let mut next_anc = Vec::with_capacity(acc.ancestors.len() + 1);
-            next_anc.push(child_row.folder_id.clone());
-            next_anc.extend_from_slice(&acc.ancestors);
-            let mut next_revs = Vec::with_capacity(acc.ancestor_revisions.len() + 1);
-            next_revs.push(child_row.head_rev_id.clone());
-            next_revs.extend_from_slice(&acc.ancestor_revisions);
-            let next_locked = child_row.write_locked || acc.write_locked;
-            let next_path = if acc.folder_path.is_empty() {
-                child_row.slug.clone()
-            } else {
-                format!("{}/{}", acc.folder_path, child_row.slug)
-            };
-            acc = FolderAncestryFacts {
-                ancestors: next_anc,
-                ancestor_revisions: next_revs,
-                write_locked: next_locked,
-                is_root_child: false,
-                folder_path: next_path,
-                project: if child_row.is_project {
-                    Some(child_row.folder_id.clone())
-                } else {
-                    acc.project
-                },
-                cover_note: child_row.cover_note,
-                folder_lifecycle: combine_lifecycle(acc.folder_lifecycle, child_row.lifecycle),
-            };
-            self.resolved.insert(
-                (space_id.clone(), child_row.folder_id, require_all_active),
-                acc.clone(),
-            );
+        if chain.is_empty() {
+            return Ok(acc);
+        }
+        // A cached ancestor contributes its whole chain, including the root.
+        if chain.len() + acc.ancestors.len() > MAX_FOLDER_DEPTH + 1 {
+            return Err(internal_not_committed(
+                "folder_depth_exceeded",
+                "folder tree exceeded MAX_FOLDER_DEPTH",
+            ));
+        }
+        if acc.ancestors.iter().any(|id| visited.contains(id)) {
+            return Err(internal_not_committed(
+                "folder_cycle_detected",
+                "corrupt cycle in folder_heads",
+            ));
         }
 
-        Ok(acc)
+        // Build one path from root to leaf. Intermediate folders already have
+        // cached rows and need no copies of their paths or ancestor lists.
+        acc.folder_path
+            .reserve(chain.iter().map(|row| row.slug.len() + 1).sum());
+        for row in chain.iter().rev() {
+            if !acc.folder_path.is_empty() {
+                acc.folder_path.push('/');
+            }
+            acc.folder_path.push_str(&row.slug);
+            if row.is_project {
+                acc.project = Some(row.folder_id.clone());
+            }
+            acc.write_locked |= row.write_locked;
+            acc.folder_lifecycle = combine_lifecycle(acc.folder_lifecycle, row.lifecycle);
+        }
+        let cover_note = chain[0].cover_note.clone();
+        // Keep identifiers and revisions in the opposite order, leaf first.
+        let (ancestors, ancestor_revisions) = chain
+            .into_iter()
+            .map(|row| (row.folder_id, row.head_rev_id))
+            .chain(acc.ancestors.into_iter().zip(acc.ancestor_revisions))
+            .unzip();
+        let facts = FolderAncestryFacts {
+            ancestors,
+            ancestor_revisions,
+            is_root_child: false,
+            cover_note,
+            ..acc
+        };
+        self.resolved.insert(
+            (space_id.clone(), folder_id.clone(), require_all_active),
+            facts.clone(),
+        );
+        Ok(facts)
     }
 
     pub(crate) async fn live_note_facts(
@@ -4118,6 +4119,107 @@ mod room_fence_bounds_tests {
         assert!(table.is_room_fenced(&space_id, &n2));
         assert!(!table.is_room_fenced(&space_id, &n1));
     }
+}
+
+#[tokio::test]
+async fn ancestry_caches_only_requested_paths_and_roots_per_visibility_mode() {
+    use sqlx::Connection;
+
+    let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let mut tx = BackendConn::Sqlite(&mut conn);
+    let mut cache = FolderAncestryCache::default();
+    let space = SpaceId::from_bytes([1; 16]);
+    let folder = |i: usize| FolderId::from_bytes((i as u128).to_be_bytes());
+    let revision = |i: usize| RevisionId::from_bytes((i as u128).to_be_bytes());
+    let cover = NoteId::from_bytes([2; 16]);
+    let leaf = MAX_FOLDER_DEPTH;
+    let sibling = leaf + 1;
+    let too_deep = leaf + 2;
+    let cycle = leaf + 3;
+    for (i, parent) in (0..=leaf).map(|i| (i, i.checked_sub(1))).chain([
+        (sibling, Some(leaf - 1)),
+        (too_deep, Some(leaf)),
+        (cycle, Some(cycle)),
+    ]) {
+        cache.rows.insert(
+            (space.clone(), folder(i)),
+            AncestryRow {
+                folder_id: folder(i),
+                parent_folder_id: parent.map(folder),
+                is_root: i == 0,
+                is_project: i == 1,
+                slug: i.to_string(),
+                slug_fold: i.to_string(),
+                write_locked: i == 2,
+                lifecycle: if i == sibling {
+                    Lifecycle::Trashed
+                } else {
+                    Lifecycle::Active
+                },
+                cover_note: (i == leaf).then(|| cover.clone()),
+                head_rev_id: revision(i),
+                updated_seq: None,
+            },
+        );
+    }
+
+    let parent = cache
+        .load_ancestry_tx(&mut tx, &space, &folder(leaf - 1), false)
+        .await
+        .unwrap();
+    assert_eq!(cache.resolved.len(), 2);
+    for _ in 0..2 {
+        let facts = cache
+            .load_ancestry_tx(&mut tx, &space, &folder(leaf), false)
+            .await
+            .unwrap();
+        assert_eq!(facts.folder_path, format!("{}/{leaf}", parent.folder_path));
+        assert_eq!(
+            facts.ancestors,
+            (0..=leaf).rev().map(folder).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            facts.ancestor_revisions,
+            (0..=leaf).rev().map(revision).collect::<Vec<_>>()
+        );
+        assert_eq!(facts.project, Some(folder(1)));
+        assert!(facts.write_locked);
+        assert_eq!(facts.cover_note.as_ref(), Some(&cover));
+        assert_eq!(cache.resolved.len(), 3);
+    }
+
+    let side = cache
+        .load_ancestry_tx(&mut tx, &space, &folder(sibling), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        side.folder_path,
+        format!("{}/{sibling}", parent.folder_path)
+    );
+    assert_eq!(side.folder_lifecycle, Lifecycle::Trashed);
+    assert_eq!(side.cover_note, None);
+    assert!(matches!(
+        cache
+            .load_ancestry_tx(&mut tx, &space, &folder(sibling), true)
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    for invalid in [too_deep, cycle] {
+        assert!(matches!(
+            cache
+                .load_ancestry_tx(&mut tx, &space, &folder(invalid), false)
+                .await,
+            Err(PortError::Internal(_))
+        ));
+    }
+    assert_eq!(cache.resolved.len(), 4);
+    cache
+        .load_ancestry_tx(&mut tx, &space, &folder(leaf), true)
+        .await
+        .unwrap();
+    assert_eq!(cache.resolved.len(), 6);
 }
 
 #[tokio::test]

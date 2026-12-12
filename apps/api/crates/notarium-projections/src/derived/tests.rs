@@ -286,6 +286,51 @@ async fn test_trashed_and_active_folder_path_uniqueness(store: &DerivedStore) {
     assert_eq!(found.folder_id, active_id);
 }
 
+async fn test_preview_card_byte_budget(store: &DerivedStore) {
+    use notarium_core::document::MAX_BATCH_METADATA_BYTES;
+
+    let history = scope(0x97, 0x98);
+    let mut row = note(&history, "short", 1);
+    // Historical titles can predate today's write limit. One physical
+    // row expands to 200 result slots, counting UTF-8 bytes, not characters.
+    row.title = "界".repeat(MAX_BATCH_METADATA_BYTES / 200 / 3 + 1);
+    row.title_fold.clone_from(&row.title);
+    store
+        .apply(&SpaceApply {
+            expected: None,
+            watermark: water(&history, seq(1)),
+            mutations: vec![
+                DerivedMutation::UpsertFolder(folder(&history, None)),
+                DerivedMutation::UpsertNote(Box::new(row)),
+            ],
+        })
+        .await
+        .unwrap();
+
+    let one =
+        (MAX_BATCH_METADATA_BYTES / 200 / 3 + 1) * 3 + "note.md".len() + "preview short".len();
+    let mut remaining = one * 2;
+    let rows = store
+        .hydrate_card_rows(
+            &history,
+            seq(1),
+            &[1, 0, 1],
+            &mut remaining,
+            super::CardFields::Preview,
+        )
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(rows[0].as_ref().unwrap().preview, "preview short");
+    assert!(rows[1].is_none());
+    assert_eq!(rows[2].as_ref().unwrap().path, "note.md");
+    assert!(matches!(
+        store.hydrate_current_cards(&history, seq(1), &[1; 200]).await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    ));
+}
+
 async fn test_list_card_byte_budget(store: &DerivedStore) {
     use std::collections::BTreeMap;
 
@@ -1095,6 +1140,7 @@ async fn sqlite_projection_state_and_short_reads() {
     test_trashed_and_active_folder_path_uniqueness(&store).await;
     test_long_lookup_keys(&store).await;
     test_list_card_byte_budget(&store).await;
+    test_preview_card_byte_budget(&store).await;
     test_notes_page_byte_budget(&store).await;
     test_replay_link_page_byte_budget(&store).await;
     test_replay_publication(&store).await;
@@ -1180,6 +1226,7 @@ async fn postgres_projection_state_and_short_reads() {
     test_postgres_seed_batches(&store).await;
     test_long_lookup_keys(&store).await;
     test_list_card_byte_budget(&store).await;
+    test_preview_card_byte_budget(&store).await;
     test_notes_page_byte_budget(&store).await;
     test_replay_link_page_byte_budget(&store).await;
     test_replay_publication(&store).await;

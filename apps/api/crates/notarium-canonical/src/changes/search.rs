@@ -914,7 +914,7 @@ async fn load_projected_search_rows(
         meta.raw_fields = None;
         meta.evaluated_fields.clear();
         meta.diagnostics = Vec::new();
-        (meta, revision.revision_id, revision.revision_actor)
+        Ok((meta, revision.revision_id, revision.revision_actor))
     })
     .await?;
     let mut historical = FolderAncestryCache::at_cut(&space.scope, cutoff);

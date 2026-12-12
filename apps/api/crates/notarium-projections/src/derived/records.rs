@@ -256,6 +256,20 @@ record! {
     }
 }
 
+// Only placement and authorization facts needed by directory and preview cards.
+record! {
+    pub(crate) struct CardFolder = "projected_folders";
+    key(folder_id) {
+        folder_id: FolderId,
+        parent_folder_id: Option<FolderId>,
+        slug: String,
+        is_project: bool,
+        project_folder_id: Option<FolderId>,
+        write_locked: bool,
+        lifecycle: Lifecycle,
+    }
+}
+
 record! {
     pub(super) struct FolderIdentity = "projected_folders";
     key(folder_id) { folder_id: FolderId }

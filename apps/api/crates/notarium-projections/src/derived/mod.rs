@@ -28,18 +28,18 @@ mod sql;
 mod staging;
 mod write;
 
-pub(crate) use card::ListCardRow;
+pub(crate) use card::{CardFields, CardRow};
 pub use control::{GenerationControl, GenerationDescriptor};
 pub(crate) use lookup::{LinkAddress, LinkPosition};
 pub(crate) use maintenance::{GenerationFiles, PostgresCacheOwner, PostgresRuntimeGuard};
 pub(crate) use read::GroupRankRange;
-pub(crate) use records::decode as decode_payload;
 pub use records::{
     CandidateLookupKey, ProjectedChatRef, ProjectedChatThread, ProjectedCluster, ProjectedFolder,
     ProjectedFolderAlias, ProjectedLink, ProjectedNote, ProjectedNoteAlias, ProjectedQueryRow,
     ProjectedViewDescriptor, ProjectedViewRank, ProjectionSchema, ProjectionWatermark,
     TrustedCheckpoint,
 };
+pub(crate) use records::{CardFolder, decode as decode_payload};
 pub(crate) use staging::{MAX_STAGE_BYTES, StageBuffer, approx_mutation_bytes};
 
 use sql::Database;

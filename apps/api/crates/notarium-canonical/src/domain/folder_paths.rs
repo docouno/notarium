@@ -22,12 +22,11 @@ use crate::{
     changes::{EffectBodyV1, StoredAwaitReasonV1, build_effect_payload_draft},
     codec::{
         FolderRevisionMetadata, RevisionMetadataEnvelope, RevisionMetadataPayload,
-        doc_class_from_db, encode_timestamp_parts, internal_not_committed, lifecycle_from_db,
-        new_prefixed_hex_id, new_revision_id, normalize_slug_key, now_utc_timestamp, ordered_id_16,
+        doc_class_from_db, encode_timestamp_parts, internal_not_committed, new_prefixed_hex_id,
+        new_revision_id, normalize_slug_key, now_utc_timestamp, ordered_id_16,
     },
     runtime::{
-        FolderHeadRow, insert_revision_row, load_folder_head_row, load_space_record,
-        read_immutable_revision_tx,
+        insert_revision_row, load_folder_head_row, load_space_record, read_immutable_revision_tx,
     },
     sql_exec::BackendConn,
     writer::{
@@ -38,7 +37,7 @@ use crate::{
 
 use super::{
     common::{
-        CommandDeadline, FolderAncestryCache, MAX_FOLDER_DEPTH, RawFolderTuple,
+        AncestryRow, CommandDeadline, FolderAncestryCache, MAX_FOLDER_DEPTH, RawFolderTuple,
         StoredCommittedFolderRefV1, decode_folder_head_tuple, derive_command_identity_spec,
         extract_agent_run_from_auth, load_current_space_schema_tx, load_note_head_row_tx,
         require_empty_preconditions,
@@ -493,9 +492,8 @@ async fn batch_readable_cover_notes_tx(
     Ok(readable)
 }
 
-/// Resolve the longest matching active folder chain starting at `base` along
-/// `folded_slugs` in 1 recursive CTE, populating `folders` with every matched
-/// `FolderHeadRow` so subsequent readability and ancestry checks hit memory.
+/// Resolve the longest active prefix in one query. Only the final snapshot
+/// needs the display name, so keep the recursive rows to ancestry facts.
 async fn resolve_active_prefix_tx(
     tx: &mut BackendConn<'_>,
     space_id: &notarium_core::ids::SpaceId,
@@ -506,25 +504,19 @@ async fn resolve_active_prefix_tx(
     if folded_slugs.is_empty() {
         return Ok(Vec::new());
     }
-    #[allow(clippy::type_complexity)]
-    type PrefixRow = (
-        i64,
-        String,
-        Option<String>,
-        i32,
-        String,
-        String,
-        String,
-        i32,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-        i64,
-    );
+    #[derive(sqlx::FromRow)]
+    struct PrefixRow {
+        idx: i64,
+        folder_id: String,
+        parent_folder_id: String,
+        slug: String,
+        slug_fold: String,
+        is_project: bool,
+        cover_note_id: Option<String>,
+        write_locked: bool,
+        head_rev_id: String,
+        updated_seq: i64,
+    }
     let slug_count = folded_slugs.len() as i64;
     let raw: Vec<PrefixRow> = match tx {
         BackendConn::Sqlite(conn) => {
@@ -532,14 +524,12 @@ async fn resolve_active_prefix_tx(
                 .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?;
             sqlx::query_as(
                 "WITH RECURSIVE walk(
-                     idx, folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
-                     is_project, project_slug, project_slug_fold, description, cover_note_id,
-                     write_lock_json, lifecycle_state, head_rev_id, updated_seq
+                     idx, folder_id, parent_folder_id, slug, slug_fold, is_project,
+                     cover_note_id, write_locked, head_rev_id, updated_seq
                  ) AS (
-                     SELECT 0, f.folder_id, f.parent_folder_id, CAST(f.is_root AS INTEGER),
-                            f.slug, f.slug_fold, f.display_name, CAST(f.is_project AS INTEGER),
-                            f.project_slug, f.project_slug_fold, f.description, f.cover_note_id,
-                            f.write_lock_json, f.lifecycle_state, f.head_rev_id, f.updated_seq
+                     SELECT 0, f.folder_id, f.parent_folder_id, f.slug, f.slug_fold,
+                            f.is_project <> 0, f.cover_note_id, f.write_lock_json IS NOT NULL,
+                            f.head_rev_id, f.updated_seq
                      FROM folder_heads f
                      WHERE f.space_id = ?1
                        AND f.parent_folder_id = ?2
@@ -547,10 +537,9 @@ async fn resolve_active_prefix_tx(
                        AND f.lifecycle_state = 'active'
                        AND f.is_root = 0
                      UNION ALL
-                     SELECT w.idx + 1, f.folder_id, f.parent_folder_id, CAST(f.is_root AS INTEGER),
-                            f.slug, f.slug_fold, f.display_name, CAST(f.is_project AS INTEGER),
-                            f.project_slug, f.project_slug_fold, f.description, f.cover_note_id,
-                            f.write_lock_json, f.lifecycle_state, f.head_rev_id, f.updated_seq
+                     SELECT w.idx + 1, f.folder_id, f.parent_folder_id, f.slug, f.slug_fold,
+                            f.is_project <> 0, f.cover_note_id, f.write_lock_json IS NOT NULL,
+                            f.head_rev_id, f.updated_seq
                      FROM walk w
                      CROSS JOIN folder_heads f
                      WHERE w.idx + 1 < ?4
@@ -560,11 +549,7 @@ async fn resolve_active_prefix_tx(
                        AND f.lifecycle_state = 'active'
                        AND f.is_root = 0
                  )
-                 SELECT idx, folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
-                        is_project, project_slug, project_slug_fold, description, cover_note_id,
-                        write_lock_json, lifecycle_state, head_rev_id, updated_seq
-                 FROM walk
-                 ORDER BY idx ASC",
+                 SELECT * FROM walk ORDER BY idx ASC",
             )
             .bind(space_id.as_str())
             .bind(base.as_str())
@@ -578,14 +563,12 @@ async fn resolve_active_prefix_tx(
         }
         BackendConn::Postgres(conn) => sqlx::query_as(
             "WITH RECURSIVE walk(
-                 idx, folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
-                 is_project, project_slug, project_slug_fold, description, cover_note_id,
-                 write_lock_json, lifecycle_state, head_rev_id, updated_seq
+                 idx, folder_id, parent_folder_id, slug, slug_fold, is_project,
+                 cover_note_id, write_locked, head_rev_id, updated_seq
              ) AS (
-                 SELECT 0::BIGINT, f.folder_id, f.parent_folder_id, CAST(f.is_root AS INTEGER),
-                        f.slug, f.slug_fold, f.display_name, CAST(f.is_project AS INTEGER),
-                        f.project_slug, f.project_slug_fold, f.description, f.cover_note_id,
-                        f.write_lock_json, f.lifecycle_state, f.head_rev_id, f.updated_seq
+                 SELECT 0::BIGINT, f.folder_id, f.parent_folder_id, f.slug, f.slug_fold,
+                        f.is_project <> 0, f.cover_note_id, f.write_lock_json IS NOT NULL,
+                        f.head_rev_id, f.updated_seq
                  FROM folder_heads f
                  WHERE f.space_id = $1
                    AND f.parent_folder_id = $2
@@ -593,10 +576,9 @@ async fn resolve_active_prefix_tx(
                    AND f.lifecycle_state = 'active'
                    AND f.is_root = 0
                  UNION ALL
-                 SELECT w.idx + 1, f.folder_id, f.parent_folder_id, CAST(f.is_root AS INTEGER),
-                        f.slug, f.slug_fold, f.display_name, CAST(f.is_project AS INTEGER),
-                        f.project_slug, f.project_slug_fold, f.description, f.cover_note_id,
-                        f.write_lock_json, f.lifecycle_state, f.head_rev_id, f.updated_seq
+                 SELECT w.idx + 1, f.folder_id, f.parent_folder_id, f.slug, f.slug_fold,
+                        f.is_project <> 0, f.cover_note_id, f.write_lock_json IS NOT NULL,
+                        f.head_rev_id, f.updated_seq
                  FROM walk w
                  JOIN folder_heads f
                    ON f.space_id = $1
@@ -606,11 +588,7 @@ async fn resolve_active_prefix_tx(
                   AND f.is_root = 0
                  WHERE w.idx + 1 < $4
              )
-             SELECT idx, folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
-                    is_project, project_slug, project_slug_fold, description, cover_note_id,
-                    write_lock_json, lifecycle_state, head_rev_id, updated_seq
-             FROM walk
-             ORDER BY idx ASC",
+             SELECT * FROM walk ORDER BY idx ASC",
         )
         .bind(space_id.as_str())
         .bind(base.as_str())
@@ -621,69 +599,41 @@ async fn resolve_active_prefix_tx(
         .map_err(|err| crate::runtime::pg_read_error("pg_resolve_active_prefix", err))?,
     };
     let mut out = Vec::with_capacity(raw.len());
-    for (
-        expected_idx,
-        (
-            step_idx,
-            fid_raw,
-            parent_raw,
-            is_root_raw,
-            slug,
-            slug_fold,
-            display_name,
-            is_project_raw,
-            project_slug,
-            project_slug_fold,
-            description,
-            cover_raw,
-            write_lock_json,
-            lc_raw,
-            head_rev_raw,
-            updated_seq_raw,
-        ),
-    ) in raw.into_iter().enumerate()
-    {
-        if step_idx != expected_idx as i64 {
+    for (expected_idx, row) in raw.into_iter().enumerate() {
+        if row.idx != expected_idx as i64 {
             break;
         }
-        let folder_id = FolderId::parse(&fid_raw)
+        let folder_id = FolderId::parse(&row.folder_id)
             .map_err(|_| internal_not_committed("corrupt_folder_id", "invalid prefix folder_id"))?;
-        let parent_folder_id = parent_raw
-            .as_deref()
-            .map(FolderId::parse)
-            .transpose()
-            .map_err(|_| {
-                internal_not_committed("corrupt_parent_folder_id", "invalid prefix parent")
-            })?;
-        let cover_note_id = cover_raw
+        let parent = FolderId::parse(&row.parent_folder_id).map_err(|_| {
+            internal_not_committed("corrupt_parent_folder_id", "invalid prefix parent")
+        })?;
+        let cover_note = row
+            .cover_note_id
             .as_deref()
             .map(NoteId::parse)
             .transpose()
             .map_err(|_| {
                 internal_not_committed("corrupt_cover_note_id", "invalid prefix cover_note_id")
             })?;
-        let head_rev_id = RevisionId::parse(&head_rev_raw)
+        let head_rev_id = RevisionId::parse(&row.head_rev_id)
             .map_err(|_| internal_not_committed("corrupt_folder_rev_id", "invalid prefix rev"))?;
-        let lifecycle = lifecycle_from_db(&lc_raw)?;
-        let updated_seq = Some(crate::codec::i64_to_space_seq(updated_seq_raw)?);
-        let row = FolderHeadRow {
-            folder_id: folder_id.clone(),
-            parent_folder_id,
-            is_root: is_root_raw != 0,
-            slug,
-            slug_fold,
-            display_name,
-            is_project: is_project_raw != 0,
-            project_slug,
-            project_slug_fold,
-            description,
-            cover_note_id,
-            write_locked: write_lock_json.is_some(),
-            lifecycle,
-            head_rev_id,
-            updated_seq,
-        };
-        folders.insert_preloaded_row(space_id.clone(), row);
+        folders.insert_preloaded_row(
+            space_id.clone(),
+            AncestryRow {
+                folder_id: folder_id.clone(),
+                parent_folder_id: Some(parent),
+                is_root: false,
+                is_project: row.is_project,
+                slug: row.slug,
+                slug_fold: row.slug_fold,
+                write_locked: row.write_locked,
+                lifecycle: Lifecycle::Active,
+                cover_note,
+                head_rev_id,
+                updated_seq: Some(crate::codec::i64_to_space_seq(row.updated_seq)?),
+            },
+        );
         out.push(folder_id);
     }
     Ok(out)
@@ -1595,4 +1545,64 @@ async fn insert_child(
         lifecycle: Lifecycle::Active,
         doc_class: None,
     })
+}
+
+#[tokio::test]
+async fn active_prefix_loads_only_ancestry_fields() {
+    use notarium_core::ids::SpaceId;
+    use sqlx::Connection;
+
+    let space = SpaceId::from_bytes([1; 16]);
+    let root = FolderId::from_bytes([2; 16]);
+    let project = FolderId::from_bytes([3; 16]);
+    let child = FolderId::from_bytes([4; 16]);
+    let cover = NoteId::from_bytes([5; 16]);
+    let revision = RevisionId::from_bytes([6; 16]);
+    let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    // A deep path can cross many large display names. Only the final
+    // snapshot needs the name, so the prefix walk must work without it.
+    sqlx::query(
+        "CREATE TEMP TABLE folder_heads AS
+         SELECT ?1 AS space_id, ?2 AS folder_id, ?3 AS parent_folder_id, 0 AS is_root,
+                'Work' AS slug, 'work' AS slug_fold, 1 AS is_project, NULL AS cover_note_id,
+                NULL AS write_lock_json, 'active' AS lifecycle_state, ?4 AS head_rev_id, 7 AS updated_seq
+         UNION ALL
+         SELECT ?1, ?5, ?2, 0, 'Notes', 'notes', 0, ?6, '{}', 'active', ?7, 8",
+    )
+    .bind(space.as_str())
+    .bind(project.as_str())
+    .bind(root.as_str())
+    .bind(RevisionId::from_bytes([7; 16]).as_str())
+    .bind(child.as_str())
+    .bind(cover.as_str())
+    .bind(revision.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let mut folders = FolderAncestryCache::default();
+    let matched = resolve_active_prefix_tx(
+        &mut BackendConn::Sqlite(&mut conn),
+        &space,
+        &root,
+        &["work", "notes", "missing"],
+        &mut folders,
+    )
+    .await
+    .unwrap();
+    assert_eq!(matched, [project.clone(), child.clone()]);
+    let first = folders.cached_row(&space, &project).unwrap();
+    assert!(first.is_project);
+    assert!(!first.write_locked);
+    assert_eq!(first.parent_folder_id.as_ref(), Some(&root));
+    let second = folders.cached_row(&space, &child).unwrap();
+    assert_eq!(second.parent_folder_id, Some(project));
+    assert_eq!(second.slug, "Notes");
+    assert_eq!(second.slug_fold, "notes");
+    assert!(second.write_locked);
+    assert_eq!(second.cover_note, Some(cover));
+    assert_eq!(second.head_rev_id, revision);
+    assert_eq!(second.updated_seq, Some(SpaceSeq::new(8).unwrap()));
 }

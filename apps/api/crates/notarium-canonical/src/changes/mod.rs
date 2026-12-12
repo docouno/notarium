@@ -955,6 +955,8 @@ impl CanonicalStore {
         request: ChangeRead,
         deadline: &crate::domain::common::CommandDeadline,
     ) -> Result<(ChangeReadResult, notarium_core::auth::PendingTaint), PortError> {
+        use notarium_core::document::MAX_BATCH_METADATA_BYTES;
+
         match request {
             ChangeRead::Log {
                 after,
@@ -974,14 +976,16 @@ impl CanonicalStore {
             } => {
                 caller.enforce_space_scope(&scope)?;
                 let (seed, taint) = self
-                    .read_seed_page(caller, scope, cutoff, None, limit, deadline)
+                    .read_seed_page::<MAX_BATCH_METADATA_BYTES>(
+                        caller, scope, cutoff, None, limit, deadline,
+                    )
                     .await?;
                 Ok((ChangeReadResult::Seed(seed), taint))
             }
             ChangeRead::ContinueSeed { cursor } => {
                 caller.enforce_space_scope(&cursor.cutoff.scope)?;
                 let (seed, taint) = self
-                    .read_seed_page(
+                    .read_seed_page::<MAX_BATCH_METADATA_BYTES>(
                         caller,
                         cursor.cutoff.scope,
                         Some(cursor.cutoff.after),
@@ -1135,6 +1139,8 @@ impl CanonicalStore {
                         };
                         let mut payload_cache: HashMap<String, MutationEffect> = HashMap::new();
                         let mut changes = Vec::with_capacity(page_rows.len());
+                        let mut activity_remaining =
+                            notarium_core::document::MAX_BATCH_METADATA_BYTES;
                         let mut latest_complete_in_page: Option<SpaceSeq> = None;
                         let mut page_taint = notarium_core::auth::PendingTaint::CLEAN;
 
@@ -1282,6 +1288,14 @@ impl CanonicalStore {
                                     ));
                                 }
                             }
+                            // Count only admitted results, including revisions read
+                            // individually when they were absent from the preload.
+                            if let Some(details) = &change.provenance {
+                                notarium_core::document::charge_metadata(
+                                    &mut activity_remaining,
+                                    details.title.len() + details.path.len(),
+                                )?;
+                            }
                             changes.push(change);
                         }
 
@@ -1336,7 +1350,7 @@ impl CanonicalStore {
         Ok((page, boundary))
     }
 
-    async fn read_seed_page(
+    async fn read_seed_page<const MAX_METADATA_BYTES: usize>(
         &self,
         caller: &ChangeCaller<'_>,
         scope: HistoryScope,
@@ -1345,6 +1359,9 @@ impl CanonicalStore {
         limit: PageLimit,
         deadline: &crate::domain::common::CommandDeadline,
     ) -> Result<(ChangeSeed, notarium_core::auth::PendingTaint), PortError> {
+        use crate::runtime::read_immutable_revision_with_size_tx;
+        use notarium_core::document::charge_metadata;
+
         let mut budget = caller.budget().clone();
         budget.remaining = deadline.remaining(&budget)?;
         let space_auth = match caller {
@@ -1399,6 +1416,9 @@ impl CanonicalStore {
                             );
                         }
 
+                        // One metadata budget spans both phases. Charge only visible
+                        // rows retained on this page, excluding the continuation probe.
+                        let mut remaining = MAX_METADATA_BYTES;
                         let max_items = usize::from(limit.get());
                         struct PendingSeedThread {
                             thread: ChatThread,
@@ -1457,14 +1477,15 @@ impl CanonicalStore {
                                     }
 
                                     // Load immutable revision at `valid_cutoff`; missing retained version => CursorStale!
-                                    let Some(rev_rec) = read_immutable_revision_tx(
-                                        tx,
-                                        &scope_in,
-                                        "note",
-                                        note_key,
-                                        valid_cutoff,
-                                    )
-                                    .await?
+                                    let Some((rev_rec, bytes)) =
+                                        read_immutable_revision_with_size_tx(
+                                            tx,
+                                            &scope_in,
+                                            "note",
+                                            note_key,
+                                            valid_cutoff,
+                                        )
+                                        .await?
                                     else {
                                         return Err(DomainError::validation(
                                             ValidationReason::CursorStale,
@@ -1537,13 +1558,7 @@ impl CanonicalStore {
                                         break 'notes_scan;
                                     }
 
-                                    if let Some(auth) = &auth_in
-                                        && (auth.can_view_resource(&live_facts).is_err()
-                                            || auth.can_view_resource(&snap_facts).is_err())
-                                    {
-                                        continue;
-                                    }
-
+                                    charge_metadata(&mut remaining, bytes)?;
                                     let digest = note_meta
                                         .content_digest
                                         .or(rev_rec.content_digest)
@@ -1551,22 +1566,31 @@ impl CanonicalStore {
                                             DomainError::validation(ValidationReason::CursorStale)
                                         })?;
 
+                                    let NoteRevisionMetadata {
+                                        title,
+                                        byte_size,
+                                        evaluated_fields,
+                                        diagnostics,
+                                        ..
+                                    } = note_meta;
                                     let provenance = ancestry.note_provenance(
                                         &note_meta.note_id,
                                         &note_meta.slug,
-                                        note_meta.title.clone(),
+                                        title,
                                         rev_rec.actor_id,
                                         note_meta.logical_updated_at.unwrap_or(rev_rec.created_at),
                                     );
                                     collected_notes.push(PendingSeedNote {
-                                        note_id: note_meta.note_id.clone(),
+                                        note_id: note_meta.note_id,
                                         revision_id: rev_rec.revision_id,
                                         parent: (note_meta.parent_folder_id
                                             != space_rec.root_folder_id)
-                                            .then(|| note_meta.parent_folder_id.clone()),
+                                            .then_some(note_meta.parent_folder_id),
                                         facts: snap_facts,
                                         recorded_lifecycle,
-                                        meta: note_meta,
+                                        byte_size,
+                                        fields: evaluated_fields,
+                                        diagnostics,
                                         digest,
                                         provenance,
                                     });
@@ -1598,14 +1622,15 @@ impl CanonicalStore {
                                 for thread_key in &candidates {
                                     thread_cursor_after = Some(thread_key.clone());
 
-                                    let Some(rev_rec) = read_immutable_revision_tx(
-                                        tx,
-                                        &scope_in,
-                                        "thread",
-                                        thread_key,
-                                        valid_cutoff,
-                                    )
-                                    .await?
+                                    let Some((rev_rec, bytes)) =
+                                        read_immutable_revision_with_size_tx(
+                                            tx,
+                                            &scope_in,
+                                            "thread",
+                                            thread_key,
+                                            valid_cutoff,
+                                        )
+                                        .await?
                                     else {
                                         return Err(DomainError::validation(
                                             ValidationReason::CursorStale,
@@ -1659,6 +1684,7 @@ impl CanonicalStore {
                                             });
                                         break 'threads_scan;
                                     }
+                                    charge_metadata(&mut remaining, bytes)?;
                                     collected_threads.push(PendingSeedThread {
                                         thread: ChatThread {
                                             id: thread_id,
@@ -1753,9 +1779,9 @@ impl CanonicalStore {
                 hydrated_notes.push(NoteSnapshot {
                     document: doc,
                     parent: pending.parent,
-                    byte_size: pending.meta.byte_size,
-                    fields: pending.meta.evaluated_fields,
-                    diagnostics: pending.meta.diagnostics,
+                    byte_size: pending.byte_size,
+                    fields: pending.fields,
+                    diagnostics: pending.diagnostics,
                     provenance: Some(pending.provenance),
                 });
             }
@@ -1935,7 +1961,9 @@ struct PendingSeedNote {
     revision_id: RevisionId,
     facts: ResourceFacts,
     recorded_lifecycle: Lifecycle,
-    meta: NoteRevisionMetadata,
+    byte_size: u64,
+    fields: BTreeMap<String, FieldObservation<FieldValue>>,
+    diagnostics: Vec<notarium_core::error::Diagnostic>,
     digest: ContentDigest,
     provenance: notarium_core::ports::NoteProvenance,
 }
@@ -2071,6 +2099,7 @@ async fn load_log_rows(
     let size = usize::from(limit.get());
     let mut rows = Vec::with_capacity(size);
     let mut has_more = false;
+    let mut title_remaining = notarium_core::document::MAX_BATCH_METADATA_BYTES;
     macro_rules! read_rows {
         ($conn:expr, $int:ty, $error:expr) => {{
             let mut stream = sqlx::query(sql)
@@ -2097,21 +2126,39 @@ async fn load_log_rows(
                             effect_msgpack: row.get("cp_msgpack"),
                         });
                 let preloaded_rev = if preload_revisions {
-                    row.get::<Option<&str>, _>("rev_hit_id").map(|rev_id| {
-                        crate::runtime::decode_stored_revision_row(
-                            rev_id,
-                            row.get("rev_space_seq"),
-                            row.get("rev_vis_seq"),
-                            row.get("rev_blake3"),
-                            row.get("rev_meta"),
-                            row.get("rev_actor"),
-                            row.get("rev_run_id"),
-                            row.get("rev_restored"),
-                            row.get("rev_sec"),
-                            row.get::<$int, _>("rev_nsec") as i32,
-                        )
-                        .map(|record| LogRevision::project(record, with_provenance))
-                    })
+                    row.get::<Option<&str>, _>("rev_hit_id")
+                        .map(|rev_id| {
+                            crate::runtime::decode_stored_revision_row(
+                                rev_id,
+                                row.get("rev_space_seq"),
+                                row.get("rev_vis_seq"),
+                                row.get("rev_blake3"),
+                                row.get("rev_meta"),
+                                row.get("rev_actor"),
+                                row.get("rev_run_id"),
+                                row.get("rev_restored"),
+                                row.get("rev_sec"),
+                                row.get::<$int, _>("rev_nsec") as i32,
+                            )
+                            .map(|record| LogRevision::project(record, with_provenance))
+                        })
+                        .filter(|hit| {
+                            // This cache precedes visibility checks. Fall back to a
+                            // single revision read on overflow so hidden titles cannot
+                            // reject an otherwise valid page. Keep errors in row order.
+                            let Ok(LogRevision {
+                                attribution: Some(details),
+                                ..
+                            }) = hit
+                            else {
+                                return true;
+                            };
+                            notarium_core::document::charge_metadata(
+                                &mut title_remaining,
+                                details.title.len(),
+                            )
+                            .is_ok()
+                        })
                 } else {
                     None
                 };
@@ -2700,7 +2747,7 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
     };
     let note = NoteId::from_bytes([3; 16]);
     let folder = FolderId::from_bytes([4; 16]);
-    let metadata =
+    let mut metadata =
         RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(NoteRevisionMetadata {
             folder_page: false,
             note_id: note.clone(),
@@ -2719,9 +2766,7 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
             evaluated_fields: BTreeMap::from([("k".repeat(4096), FieldObservation::Absent)]),
             diagnostics: Vec::new(),
             logical_updated_at: None,
-        }))
-        .encode()
-        .unwrap();
+        }));
     let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
         .await
         .unwrap();
@@ -2741,16 +2786,20 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
     .execute(&mut conn)
     .await
     .unwrap();
+    sqlx::query("CREATE TABLE snapshot AS SELECT ?1 AS actor_id, ?2 AS metadata_msgpack")
+        .bind(PrincipalId::from_bytes([8; 16]).as_str())
+        .bind(metadata.encode().unwrap())
+        .execute(&mut conn)
+        .await
+        .unwrap();
     sqlx::query(
-        "CREATE TABLE revisions AS
+        "CREATE VIEW revisions AS
          SELECT space_id, rev_id, space_seq, space_seq AS visibility_seq, entity_type,
-                entity_id AS entity_key, NULL AS content_blake3, ?1 AS actor_id,
-                CASE space_seq WHEN 1 THEN ?2 ELSE X'ff' END AS metadata_msgpack,
+                entity_id AS entity_key, NULL AS content_blake3, actor_id,
+                CASE space_seq WHEN 2 THEN X'ff' ELSE snapshot.metadata_msgpack END AS metadata_msgpack,
                 NULL AS agent_run_id, NULL AS restored_from_rev_id, 0 AS created_at_sec,
-                0 AS created_at_nsec FROM change_log",
+                0 AS created_at_nsec FROM change_log CROSS JOIN snapshot",
     )
-    .bind(PrincipalId::from_bytes([8; 16]).as_str())
-    .bind(metadata)
     .execute(&mut conn)
     .await
     .unwrap();
@@ -2784,4 +2833,53 @@ async fn change_log_projects_receipts_and_defers_revision_errors() {
             ));
         }
     }
+
+    // Reuse a single snapshot to model 65 moves of a historical 2 MiB title.
+    // The last revision must use the ordinary per-row visibility fallback.
+    let RevisionMetadataPayload::Note(fields) = &mut metadata.payload else {
+        unreachable!()
+    };
+    fields.title = "x".repeat(2 * 1024 * 1024);
+    fields.byte_size = fields.title.len() as u64 + 3;
+    sqlx::query("UPDATE snapshot SET metadata_msgpack = ?1")
+        .bind(metadata.encode().unwrap())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    for seq in 3..=67_u8 {
+        sqlx::query(
+            "INSERT INTO change_log
+             SELECT space_id, history_incarnation, ?1, ?1, ?1, entity_type, entity_id, 'move',
+                    ?2, lifecycle_state, doc_class, payload_id FROM change_log WHERE space_seq = 1",
+        )
+        .bind(i64::from(seq))
+        .bind(RevisionId::from_bytes([seq + 8; 16]).as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    let after = ChangeCursor {
+        after: through,
+        ..after
+    };
+    let through = SpaceSeq::new(67).unwrap();
+    let mut tx = BackendConn::Sqlite(&mut conn);
+    let (rows, more) = load_log_rows(
+        &mut tx,
+        &after,
+        through,
+        PageLimit::new(65).unwrap(),
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(!more);
+    assert_eq!(rows.len(), 65);
+    assert!(
+        rows[..64]
+            .iter()
+            .all(|row| matches!(row.preloaded_rev, Some(Ok(_))))
+    );
+    assert!(rows[64].preloaded_rev.is_none());
 }
