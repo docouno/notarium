@@ -48,6 +48,8 @@ accepts the legacy optional `versionToken`. `create_notes` commits each item
 independently and returns outcomes in input order. Creation checks every
 generated link in the complete Markdown document. If a reference definition
 hides a generated wikilink, validation fails before that note commits.
+Personal chat validates this syntax before resolving a proposal's project.
+A batch with valid siblings still reports failures per item.
 A `toTitle` link becomes a
 stable ID when exactly one other committed item matches the title (a
 self-reference to the note being created remains authored by title). Otherwise,

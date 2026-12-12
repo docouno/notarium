@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::{
     BatchInput, CreateInput, CreateProject, PreparedDraft, ToolCallContext,
-    batch_operational_error, decode, invalid, observe_project, prepare_carrier, project_placement,
+    batch_operational_error, decode, invalid, observe_project, prepare_links, project_placement,
     receipt_result,
 };
 use crate::mcp::{
@@ -109,7 +109,7 @@ pub(super) fn json_escaped_str_len(text: &str) -> usize {
 
 /// Zero-allocation lower bound on the JSON-serialized `ProposedDraft.carrier`
 /// bytes produced by applying `plan` to `draft.body` and splicing `draft.links`
-/// (with empty batch bindings, matching `prepare_carrier`).
+/// (with empty batch bindings, before any batch upgrades).
 fn normalized_carrier_lower_bound(
     draft: &super::NoteDraft,
     plan: &CarrierPatchPlan,
@@ -285,13 +285,20 @@ pub(in crate::mcp::note_tools) async fn prepare(
             let (draft, destination) = plan?;
             // Approval governs these exact create bytes. A title reference
             // stays authored until the target is known to exist.
-            let carrier = prepare_carrier(owner, Some(provider), &place, &draft).await?;
+            prepare_links(
+                owner,
+                Some(provider),
+                &place.read_scope,
+                Some(&place.project.reference.folder_id),
+                &draft,
+            )
+            .await?;
             Ok::<_, PortError>(ProposedDraft {
                 note: draft.note,
                 destination,
                 slug: draft.slug,
                 folder_page: draft.folder_page,
-                carrier,
+                carrier: draft.carrier,
                 body_bytes: draft.draft.body.len(),
                 body_hash: notarium_syntax::content_digest(&draft.draft.body),
             })

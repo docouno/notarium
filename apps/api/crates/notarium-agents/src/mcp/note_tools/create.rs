@@ -89,6 +89,7 @@ struct PreparedDraft {
     raw_path: String,
     folder_page: bool,
     carrier: String,
+    link_block: Option<ByteSpan>,
     draft: NoteDraft,
 }
 
@@ -281,6 +282,14 @@ async fn project_placement(
     })
 }
 
+fn validated_link_lines(draft: &NoteDraft) -> Result<String, PortError> {
+    let mut lines = String::new();
+    for link in &draft.links {
+        lines.push_str(&organize::validated_link_line(link)?);
+    }
+    Ok(lines)
+}
+
 fn validate_draft_syntax(
     draft: &NoteDraft,
     folder_page: bool,
@@ -320,11 +329,12 @@ fn validate_draft_syntax(
         &NoteId::from_bytes([1; 16]),
         &fields(draft, &title),
     )?;
-    let mut links_escaped_bytes = 0usize;
-    for link in &draft.links {
-        let line = organize::validated_link_line(link)?;
-        links_escaped_bytes =
-            links_escaped_bytes.saturating_add(proposal::json_escaped_str_len(&line));
+    let lines = validated_link_lines(draft)?;
+    let links_escaped_bytes = proposal::json_escaped_str_len(&lines);
+    if !lines.is_empty() {
+        // Markdown reference definitions are local syntax. Reject a hidden
+        // link before resolving the project or reading any link target.
+        carrier_with_links(patch::apply(&draft.body, &plan)?, lines)?;
     }
     Ok((plan, links_escaped_bytes))
 }
@@ -372,9 +382,7 @@ impl PreparedDraft {
             }
             slug
         };
-        for link in &draft.links {
-            organize::validate_link_args(link)?;
-        }
+        let lines = validated_link_lines(&draft)?;
         let raw_path = clean_path(draft.path.as_deref().unwrap_or_default())?;
         let plan = finalize_document(
             &draft.body,
@@ -382,7 +390,7 @@ impl PreparedDraft {
             &note,
             &fields(&draft, &title),
         )?;
-        let carrier = patch::apply(&draft.body, &plan)?;
+        let (carrier, link_block) = carrier_with_links(patch::apply(&draft.body, &plan)?, lines)?;
         Ok(Self {
             note,
             command,
@@ -391,6 +399,7 @@ impl PreparedDraft {
             raw_path,
             folder_page,
             carrier,
+            link_block,
             draft,
         })
     }
@@ -548,18 +557,18 @@ fn link_lines(
 }
 
 fn carrier_with_links(
-    carrier: &str,
+    carrier: String,
     lines: String,
 ) -> Result<(String, Option<ByteSpan>), PortError> {
     if lines.is_empty() {
-        return Ok((carrier.to_owned(), None));
+        return Ok((carrier, None));
     }
-    let header = notarium_syntax::carrier::Carrier::scan(carrier)?;
-    let analysis = markdown::analyze(carrier, header.body)?;
+    let header = notarium_syntax::carrier::Carrier::scan(&carrier)?;
+    let analysis = markdown::analyze(&carrier, header.body)?;
     // Put graph links after the leading heading, before an open fence could
     // swallow them. Insert bytes without rewriting any authored paragraph.
     let at = analysis
-        .leading_h1(carrier, header.body)
+        .leading_h1(&carrier, header.body)
         .map_or(header.body.start(), |heading| heading.heading_span.end());
     let (before, after) = carrier.split_at(at);
     let eol = header.eol;
@@ -717,28 +726,6 @@ async fn prepare_links_journaled(
     Ok(links)
 }
 
-async fn prepare_carrier(
-    call: &ToolCallContext<'_>,
-    provider: Option<&ToolCallContext<'_>>,
-    placement: &CreatePlacement,
-    draft: &PreparedDraft,
-) -> Result<String, PortError> {
-    let links = if provider.is_none() {
-        prepare_links_journaled(call, placement, draft).await?
-    } else {
-        prepare_links(
-            call,
-            provider,
-            &placement.read_scope,
-            Some(&placement.project.reference.folder_id),
-            draft,
-        )
-        .await?
-    };
-    let (carrier, _) = carrier_with_links(&draft.carrier, link_lines(&links, &BTreeMap::new())?)?;
-    Ok(carrier)
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct JournaledCreatePath {
@@ -750,7 +737,6 @@ async fn execute(
     call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
     prepared: &PreparedDraft,
-    carrier: String,
 ) -> Result<(Committed<NoteRevision>, FolderId), PortError> {
     let scope = call.refresh_space(&placement.write_scope)?;
     let project_id = placement.project.reference.folder_id.clone();
@@ -833,7 +819,7 @@ async fn execute(
             destination,
             slug: prepared.slug.clone(),
             class: DocClass::UserDoc,
-            carrier,
+            carrier: prepared.carrier.clone(),
             folder_page: prepared.folder_page,
         },
     };
@@ -918,8 +904,8 @@ pub(super) async fn create_one(
         .await?;
         let prepared =
             PreparedDraft::new(call, &placement, input.draft, input.folder_page, 0, None)?;
-        let carrier = prepare_carrier(call, None, &placement, &prepared).await?;
-        let (committed, parent) = execute(call, &placement, &prepared, carrier).await?;
+        prepare_links_journaled(call, &placement, &prepared).await?;
+        let (committed, parent) = execute(call, &placement, &prepared).await?;
         Ok((placement, prepared, committed, parent))
     }
     .await;
@@ -937,9 +923,7 @@ pub(super) async fn create_one(
 
 struct CreatedDraft {
     prepared: PreparedDraft,
-    carrier: String,
     links: Vec<PreparedLink>,
-    link_block: Option<ByteSpan>,
     committed: Committed<NoteRevision>,
     parent: FolderId,
 }
@@ -957,14 +941,7 @@ async fn create_draft(
     let link_targets_key =
         ToolCallContext::journal_key(&prepared.command.key, "create_link_targets");
     let path_suffix_key = ToolCallContext::journal_key(&prepared.command.key, "create_path_suffix");
-    let build_and_commit = async {
-        let (carrier, link_block) =
-            carrier_with_links(&prepared.carrier, link_lines(&links, &BTreeMap::new())?)?;
-        let (committed, parent) = execute(call, placement, &prepared, carrier.clone()).await?;
-        Ok::<_, PortError>((carrier, link_block, committed, parent))
-    }
-    .await;
-    let (carrier, link_block, committed, parent) = match build_and_commit {
+    let (committed, parent) = match execute(call, placement, &prepared).await {
         Ok(values) => values,
         Err(error) => {
             if crate::mcp::should_abort_tentative_plans(&error) {
@@ -995,9 +972,7 @@ async fn create_draft(
     }
     Ok(CreatedDraft {
         prepared,
-        carrier,
         links,
-        link_block,
         committed,
         parent,
     })
@@ -1009,7 +984,7 @@ async fn resolve_batch_links(
     draft: &CreatedDraft,
     titles: &BTreeMap<String, BTreeSet<NoteId>>,
 ) -> Result<Option<Committed<NoteRevision>>, PortError> {
-    let Some(block) = draft.link_block else {
+    let Some(block) = draft.prepared.link_block else {
         return Ok(None);
     };
     if !draft
@@ -1049,10 +1024,10 @@ async fn resolve_batch_links(
         )
         .await?;
     let bindings_key = ToolCallContext::journal_key(&command.key, "create_link_bindings");
-    let header = notarium_syntax::carrier::Carrier::scan(&draft.carrier)?;
+    let header = notarium_syntax::carrier::Carrier::scan(&draft.prepared.carrier)?;
     let resolved = link_lines(&draft.links, &bindings)?;
     let resolved = notarium_syntax::lines::convert_lf(&resolved, header.eol);
-    if resolved == block.slice(&draft.carrier)? {
+    if resolved == block.slice(&draft.prepared.carrier)? {
         call.mark_batch_item_committed(&bindings_key);
         return Ok(None);
     }
@@ -1070,11 +1045,14 @@ async fn resolve_batch_links(
     let edited = async {
         let updated_block = ByteSpan::new(block.start(), block.start() + resolved.len())?;
         let plan = patch::plan(
-            &draft.carrier,
+            &draft.prepared.carrier,
             header.body,
             vec![(CarrierEditOrigin::Body, block, resolved)],
         )?;
-        verify_generated_link_block(&patch::apply(&draft.carrier, &plan)?, updated_block)?;
+        verify_generated_link_block(
+            &patch::apply(&draft.prepared.carrier, &plan)?,
+            updated_block,
+        )?;
         call.registry
             .engine
             .edit_note(

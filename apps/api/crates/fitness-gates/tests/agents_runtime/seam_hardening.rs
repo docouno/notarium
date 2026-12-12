@@ -16659,6 +16659,18 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
             json!({ "project": fake_proj, "body": "x", "fileName": "index" }),
         ),
         (
+            "create_note",
+            json!({ "project": fake_proj, "title": "Shadowed", "body": "[Roadmap]: /docs\n",
+                "links": [{"relation": "related", "toTitle": "Roadmap"}] }),
+        ),
+        (
+            "create_notes",
+            json!({ "project": format!("{}/h-s2-p1", s2.slug), "notes": [
+                {"title": "Shadowed", "body": "[Roadmap]: /docs\n",
+                  "links": [{"relation": "related", "toTitle": "Roadmap"}]}
+            ] }),
+        ),
+        (
             "remember_about_project",
             json!({ "project": fake_proj, "observation": "   " }),
         ),

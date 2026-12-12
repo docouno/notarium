@@ -38,6 +38,10 @@ combinations such as PostgreSQL with local CAS or SQLite with S3):
   If a late revocation rolls back the batch, revoked commands receive their
   guard errors. Peers receive a retryable `NotCommitted` result, including
   peers whose conflicts depended on writes that just rolled back.
+  If the commit outcome is unknown, a successful savepoint may have taken
+  effect. A failed savepoint did not. A single command that failed after a
+  successful peer gets a retryable `NotCommitted` result instead of a conflict
+  based on provisional data. Its own guard refusal still takes precedence.
 
 `CanonicalRuntime::open` acquires lifetime `DataRootOwnerLock` guards where
 local storage is used, verifies local SQLite/CAS pairing (`blobs/.pairing.json`)

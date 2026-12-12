@@ -2347,7 +2347,34 @@ pub(crate) enum ItemOutcomeSlot {
             )>,
         >,
     },
-    Failed(PortError),
+    Failed(ItemFailure),
+}
+
+// Guard decisions are independent of provisional SQL state and remain
+// authoritative even if another slot later aborts the transaction.
+pub(crate) enum ItemFailure {
+    Guard(PortError),
+    Command(PortError),
+}
+
+impl From<PortError> for ItemFailure {
+    fn from(error: PortError) -> Self {
+        Self::Command(error)
+    }
+}
+
+impl From<DomainError> for ItemFailure {
+    fn from(error: DomainError) -> Self {
+        Self::Command(error.into())
+    }
+}
+
+impl ItemFailure {
+    fn into_error(self) -> PortError {
+        match self {
+            Self::Command(error) | Self::Guard(error) => error,
+        }
+    }
 }
 
 enum ReplyTarget {
@@ -2599,7 +2626,7 @@ async fn flush_single_batch(
                                     replayed,
                                     delivery_taint,
                                 }),
-                                ItemOutcomeSlot::Failed(err) => Err(err),
+                                ItemOutcomeSlot::Failed(failure) => Err(failure.into_error()),
                             };
                             let _ = reply_tx.send(res);
                         }
@@ -2626,7 +2653,9 @@ async fn flush_single_batch(
                                                 replayed,
                                                 delivery_taint,
                                             }),
-                                            ItemOutcomeSlot::Failed(err) => Err(err),
+                                            ItemOutcomeSlot::Failed(failure) => {
+                                                Err(failure.into_error())
+                                            }
                                         };
                                         group_res.push(res);
                                     }
@@ -2649,6 +2678,7 @@ async fn flush_single_batch(
             slots, diag_reason, ..
         } => {
             let mut slot_iter = slots.into_iter();
+            let mut prior_success = false;
             for target in reply_targets {
                 match target {
                     ReplyTarget::Single { reply_tx } => {
@@ -2657,6 +2687,7 @@ async fn flush_single_batch(
                                 ItemOutcomeSlot::Succeeded {
                                     has_idempotency, ..
                                 } => {
+                                    prior_success = true;
                                     if has_idempotency {
                                         Err(unknown_commit_outcome(
                                             "batch_commit_unknown",
@@ -2669,7 +2700,18 @@ async fn flush_single_batch(
                                         ))
                                     }
                                 }
-                                ItemOutcomeSlot::Failed(err) => Err(err),
+                                // The failed savepoint had no effect, but its
+                                // error could describe an uncommitted peer.
+                                ItemOutcomeSlot::Failed(ItemFailure::Command(_))
+                                    if prior_success =>
+                                {
+                                    Err(unavailable_retryable(
+                                        "batch_commit_unknown_peer",
+                                        &diag_reason,
+                                        Duration::from_millis(25),
+                                    ))
+                                }
+                                ItemOutcomeSlot::Failed(failure) => Err(failure.into_error()),
                             };
                             let _ = reply_tx.send(res);
                         }
@@ -2686,6 +2728,7 @@ async fn flush_single_batch(
                                 any_succeeded = true;
                             }
                         }
+                        prior_success |= any_succeeded;
                         if !any_succeeded {
                             // Zero items succeeded in the group -> zero durable effects!
                             let _ = reply_tx.send(Err(unavailable_retryable(
@@ -3084,13 +3127,13 @@ async fn execute_batch_on_conn(
             // earlier savepoint that the outer rollback just discarded.
             for (idx, slot) in slots.iter_mut().enumerate() {
                 if let Some(err) = revoked_map.remove(&idx) {
-                    *slot = ItemOutcomeSlot::Failed(err);
-                } else {
-                    *slot = ItemOutcomeSlot::Failed(unavailable_retryable(
+                    *slot = ItemOutcomeSlot::Failed(ItemFailure::Guard(err));
+                } else if !matches!(slot, ItemOutcomeSlot::Failed(ItemFailure::Guard(_))) {
+                    *slot = ItemOutcomeSlot::Failed(ItemFailure::Command(unavailable_retryable(
                         "batch_aborted_peer_revoked",
                         "coalesced batch rolled back before commit because a peer slot lost authority",
                         Duration::from_millis(5),
-                    ));
+                    )));
                 }
             }
             let mut space_effective_cuts = BTreeMap::new();
@@ -3233,7 +3276,7 @@ async fn execute_single_item_in_savepoint(
     committed_at_ms: i64,
     expires_at_ms: i64,
     #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] faults: &WriterFaultState,
-) -> Result<SingleItemSuccess, PortError> {
+) -> Result<SingleItemSuccess, ItemFailure> {
     let (space_rec, current_effective_cut) = match space_entry {
         SpaceBatchEntry::Missing => return Err(DomainError::ResourceNotFound.into()),
         SpaceBatchEntry::Loaded {
@@ -3263,7 +3306,7 @@ async fn execute_single_item_in_savepoint(
         .or(canonical_effect.as_ref())
         .cloned();
     if let Some(guard) = &item_guard {
-        guard.check()?;
+        guard.check().map_err(ItemFailure::Guard)?;
     }
     if let Some(idemp) = &intent.idempotency {
         idemp
@@ -3286,7 +3329,7 @@ async fn execute_single_item_in_savepoint(
             && let Err(err) = guard.check()
         {
             existing.pending_taint.discard();
-            return Err(err);
+            return Err(ItemFailure::Guard(err));
         }
         return match existing.status.as_str() {
             "completed" => {
@@ -3323,7 +3366,8 @@ async fn execute_single_item_in_savepoint(
                     "command_receipt_pending",
                     "idempotent command is currently pending crash recovery",
                     Duration::from_millis(25),
-                ))
+                )
+                .into())
             }
         };
     }
@@ -3377,10 +3421,10 @@ async fn execute_single_item_in_savepoint(
             || artifacts.change_payload.is_some()
             || intent.idempotency.is_some()
         {
-            return Err(internal_not_committed(
+            return Err(ItemFailure::Command(internal_not_committed(
                 "writer_unsequenced_item_effects",
                 "room WAL item cannot allocate sequence numbers or publish change events",
-            ));
+            )));
         }
         return Ok(SingleItemSuccess {
             response_bytes: artifacts.response_bytes,
@@ -3399,10 +3443,10 @@ async fn execute_single_item_in_savepoint(
     }
 
     if item_ctx.allocated_count == 0 || artifacts.events.is_empty() {
-        return Err(internal_not_committed(
+        return Err(ItemFailure::Command(internal_not_committed(
             "writer_item_zero_events",
             "successful mutation item must allocate >= 1 SpaceSeq and emit >= 1 event",
-        ));
+        )));
     }
 
     let first_seq = SpaceSeq::new(current_effective_cut.get() + 1)?;
@@ -3410,25 +3454,25 @@ async fn execute_single_item_in_savepoint(
 
     // Verify event sequences cover `[first_seq..=last_seq]` in strictly ascending contiguous order.
     if artifacts.events.len() as u64 != item_ctx.allocated_count {
-        return Err(internal_not_committed(
+        return Err(ItemFailure::Command(internal_not_committed(
             "writer_event_count_mismatch",
             format!(
                 "allocated {} SpaceSeq values but emitted {} events",
                 item_ctx.allocated_count,
                 artifacts.events.len()
             ),
-        ));
+        )));
     }
     for (offset, ev) in artifacts.events.iter().enumerate() {
         let expected_s = current_effective_cut.get() + 1 + (offset as u64);
         if ev.space_seq.get() != expected_s {
-            return Err(internal_not_committed(
+            return Err(ItemFailure::Command(internal_not_committed(
                 "writer_event_seq_noncontiguous",
                 format!(
                     "expected event seq {expected_s}, got {}",
                     ev.space_seq.get()
                 ),
-            ));
+            )));
         }
     }
 
@@ -3468,7 +3512,7 @@ async fn execute_single_item_in_savepoint(
     #[cfg(feature = "test-support")]
     maybe_pause_active_sql(faults, item_guard.as_ref()).await;
     if let Some(guard) = &item_guard {
-        guard.check()?;
+        guard.check().map_err(ItemFailure::Guard)?;
     }
 
     Ok(SingleItemSuccess {
@@ -4531,7 +4575,9 @@ mod tests {
         ));
         assert!(matches!(
             &slots[1],
-            ItemOutcomeSlot::Failed(PortError::Domain(DomainError::AccessDenied))
+            ItemOutcomeSlot::Failed(ItemFailure::Guard(PortError::Domain(
+                DomainError::AccessDenied
+            )))
         ));
         assert!(matches!(
             &slots[2],
@@ -4651,7 +4697,7 @@ mod tests {
             None,
             Arc::new(ToggleLease(Arc::clone(&late_revoked))),
         );
-        let late_slot0 = BatchWriteIntent {
+        let guarded_write = || BatchWriteIntent {
             prepared: PreparedWriteIntent {
                 scope: rec.scope.clone(),
                 active_epoch: epoch,
@@ -4691,7 +4737,7 @@ mod tests {
                 }),
             },
             room_wal: None,
-            canonical_effect: Some(late_guard),
+            canonical_effect: Some(late_guard.clone()),
         };
         let late_revoked_trigger = Arc::clone(&late_revoked);
         let late_slot1 = BatchWriteIntent::from(PreparedWriteIntent {
@@ -4703,7 +4749,7 @@ mod tests {
             required_semantic_cut: None,
             execute: Box::new(move |tx, item_ctx| {
                 Box::pin(async move {
-                    // Simulate slot 0 losing authority while its last peer runs.
+                    // Simulate slot 0 losing authority while a peer runs.
                     late_revoked_trigger.store(true, Ordering::SeqCst);
                     let BackendConn::Sqlite(conn) = tx else {
                         unreachable!()
@@ -4736,64 +4782,103 @@ mod tests {
         });
         // A conflict observed inside the batch can name a revision that
         // disappears along with the revoked write.
-        let late_conflict = BatchWriteIntent::from(PreparedWriteIntent {
-            scope: rec.scope.clone(),
-            active_epoch: epoch,
-            idempotency: None,
-            source_note_ids: Vec::new(),
-            staged_bytes: 0,
-            required_semantic_cut: None,
-            execute: Box::new(|tx, _| {
-                Box::pin(async move {
-                    let BackendConn::Sqlite(conn) = tx else {
-                        unreachable!()
-                    };
-                    let seen: i64 = sqlx::query_scalar("SELECT v FROM batch_probe WHERE v = 30")
-                        .fetch_one(&mut **conn)
-                        .await
-                        .unwrap();
-                    assert_eq!(seen, 30);
-                    Err(DomainError::RevisionConflict {
-                        current: RevisionId::from_bytes([0xEB; 16]),
-                        lineage: None,
-                    }
-                    .into())
-                })
-            }),
-        });
-        let late_outcome = {
-            let mut guard = match &store.inner.sql {
-                SqlDriverState::Sqlite { writer, .. } => writer.lock().await,
-                SqlDriverState::Postgres { .. } => unreachable!(),
+        let conflicting_write = || {
+            BatchWriteIntent::from(PreparedWriteIntent {
+                scope: rec.scope.clone(),
+                active_epoch: epoch,
+                idempotency: None,
+                source_note_ids: Vec::new(),
+                staged_bytes: 0,
+                required_semantic_cut: None,
+                execute: Box::new(|tx, _| {
+                    Box::pin(async move {
+                        let BackendConn::Sqlite(conn) = tx else {
+                            unreachable!()
+                        };
+                        let seen: i64 =
+                            sqlx::query_scalar("SELECT v FROM batch_probe WHERE v = 30")
+                                .fetch_one(&mut **conn)
+                                .await
+                                .unwrap();
+                        assert_eq!(seen, 30);
+                        Err(DomainError::RevisionConflict {
+                            current: RevisionId::from_bytes([0xEB; 16]),
+                            lineage: None,
+                        }
+                        .into())
+                    })
+                }),
+            })
+        };
+        let single = |intent| {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let reservation = QueueReservation {
+                _bytes: StagedByteReservation {
+                    limiter: Arc::clone(&store.inner.writer().unwrap().byte_limiter),
+                    bytes: 0,
+                },
+                _space: None,
             };
-            let conn = guard.as_mut().expect("open sqlite writer");
-            let mut backend = BackendConn::Sqlite(conn);
-            execute_batch_on_conn(
-                &store,
-                &mut backend,
-                vec![late_slot0, late_conflict, late_slot1],
-                &[],
-                WriterConfig::default(),
-                &WriterFaultState::default(),
+            (
+                QueuedWriteEntry::Single {
+                    intent,
+                    reservation,
+                    reply_tx,
+                },
+                reply_rx,
             )
-            .await
         };
-        let BatchExecOutcome::Committed {
-            slots: late_slots, ..
-        } = late_outcome
-        else {
-            panic!("expected pre-commit rollback returning per-slot outcomes");
-        };
+        // Lose the commit response after an actual rollback. Only the slot
+        // whose savepoint succeeded can have an unknown effect.
+        let faults = WriterFaultState::default();
+        faults
+            .rollback_commit_response_once
+            .store(true, Ordering::SeqCst);
+        let (first, original) = single(guarded_write());
+        let (second, conflict) = single(conflicting_write());
+        flush_single_batch(
+            &store.inner,
+            vec![first, second],
+            WriterConfig::default(),
+            &faults,
+        )
+        .await;
         assert!(matches!(
-            &late_slots[0],
-            ItemOutcomeSlot::Failed(PortError::Domain(DomainError::AccessDenied))
+            original.await.unwrap(),
+            Err(PortError::Internal(f)) if f.effect() == notarium_core::error::CommitEffect::Unknown
         ));
-        assert_eq!(late_slots.len(), 3);
-        for peer in &late_slots[1..] {
+        let unknown_peer = conflict.await.unwrap().err().unwrap();
+
+        // The last slot observes the shared revocation before the outer
+        // commit check catches the first slot. Both have their own refusal.
+        let (first, late) = single(guarded_write());
+        let (second, conflict) = single(conflicting_write());
+        let (third, peer) = single(late_slot1);
+        let (fourth, early) = single(guarded_write());
+        flush_single_batch(
+            &store.inner,
+            vec![first, second, third, fourth],
+            WriterConfig::default(),
+            &faults,
+        )
+        .await;
+        let early = early.await.unwrap().err().unwrap();
+        assert_eq!(
+            (unknown_peer.code(), early.code()),
+            ("unavailable", DomainError::AccessDenied.code())
+        );
+        assert_eq!(early, PortError::Domain(DomainError::AccessDenied));
+        assert_eq!(late.await.unwrap().err().unwrap(), early);
+        for error in [
+            unknown_peer,
+            conflict.await.unwrap().err().unwrap(),
+            peer.await.unwrap().err().unwrap(),
+        ] {
             assert!(matches!(
-                peer,
-                ItemOutcomeSlot::Failed(PortError::Unavailable(failure))
+                error,
+                PortError::Unavailable(failure)
                     if failure.effect() == notarium_core::error::CommitEffect::NotCommitted
+                        && matches!(failure.retry(), notarium_core::error::RetryAdvice::After(_))
             ));
         }
         let values_after_late: Vec<i64> = store
