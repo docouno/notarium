@@ -2228,13 +2228,43 @@ async fn terminal_slots_and_migrated_folds(pg: bool) {
         .await
         .unwrap()
         .value;
-    assert!(matches!(
-        restarted
-            .claim_schedule(scheduler(), make_claim(&resumed, fresh, None))
-            .await
-            .unwrap(),
-        ScheduleClaim::Claimed { .. }
-    ));
+    let ScheduleClaim::Claimed { schedule, .. } = restarted
+        .claim_schedule(scheduler(), make_claim(&resumed, fresh, None))
+        .await
+        .unwrap()
+    else {
+        panic!("the fresh slot was not issued");
+    };
+    assert_eq!(schedule.next_slot, Some(tick(terminal_ms + 120_000)));
+
+    // The owner can move the next due to a different second of the minute.
+    // Automatic advancement then measures the interval from that new due.
+    let shifted = tick(terminal_ms + 90_000);
+    let mut shift = replace_due(&schedule, shifted);
+    shift.definition.cron = "30 * * * * * *".into();
+    let edited = restarted
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&restarted, &ctx, 93).await,
+                input: shift,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    fixture
+        .clock
+        .0
+        .store(terminal_ms + 90_000, Ordering::SeqCst);
+    let ScheduleClaim::Claimed { schedule, .. } = restarted
+        .claim_schedule(scheduler(), make_claim(&edited, shifted, None))
+        .await
+        .unwrap()
+    else {
+        panic!("the updated slot was not issued");
+    };
+    assert_eq!(schedule.next_slot, Some(tick(terminal_ms + 150_000)));
     drop(restarted);
     drop(service);
     fixture.close().await;

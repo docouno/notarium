@@ -634,6 +634,31 @@ mod tests {
     }
 
     #[test]
+    fn view_patch_checks_repeated_sort_keys_only_when_they_need_one_declaration() {
+        let validate = |sort: &str| {
+            super::ViewBlockPatch {
+                common: vec![set("sort", sort)],
+                ..Default::default()
+            }
+            .validate()
+        };
+        for sort in [
+            "[{field: x, nullable: true}, {field: x, nullable: false}]",
+            "[{field: x, type: date}, {field: x, type: string}, {field: x}]",
+            "[{field: x}, {field: x, nullable: false, type: bool}, {field: x, nullable: true, type: bool}]",
+        ] {
+            assert!(validate(sort).is_err(), "{sort}");
+        }
+        for sort in [
+            "[{field: x, nullable: true}, {field: y, nullable: false}]",
+            "[{field: x, type: date}, {field: x, type: string}]",
+            "[{field: x, nullable: false}, {field: x, type: bool, nullable: false}]",
+        ] {
+            validate(sort).unwrap();
+        }
+    }
+
+    #[test]
     fn view_patch_only_checks_columns_when_the_kind_is_known_to_be_board() {
         let mut patch = super::ViewBlockPatch {
             source: vec![set("folder", "tasks")],

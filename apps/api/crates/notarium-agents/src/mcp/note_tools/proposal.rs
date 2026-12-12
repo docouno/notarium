@@ -80,7 +80,7 @@ pub(in crate::mcp) struct Destination {
     revision: RevisionId,
     tail: String,
     path: String,
-    pub(super) ancestors: Vec<FolderId>,
+    ancestors: Vec<FolderId>,
 }
 
 impl PreparedNoteAction {
@@ -1218,27 +1218,45 @@ fn preview_keeps_changed_lines_and_final_newline_semantics() {
 }
 
 pub(super) async fn resolve_destination(
-    call: &ToolCallContext<'_>,
+    owner: &ToolCallContext<'_>,
+    provider: &ToolCallContext<'_>,
     scope: &SpaceContext,
+    provider_scope: &SpaceContext,
     base: Option<FolderId>,
     path: &str,
-) -> Result<Destination, PortError> {
-    let (anchor, tail) = corpus::resolve_nearest_live_folder(call, scope, base, path).await?;
+    class: DocClass,
+) -> Result<(FolderSnapshot, String), PortError> {
+    let (anchor, tail) = corpus::resolve_nearest_live_folder(owner, scope, base, path).await?;
     // Canonical ancestry includes the Space root at depth zero.
     let depth = anchor.ancestor_folders.len().saturating_sub(1);
     if depth + usize::from(super::segment_count(&tail)?) > MAX_FOLDER_DEPTH {
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
-    Ok(Destination {
-        anchor: anchor.reference,
-        revision: anchor.revision,
-        tail,
-        path: anchor.path,
-        ancestors: anchor.ancestor_folders,
-    })
+    corpus::admit_folder_write(
+        provider,
+        provider_scope,
+        &anchor.reference,
+        &anchor.ancestor_folders,
+        class,
+    )
+    .await
+    .map_err(|err| provider.collapse_hidden(err))?;
+    super::authorize_proposal_note_class(class)?;
+    corpus::authorize_folder_direct_write(owner, scope, &anchor.reference, None, class).await?;
+    Ok((anchor, tail))
 }
 
 impl Destination {
+    pub(super) fn new(anchor: FolderSnapshot, tail: String) -> Self {
+        Self {
+            anchor: anchor.reference,
+            revision: anchor.revision,
+            tail,
+            path: anchor.path,
+            ancestors: anchor.ancestor_folders,
+        }
+    }
+
     pub(super) fn exact(&self) -> Option<&FolderRef> {
         self.tail.is_empty().then_some(&self.anchor)
     }
@@ -1386,22 +1404,13 @@ pub(in crate::mcp) async fn preflight_proposal(
     } else {
         raw_path
     };
-    let destination = resolve_destination(owner, &owner_scope, base, &path).await?;
-    corpus::admit_folder_write(
-        provider,
-        &provider_scope,
-        &destination.anchor,
-        &destination.ancestors,
-        note.facts.class,
-    )
-    .await
-    .map_err(|err| provider.collapse_hidden(err))?;
-    super::authorize_proposal_note_class(note.facts.class)?;
-    let _ = corpus::authorize_folder_direct_write(
+    resolve_destination(
         owner,
+        provider,
         &owner_scope,
-        &destination.anchor,
-        None,
+        &provider_scope,
+        base,
+        &path,
         note.facts.class,
     )
     .await?;
@@ -1568,25 +1577,13 @@ pub(in crate::mcp) async fn plan_proposal(
             } else {
                 path
             };
-            let destination = resolve_destination(owner, &scope, base, &path).await?;
-            corpus::admit_folder_write(
-                provider,
-                &provider_scope,
-                &destination.anchor,
-                &destination.ancestors,
-                class,
-            )
-            .await
-            .map_err(|err| provider.collapse_hidden(err))?;
-            super::authorize_proposal_note_class(class)?;
-            let _ = corpus::authorize_folder_direct_write(
-                owner,
-                &scope,
-                &destination.anchor,
-                None,
-                class,
-            )
-            .await?;
+            let (anchor, tail) =
+                resolve_destination(owner, provider, &scope, &provider_scope, base, &path, class)
+                    .await?;
+            if before.provenance.is_some_and(|meta| meta.folder_page) {
+                create::check_cover_destination(&anchor, &tail, Some(&route.note))?;
+            }
+            let destination = Destination::new(anchor, tail);
             corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;

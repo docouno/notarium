@@ -292,7 +292,15 @@ impl EditInput {
         }
         let plan = patch::plan(original, carrier.body, edits)?;
         let changed = patch::apply(original, &plan)?;
-        if nota_fences(original)? != nota_fences(&changed)? {
+        let after = Carrier::scan(&changed)?;
+        // A body edit can introduce a header. Check just the prefixes since the
+        // original document and replacement text have already been validated.
+        let old_header = &original[..carrier.body.start()];
+        let new_header = &changed[..after.body.start()];
+        if old_header != new_header {
+            frontmatter::analyze_edit(old_header, new_header, class, false)?;
+        }
+        if nota_fences(original, carrier.body)? != nota_fences(&changed, after.body)? {
             return Err(invalid(ValidationReason::InvalidView));
         }
         Ok(plan)
@@ -374,9 +382,8 @@ fn body_edits(
 
 // The span starts at the opening marker. Changing indentation before it can
 // change the logical YAML even when the bytes inside the span stay identical.
-fn nota_fences(source: &str) -> Result<Vec<(&str, String, bool)>, PortError> {
-    let carrier = Carrier::scan(source)?;
-    let markdown = markdown::analyze(source, carrier.body)?;
+fn nota_fences(source: &str, body: ByteSpan) -> Result<Vec<(&str, String, bool)>, PortError> {
+    let markdown = markdown::analyze(source, body)?;
     markdown
         .fences
         .into_iter()
@@ -730,9 +737,10 @@ mod tests {
                 ),
             ]))
         );
+        let original_body = Carrier::scan(&source).unwrap().body;
         assert_eq!(
-            nota_fences(&changed).unwrap()[1],
-            nota_fences(&source).unwrap()[1]
+            nota_fences(&changed, body).unwrap()[1],
+            nota_fences(&source, original_body).unwrap()[1]
         );
     }
 
@@ -742,8 +750,10 @@ mod tests {
         let key = ViewKey::from_bytes([5; 16]);
         let source = format!("```nota\nid: {key}\ntype: table\nsource:\n  scope: project\n```\n");
         let indented = format!("  {source}");
-        let original = nota_fences(&source).unwrap();
-        let changed = nota_fences(&indented).unwrap();
+        let original_body = Carrier::scan(&source).unwrap().body;
+        let changed_body = Carrier::scan(&indented).unwrap().body;
+        let original = nota_fences(&source, original_body).unwrap();
+        let changed = nota_fences(&indented, changed_body).unwrap();
         assert_eq!(original[0].0, changed[0].0);
         assert!(original[0].1.contains("source:\n  scope: project"));
         assert!(changed[0].1.contains("source:\nscope: project"));
@@ -758,6 +768,49 @@ mod tests {
             Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                 if diagnostic.reason == ValidationReason::InvalidView
         ));
+    }
+
+    #[test]
+    fn prose_edits_check_protected_fields_at_the_resulting_header_boundary() {
+        let route = note_route();
+        let schema = BTreeMap::new();
+        let replace = |original: &str, content: &str| {
+            let input: EditInput = decode(json!({
+                "ref": route.note, "operation": "replace", "content": content,
+            }))
+            .unwrap();
+            input.validate().unwrap();
+            input.plan(original, DocClass::UserDoc, &route, &schema)
+        };
+        for (field, reason) in [
+            ("id: forged", ValidationReason::ProtectedField),
+            ("class: skill", ValidationReason::ClassMismatch),
+        ] {
+            let text = format!("---\n{field}\n---\nBody");
+            for original in ["Draft", "\u{feff}Draft"] {
+                assert!(matches!(
+                    replace(original, &text),
+                    Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                        if diagnostic.reason == reason
+                ));
+            }
+
+            // After a real closing fence the same text is ordinary Markdown.
+            for prefix in [
+                "---\ntitle: Draft\n---\n",
+                "---\nstatus: todo\nstatus: done\n---\n",
+            ] {
+                let original = format!("{prefix}Draft");
+                let plan = replace(&original, &text).unwrap();
+                assert_eq!(
+                    patch::apply(&original, &plan).unwrap(),
+                    format!("{prefix}{text}")
+                );
+            }
+        }
+        let editable = "---\ntitle: New\n---\nBody";
+        let plan = replace("Draft", editable).unwrap();
+        assert_eq!(patch::apply("Draft", &plan).unwrap(), editable);
     }
 
     #[test]

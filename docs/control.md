@@ -773,8 +773,9 @@ Definitions contain a private title and initial prompt, redacted in Debug. Recei
 persist the schedule ID and omit private configuration. Restore validates the
 owner and receipt type. Replay also checks the ID and supplied settings against
 the original request before returning the saved revisions and skills. Titles allow
-128 scalars/512 UTF-8 bytes and prompts 32 KiB. Cron expressions include seconds,
-require a minimum interval of 60 seconds and are validated with `cron`.
+128 scalars/512 UTF-8 bytes and prompts 32 KiB. Control validates expressions
+with `cron` and accepts a single second per minute. Automatic advancement
+leaves at least 60 seconds between the claimed slot and the next slot.
 Timezones use the IANA `chrono-tz` catalog. Slot
 calculation and validation share the same civil-time rules. A nonexistent local
 time is skipped and a repeated local time maps to its earlier UTC instant.
@@ -812,7 +813,10 @@ An edit can preserve the existing overdue slot for catch-up. A replacement due
 must be unissued and at or after the current Control clock. Once a schedule has
 issued a run, a replacement must also be strictly later than its monotonic
 `updated_at`. This keeps a backward clock step from revisiting issued slots
-even after run history expires. Retention protects receipts for a live schedule
+even after run history expires. An explicit replacement starts a new interval.
+For example, the owner can change a schedule from second 0 to second 30 of
+the current minute. Automatic advancement then measures the 60 seconds from
+the replacement slot. Retention protects receipts for a live schedule
 within the 48 hours up to and including its saved due. Replayed receipts confer
 inspection only.
 The next distinct due slot can still be claimed through its fresh revision.

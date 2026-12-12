@@ -9290,37 +9290,13 @@ fn enforce_unchanged_protected_frontmatter(
     class: DocClass,
     allow_room_separator: bool,
 ) -> Result<Option<PreparsedHeaderTuple>, PortError> {
-    let old_hdr = notarium_syntax::frontmatter::analyze(before, class)?;
-    notarium_syntax::unicode::validate_content(after)?;
-    let new_carrier = notarium_syntax::carrier::Carrier::scan(after)?;
-    let old_end = old_hdr.carrier.body.start();
-    let new_end = new_carrier.body.start();
-    if old_hdr.carrier.bom_end == new_carrier.bom_end
-        && old_hdr.carrier.header.is_some() == new_carrier.header.is_some()
-        && old_end == new_end
-        && before.as_bytes()[..old_end] == after.as_bytes()[..new_end]
-    {
-        return Ok(Some((old_hdr.fields, old_hdr.diagnostic, new_end)));
-    }
-    let new_hdr = notarium_syntax::frontmatter::analyze(after, class)?;
-    if let (Some(old_map), Some(new_map)) = (&old_hdr.fields, &new_hdr.fields) {
-        for key in old_map.keys().chain(new_map.keys()) {
-            if old_map.get(key) != new_map.get(key) {
-                authorize_field_key(key)?;
-            }
-        }
-    } else if !allow_room_separator
-        || !notarium_syntax::live::is_room_separator_extension(
-            before,
-            after,
-            &old_hdr.carrier,
-            &new_carrier,
-        )
-    {
-        // An opaque header must keep every original byte of its YAML and fences.
-        return Err(DomainError::validation(ValidationReason::FmNotWritable).into());
-    }
-    Ok(Some((new_hdr.fields, new_hdr.diagnostic, new_end)))
+    let header =
+        notarium_syntax::frontmatter::analyze_edit(before, after, class, allow_room_separator)?;
+    Ok(Some((
+        header.fields,
+        header.diagnostic,
+        header.carrier.body.start(),
+    )))
 }
 
 #[cfg(test)]

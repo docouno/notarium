@@ -8,7 +8,10 @@ use notarium_core::{
     ids::{CommandKey, ContentDigest, FolderId, NoteId},
     model::{FolderRef, HistoryScope, Lifecycle, PathTarget},
     patch::{CarrierEditOrigin, CarrierPatchPlan},
-    ports::{Committed, EditNote, LinkTarget, Mutation, NoteRevision, Preconditions, SpaceContext},
+    ports::{
+        Committed, EditNote, FolderSnapshot, LinkTarget, Mutation, NoteRevision, Preconditions,
+        SpaceContext,
+    },
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
     span::ByteSpan,
     value::{Timestamp, YamlValue},
@@ -114,6 +117,30 @@ struct CreatePrecheck<'a> {
     links: &'a [organize::LinkArgs],
 }
 
+pub(super) fn check_cover_destination(
+    anchor: &FolderSnapshot,
+    tail: &str,
+    moving: Option<&NoteId>,
+) -> Result<(), PortError> {
+    if tail.is_empty()
+        && let Some(existing) = &anchor.cover_note
+        && Some(existing) != moving
+    {
+        return Err(DomainError::PathConflict {
+            target: PathTarget {
+                space_id: anchor.reference.space_id.clone(),
+                parent: anchor
+                    .parent
+                    .as_ref()
+                    .map(|_| anchor.reference.folder_id.clone()),
+                component: "index".to_owned(),
+            },
+        }
+        .into());
+    }
+    Ok(())
+}
+
 async fn placement(
     call: &ToolCallContext<'_>,
     handle: &str,
@@ -151,15 +178,8 @@ async fn placement(
             )
             .await?;
             if let Some(pre) = &precheck {
-                if pre.folder_page && tail.is_empty() && anchor.cover_note.is_some() {
-                    return Err(DomainError::PathConflict {
-                        target: PathTarget {
-                            space_id: project.scope.space_id.clone(),
-                            parent: Some(anchor.reference.folder_id),
-                            component: "index".to_owned(),
-                        },
-                    }
-                    .into());
+                if pre.folder_page {
+                    check_cover_destination(&anchor, &tail, None)?;
                 }
                 for link in pre.links {
                     let _ = organize::resolve_target(

@@ -4801,6 +4801,43 @@ async fn exercise_authored_link_sec7_a_to_e(
             leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
             owner: human.clone(),
         };
+        let create_in = |path: &str| json!({ "project": proj_handle, "path": path, "folderPage": true, "body": "Cover" });
+        let child = local
+            .registry
+            .call_tool(
+                make_w_ctx(witness_auth.clone(), 152),
+                "create_note",
+                create_in("child"),
+            )
+            .await
+            .expect("an occupied project cover permits a child cover");
+        let cover = &child.structured_content["noteId"];
+        let move_to = |path: &str| json!({ "ref": cover, "toFolder": path });
+        for (tag, tool, args, conflict) in [
+            (153, "create_note", create_in(""), true),
+            (154, "move_note", move_to("alpha-proj"), true),
+            (155, "move_note", move_to("alpha-proj/child"), false),
+            (156, "move_note", move_to("alpha-proj/fresh"), false),
+            (157, "create_note", create_in("fresh"), false),
+        ] {
+            let result = local
+                .registry
+                .call_personal_tool_with_egress_for_test(
+                    make_w_ctx(tainted_ok_run.clone(), tag),
+                    prop_binding_1.clone(),
+                    tool,
+                    args,
+                )
+                .await;
+            if conflict {
+                let (error, egress) = *result.err().expect("another cover owns the destination");
+                assert_eq!(error, fp_err, "pg={pg}: {tool} must match direct creation");
+                assert!(egress.is_empty());
+            } else {
+                let value = result.expect("same cover or missing child must be allowed");
+                assert_eq!(value.structured_content["outcome"], "approvalRequired");
+            }
+        }
         let prop_ok = local
             .registry
             .call_personal_tool(

@@ -445,7 +445,46 @@ fn cst(source: &str) -> DomainResult<MappingCst> {
 
 pub fn analyze(source: &str, expected: DocClass) -> DomainResult<HeaderAnalysis> {
     crate::unicode::validate_content(source)?;
-    let carrier = Carrier::scan(source)?;
+    analyze_scanned(source, expected, Carrier::scan(source)?)
+}
+
+/// Authorize changes to protected fields and return the resulting header.
+/// Only a room may extend an opaque header with its generated body separator.
+pub fn analyze_edit(
+    before: &str,
+    after: &str,
+    expected: DocClass,
+    allow_room_separator: bool,
+) -> DomainResult<HeaderAnalysis> {
+    let old = analyze(before, expected)?;
+    crate::unicode::validate_content(after)?;
+    let carrier = Carrier::scan(after)?;
+    if old.carrier.bom_end == carrier.bom_end
+        && old.carrier.header.is_some() == carrier.header.is_some()
+        && before[..old.carrier.body.start()] == after[..carrier.body.start()]
+    {
+        return Ok(HeaderAnalysis { carrier, ..old });
+    }
+    let new = analyze_scanned(after, expected, carrier)?;
+    if let (Some(old_map), Some(new_map)) = (&old.fields, &new.fields) {
+        for key in old_map.keys().chain(new_map.keys()) {
+            if old_map.get(key) != new_map.get(key) {
+                authorize_field_key(key)?;
+            }
+        }
+    } else if !allow_room_separator
+        || !crate::live::is_room_separator_extension(before, after, &old.carrier, &new.carrier)
+    {
+        return Err(failure(ValidationReason::FmNotWritable));
+    }
+    Ok(new)
+}
+
+fn analyze_scanned(
+    source: &str,
+    expected: DocClass,
+    carrier: Carrier,
+) -> DomainResult<HeaderAnalysis> {
     let Some(range) = carrier.yaml else {
         if expected == DocClass::EncryptedNote {
             return Err(failure(ValidationReason::ClassMismatch));

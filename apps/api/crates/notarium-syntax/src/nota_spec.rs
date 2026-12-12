@@ -527,11 +527,18 @@ fn parse_sort_keys(
     value: &YamlValue,
     schema: Option<&BTreeMap<String, FieldSchema>>,
 ) -> DomainResult<Vec<SortKey>> {
+    fn consistent<T: Eq>(mut values: impl Iterator<Item = T>) -> bool {
+        values
+            .next()
+            .is_none_or(|first| values.all(|value| value == first))
+    }
+
     let keys = sequence(value)?;
     if keys.is_empty() || keys.len() > 8 {
         return Err(DomainError::validation(ValidationReason::InvalidLimit));
     }
     let mut result = Vec::with_capacity(keys.len());
+    let mut unbound = Vec::new();
     for key in keys {
         let key = mapping(key)?;
         if key
@@ -568,6 +575,7 @@ fn parse_sort_keys(
             // Preflight still parses every key, including those after a field
             // whose type is supplied only by the live Space schema.
             let Some(schema) = schema else {
+                unbound.push((name, explicit, nullable));
                 continue;
             };
             let field_schema = match (schema.get(name), explicit) {
@@ -591,6 +599,18 @@ fn parse_sort_keys(
             }
         };
         result.push(SortKey { column, direction });
+    }
+    // An implicit type requires one Space declaration for all occurrences
+    // of that field. Fully typed keys can also target undeclared fields.
+    for (name, kind, _) in &unbound {
+        if kind.is_none() {
+            let same = unbound.iter().filter(|(other, ..)| other == name);
+            if !consistent(same.clone().filter_map(|(_, kind, _)| kind.as_ref()))
+                || !consistent(same.filter_map(|(_, _, nullable)| *nullable))
+            {
+                return Err(unsupported_sort());
+            }
+        }
     }
     Ok(result)
 }

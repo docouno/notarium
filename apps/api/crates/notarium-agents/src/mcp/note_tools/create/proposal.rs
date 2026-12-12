@@ -249,31 +249,20 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 &draft.raw_path,
             )
             .await?;
-            let destination = resolve_destination(
+            let (anchor, tail) = resolve_destination(
                 owner,
+                provider,
                 &place.write_scope,
+                &provider_scope,
                 Some(place.project.reference.folder_id.clone()),
                 &relative_path,
-            )
-            .await?;
-            corpus::admit_folder_write(
-                provider,
-                &provider_scope,
-                &destination.anchor,
-                &destination.ancestors,
-                DocClass::UserDoc,
-            )
-            .await
-            .map_err(|err| provider.collapse_hidden(err))?;
-            let _ = corpus::authorize_folder_direct_write(
-                owner,
-                &place.write_scope,
-                &destination.anchor,
-                None,
                 DocClass::UserDoc,
             )
             .await?;
-            Ok::<_, PortError>((draft, destination))
+            if draft.folder_page {
+                super::check_cover_destination(&anchor, &tail, None)?;
+            }
+            Ok::<_, PortError>((draft, Destination::new(anchor, tail)))
         }
         .await;
         draft_plans.push(plan);

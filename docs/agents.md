@@ -192,6 +192,9 @@ applying the write.
 
 The owner inspects and applies the proposal with current interactive authority
 through typed `ProposedDiffPreview` and `ConfirmedDiffOutcome` responses.
+Before offering an edit, the tool checks the resulting frontmatter against
+the same protected-field rules used for the write. Creating or moving a
+folder cover into a folder with a different cover returns `PathConflict`.
 Proposal payloads live in the typed `chat_proposals` SQL table without
 sentinel framing inside message text, are read via `ChatPort::read_chat_proposal`
 under interactive `DirectHuman` personal-owner authority (separate from
