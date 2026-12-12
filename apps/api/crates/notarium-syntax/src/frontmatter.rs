@@ -1075,16 +1075,22 @@ pub fn patch_frontmatter(
             )]
         }
     };
-    let plan = patch::plan(source, carrier.body, splices)?;
-    let changed = patch::apply(source, &plan)?;
+    // A caller may also shorten the body. Validate only the edited prefix
+    // here so the blob limit applies to the combined document at apply time.
+    let header = &source[..carrier.body.start()];
+    let plan = patch::plan(header, span(header.len(), header.len())?, splices)?;
+    let changed = patch::apply(header, &plan)?;
     let after = analyze(&changed, expected)?;
-    if !after.writable || after.carrier.body.slice(&changed)? != carrier.body.slice(source)? {
+    if !after.writable || !after.carrier.body.is_empty() {
         return Err(failure(ValidationReason::FmNotWritable));
     }
-    if expected == DocClass::EncryptedNote {
-        crate::encrypted::validate(&changed)?;
-    }
-    Ok(plan)
+    // Header edits keep their absolute byte and UTF-16 offsets. The already
+    // validated body (including any encrypted payload) is untouched.
+    Ok(CarrierPatchPlan {
+        base_content_hash: crate::content_digest(source),
+        body_range: carrier.body,
+        edits: plan.edits,
+    })
 }
 pub fn set_field(
     source: &str,

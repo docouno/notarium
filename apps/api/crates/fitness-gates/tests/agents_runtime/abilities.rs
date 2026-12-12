@@ -1356,6 +1356,46 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
         model: local.model.clone(),
         primary_project: Some(keeper_proj_ref),
     };
+    let agent_target = EgressTarget::InAppProvider {
+        provider: local.resource.id.clone(),
+        model: local.model.clone(),
+        primary_project: None,
+    };
+    for (actor, account, target) in [
+        (1, AccountContext::new(shared_run, budget()), agent_target),
+        (2, proj_keeper_acc.clone(), proj_keeper_target.clone()),
+    ] {
+        // Direct calls must be refused before argument validation, even if
+        // the caller knows a tool name that is absent from its catalog.
+        for (index, tool) in [
+            (1, "create_ability"),
+            (2, "edit_ability"),
+            (3, "delete_ability"),
+        ] {
+            let result = local
+                .registry
+                .call_tool(
+                    McpInvocationContext {
+                        account: account.clone(),
+                        target: target.clone(),
+                        request_key: CommandKey::from_bytes([
+                            196, actor, index, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                    },
+                    tool,
+                    json!({}),
+                )
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+                ),
+                "expected AbilityWriteForbidden for actor {actor}, tool {tool}, got {:?}",
+                result.err()
+            );
+        }
+    }
     let keeper_note_read = local
         .registry
         .call_tool(

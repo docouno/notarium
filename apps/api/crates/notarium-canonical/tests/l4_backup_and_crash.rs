@@ -987,27 +987,48 @@ async fn disconnected_pg_hold_cannot_confirm_or_release_its_successor() {
 
 #[tokio::test]
 async fn failed_temp_unlink_retains_its_recovery_marker() {
+    // Dropping the handle only closes the command queue. The owner releases
+    // its marker lock after running cleanup on the backup executor.
+    async fn drop_and_wait(prepared: Box<dyn PreparedBackup>, marker: &Path) {
+        let file = fs::File::open(marker).unwrap();
+        drop(prepared);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(fs::TryLockError::WouldBlock) => tokio::task::yield_now().await,
+                    Err(fs::TryLockError::Error(err)) => panic!("marker lock failed: {err}"),
+                }
+            }
+        })
+        .await
+        .expect("backup owner did not release its marker");
+    }
+
     let case = BackendCase::open_pg_s3().await;
     let id = BackupId::from_bytes([0xCA; 16]);
     let budget = case.store.default_backup_budget();
+    let pending = || {
+        fs::read_dir(&case.spool_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "pending"))
+            .unwrap()
+    };
     for ext in ["tmp", "tmp-journal", "tmp-wal", "tmp-shm"] {
         let prepared = case
             .store
             .prepare(maintenance_ctx(ServicePurpose::Backup), id.clone(), budget)
             .await
             .unwrap();
-        let marker = fs::read_dir(&case.spool_dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| p.extension().is_some_and(|e| e == "pending"))
-            .unwrap();
+        let marker = pending();
         let blocker = marker.with_extension(ext);
         if blocker.exists() {
             fs::remove_file(&blocker).unwrap();
         }
         // unlink on a directory fails without relying on effective user privileges.
         fs::create_dir(&blocker).unwrap();
-        drop(prepared);
+        drop_and_wait(prepared, &marker).await;
         assert!(marker.exists(), "drop lost its retry marker for {ext}");
         assert!(
             case.store
@@ -1024,7 +1045,9 @@ async fn failed_temp_unlink_retains_its_recovery_marker() {
             .await
             .unwrap();
         assert!(!marker.exists() && !blocker.exists());
-        drop(recovered);
+        let next = pending();
+        drop_and_wait(recovered, &next).await;
+        assert!(!next.exists());
     }
     case.shutdown().await;
 }

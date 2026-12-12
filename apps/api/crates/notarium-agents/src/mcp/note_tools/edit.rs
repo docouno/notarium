@@ -921,6 +921,38 @@ mod tests {
     }
 
     #[test]
+    fn combined_edit_limits_the_final_document_size() {
+        let route = note_route();
+        let source = "x".repeat(notarium_core::document::MAX_BLOB_BYTES);
+        let mut input: EditInput = decode(json!({
+            "ref": route.note, "fields": { "status": "done" },
+            "operation": "replace", "content": "short",
+        }))
+        .unwrap();
+        input.validate().unwrap();
+        let plan = input
+            .plan(&source, DocClass::UserDoc, &route, &BTreeMap::new())
+            .unwrap();
+        let output = patch::apply(&source, &plan).unwrap();
+        let header = frontmatter::analyze(&output, DocClass::UserDoc).unwrap();
+        assert_eq!(
+            header.fields.unwrap()["status"],
+            YamlValue::String("done".into())
+        );
+        assert_eq!(header.carrier.body.slice(&output).unwrap(), "short");
+
+        input.operation = None;
+        input.content = None;
+        input.validate().unwrap();
+        assert_eq!(
+            input
+                .plan(&source, DocClass::UserDoc, &route, &BTreeMap::new())
+                .unwrap_err(),
+            invalid(ValidationReason::InvalidRange),
+        );
+    }
+
+    #[test]
     fn append_and_prepend_keep_setext_headings_across_line_endings() {
         let route = note_route();
         for eol in ["\n", "\r", "\r\n"] {
