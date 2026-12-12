@@ -103,7 +103,44 @@ impl DerivedStore {
         after: Option<u32>,
         limit: PageLimit,
     ) -> Result<Vec<ProjectedNote>, PortError> {
-        self.dense_page(scope, cut, "dense_id", after, limit).await
+        // Measure only the next keyset before fetching full rows. The
+        // scalar upper bound keeps both scans on (space_id, dense_id).
+        // Allow 512 bytes per row for IDs, digests and scalars. Always
+        // admit the first row even if it exceeds the staging budget.
+        let after = after.map_or(-1, i64::from);
+        self.at_cut(
+            scope,
+            cut,
+            "dense_id > ? AND dense_id <= (
+                WITH sizes AS (
+                    SELECT dense_id,
+                        512 + octet_length(slug) + octet_length(slug_fold)
+                        + octet_length(title) + octet_length(title_fold) + octet_length(preview)
+                        + octet_length(tags_msgpack) + octet_length(view_blocks_msgpack)
+                        + octet_length(raw_fields_msgpack) + octet_length(header_diagnostic_msgpack)
+                        + octet_length(evaluated_fields_msgpack) + octet_length(diagnostics_msgpack)
+                        AS row_bytes
+                    FROM projected_notes
+                    WHERE space_id = ? AND dense_id > ?
+                    ORDER BY dense_id LIMIT ?
+                ), totals AS (
+                    SELECT dense_id, SUM(row_bytes) OVER (ORDER BY dense_id) AS page_bytes
+                    FROM sizes
+                )
+                SELECT COALESCE(MAX(dense_id) FILTER (WHERE page_bytes <= ?), MIN(dense_id))
+                FROM totals
+            )",
+            vec![
+                value(&after),
+                value(&scope.space_id),
+                value(&after),
+                value(&limit.get()),
+                value(&(super::MAX_STAGE_BYTES as i64)),
+                value(&limit.get()),
+            ],
+            "ORDER BY dense_id LIMIT ?",
+        )
+        .await
     }
 
     pub async fn folders_page(

@@ -200,10 +200,17 @@ applying the write.
 The owner inspects and applies the proposal with current interactive authority
 through typed `ProposedDiffPreview` and `ConfirmedDiffOutcome` responses.
 Before offering an edit, the tool checks the resulting frontmatter against
-the same protected-field rules used for the write. For large replacements
-the preview skips the unchanged prefix and suffix when locating the edit
-window. Confirmation applies the original plan. When an edit introduces
-frontmatter, connected editors receive only the prose in the shared body.
+the same protected-field rules used for the write. The preview locates each
+edit by skipping the unchanged prefix and suffix. For a large replacement
+it shows both ends of the change and marks omissions. A `\ Bare CR` marker
+distinguishes a lone carriage return from a newline.
+
+Confirmation applies the original plan and checks the current room
+state. For example, a room can retain a deletion marker for a field that is
+absent from the document. Replacing it with a value the shared map cannot
+represent returns `FmNotWritable` and preserves the deletion intent.
+When an edit introduces frontmatter, connected editors receive only the
+prose in the shared body.
 Creating or moving a folder cover into a folder with a different cover
 returns `PathConflict`.
 

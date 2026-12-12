@@ -896,3 +896,168 @@ async fn postgres_projection_reads() {
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }
+
+async fn check_seed_page_budget(store: &CanonicalStore) {
+    use notarium_canonical::projection_read::ProjectionAliasCursor;
+
+    let projection = maintenance_ctx(ServicePurpose::Projection);
+    let actor = sample_principal_id(41);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let space = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(41),
+            incarnation: sample_incarnation(41),
+            root_folder_id: sample_folder_id(41),
+            slug: "projection-page-budget".into(),
+            kind: SpaceKind::Shared,
+            owner: actor.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let scope = &space.scope;
+    let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        actor.clone(),
+        GrantId::from_bytes([41; 16]),
+        BTreeMap::from([(
+            scope.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        )]),
+        true,
+    ));
+    let human = SpaceContext::new(auth, scope.clone(), projection.budget.clone()).unwrap();
+    // Two multibyte headings fit the cap by character count but exceed it
+    // in bytes. An oversized heading must advance alone, including at a cut
+    // that predates the moves.
+    let titles = [
+        "first".to_owned(),
+        "ж".repeat(1_100_000),
+        "я".repeat(1_100_000),
+        "x".repeat(4 * 1024 * 1024 + 1),
+        "last".to_owned(),
+    ];
+    let notes = titles
+        .iter()
+        .enumerate()
+        .map(|(i, title)| SyntheticNoteSpec {
+            note_id: sample_note_id(i as u8),
+            parent_folder: None,
+            slug: format!("old-{i}"),
+            title: title.clone(),
+            doc_class: DocClass::UserDoc,
+            lifecycle: Lifecycle::Active,
+            carrier: format!("# {title}\n"),
+            fields: BTreeMap::new(),
+        })
+        .collect();
+    let (batch, created) = store
+        .commit_synthetic_note_batch_for_test(scope, epoch, &actor, notes)
+        .await
+        .unwrap();
+    for (i, (note, revision)) in created.into_iter().enumerate() {
+        store
+            .move_note(
+                human.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: scope.clone(),
+                        actor: actor.clone(),
+                        key: CommandKey::from_bytes([i as u8; 16]),
+                        hash: ContentDigest::from_bytes([i as u8; 32]),
+                    },
+                    preconditions: Preconditions {
+                        revision: Some(revision),
+                        ..Preconditions::default()
+                    },
+                    input: MoveNote {
+                        note,
+                        parent: None,
+                        slug: format!("new-{i}"),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let head = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let limit = PageLimit::new(200).unwrap();
+    let mut notes_after = None;
+    let mut aliases_after = None;
+    for range in [0..2, 2..3, 3..4, 4..5] {
+        let notes = store
+            .read_projection_notes_page(&projection, scope, batch.last_seq, notes_after, limit)
+            .await
+            .unwrap();
+        let aliases = store
+            .read_projection_aliases_page(&projection, scope, head, aliases_after, limit)
+            .await
+            .unwrap();
+        assert_eq!(notes.rows.len(), range.len());
+        assert_eq!(aliases.rows.len(), range.len());
+        for (index, i) in range.clone().enumerate() {
+            let note = &notes.rows[index].metadata;
+            assert_eq!(note.note_id, sample_note_id(i as u8));
+            assert_eq!(note.slug, format!("old-{i}"));
+            assert!(note.title == titles[i]);
+            let ProjectionAlias::Note(alias) = &aliases.rows[index] else {
+                panic!("expected a note alias");
+            };
+            assert_eq!(alias.target_note_id, note.note_id);
+            assert!(alias.old_title_norm == titles[i]);
+        }
+        notes_after = notes.next;
+        aliases_after = aliases.next;
+        if range.end < titles.len() {
+            assert_eq!(notes_after, Some(sample_note_id((range.end - 1) as u8)));
+            assert!(matches!(
+                &aliases_after,
+                Some(ProjectionAliasCursor::Note(cursor))
+                    if cursor.target_note_id == sample_note_id((range.end - 1) as u8)
+            ));
+        } else {
+            assert!(notes_after.is_none());
+            assert!(matches!(
+                aliases_after,
+                Some(ProjectionAliasCursor::FirstFolder)
+            ));
+        }
+    }
+    let folders = store
+        .read_projection_aliases_page(&projection, scope, head, aliases_after, limit)
+        .await
+        .unwrap();
+    assert!(folders.rows.is_empty() && folders.next.is_none());
+}
+
+#[tokio::test]
+async fn sqlite_projection_seed_page_budget() {
+    let path = TempDataRoot::new("projection-seed-page-budget");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(41),
+        path.data_root(),
+    ))
+    .await
+    .unwrap();
+    check_seed_page_budget(&store).await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_projection_seed_page_budget() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let config = fixtures
+        .open_pg_s3_config(sample_installation_id(42), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    check_seed_page_budget(&store).await;
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}

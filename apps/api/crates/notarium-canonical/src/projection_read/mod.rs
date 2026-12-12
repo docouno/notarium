@@ -54,6 +54,48 @@ macro_rules! read_rows {
     }};
 }
 
+// Both reads share a snapshot and the same ordered keyset. Probe only lengths,
+// including one lookahead row, so a large payload never crosses the driver
+// boundary merely to discover the next cursor. Always admit the first row.
+macro_rules! read_sized_page {
+    ($tx:expr, $kind:literal, $ty:ty, $payload:literal, $columns:expr, $keyset:expr,
+        $limit:expr, $($arg:expr),+ $(,)?) => {{
+        const SEED_PAGE_BYTES: i64 = 4 * 1024 * 1024;
+        let sizes = read_rows!(
+            $tx,
+            fetch_all,
+            $kind,
+            (i64,),
+            concat!("SELECT CAST(COALESCE(octet_length(", $payload, "), 0) AS BIGINT) ", $keyset),
+            $($arg,)+
+            i64::from($limit.get()) + 1,
+        )?;
+        let mut bytes = 0;
+        let mut count = 0;
+        for &(size,) in sizes.iter().take(usize::from($limit.get())) {
+            bytes += size;
+            if count > 0 && bytes > SEED_PAGE_BYTES {
+                break;
+            }
+            count += 1;
+        }
+        let rows = if count == 0 {
+            Vec::new()
+        } else {
+            read_rows!(
+                $tx,
+                fetch_all,
+                $kind,
+                $ty,
+                concat!("SELECT ", $columns, " ", $keyset),
+                $($arg,)+
+                count as i64,
+            )?
+        };
+        (rows, count < sizes.len())
+    }};
+}
+
 mod aliases;
 mod children;
 mod delta;
@@ -357,22 +399,22 @@ impl CanonicalStore {
                 Box::pin(async move {
                     let scope = scope_for_read;
                     checked_cut(tx, &scope, cutoff).await?;
-                    let mut records = read_rows!(
+                    let (records, more) = read_sized_page!(
                         tx,
-                        fetch_all,
                         "projection_notes_page",
                         NoteRow,
+                        "r.metadata_msgpack",
+                        note_snapshot_columns!(),
                         concat!(
-                            note_snapshot_sql!(),
+                            note_snapshot_from!("h.created_seq"),
                             " h.note_id > $4 ORDER BY h.note_id LIMIT $5"
                         ),
+                        limit,
                         scope.space_id.as_str(),
                         scope.incarnation.as_bytes().as_slice(),
                         cutoff.get() as i64,
                         after.as_ref().map_or("", NoteId::as_str),
-                        usize::from(limit.get()) as i64 + 1,
-                    )?;
-                    let more = truncate_page(&mut records, limit);
+                    );
                     Ok((records, more))
                 })
             })
@@ -690,15 +732,17 @@ pub(crate) async fn schema_at(
 // The correlated probes use canonical's entity/cut indexes. The head maps
 // stable key and creation witnesses while the revisions supply content as of
 // the cut. Ability publishers can change attachment without a note revision.
-macro_rules! note_snapshot_sql {
+macro_rules! note_snapshot_columns {
     () => {
-        note_snapshot_sql!("h.created_seq")
-    };
-    ($created_seq:literal) => {
-        concat!("SELECT h.note_id, h.created_at_sec, CAST(h.created_at_nsec AS BIGINT),
+        "h.note_id, h.created_at_sec, CAST(h.created_at_nsec AS BIGINT),
             r.rev_id, r.visibility_seq, r.created_at_sec, CAST(r.created_at_nsec AS BIGINT),
-            r.content_blake3, r.metadata_msgpack, r.actor_id
-         FROM note_heads h
+            r.content_blake3, r.metadata_msgpack, r.actor_id"
+    };
+}
+
+macro_rules! note_snapshot_from {
+    ($created_seq:literal) => {
+        concat!("FROM note_heads h
          LEFT JOIN revisions r ON r.space_id = h.space_id AND r.rev_id = (
             SELECT x.rev_id FROM revisions x
             WHERE x.space_id = h.space_id AND x.entity_type = 'note'
@@ -709,6 +753,20 @@ macro_rules! note_snapshot_sql {
             SELECT 1 FROM revision_purge_fences p
             WHERE p.space_id = h.space_id AND p.note_id = h.note_id
          ) AND ")
+    };
+}
+
+macro_rules! note_snapshot_sql {
+    () => {
+        note_snapshot_sql!("h.created_seq")
+    };
+    ($created_seq:literal) => {
+        concat!(
+            "SELECT ",
+            note_snapshot_columns!(),
+            " ",
+            note_snapshot_from!($created_seq)
+        )
     };
 }
 
@@ -726,7 +784,8 @@ macro_rules! folder_snapshot_sql {
 }
 
 use folder_snapshot_sql;
-use note_snapshot_sql;
+use note_snapshot_columns;
+use note_snapshot_from;
 
 type NoteRow = (
     String,

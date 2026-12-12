@@ -189,8 +189,15 @@ unambiguous. Active candidates tie-break by creation time and then note ID.
 Derived schema 6 stores each note's sorted set of link candidates by dense
 note ID and position within the set. PostgreSQL indexes the first 256
 characters of long titles, link names and directory paths. Lookups compare
-the complete text and page in full key order, so names with a common prefix
-remain distinct. SQLite uses the full strings in its indexes.
+the complete text, so names with a common prefix remain distinct. When a
+folder moves, the projector checks the full path for subtree membership.
+It resumes the internal scan by indexed prefix, source ID and link ordinal.
+SQLite uses the full strings in its indexes.
+
+During a cold build, note and alias pages have byte budgets in addition to
+row limits. A single oversized record can advance the cursor. The projector
+stages each card before preparing the next one and flushes link keys by
+size. Checkpoint construction also reads note pages by size.
 
 A folder move updates matching path references and keeps the unqualified
 title candidates. For a subtree moving between active ancestors, the projector

@@ -467,65 +467,53 @@ impl DerivedStore {
         }
         let mut filter = String::from("WHERE space_id = ?");
         let mut params = vec![value(space)];
+        // Invalidation visits each edge once, with no public sort order.
+        // Seek by the physical index tuple. Source and ordinal uniquely break
+        // ties even when several long directories share a PostgreSQL prefix.
+        // The full path range still decides membership in the subtree.
+        let postgres = self.database.is_postgres();
+        let directory = if postgres {
+            format!("substr(dir_norm_prefix, 1, {})", super::schema::KEY_CHARS)
+        } else {
+            "dir_norm_prefix".to_owned()
+        };
         let child_after = after.filter(|after| after.prefix != prefix);
         if prefix.is_empty() {
-            if let Some(after) = child_after
-                && !after.prefix.is_empty()
-            {
-                self.add_prefix_bound(
-                    &mut filter,
-                    &mut params,
-                    "dir_norm_prefix",
-                    ">=",
-                    &after.prefix,
-                );
-                filter.push_str(" AND (dir_norm_prefix, src_dense_id, link_ord) > (?, ?, ?)");
-                params.extend([
-                    value(&after.prefix),
-                    value(&after.source),
-                    value(&after.ordinal),
-                ]);
-            } else {
-                filter.push_str(" AND dir_norm_prefix > ''");
-                self.add_prefix_bound(&mut filter, &mut params, "dir_norm_prefix", ">", "");
+            if child_after.is_none() {
+                filter.push_str(&format!(" AND {directory} > ''"));
             }
         } else {
-            // Both dialects use bytewise collation. Avoid redundant lower bounds
-            // so the B-tree seeks directly to the cursor position.
             let lower = format!("{prefix}/");
             let upper = format!("{prefix}0");
-            // Truncated lower and upper bounds can be equal on long paths.
-            let seek =
-                child_after.map_or(lower.as_str(), |cursor| cursor.prefix.as_str().max(&lower));
-            self.add_prefix_bound(&mut filter, &mut params, "dir_norm_prefix", ">=", seek);
-            self.add_prefix_bound(&mut filter, &mut params, "dir_norm_prefix", "<=", &upper);
-            if let Some(after) = child_after
-                && after.prefix >= lower
-            {
-                filter.push_str(
-                    " AND dir_norm_prefix < ? AND (dir_norm_prefix, src_dense_id, link_ord) > (?, ?, ?)",
-                );
-                params.extend([
-                    value(&upper),
-                    value(&after.prefix),
-                    value(&after.source),
-                    value(&after.ordinal),
-                ]);
-            } else {
-                filter.push_str(" AND dir_norm_prefix >= ? AND dir_norm_prefix < ?");
-                params.extend([value(&lower), value(&upper)]);
+            if postgres || child_after.is_none() {
+                filter.push_str(" AND dir_norm_prefix >= ?");
+                params.push(value(&lower));
             }
+            filter.push_str(" AND dir_norm_prefix < ?");
+            params.push(value(&upper));
+            if child_after.is_none() {
+                self.add_prefix_bound(&mut filter, &mut params, "dir_norm_prefix", ">=", &lower);
+            }
+            self.add_prefix_bound(&mut filter, &mut params, "dir_norm_prefix", "<=", &upper);
         }
-        filter.push_str(" ORDER BY ");
-        if self.database.is_postgres() {
-            // The prefix is monotone under C collation. Let PostgreSQL
-            // use the index for the leading order and sort ties exactly.
+        if let Some(after) = child_after {
             filter.push_str(&format!(
-                "substr(dir_norm_prefix, 1, {}), ",
-                super::schema::KEY_CHARS
+                " AND ({directory}, src_dense_id, link_ord) > (?, ?, ?)"
             ));
+            let key = if postgres {
+                after
+                    .prefix
+                    .chars()
+                    .take(super::schema::KEY_CHARS)
+                    .collect::<String>()
+            } else {
+                after.prefix.clone()
+            };
+            params.extend([value(&key), value(&after.source), value(&after.ordinal)]);
         }
-        filter.push_str("dir_norm_prefix, src_dense_id, link_ord LIMIT ?");
+        filter.push_str(&format!(
+            " ORDER BY {directory}, src_dense_id, link_ord LIMIT ?"
+        ));
         let remaining = usize::from(limit.get()) - rows.len();
         params.push(value(&(remaining as u16)));
         rows.extend(self.select_current::<ProjectedLink>(filter, params).await?);

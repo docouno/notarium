@@ -286,6 +286,49 @@ async fn test_trashed_and_active_folder_path_uniqueness(store: &DerivedStore) {
     assert_eq!(found.folder_id, active_id);
 }
 
+async fn test_notes_page_byte_budget(store: &DerivedStore) {
+    let history = scope(0x91, 0x92);
+    let mut watermark = water(&history, seq(1));
+    watermark.next_dense_id = 15;
+    let mut mutations = Vec::new();
+    // Both title columns count in bytes. Two 9 MiB rows cannot share a
+    // page, and the 16.5 MiB row must still advance a sparse dense cursor.
+    for (id, blocks) in [(0u8, 0), (2, 6), (5, 6), (8, 11), (11, 0), (14, 0)] {
+        let mut row = note(&history, "short", 1);
+        row.dense_id = u32::from(id);
+        row.note_id = NoteId::from_bytes([id + 1; 16]);
+        if blocks > 0 {
+            row.title = "界".repeat(blocks * 256 * 1024);
+            row.title_fold.clone_from(&row.title);
+        }
+        mutations.push(DerivedMutation::UpsertNote(Box::new(row)));
+    }
+    store
+        .apply(&SpaceApply {
+            expected: None,
+            watermark,
+            mutations,
+        })
+        .await
+        .unwrap();
+
+    let limit = PageLimit::new(200).unwrap();
+    let mut after = None;
+    for expected in [&[0u32, 2][..], &[5], &[8], &[11, 14], &[]] {
+        let page = store
+            .notes_page(&history, seq(1), after, limit)
+            .await
+            .unwrap();
+        let ids: Vec<_> = page.iter().map(|row| row.dense_id).collect();
+        assert_eq!(ids, expected);
+        if ids == [8] {
+            assert_eq!(page[0].title.len(), 11 * 3 * 256 * 1024);
+            assert_eq!(page[0].title_fold, page[0].title);
+        }
+        after = ids.last().copied();
+    }
+}
+
 async fn test_long_lookup_keys(store: &DerivedStore) {
     // All keys share the same prefix, including the first 256 Unicode characters.
     // Random-looking components keep the path larger than a PostgreSQL index item.
@@ -297,11 +340,12 @@ async fn test_long_lookup_keys(store: &DerivedStore) {
     path.push_str("parent");
     let child = format!("{path}/child");
     let neighbor = format!("{path}!neighbor");
+    let earlier = format!("{path}/another");
     let history = scope(0xe1, 0xe2);
     let mut wm = water(&history, seq(1));
-    wm.next_dense_folder_id = 4;
+    wm.next_dense_folder_id = 5;
     let mut rows = vec![DerivedMutation::UpsertFolder(folder(&history, None))];
-    for (i, key) in [&path, &neighbor, &child].into_iter().enumerate() {
+    for (i, key) in [&path, &neighbor, &child, &earlier].into_iter().enumerate() {
         let n = 1 + i as u32;
         rows.push(DerivedMutation::UpsertFolder(ProjectedFolder {
             folder_id: FolderId::from_bytes([10 + n as u8; 16]),
@@ -352,7 +396,13 @@ async fn test_long_lookup_keys(store: &DerivedStore) {
         .active_descendants(&history, seq(1), &parent.folder_id, &path)
         .await
         .unwrap();
-    assert_eq!(descendants, [FolderId::from_bytes([13; 16])]);
+    assert_eq!(
+        descendants,
+        [
+            FolderId::from_bytes([13; 16]),
+            FolderId::from_bytes([14; 16])
+        ]
+    );
     let space = &history.space_id;
     let limit = PageLimit::new(1).unwrap();
     let prefix = LinkAddress::Prefix(&path);
@@ -363,10 +413,16 @@ async fn test_long_lookup_keys(store: &DerivedStore) {
         .link_page(space, prefix, Some(&cursor), limit)
         .await
         .unwrap();
-    assert_eq!(page[0].link_ord, 3);
+    let last = store
+        .link_page(space, prefix, Some(&LinkPosition::from(&page[0])), limit)
+        .await
+        .unwrap();
+    let mut children = [page[0].link_ord, last[0].link_ord];
+    children.sort();
+    assert_eq!(children, [3, 4]);
     assert!(
         store
-            .link_page(space, prefix, Some(&LinkPosition::from(&page[0])), limit)
+            .link_page(space, prefix, Some(&LinkPosition::from(&last[0])), limit)
             .await
             .unwrap()
             .is_empty()
@@ -376,7 +432,7 @@ async fn test_long_lookup_keys(store: &DerivedStore) {
         .await
         .unwrap();
     assert_eq!(by_leaf[0].link_ord, 2);
-    for leaf in [&path, &child, &neighbor] {
+    for leaf in [&path, &child, &neighbor, &earlier] {
         let query = CandidateQuery {
             space,
             folder: -1,
@@ -912,6 +968,7 @@ async fn sqlite_projection_state_and_short_reads() {
     test_storage(&store).await;
     test_trashed_and_active_folder_path_uniqueness(&store).await;
     test_long_lookup_keys(&store).await;
+    test_notes_page_byte_budget(&store).await;
     test_replay_publication(&store).await;
     test_short_reads(&store).await;
     let control = GenerationControl::open_sqlite(&scratch.data())
@@ -994,6 +1051,7 @@ async fn postgres_projection_state_and_short_reads() {
     test_trashed_and_active_folder_path_uniqueness(&store).await;
     test_postgres_seed_batches(&store).await;
     test_long_lookup_keys(&store).await;
+    test_notes_page_byte_budget(&store).await;
     test_replay_publication(&store).await;
     test_short_reads(&store).await;
     let control = GenerationControl::open_postgres(pool.clone(), &prefix)

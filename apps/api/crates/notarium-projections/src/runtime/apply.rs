@@ -483,8 +483,8 @@ async fn seed_once(
         } else {
             BTreeMap::new()
         };
-        let mut prepared_page = Vec::with_capacity(page.rows.len());
         for note in page.rows {
+            check_stop(stop)?;
             let known = known_notes.get(&note.metadata.note_id).copied();
             let dense = match known {
                 Some(dense) => dense,
@@ -493,12 +493,11 @@ async fn seed_once(
             let outcome =
                 prepare_note(engine, scope, header.cutoff, note, dense, &folders, &fields).await?;
             count_note(&mut folders, &outcome.row, true)?;
-            prepared_page.push(outcome);
-        }
-        stage
-            .push(links.add_batch(&prepared_page, &topology).await?)
-            .await?;
-        for outcome in prepared_page {
+            // Stage the card before preparing the next carrier. Source links
+            // and folded titles can be much larger than the encoded metadata.
+            stage
+                .push(links.add_note(&outcome, &topology).await?)
+                .await?;
             stage
                 .push(note_mutations(outcome, watermark.schema.as_ref())?)
                 .await?;

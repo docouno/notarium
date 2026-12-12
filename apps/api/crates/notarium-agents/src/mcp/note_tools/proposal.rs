@@ -209,17 +209,25 @@ pub(in crate::mcp) async fn preview_proposal(
     Ok(unified_preview_from_plan(&original, plan))
 }
 
-fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+// Clipping between CR and LF would invent a bare CR in the preview.
+fn preview_boundary(text: &str, index: usize) -> bool {
+    text.is_char_boundary(index)
+        && !(index > 0
+            && text.as_bytes()[index - 1] == b'\r'
+            && text.as_bytes().get(index) == Some(&b'\n'))
+}
+
+fn floor_preview_boundary(text: &str, mut index: usize) -> usize {
     index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
+    while index > 0 && !preview_boundary(text, index) {
         index -= 1;
     }
     index
 }
 
-fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+fn ceil_preview_boundary(text: &str, mut index: usize) -> usize {
     index = index.min(text.len());
-    while index < text.len() && !text.is_char_boundary(index) {
+    while index < text.len() && !preview_boundary(text, index) {
         index += 1;
     }
     index
@@ -247,20 +255,58 @@ fn unified_preview_from_plan(
     const INLINE_WINDOW_BYTES: usize = 128;
     const MAX_SPLICE_BYTES: usize = 4096;
     const NO_NEWLINE_MARKER: &str = "\n\\ No newline at end of file\n";
+    const BARE_CR_MARKER: &str = "\n\\ Bare CR\n";
+
+    // Budget the line prefixes and CR annotations too. Otherwise a run of
+    // short CR-terminated lines can consume the entire diff before the '+'.
+    fn display_size(text: &str) -> usize {
+        let mut size = text.len();
+        for (_, end) in notarium_syntax::lines::with_endings_spans(text) {
+            size += if text.as_bytes()[end - 1] == b'\r' {
+                BARE_CR_MARKER.len()
+            } else {
+                1
+            };
+        }
+        size
+    }
+
+    fn edge_bytes(bytes: impl Iterator<Item = u8>, budget: usize) -> usize {
+        let mut used = 0;
+        bytes
+            .take_while(|&byte| {
+                used += match byte {
+                    b'\r' => BARE_CR_MARKER.len() + 1,
+                    b'\n' => 2,
+                    _ => 1,
+                };
+                used <= budget
+            })
+            .count()
+    }
+
+    fn append_splice(snippet: &mut String, text: &str, budget: usize) {
+        if text.len() <= budget && display_size(text) <= budget {
+            snippet.push_str(text);
+            return;
+        }
+        // A single replacement may change both ends of a long passage.
+        let head = edge_bytes(text.bytes(), budget / 2);
+        let tail = edge_bytes(text.bytes().rev(), budget / 2);
+        snippet.push_str(&text[..floor_preview_boundary(text, head)]);
+        snippet.push_str("...");
+        snippet.push_str(&text[ceil_preview_boundary(text, text.len() - tail)..]);
+    }
 
     let active_edits: Vec<(usize, usize, &str)> = plan
         .edits
         .iter()
         .filter_map(|edit| {
-            let span = edit.bytes.0;
-            let text = edit.replacement.as_str();
-            // A whole-body replacement can hide a tiny change beyond the
-            // snippet cap. Narrow only the preview before mapping line breaks.
-            let (span, text) = if span.len().max(text.len()) > MAX_SPLICE_BYTES {
-                notarium_syntax::patch::minimal_edit_ref(before, span, text).ok()?
-            } else {
-                (span, text)
-            };
+            // Strip shared edges before any display clipping, including
+            // when CR annotations make a short splice expensive to show.
+            let (span, text) =
+                notarium_syntax::patch::minimal_edit_ref(before, edit.bytes.0, &edit.replacement)
+                    .ok()?;
             (span.slice(before).ok()? != text).then_some((span.start(), span.end(), text))
         })
         .collect();
@@ -588,7 +634,7 @@ fn unified_preview_from_plan(
             true
         } else {
             let room = PREVIEW_CAP_BYTES.saturating_sub(out.len());
-            let end = floor_char_boundary(piece, room);
+            let end = floor_preview_boundary(piece, room);
             out.push_str(&piece[..end]);
             *truncated = true;
             false
@@ -605,46 +651,31 @@ fn unified_preview_from_plan(
             *truncated = true;
             return false;
         }
-        let mut was_capped = false;
-        let display = if let Some(limit) = cap
+        let ending = match notarium_syntax::lines::ending(line) {
+            Some("\r") => BARE_CR_MARKER,
+            Some(eol) => eol,
+            None => NO_NEWLINE_MARKER,
+        };
+        let body = notarium_syntax::lines::strip_ending(line);
+        out.push(marker);
+        if let Some(limit) = cap
             && line.len() > limit
         {
-            was_capped = true;
             *truncated = true;
-            let trimmed = notarium_syntax::lines::strip_ending(line);
-            let end = floor_char_boundary(trimmed, limit.saturating_sub(4));
-            &trimmed[..end]
-        } else {
-            line
-        };
-        if out.len().saturating_add(1) > PREVIEW_CAP_BYTES {
+            let end = floor_preview_boundary(body, limit.saturating_sub(4));
+            if !push_raw(out, &body[..end], truncated) || !push_raw(out, "...", truncated) {
+                return false;
+            }
+        } else if !push_raw(out, body, truncated) {
+            return false;
+        }
+        // An annotation belongs to the preceding line and never counts as
+        // another line in the hunk. Keep CRLF and both annotations atomic.
+        if out.len() + ending.len() > PREVIEW_CAP_BYTES {
             *truncated = true;
             return false;
         }
-        out.push(marker);
-        if was_capped {
-            if !push_raw(out, display, truncated) {
-                return false;
-            }
-            return push_raw(out, "...\n", truncated);
-        }
-        if let Some(stripped) = display.strip_suffix('\r') {
-            if !push_raw(out, stripped, truncated) {
-                return false;
-            }
-            return push_raw(out, "\n", truncated);
-        }
-        if !push_raw(out, display, truncated) {
-            return false;
-        }
-        if !notarium_syntax::lines::ends_with_eol(display) {
-            if out.len().saturating_add(NO_NEWLINE_MARKER.len()) <= PREVIEW_CAP_BYTES {
-                out.push_str(NO_NEWLINE_MARKER);
-            } else {
-                *truncated = true;
-                return false;
-            }
-        }
+        out.push_str(ending);
         true
     };
 
@@ -676,7 +707,7 @@ fn unified_preview_from_plan(
             size
         };
 
-        if old_region.len() <= LARGE_REGION_THRESHOLD
+        let full_region = if old_region.len() <= LARGE_REGION_THRESHOLD
             && estimated_new_bytes <= LARGE_REGION_THRESHOLD
         {
             let mut new_region = String::with_capacity(estimated_new_bytes);
@@ -689,7 +720,12 @@ fn unified_preview_from_plan(
                 cursor = edit.end;
             }
             new_region.push_str(&before[cursor..region_end]);
-
+            (display_size(old_region) + display_size(&new_region) <= 2 * LARGE_REGION_THRESHOLD)
+                .then_some(new_region)
+        } else {
+            None
+        };
+        if let Some(new_region) = full_region {
             let new_region_lines = count_lines(&new_region);
             let old_count = pre_count + old_region_lines + post_count;
             let new_count = pre_count + new_region_lines + post_count;
@@ -818,9 +854,9 @@ fn unified_preview_from_plan(
                 let first = &mapped[group[0]];
                 let last = &mapped[group[group.len() - 1]];
                 let win_start =
-                    ceil_char_boundary(before, first.start.saturating_sub(INLINE_WINDOW_BYTES))
+                    ceil_preview_boundary(before, first.start.saturating_sub(INLINE_WINDOW_BYTES))
                         .max(region_start);
-                let win_end = floor_char_boundary(
+                let win_end = floor_preview_boundary(
                     before,
                     last.end.saturating_add(INLINE_WINDOW_BYTES).min(region_end),
                 );
@@ -844,11 +880,7 @@ fn unified_preview_from_plan(
                             active_edits[edit.replacement].2
                         };
                         let room = LARGE_REGION_THRESHOLD.saturating_sub(snippet.len());
-                        let end = floor_char_boundary(text, room.min(MAX_SPLICE_BYTES));
-                        snippet.push_str(&text[..end]);
-                        if end < text.len() {
-                            snippet.push_str("...");
-                        }
+                        append_splice(&mut snippet, text, room.min(MAX_SPLICE_BYTES));
                         cursor = edit.end;
                     }
                     snippet.push_str(&before[last.end..win_end]);
@@ -921,31 +953,75 @@ fn preview_note_route() -> NoteRoute {
 }
 
 #[cfg(test)]
+fn preview_replace(before: &str, after: &str) -> UnifiedPreview {
+    let route = preview_note_route();
+    let input: EditInput = decode(json!({
+        "ref": route.note, "operation": "replace", "content": after,
+    }))
+    .unwrap();
+    input.validate().unwrap();
+    let plan = input
+        .plan(before, DocClass::UserDoc, &route, &BTreeMap::new())
+        .unwrap();
+    let rendered = unified_preview_from_plan(before, &plan).unwrap();
+    assert_eq!(notarium_syntax::patch::apply(before, &plan).unwrap(), after);
+    rendered
+}
+
+#[cfg(test)]
+#[test]
+fn preview_distinguishes_bare_cr_from_lf() {
+    let marker = "\\ Bare CR\n";
+    for prefix in [String::new(), "x".repeat(9000)] {
+        let lf = preview_replace(&format!("{prefix}A\r"), &format!("{prefix}A\n"));
+        assert_eq!(lf.diff.matches(marker).count(), 1);
+        assert!(lf.diff.contains(&format!("A\n{marker}+")));
+        assert!(lf.diff.ends_with("A\n"));
+
+        let cr = preview_replace(&format!("A\r{prefix}B\n"), &format!("A\r{prefix}B\r"));
+        assert!(cr.diff.contains(&format!("A\n{marker}")));
+        assert!(cr.diff.contains("B\n+"));
+        assert!(cr.diff.ends_with(&format!("B\n{marker}")));
+        assert!(cr.diff.len() <= 20 * 1024);
+    }
+    let crlf = preview_replace("A\r\n", "A\n");
+    assert!(crlf.diff.ends_with("-A\r\n+A\n"));
+    assert!(!crlf.diff.contains(marker));
+
+    // Clipping the middle of a CRLF passage must never create a bare CR.
+    let gap = "\r\n".repeat(9000);
+    for width in 1..=16 {
+        let start = "A".repeat(width);
+        let clipped = preview_replace(&format!("{start}{gap}X"), &format!("B{gap}Y"));
+        assert!(!clipped.diff.contains(marker));
+        assert!(clipped.diff.ends_with("Y\n\\ No newline at end of file\n"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_shows_both_ends_of_a_large_splice() {
+    for gap in ["x".repeat(9000), "界".repeat(30_000), "\r".repeat(9000)] {
+        let rendered = preview_replace(&format!("a\r{gap}OLD\n"), &format!("a\n{gap}NEW\n"));
+        assert!(rendered.truncated);
+        assert!(rendered.diff.len() <= 20 * 1024);
+        assert!(rendered.diff.contains("OLD\n+a\n"));
+        assert!(rendered.diff.ends_with("NEW\n"));
+        assert!(rendered.diff.contains("-a\n\\ Bare CR\n"));
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn preview_large_body_replacement_shows_the_changed_text() {
-    let route = preview_note_route();
-    let preview = |before: &str, after: &str| {
-        let input: EditInput = decode(json!({
-            "ref": route.note, "operation": "replace", "content": after,
-        }))
-        .unwrap();
-        input.validate().unwrap();
-        let plan = input
-            .plan(before, DocClass::UserDoc, &route, &BTreeMap::new())
-            .unwrap();
-        let rendered = unified_preview_from_plan(before, &plan).unwrap();
-        assert_eq!(notarium_syntax::patch::apply(before, &plan).unwrap(), after);
-        rendered
-    };
-
     let prefix = "x".repeat(9000);
-    let tail = preview(&format!("{prefix}OLD\n"), &format!("{prefix}NEW\n"));
+    let tail = preview_replace(&format!("{prefix}OLD\n"), &format!("{prefix}NEW\n"));
     assert!(tail.diff.contains("OLD\n+..."));
     assert!(tail.diff.ends_with("NEW\n"));
 
     // The differing first and last scalars share partial UTF-8 bytes.
     let suffix = "界".repeat(3000);
-    let middle = preview(
+    let middle = preview_replace(
         &format!("{prefix}🎯OLDé{suffix}\r\n"),
         &format!("{prefix}🎁NEWΩ{suffix}\r\n"),
     );
@@ -956,14 +1032,14 @@ fn preview_large_body_replacement_shows_the_changed_text() {
     // Deleting X joins a bare CR and LF across the trimmed boundaries.
     let lines = "line\r\n".repeat(1500);
     let separated = format!("{lines}a\rX\nb\r\n");
-    let joined = preview(&separated, &format!("{lines}a\r\nb\r\n"));
+    let joined = preview_replace(&separated, &format!("{lines}a\r\nb\r\n"));
     assert!(!joined.truncated);
-    assert!(joined.diff.ends_with("-a\n-X\n+a\r\n b\r\n"));
+    assert!(joined.diff.ends_with("-a\n\\ Bare CR\n-X\n+a\r\n b\r\n"));
 
     let marker = "\\ No newline at end of file\n";
-    let added = preview(&prefix, &format!("{prefix}\n"));
+    let added = preview_replace(&prefix, &format!("{prefix}\n"));
     assert!(added.diff.contains(&format!("{marker}+...")));
-    let removed = preview(&format!("{prefix}\n"), &prefix);
+    let removed = preview_replace(&format!("{prefix}\n"), &prefix);
     assert!(removed.diff.ends_with(marker));
 }
 
@@ -1219,7 +1295,7 @@ fn preview_keeps_changed_lines_and_final_newline_semantics() {
                 }
             };
             for line in lines_iter {
-                if line == "\\ No newline at end of file" {
+                if matches!(line, "\\ No newline at end of file" | "\\ Bare CR") {
                     continue;
                 }
                 if let Some(rest) = line.strip_prefix("@@ -") {
