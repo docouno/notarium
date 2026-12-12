@@ -1692,7 +1692,7 @@ impl CanonicalStore {
                                             kind,
                                             owner: owner_id,
                                             project_folder: project_folder_id,
-                                            title,
+                                            title: title.into(),
                                             active_run: None,
                                             head: head_leaf_seq,
                                             revision: rev_rec.revision_id,

@@ -119,25 +119,6 @@ struct StoredChatThreadV1 {
     active_run: Option<AgentRunId>,
 }
 
-impl From<&ChatThread> for StoredChatThreadV1 {
-    fn from(t: &ChatThread) -> Self {
-        Self {
-            id: t.id.clone(),
-            space: t.space.clone(),
-            kind: t.kind,
-            owner: t.owner.clone(),
-            project_folder: t.project_folder.clone(),
-            head: t.head,
-            revision: t.revision.clone(),
-            updated_seq: t.updated_seq,
-            tainted: t.tainted,
-            taint_mask: t.taint_mask,
-            title: t.title.clone(),
-            active_run: t.active_run.clone(),
-        }
-    }
-}
-
 impl From<StoredChatThreadV1> for ChatThread {
     fn from(s: StoredChatThreadV1) -> Self {
         let taint_mask = if s.taint_mask != 0 {
@@ -158,7 +139,7 @@ impl From<StoredChatThreadV1> for ChatThread {
             updated_seq: s.updated_seq,
             tainted: s.tainted,
             taint_mask,
-            title: s.title,
+            title: s.title.into(),
             active_run: s.active_run,
         }
     }
@@ -1630,7 +1611,7 @@ async fn create_chat_impl(
                 )
                 .await?;
 
-                let thread_val = ChatThread {
+                let thread_val = StoredChatThreadV1 {
                     id: input.thread.clone(),
                     space: scope.space_id.clone(),
                     kind: input.kind,
@@ -1646,7 +1627,7 @@ async fn create_chat_impl(
                 };
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
                 let stored_resp = StoredCommittedChatThreadV1 {
-                    value: (&thread_val).into(),
+                    value: thread_val,
                     receipt,
                 };
                 let resp_bytes = CanonicalStore::encode_command_outcome(&stored_resp)?;
@@ -1873,7 +1854,7 @@ async fn fork_chat_impl(
                 )
                 .await?;
 
-                let thread_val = ChatThread {
+                let thread_val = StoredChatThreadV1 {
                     id: th.thread_id.clone(),
                     space: scope.space_id.clone(),
                     kind: th.kind,
@@ -1890,7 +1871,7 @@ async fn fork_chat_impl(
                 item_ctx.record_delivery_taint(auth.clone(), fork_taint);
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
                 let stored_resp = StoredCommittedChatThreadV1 {
-                    value: (&thread_val).into(),
+                    value: thread_val,
                     receipt,
                 };
                 let resp_bytes = CanonicalStore::encode_command_outcome(&stored_resp)?;

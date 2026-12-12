@@ -908,7 +908,7 @@ pub(crate) async fn notes_at_batch(
     cutoff: SpaceSeq,
     ids: &[NoteId],
 ) -> Result<HashMap<NoteId, ProjectionNote>, PortError> {
-    map_notes_at_batch(tx, scope, cutoff, ids, Ok).await
+    map_notes_at_batch(tx, scope, cutoff, ids, std::convert::identity).await
 }
 
 /// Validate each snapshot before reducing it, so callers that only need
@@ -918,7 +918,7 @@ pub(crate) async fn map_notes_at_batch<T>(
     scope: &HistoryScope,
     cutoff: SpaceSeq,
     ids: &[NoteId],
-    mut project: impl FnMut(ProjectionNote) -> Result<T, PortError>,
+    mut project: impl FnMut(ProjectionNote) -> T,
 ) -> Result<HashMap<NoteId, T>, PortError> {
     use futures_util::TryStreamExt;
 
@@ -958,7 +958,7 @@ pub(crate) async fn map_notes_at_batch<T>(
             }
         })? {
             let note = note_from_row(scope, cutoff, record)?;
-            out.insert(note.metadata.note_id.clone(), project(note)?);
+            out.insert(note.metadata.note_id.clone(), project(note));
         }
     }
     Ok(out)

@@ -3013,6 +3013,123 @@ async fn root_non_recursive_listing_supercluster_csprng_and_standalone_purge() {
 }
 
 #[tokio::test]
+async fn structural_card_budget_counts_visible_repeats_at_current_lagging_and_retained_cuts() {
+    use notarium_canonical::changes::SyntheticNoteSpec;
+    use notarium_core::error::ValidationReason;
+
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let (scope, owner) = open_space(&store, SpaceKind::Personal).await;
+    let (project, _) = create_folder(&store, &owner, None, "project", true).await;
+    let (folder, revision) = create_folder(&store, &owner, None, "archive", false).await;
+    let mut grants = owner.auth().spaces().clone();
+    grants.get_mut(&scope.space_id).unwrap().project_root = Some(project.clone());
+    let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.auth().principal().clone(),
+        GrantId::from_bytes(rand16()),
+        grants,
+        false,
+    ));
+    let reader = SpaceContext::new(auth, scope.clone(), budget()).unwrap();
+
+    // A heading predating the write limit fits once but takes 150 MiB in 200 cards.
+    let note = NoteId::from_bytes(rand16());
+    let title = "x".repeat(768 * 1024);
+    let (batch, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &scope,
+            LeaseEpoch::new(1).unwrap(),
+            owner.auth().principal(),
+            vec![SyntheticNoteSpec {
+                note_id: note.clone(),
+                parent_folder: Some(folder.clone()),
+                slug: "old".into(),
+                carrier: format!("# {title}\n"),
+                title,
+                doc_class: DocClass::UserDoc,
+                lifecycle: Lifecycle::Active,
+                fields: BTreeMap::new(),
+            }],
+        )
+        .await
+        .unwrap();
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root,
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    let engine = runtime.engine();
+    let cut = engine
+        .wait_for_projected(&scope, batch.last_seq, &budget())
+        .await
+        .unwrap();
+    let check_cut = async |phase: &str| {
+        let hidden = engine
+            .hydrate(reader.clone(), cut.clone(), vec![note.clone(); 200])
+            .await
+            .unwrap_or_else(|error| panic!("{phase}: hidden slots failed: {error:?}"));
+        assert_eq!(hidden.len(), 200, "{phase}");
+        assert!(hidden.iter().all(Option::is_none), "{phase}");
+        let visible = engine
+            .hydrate(owner.clone(), cut.clone(), vec![note.clone(); 200])
+            .await;
+        assert!(
+            matches!(
+                visible,
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == ValidationReason::BudgetExceeded
+            ),
+            "{phase}: visible repeats must exceed the card budget"
+        );
+    };
+    assert!(!engine.is_live_visible(&reader, &note).await.unwrap());
+    check_cut("current").await;
+
+    // The move grants live access but cannot grant access at the original cut.
+    let mut pause = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+    let mut request = mutation(
+        &owner,
+        MoveFolder {
+            folder,
+            new_parent: Some(project),
+        },
+    );
+    request.preconditions.revision = Some(revision);
+    let moved = store.move_folder(owner.clone(), request).await.unwrap();
+    let held = tokio::time::timeout(Duration::from_secs(5), pause.reached())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.last_seq, moved.receipt.seq());
+    assert!(engine.is_live_visible(&reader, &note).await.unwrap());
+    check_cut("lagging").await;
+
+    pause.resume_for_test().await.unwrap();
+    let current = engine
+        .wait_for_projected(&scope, held.last_seq, &budget())
+        .await
+        .unwrap();
+    check_cut("retained").await;
+    let one = engine.hydrate(reader, current, vec![note]).await.unwrap();
+    let card = one[0].as_ref().unwrap();
+    assert_eq!(card.path, "project/archive/old.md");
+    assert_eq!(card.title.len(), 768 * 1024);
+
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn hydrate_older_snapshot_checks_recorded_facts_and_schema_move_updates_fence() {
     use notarium_core::ports::MoveNote;
 
@@ -6216,18 +6333,30 @@ async fn continue_reads_fail_closed_when_admissions_permanently_closed() {
         .rows
         .next
         .expect("query_view Open must yield continuation cursor");
-    let bl_cursor = LinkReadPort::chat_backlinks_page(
+    let backlinks = LinkReadPort::chat_backlinks_page(
         engine.as_ref(),
         ctx_bl.clone(),
         target_note.note.clone(),
         CausalBasis::Await(AwaitWatermarks::default()),
         None,
-        PageLimit::new(1).unwrap(),
+        PageLimit::new(2).unwrap(),
     )
     .await
-    .unwrap()
-    .next
-    .expect("chat_backlinks_page Open must yield continuation cursor");
+    .unwrap();
+    // Each occurrence and both title fields must share one allocation per thread.
+    assert_eq!(backlinks.links.len(), 2);
+    let title = &backlinks.links[0].title;
+    assert_eq!(title.as_bytes(), b"Backlink Thread");
+    for link in &backlinks.links {
+        assert_eq!(link.thread.id, thread_id);
+        for field in [&link.title, &link.thread.title] {
+            assert_eq!(field.len(), title.len());
+            assert_eq!(field.as_ptr(), title.as_ptr());
+        }
+    }
+    let bl_cursor = backlinks
+        .next
+        .expect("chat_backlinks_page Open must yield continuation cursor");
 
     // Arm `AfterReadPayload` on all 3 Spaces so all 3 continuations pass pre-admission
     // and pause right before final delivery admission.

@@ -1125,7 +1125,7 @@ async fn oldest_prefix(
                             updated_seq: th.updated_seq,
                             tainted: thread_tainted,
                             taint_mask: thread_taint_mask,
-                            title: th.title.clone(),
+                            title: Arc::from(th.title.as_str()),
                             active_run: th.active_run_id.clone(),
                         };
                         let mut entries = Vec::with_capacity(retained.len());

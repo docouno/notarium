@@ -722,7 +722,7 @@ impl ProjectionEngine {
                                 row.clone(),
                                 ChatBacklink {
                                     thread: head.thread.clone(),
-                                    title: head.title.clone(),
+                                    title: Arc::clone(&head.title),
                                     entry: row.entry_seq,
                                 },
                                 head.taint_mask,

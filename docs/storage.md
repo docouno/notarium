@@ -118,10 +118,16 @@ The Rust `recent_activity` reader allows 128 MiB for titles and paths
 across the returned changes. The ordinary change log skips those strings.
 Each `ChangeRead::Seed` page shares a 128 MiB allowance for encoded revision
 metadata across visible notes and chat threads. The extra row used to detect
-another page is excluded. Card hydration checks the batch before retaining
-large historical titles and counts repeated positions in the result. Across
-pages in one structural read, titles, paths and previews share 128 MiB.
+another page is excluded. Across pages in one structural read, titles,
+paths and previews share 128 MiB. Visible cards count at each requested
+position. Missing and hidden cards leave empty slots. When the estimate
+for loading a page from the index exceeds the budget, the reader checks
+visibility at the same cut in Canonical before charging the result.
 Exceeding a budget returns `BudgetExceeded` without a partial result.
+
+The Rust `ChatThread`, `ProjectionChatHead` and `ChatBacklink` types
+share the thread title as an `Arc<str>`. Repeated references to the same
+thread in a batch can reuse the string. Stored titles remain UTF-8 strings.
 
 Search uses read-only carriers for paged seeds, complete-command increments,
 exact receipt revisions, and current authorized hydration. Chat search reads

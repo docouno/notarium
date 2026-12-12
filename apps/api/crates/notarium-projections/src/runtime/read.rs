@@ -3506,18 +3506,17 @@ impl StructuralReadPort for ProjectionEngine {
                             let mut cards = Vec::with_capacity(keys.len());
                             let mut remaining = MAX_BATCH_METADATA_BYTES;
                             for batch in keys.chunks(200) {
-                                append_cards(
-                                    &mut cards,
-                                    self.hydrate_cards_at(
-                                        &fast_staged,
-                                        &current,
-                                        batch,
-                                        &BTreeMap::new(),
-                                        None,
-                                    )
-                                    .await?,
-                                    &mut remaining,
-                                )?;
+                                let page = self.hydrate_cards_at(
+                                    &fast_staged, &current, batch, &BTreeMap::new(), None,
+                                ).await;
+                                // This estimate precedes admission. Canonical can
+                                // skip hidden titles before charging visible slots.
+                                if matches!(&page, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                                    if diagnostic.reason == ValidationReason::BudgetExceeded)
+                                {
+                                    return Ok(None);
+                                }
+                                append_cards(&mut cards, page?, &mut remaining)?;
                                 #[cfg(any(test, feature = "test-support"))]
                                 if cards.len() < keys.len() {
                                     pause_after_read_payload(&current, &fast_staged).await;
@@ -3557,29 +3556,30 @@ impl StructuralReadPort for ProjectionEngine {
                                     }
                                 }
                             }
-                            Ok::<_, PortError>(result)
+                            Ok::<_, PortError>(Some(result))
                         }
                         .await;
                         match hydrated {
-                            Ok(cards) => {
+                            Ok(None) => {}
+                            Ok(Some(cards)) => {
                                 staged.commit_staged_taint(&fast_staged);
                                 return Ok(cards);
                             }
                             Err(PortError::Domain(DomainError::ValidationFailed {
                                 diagnostic,
                             })) if diagnostic.reason == ValidationReason::CursorStale => {
-                                // Never fall back to canonical hydration if the snapshot cut
-                                // predates a hard-purge erasure fence.
-                                let permit =
-                                    self.await_admission(live.read(&staged.budget)).await?;
-                                if snapshot.projected_seq < permit.required_erasure_seq() {
-                                    return Err(stale());
-                                }
                             }
                             Err(error) => {
                                 staged.commit_staged_taint(&fast_staged);
                                 return Err(error);
                             }
+                        }
+                        // Never fall back to canonical hydration if the snapshot cut
+                        // predates a hard-purge erasure fence.
+                        let permit =
+                            self.await_admission(live.read(&staged.budget)).await?;
+                        if snapshot.projected_seq < permit.required_erasure_seq() {
+                            return Err(stale());
                         }
                     }
                     // The fallback reads the projected command cut. The current

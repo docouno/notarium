@@ -53,7 +53,7 @@ async fn setup(
         .await
         .unwrap()
         .value;
-    assert_eq!(created.title, "Conversation");
+    assert_eq!(created.title.as_ref(), "Conversation");
     assert_eq!(created.active_run, None);
     (scope, owner, thread)
 }

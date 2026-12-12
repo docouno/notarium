@@ -51,6 +51,9 @@ The detailed response allows 128 MiB of compact JSON for the entire
 appear. If the array exceeds the budget, the call fails with
 `BudgetExceeded`. Use a concise read to retrieve the original Markdown
 without expanding the rows.
+If the optional neighborhood query exceeds its own card budget, the
+response still includes the note and reports `links.status=incomplete`
+with an empty edge list.
 
 List cards and ability catalogs each have a 128 MiB budget for batched
 metadata. Cards count the encoded title, slug, tags, raw fields and view

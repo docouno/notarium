@@ -8598,6 +8598,7 @@ pub(crate) async fn hydrate_cards_impl(
     cut: SnapshotCut,
     notes: Vec<NoteId>,
     deadline: &super::common::CommandDeadline,
+    preload_bytes: usize,
 ) -> Result<(Vec<Option<NoteCard>>, notarium_core::auth::PendingTaint), PortError> {
     ctx.scope().check(&cut.scope)?;
     ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
@@ -8670,28 +8671,30 @@ pub(crate) async fn hydrate_cards_impl(
                             .await?;
                     // Keep the historical placement and card fields only. Schema
                     // observations and raw fields can dwarf the card itself.
-                    let mut input_remaining = MAX_BATCH_METADATA_BYTES;
-                    let historical_notes = crate::projection_read::map_notes_at_batch(
+                    let mut input_remaining = preload_bytes;
+                    let mut historical_notes = crate::projection_read::map_notes_at_batch(
                         tx,
                         &scope,
                         valid_cut,
                         &unfenced,
                         |revision| {
                             let meta = revision.metadata;
-                            charge_metadata(
-                                &mut input_remaining,
-                                meta.title.len() + meta.slug.len(),
-                            )?;
-                            Ok(CardRevision {
+                            // A speculative read cannot reject a page for a hidden title.
+                            let title_len = meta.title.len();
+                            let title = charge_metadata(&mut input_remaining, title_len)
+                                .is_ok()
+                                .then(|| Arc::new(meta.title));
+                            CardRevision {
                                 revision_id: revision.revision_id,
                                 parent_folder_id: meta.parent_folder_id,
                                 lifecycle: meta.lifecycle,
                                 doc_class: meta.doc_class,
                                 content_digest: meta.content_digest,
                                 byte_size: meta.byte_size,
-                                title: Arc::new(meta.title),
+                                title_len,
+                                title,
                                 slug: meta.slug,
-                            })
+                            }
                         },
                     )
                     .await?;
@@ -8734,7 +8737,7 @@ pub(crate) async fn hydrate_cards_impl(
                             Err(err) => return Err(err),
                         };
 
-                        let Some(nm) = historical_notes.get(&nid) else {
+                        let Some(nm) = historical_notes.get_mut(&nid) else {
                             out.push(None);
                             continue;
                         };
@@ -8796,12 +8799,26 @@ pub(crate) async fn hydrate_cards_impl(
                             format!("{}/{}.md", ancestors.folder_path, nm.slug)
                         };
                         // Count each visible slot, even when titles are shared until delivery.
-                        charge_metadata(&mut output_remaining, nm.title.len() + path.len())?;
+                        charge_metadata(&mut output_remaining, nm.title_len + path.len())?;
+                        // Re-read an uncached title once, after admission, at the same
+                        // snapshot. Repeated positions share it until delivery.
+                        let title = match &nm.title {
+                            Some(title) => Arc::clone(title),
+                            None => {
+                                let row =
+                                    crate::projection_read::note_at(tx, &scope, valid_cut, &nid)
+                                        .await?
+                                        .ok_or_else(|| {
+                                            DomainError::validation(ValidationReason::CursorStale)
+                                        })?;
+                                Arc::clone(nm.title.insert(Arc::new(row.metadata.title)))
+                            }
+                        };
                         out.push(Some((
                             nid,
                             SearchMetadataPlan {
                                 metadata: cmeta,
-                                title: Arc::clone(&nm.title),
+                                title,
                                 path,
                                 digest,
                                 doc_class: nm.doc_class,
@@ -9006,7 +9023,8 @@ struct CardRevision {
     doc_class: DocClass,
     content_digest: Option<ContentDigest>,
     byte_size: u64,
-    title: Arc<String>,
+    title_len: usize,
+    title: Option<Arc<String>>,
     slug: String,
 }
 

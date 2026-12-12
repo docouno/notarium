@@ -327,7 +327,7 @@ async fn exercise(store: &CanonicalStore) -> (HistoryScope, ProjectionChatEntryK
     assert_eq!(heads.len(), 2);
     assert_eq!(heads[1].thread.id, entry.thread);
     assert!(heads[1].thread.tainted);
-    assert_eq!(heads[1].title, "Projection chat");
+    assert_eq!(heads[1].title.as_ref(), "Projection chat");
     let changes = store
         .read_projection_chat_changes_page(
             &projection(),

@@ -23,7 +23,10 @@ use notarium_core::{
     ports::{ChatThread, MaintenanceContext, PageLimit, ServicePurpose},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
 
 const REF_INSERT_CHUNK: usize = 100;
 
@@ -81,7 +84,7 @@ macro_rules! chat_fetch_scalar {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectionChatHead {
     pub thread: ChatThread,
-    pub title: String,
+    pub title: Arc<str>,
     pub taint_mask: u32,
 }
 
@@ -98,8 +101,9 @@ impl ProjectionChatHead {
             .unwrap_or(0);
         let taint_mask =
             crate::chats::merge_thread_taint_mask(live_mask, meta.taint_mask, meta.tainted);
+        let title: Arc<str> = meta.title.into();
         Self {
-            title: meta.title.clone(),
+            title: Arc::clone(&title),
             taint_mask,
             thread: ChatThread {
                 id: meta.thread_id,
@@ -107,7 +111,7 @@ impl ProjectionChatHead {
                 kind: meta.kind,
                 owner: meta.owner_id,
                 project_folder: meta.project_folder_id,
-                title: meta.title,
+                title,
                 // Historical revisions contain no transient run claim.
                 active_run: None,
                 head: meta.head_leaf_seq,

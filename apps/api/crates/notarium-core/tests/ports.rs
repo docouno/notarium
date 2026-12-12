@@ -363,7 +363,7 @@ fn paginated_seed_and_jobs_preserve_their_own_identity_types_and_cut() {
                     kind: ChatThreadKind::Personal,
                     owner: PrincipalId::from_bytes([1; 16]),
                     project_folder: None,
-                    title: String::new(),
+                    title: "".into(),
                     active_run: None,
                     head: ThreadEntrySeq::ZERO,
                     revision: RevisionId::from_bytes([n; 16]),

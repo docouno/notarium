@@ -611,7 +611,8 @@ fn optional_projection(error: &PortError) -> bool {
             error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
                 if matches!(
                     diagnostic.reason,
-                    ValidationReason::NotReady
+                    ValidationReason::BudgetExceeded
+                        | ValidationReason::NotReady
                         | ValidationReason::CursorStale
                         | ValidationReason::GenerationMismatch
                 )
@@ -664,4 +665,14 @@ fn get_note_view_budget_counts_repeated_rows_and_escaped_groups_across_blocks() 
         format!("Reading list\n[nota view] {first}\n\n[nota view] {second}\n")
     );
     assert_eq!(views, [first, second]);
+}
+
+#[test]
+fn get_note_budget_overflow_is_optional_only_for_links() {
+    let overflow = invalid(ValidationReason::BudgetExceeded);
+    assert!(optional_projection(&overflow));
+    assert_eq!(view_error_status(&overflow), None);
+    assert!(!optional_projection(&invalid(
+        ValidationReason::SourceMismatch
+    )));
 }

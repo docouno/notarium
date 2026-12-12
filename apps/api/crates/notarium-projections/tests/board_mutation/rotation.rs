@@ -1059,7 +1059,7 @@ async fn exercise_split_backlinks(
     assert_eq!(page.links[0].thread.space, source_owner.scope().space_id);
     assert_eq!(page.links[0].thread.id, thread);
     assert_eq!(page.links[0].entry, appended.value.seq);
-    assert_eq!(page.links[0].title, "Cross-owner source");
+    assert_eq!(page.links[0].title.as_ref(), "Cross-owner source");
     assert!(page.next.is_none());
 
     {

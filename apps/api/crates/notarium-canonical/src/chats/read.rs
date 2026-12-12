@@ -110,7 +110,7 @@ fn authorize_chat_thread_header(
             updated_seq: thread.updated_seq,
             tainted: taint_mask != 0,
             taint_mask,
-            title: thread.title,
+            title: thread.title.into(),
             active_run: thread.active_run_id,
         },
         taint,

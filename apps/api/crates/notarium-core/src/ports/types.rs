@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    sync::Arc,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -490,7 +491,7 @@ pub struct ChatThread {
     pub kind: ChatThreadKind,
     pub owner: PrincipalId,
     pub project_folder: Option<FolderId>,
-    pub title: String,
+    pub title: Arc<str>,
     pub head: ThreadEntrySeq,
     pub revision: RevisionId,
     pub updated_seq: SpaceSeq,
@@ -1646,7 +1647,7 @@ pub struct NoteLinkPage {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChatBacklink {
     pub thread: ChatThread,
-    pub title: String,
+    pub title: Arc<str>,
     pub entry: ThreadEntrySeq,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]

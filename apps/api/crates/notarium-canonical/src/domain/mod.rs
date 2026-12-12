@@ -420,7 +420,14 @@ impl CanonicalStore {
         let deadline = common::CommandDeadline::start(&budget, "hydrate_cards");
         let (cards, taint) = deadline
             .prepare(&budget, || {
-                notes::hydrate_cards_impl(self, ctx, cut, notes, &deadline)
+                notes::hydrate_cards_impl(
+                    self,
+                    ctx,
+                    cut,
+                    notes,
+                    &deadline,
+                    notarium_core::document::MAX_BATCH_METADATA_BYTES,
+                )
             })
             .await?;
         taint.commit(&auth);

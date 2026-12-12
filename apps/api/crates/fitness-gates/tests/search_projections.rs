@@ -1215,13 +1215,18 @@ async fn published_semantic_query(
                 maintenance_ctx(ServicePurpose::Search).budget,
             )
             .unwrap();
+            let started = std::time::Instant::now();
             let result = search.search(ctx, query.clone()).await.unwrap();
             match result.degraded {
                 Some(notarium_core::ports::SearchDegradation::EmbeddingsPending) => {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 None => return result,
-                other => panic!("unexpected remote search degradation: {other:?}"),
+                other => panic!(
+                    "unexpected remote search degradation for {} after {:?}: {other:?}",
+                    query.text,
+                    started.elapsed(),
+                ),
             }
         }
     })

@@ -254,7 +254,10 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     assert_eq!(allowed_links.links.len(), 1);
     assert_eq!(allowed_links.links[0].thread.id, thread);
     assert_eq!(allowed_links.links[0].entry, appended.value.seq);
-    assert_eq!(allowed_links.links[0].title, "Private backlink source");
+    assert_eq!(
+        allowed_links.links[0].title.as_ref(),
+        "Private backlink source"
+    );
     let latest = || CausalBasis::Await(AwaitWatermarks::default());
     let invisible = engine
         .chat_backlinks_page(

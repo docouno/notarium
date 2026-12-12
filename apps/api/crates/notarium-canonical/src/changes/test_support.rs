@@ -1388,9 +1388,48 @@ async fn seed_metadata_budget_counts_only_visible_page_items_across_phases() {
     let (last, taint) = read(1, Some(first.next.unwrap().after)).await.unwrap();
     taint.discard();
     assert_eq!(last.threads[0].id, ChatThreadId::from_bytes([2; 16]));
-    assert_eq!(last.threads[0].title, "t".repeat(4096));
+    assert_eq!(last.threads[0].title.as_ref(), "t".repeat(4096));
     assert!(last.next.is_none());
     let mixed = read(2, None).await;
+
+    // An empty speculative title cache must not change the result of reading
+    // the same note at the seed cut, whether it is visible or not.
+    let cut = notarium_core::model::SnapshotCut {
+        scope: scope.clone(),
+        generation: notarium_core::ids::ProjectionGeneration::new(1).unwrap(),
+        projected_seq: first.cutoff.after,
+        canonical_seq: first.cutoff.after,
+    };
+    let mut grants = ctx.auth().spaces().clone();
+    grants
+        .get_mut(&scope.space_id)
+        .unwrap()
+        .read_classes
+        .remove(&DocClass::UserDoc);
+    let restricted = EngineAuthContext::for_human(VerifiedHuman::attest(
+        ctx.auth().principal().clone(),
+        GrantId::from_bytes([7; 16]),
+        grants,
+        false,
+    ));
+    let limited = SpaceContext::new(restricted, scope.clone(), ctx.budget.clone()).unwrap();
+    for (reader, expected) in [(limited, None), (ctx.clone(), Some(title.as_str()))] {
+        let (cards, taint) = crate::domain::notes::hydrate_cards_impl(
+            &store,
+            reader,
+            cut.clone(),
+            vec![NoteId::from_bytes(id); 2],
+            &deadline,
+            0,
+        )
+        .await
+        .unwrap();
+        taint.discard();
+        assert_eq!(cards.len(), 2);
+        for card in cards {
+            assert_eq!(card.as_ref().map(|c| c.title.as_str()), expected);
+        }
+    }
     runtime.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&path);
     assert!(
