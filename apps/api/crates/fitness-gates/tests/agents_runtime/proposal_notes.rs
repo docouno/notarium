@@ -67,6 +67,18 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
         .find(|item| item.space.id == scope.space_id)
         .unwrap();
     let project = format!("{}/proposal-corpus", space.slug);
+    let invalid = call(
+        fixture,
+        owner,
+        62,
+        "create_note",
+        json!({"project":project, "fileName":"Draft.md ", "body":"Trailing space."}),
+    )
+    .await
+    .err()
+    .expect("an explicit filename cannot end with a space");
+    assert_eq!(invalid.code(), "validation_failed");
+
     let path = "drafts/nested";
     let destination = || {
         fixture.canonical.resolve_folder_path(
@@ -99,7 +111,7 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
                 "links":[{"relation":"related", "toTitle":"Conflicting draft"}]},
             {"title":"Conflicting draft", "fileName":"approved-draft", "body":"Conflicting content.", "path":path},
             {"title":"Sibling draft", "body":"Shares a newly materialized prefix.", "path":"drafts/sibling"},
-            {"title":"Companion draft", "body":"Shares the full destination.\n\n```text\nOpen fence.\n", "path":path},
+            {"title":"Companion draft", "fileName":" Companion.MD", "body":"Shares the full destination.\n\n```text\nOpen fence.\n", "path":path},
         ],
     })).await;
     assert!(destination().await.unwrap().is_none());
@@ -108,7 +120,9 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
         .preview_proposed_diff(owner.clone(), create.clone())
         .await
         .unwrap();
-    let draft = &review.change.as_ref().unwrap()["notes"][0];
+    let notes = &review.change.as_ref().unwrap()["notes"];
+    assert_eq!(notes[3]["fileName"], " Companion.md");
+    let draft = &notes[0];
     assert_eq!(
         draft["destination"]["folderPath"],
         "proposal-corpus/drafts/nested"
@@ -175,6 +189,10 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
     )
     .await
     .unwrap();
+    assert_eq!(
+        after.structured_content["path"],
+        "proposal-corpus/drafts/nested/ Companion.md"
+    );
     assert_eq!(
         after.structured_content["versionToken"],
         source["versionToken"]
@@ -414,7 +432,8 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
     let batch_args = json!({
         "project": project,
         "notes": [
-            {"title": "Lost ack direct note", "body": "Persisted before ack dropped."}
+            {"title": "Lost ack direct note", "body": "Persisted before ack dropped."},
+            {"fileName": "batch.md\n", "body": "Invalid filename."}
         ],
     });
     fixture.projections.lose_note_create_acks(1);
@@ -433,7 +452,9 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
     let replayed_direct = call(fixture, owner, 71, "create_notes", batch_args)
         .await
         .expect("replaying create_notes with the same key must recover the committed note");
-    let direct_item = &replayed_direct.structured_content["results"][0];
+    let direct_results = &replayed_direct.structured_content["results"];
+    assert_eq!(direct_results[1]["error"], "validation_failed");
+    let direct_item = &direct_results[0];
     assert_eq!(direct_item["ok"], true);
     let direct_note_id = NoteId::parse(direct_item["noteId"].as_str().unwrap()).unwrap();
     let direct_snapshot = fixture

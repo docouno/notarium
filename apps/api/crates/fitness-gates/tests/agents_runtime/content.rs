@@ -140,6 +140,27 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
     assert!(recalled.structured_content["tokens"].as_u64().unwrap() <= 200);
     assert_eq!(recalled.structured_content["truncated"], true);
 
+    // The string fits the tool's character limit but cannot fit a YAML
+    // block even on its own. Reject it before resolving the note.
+    let missing = NoteId::from_bytes([254; 16]);
+    let view_key = notarium_core::ids::ViewKey::from_bytes([254; 16]);
+    let oversized = call(
+        fixture,
+        account,
+        170,
+        "edit_note",
+        json!({
+            "ref": missing, "view": {
+                "viewRef": format!("{missing}:{view_key}"),
+                "common": {"set": {"group_by": "界".repeat(350_000)}}
+            }
+        }),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(oversized.code(), "validation_failed");
+
     let rejected = call(fixture, account, 143, "edit_note", json!({
         "ref":note, "operation":"replace", "content":"# Replaced\n", "versionToken":payload["versionToken"],
     })).await.err().unwrap();

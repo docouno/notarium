@@ -321,7 +321,7 @@ async fn run_blob_io_with_budget<T>(
 }
 
 /// Hard upper bound on any single decompressed canonical blob payload (64 MiB).
-pub const MAX_BLOB_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_BLOB_DECODE_BYTES: u64 = notarium_core::document::MAX_BLOB_BYTES as u64;
 
 /// Bounded Zstd decompression + exact raw length + full BLAKE3 integrity check.
 pub fn decode_zstd_verified(

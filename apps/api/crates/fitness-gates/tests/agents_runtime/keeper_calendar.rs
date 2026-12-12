@@ -860,11 +860,105 @@ fn scheduler_context() -> MaintenanceContext {
     }
 }
 
+#[tokio::test]
+async fn sqlite_keeper_tick_skips_repeated_schedule() {
+    let _fixture = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(repeated_schedule(false)).await;
+}
+
+#[tokio::test]
+async fn postgres_keeper_tick_skips_repeated_schedule() {
+    let _fixture = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(repeated_schedule(true)).await;
+}
+
+async fn repeated_schedule(postgres: bool) {
+    let fixture = RuntimeFixture::open_named(postgres, "keeper_scan").await;
+    let space = fixture.personal_scope().await.scope().space_id.clone();
+    let approval = fixture
+        .control
+        .schedule_ability_candidate(
+            fixture.human.clone(),
+            ScheduleAbilitySelection {
+                space: space.clone(),
+                project: None,
+                role: AbilityIdentity::System {
+                    name: "research".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let due = Timestamp::parse("2026-12-01T12:00:00Z").unwrap();
+    let cut = Timestamp::parse("2026-12-01T12:01:00Z").unwrap();
+    let clock = fixture.storage.clock.clone();
+    clock.0.store(due.unix_seconds() * 1000, Ordering::SeqCst);
+    let definition = ScheduleDefinition {
+        space,
+        project: None,
+        title: "Paged schedule".into(),
+        init_prompt: "Review.".into(),
+        cron: "0 * * * * * *".into(),
+        timezone: "UTC".into(),
+        approved_role: approval.approved_role,
+        limits: RunLimits::default(),
+    };
+    for tag in 1..=65 {
+        let input = CreateSchedule {
+            id: ScheduleId::from_bytes([tag; 16]),
+            definition: definition.clone(),
+            approved_skills: approval.approved_skills.clone(),
+            next_slot: due,
+            paused: false,
+        };
+        create(&fixture, tag, input).await;
+    }
+
+    // Only the first schedule is ours. Hold the other workers until its lease
+    // drops, so page two sees its new slot at the inclusive scan cutoff.
+    let first = ScheduleId::from_bytes([1; 16]);
+    clock.0.store(cut.unix_seconds() * 1000, Ordering::SeqCst);
+    let mut authority = SharedAuthority::new(fixture.revocations.clone());
+    authority.step = Some(ClockStep {
+        first: first.clone(),
+        clock,
+        restored: Cancellation::default(),
+    });
+    let scheduler = KeeperScheduler::new_clustered(
+        fixture.registry.clone(),
+        fixture.revocations.clone(),
+        Arc::new(authority),
+    );
+    // No provider is needed. The durable claim advances the calendar.
+    for expected in [due, cut] {
+        let summary = timeout(Duration::from_secs(10), scheduler.tick(cut))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((summary.claimed, summary.deferred), (1, 64), "{summary:?}");
+        let runs = schedule_runs(&fixture, &first).await;
+        assert!(runs.iter().any(|run| run.slot == expected));
+        if expected == due {
+            assert_eq!(runs[0].reserved_next_slot, Some(cut));
+        }
+    }
+    drop(scheduler);
+    fixture.close().await;
+}
+
+#[derive(Clone)]
+struct ClockStep {
+    first: ScheduleId,
+    clock: Arc<support::Clock>,
+    restored: Cancellation,
+}
+
 type SharedSlots = Arc<Mutex<BTreeSet<ScheduleId>>>;
 
 struct SharedAuthority {
     revocations: Arc<RevocationHub>,
     slots: SharedSlots,
+    step: Option<ClockStep>,
 }
 
 impl SharedAuthority {
@@ -872,6 +966,7 @@ impl SharedAuthority {
         Self {
             revocations,
             slots: SharedSlots::default(),
+            step: None,
         }
     }
 
@@ -879,6 +974,7 @@ impl SharedAuthority {
         self.slots.lock().unwrap().insert(id.clone()).then(|| {
             Box::new(SharedSlot {
                 slots: self.slots.clone(),
+                step: self.step.clone(),
                 id,
             }) as Box<dyn RevocationLease>
         })
@@ -887,12 +983,19 @@ impl SharedAuthority {
 
 struct SharedSlot {
     slots: SharedSlots,
+    step: Option<ClockStep>,
     id: ScheduleId,
 }
 
 impl Drop for SharedSlot {
     fn drop(&mut self) {
         self.slots.lock().unwrap().remove(&self.id);
+        if let Some(step) = &self.step
+            && !step.restored.is_cancelled()
+        {
+            step.clock.0.fetch_add(1, Ordering::SeqCst);
+            step.restored.cancel();
+        }
     }
 }
 
@@ -909,7 +1012,18 @@ impl ClusterKeeperAuthority for SharedAuthority {
         slot: KeeperSlot,
         _ownership_lost: Cancellation,
     ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        Box::pin(async move { Ok(self.reserve(slot.schedule)) })
+        Box::pin(async move {
+            if let Some(step) = &self.step {
+                if slot.schedule != step.first {
+                    step.restored.cancelled().await;
+                    return Ok(None);
+                }
+                if !step.restored.is_cancelled() {
+                    step.clock.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            Ok(self.reserve(slot.schedule))
+        })
     }
 
     fn fence_orphan(

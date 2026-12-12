@@ -292,11 +292,7 @@ pub fn replace_section(
     } else {
         continuation_prefix(source, selected.heading_span.start())?
     };
-    let mut text = String::new();
-    for line in crate::lines::with_endings(replacement) {
-        text.push_str(&prefix);
-        text.push_str(line);
-    }
+    let mut text = crate::lines::prefixed(replacement, &prefix, true, MAX_BLOB_BYTES)?;
     if !text.is_empty() && !source[..selected.section_span.start()].ends_with(['\r', '\n']) {
         // An EOF heading may have no terminal line break. Inserting its body
         // still needs a separator, even though the original section was empty.

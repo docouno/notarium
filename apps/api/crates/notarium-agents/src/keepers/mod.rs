@@ -333,6 +333,9 @@ impl KeeperScheduler {
         jobs: &mut JoinSet<Result<SlotAttempt, PortError>>,
         summary: &mut TickSummary,
     ) -> Result<(), PortError> {
+        // Pages share a cutoff, but read live rows. A backward clock step
+        // during a claim can advance that schedule within the same cutoff.
+        let mut seen = BTreeSet::new();
         let mut continuation = None;
         while !cancellation.is_cancelled() {
             let page = self
@@ -350,6 +353,9 @@ impl KeeperScheduler {
                 )
                 .await?;
             for schedule in page.items {
+                if !seen.insert(schedule.id.clone()) {
+                    continue;
+                }
                 if jobs.len() >= MAX_CONCURRENT_KEEPERS
                     && let Some(result) = jobs.join_next().await
                 {

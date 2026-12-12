@@ -9,7 +9,7 @@ use crate::{
 use notarium_core::{
     DomainError, DomainResult,
     classes::{DocClass, authorize_field_key},
-    document::{ViewBlock, ViewState},
+    document::{MAX_BLOB_BYTES, ViewBlock, ViewState},
     error::{Diagnostic, ValidationReason},
     ids::{NoteId, ViewKey},
     patch::{CarrierEditOrigin, CarrierPatchPlan},
@@ -43,6 +43,7 @@ impl ViewBlockPatch {
         {
             return Err(invalid_view());
         }
+        let mut text_bytes = 0usize;
         for group in [&self.source, &self.common, &self.options] {
             let mut seen = BTreeSet::new();
             for edit in group {
@@ -50,12 +51,30 @@ impl ViewBlockPatch {
                 if edit.key().is_empty() || !seen.insert(edit.key()) {
                     return Err(invalid_view());
                 }
-                if let FieldEdit::Set { value, .. } = edit {
+                if let FieldEdit::Set { key, value } = edit {
                     value.validate_keys()?;
+                    text_bytes += key.len() + literal_bytes(value);
+                    if text_bytes > yaml::MAX_YAML_BYTES {
+                        return Err(DomainError::validation(ValidationReason::InvalidYaml));
+                    }
                 }
             }
         }
         spec::validate_patch(self)
+    }
+}
+
+// Only count text supplied by set operations. Actual YAML size also
+// depends on quoting, indentation and the fields inherited from the note.
+fn literal_bytes(value: &YamlValue) -> usize {
+    match value {
+        YamlValue::String(text) => text.len(),
+        YamlValue::Sequence(items) => items.iter().map(literal_bytes).sum(),
+        YamlValue::Mapping(fields) => fields
+            .iter()
+            .map(|(key, value)| key.len() + literal_bytes(value))
+            .sum(),
+        _ => 0,
     }
 }
 
@@ -133,6 +152,7 @@ pub fn patch_view_block(
     spec::validate_view_config(&expected_value, &view.key, schema)?;
 
     let eol = crate::lines::detect_eol(target.span.slice(source)?);
+    let mut remaining = MAX_BLOB_BYTES;
     let physical = frontmatter::edit_nested_mapping(
         &fence.text,
         &edits.common,
@@ -141,7 +161,8 @@ pub fn patch_view_block(
     )?
     .into_iter()
     .map(|(span, text)| {
-        let (span, replacement) = map_view_edit(fence, span, &text.replace('\n', eol))?;
+        let (span, replacement) = map_view_edit(fence, span, &text.replace('\n', eol), remaining)?;
+        remaining -= replacement.len();
         Ok((CarrierEditOrigin::Body, span, replacement))
     })
     .collect::<DomainResult<Vec<_>>>()?;
@@ -188,31 +209,31 @@ fn apply_fields(fields: &mut BTreeMap<String, YamlValue>, edits: &[FieldEdit]) {
     }
 }
 
+// Markdown emits disjoint fragments in source order. A synthesized byte may
+// leave a gap, so the first fragment ending after the byte must also cover it.
+// Return the physical byte offset and the exclusive logical fragment end.
+fn mapped_byte(fence: &FencedBlock, byte: usize) -> DomainResult<(usize, usize)> {
+    let index = fence.lines.partition_point(|(span, _)| span.end() <= byte);
+    let (logical, physical) = fence
+        .lines
+        .get(index)
+        .filter(|(span, _)| span.start() <= byte)
+        .ok_or_else(invalid_view)?;
+    Ok((physical.start() + (byte - logical.start()), logical.end()))
+}
+
 fn map_view_edit(
     fence: &FencedBlock,
     span: ByteSpan,
     replacement: &str,
+    budget: usize,
 ) -> DomainResult<(ByteSpan, String)> {
     if span.is_empty() {
-        return map_insertion(fence, span, replacement);
+        return map_insertion(fence, span, replacement, budget);
     }
-    let start = fence
-        .lines
-        .iter()
-        .find(|(logical, _)| (logical.start()..logical.end()).contains(&span.start()))
-        .map(|(logical, physical)| physical.start() + span.start() - logical.start())
-        .ok_or_else(invalid_view)?;
-    let (end_logical_end, mut end) = fence
-        .lines
-        .iter()
-        .find(|(logical, _)| (logical.start() + 1..=logical.end()).contains(&span.end()))
-        .map(|(logical, physical)| {
-            (
-                logical.end(),
-                physical.start() + span.end() - logical.start(),
-            )
-        })
-        .ok_or_else(invalid_view)?;
+    let (start, _) = mapped_byte(fence, span.start())?;
+    let (last, end_logical_end) = mapped_byte(fence, span.end() - 1)?;
+    let mut end = last + 1;
     if !fence.continuation_prefix.is_empty()
         && span.end() == end_logical_end
         && !replacement.ends_with(['\r', '\n'])
@@ -221,16 +242,17 @@ fn map_view_edit(
     {
         end -= eol.len();
     }
-    let mut mapped = String::new();
-    for (index, line) in crate::lines::with_endings(replacement).enumerate() {
-        if index > 0 {
-            mapped.push_str(&fence.continuation_prefix);
-        }
-        mapped.push_str(line);
-    }
-    if replacement.ends_with(['\r', '\n']) && span.end() < end_logical_end {
-        mapped.push_str(&fence.continuation_prefix);
-    }
+    let prefix = &fence.continuation_prefix;
+    let suffix = if replacement.ends_with(['\r', '\n']) && span.end() < end_logical_end {
+        prefix.as_str()
+    } else {
+        ""
+    };
+    let available = budget
+        .checked_sub(suffix.len())
+        .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
+    let mut mapped = crate::lines::prefixed(replacement, prefix, false, available)?;
+    mapped.push_str(suffix);
     Ok((ByteSpan::new(start, end)?, mapped))
 }
 fn diagnostic(reason: ValidationReason) -> Diagnostic {
@@ -362,7 +384,7 @@ pub fn analyze(
                     .into_iter()
                     .map(|(span, text)| {
                         let (physical, text) =
-                            map_insertion(fence, span, &text.replace('\n', eol))?;
+                            map_insertion(fence, span, &text.replace('\n', eol), MAX_BLOB_BYTES)?;
                         Ok((CarrierEditOrigin::Body, physical, text))
                     })
                     .collect::<DomainResult<Vec<_>>>()
@@ -437,80 +459,34 @@ fn map_insertion(
     fence: &FencedBlock,
     span: ByteSpan,
     text: &str,
+    budget: usize,
 ) -> DomainResult<(ByteSpan, String)> {
-    use notarium_core::{DomainError, error::ValidationReason};
     if !span.is_empty() {
-        return Err(DomainError::validation(ValidationReason::InvalidView));
+        return Err(invalid_view());
     }
     let position = span.start();
-    // Within content, anchor to the character on the right of the insertion.
-    // A gap between fragments contains a physical quote/list prefix which must
-    // stay before the inserted inline YAML, never in the middle of its value.
-    if position < fence.text.len() {
-        if text.contains(['\r', '\n']) {
-            if position > 0 && fence.text[..position].ends_with(['\r', '\n']) {
-                if !text.ends_with(['\r', '\n']) {
-                    return Err(DomainError::validation(ValidationReason::InvalidView));
-                }
-                for (logical, physical) in &fence.lines {
-                    if position == logical.end() {
-                        let offset = physical.end();
-                        let replacement = crate::lines::with_endings(text)
-                            .map(|line| format!("{}{line}", fence.continuation_prefix))
-                            .collect();
-                        return Ok((ByteSpan::new(offset, offset)?, replacement));
-                    }
-                }
-                return Err(DomainError::validation(ValidationReason::InvalidView));
-            }
-            if text.ends_with(['\r', '\n']) {
-                return Err(DomainError::validation(ValidationReason::InvalidView));
-            }
-            for (logical, physical) in &fence.lines {
-                if position >= logical.start() && position < logical.end() {
-                    let offset = physical.start() + position - logical.start();
-                    let mut replacement = String::new();
-                    for (index, line) in crate::lines::with_endings(text).enumerate() {
-                        if index > 0 {
-                            replacement.push_str(&fence.continuation_prefix);
-                        }
-                        replacement.push_str(line);
-                    }
-                    return Ok((ByteSpan::new(offset, offset)?, replacement));
-                }
-            }
-            return Err(DomainError::validation(ValidationReason::InvalidView));
-        }
-        for (logical, physical) in &fence.lines {
-            if position >= logical.start() && position < logical.end() {
-                let offset = physical.start() + position - logical.start();
-                return Ok((ByteSpan::new(offset, offset)?, text.to_owned()));
-            }
-        }
-        return Err(DomainError::validation(ValidationReason::InvalidView));
+    let before = fence.text.get(..position).ok_or_else(invalid_view)?;
+    let at_end = position == fence.text.len();
+    let after_break = before.ends_with(['\r', '\n']);
+    let multiline = text.contains(['\r', '\n']);
+    if !at_end && multiline && after_break != text.ends_with(['\r', '\n']) {
+        return Err(invalid_view());
     }
-    for (logical, physical) in &fence.lines {
-        if position == logical.end() {
-            let offset = physical.start() + position - logical.start();
-            let is_line_start = position == 0 || fence.text[..position].ends_with(['\r', '\n']);
-            let mut replacement = String::new();
-            for (index, line) in crate::lines::with_endings(text).enumerate() {
-                if is_line_start || index > 0 {
-                    replacement.push_str(&fence.continuation_prefix);
-                }
-                replacement.push_str(line);
-            }
-            return Ok((ByteSpan::new(offset, offset)?, replacement));
+    // Complete lines go before the next physical container prefix. Inline
+    // edits stay to its right, anchored to the next writable byte.
+    let (offset, prefix_first) = if fence.text.is_empty() {
+        (fence.closing_start, true)
+    } else if at_end || after_break && multiline {
+        let (last, fragment_end) = mapped_byte(fence, position - 1)?;
+        if fragment_end != position {
+            return Err(invalid_view());
         }
-    }
-    // An empty closed block has no content lines; insert before the closing prefix.
-    if !fence.text.is_empty() || position != 0 {
-        return Err(DomainError::validation(ValidationReason::InvalidView));
-    }
-    let offset = fence.closing_start;
-    let replacement = crate::lines::with_endings(text)
-        .map(|line| format!("{}{line}", fence.continuation_prefix))
-        .collect();
+        (last + 1, after_break)
+    } else {
+        (mapped_byte(fence, position)?.0, false)
+    };
+    let replacement =
+        crate::lines::prefixed(text, &fence.continuation_prefix, prefix_first, budget)?;
     Ok((ByteSpan::new(offset, offset)?, replacement))
 }
 
@@ -762,6 +738,67 @@ mod tests {
         );
         let no_folder = source.replace("  folder: tasks\n", "");
         assert!(patch_view_block(&no_folder, DocClass::UserDoc, &view, &patch, &schema).is_err());
+    }
+
+    #[test]
+    fn view_fragments_preserve_quote_prefixes_across_many_edits() {
+        use super::{DocClass, NoteId, ViewBlockPatch, ViewRef, patch, patch_view_block};
+
+        let view = ViewRef {
+            note: NoteId::from_bytes([6; 16]),
+            key: ViewKey::from_bytes([7; 16]),
+        };
+        let edits = ViewBlockPatch {
+            common: vec![remove("widgets")],
+            ..Default::default()
+        };
+        let schema = std::collections::BTreeMap::new();
+        let header = format!("> ```nota\n> id: {}\n> type: table\n", view.key);
+        let items = ">   - 📝\n".repeat(257);
+        let blank = ">    \n".repeat(257);
+        for eol in ["\n", "\r\n"] {
+            let source = format!("{header}> widgets:\n{items}> ```\n").replace('\n', eol);
+            let expected = format!("{header}> \n{blank}> ```\n").replace('\n', eol);
+            let plan =
+                patch_view_block(&source, DocClass::UserDoc, &view, &edits, &schema).unwrap();
+            assert_eq!(patch::apply(&source, &plan).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn view_fragments_distinguish_inline_and_line_insertions_at_gaps() {
+        use super::{ByteSpan, invalid_view};
+        let map_view_edit = |fence: &super::FencedBlock, span, text: &str| {
+            super::map_view_edit(fence, span, text, 256)
+        };
+
+        let source = "> ```nota\n> a\n> b\n> c\n> ```\n";
+        let span = |start, end| ByteSpan::new(start, end).unwrap();
+        let mut parsed = crate::markdown::analyze(source, span(0, source.len())).unwrap();
+        let fence = &mut parsed.fences[0];
+        let prefix = source.find("> b").unwrap();
+        let inline = prefix + 2;
+        let boundary = span(2, 2);
+        assert_eq!(
+            map_view_edit(fence, boundary, "x"),
+            Ok((span(inline, inline), "x".into()))
+        );
+        assert_eq!(
+            map_view_edit(fence, boundary, "x\n"),
+            Ok((span(prefix, prefix), "> x\n".into()))
+        );
+        assert_eq!(
+            super::map_view_edit(fence, boundary, "x\n", 3),
+            Err(super::DomainError::validation(
+                super::ValidationReason::InvalidRange
+            ))
+        );
+        // Model a synthesized, unwritable middle fragment.
+        fence.lines.remove(1);
+        for gap in [boundary, span(2, 3), span(0, 3)] {
+            assert_eq!(map_view_edit(fence, gap, "x"), Err(invalid_view()));
+        }
+        assert!(map_view_edit(fence, boundary, "x\n").is_ok());
     }
 
     #[test]

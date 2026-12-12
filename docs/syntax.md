@@ -4,6 +4,9 @@
 It performs no filesystem, database or network I/O. Carrier bytes outside
 explicitly authorized edits remain exact. Storage and live-room owners apply
 these plans within their own atomic admission/commit protocols.
+Patch application checks the final size against the 64 MiB uncompressed
+blob limit before allocating the output. Section and view edits also
+budget repeated quote and list prefixes before expanding them.
 
 ## Units, origins and live editing
 
@@ -97,7 +100,10 @@ Explicit structured view commands may reject an invalid requested configuration
 atomically. Authentication, protected metadata and encrypted-carrier checks
 remain strict.
 
-`patch_view_block` addresses a ready block by its stable view key. It can
+`patch_view_block` addresses a ready block by its stable view key. Before
+lookup, the keys and string values supplied in `set` operations must fit
+the 1 MiB YAML budget. The final size depends on the existing block and
+its formatting. The command can
 edit source fields, common view fields and options (preserving sibling keys
 and comments inside `source:` and `options:` mappings) and validates the
 resulting `nota` view specification via `notarium_syntax::nota::spec` against

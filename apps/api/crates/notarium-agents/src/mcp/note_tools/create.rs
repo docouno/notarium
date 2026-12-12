@@ -329,8 +329,7 @@ fn draft_metadata(
     }
     let slug = if folder_page {
         "index".to_owned()
-    } else if let Some(raw) = &draft.file_name {
-        let name = raw.trim();
+    } else if let Some(name) = draft.file_name.as_deref() {
         name.rsplit_once('.')
             .filter(|(_, ext)| ext.eq_ignore_ascii_case("md"))
             .map_or(name, |(stem, _)| stem)

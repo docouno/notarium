@@ -337,7 +337,9 @@ fence their runtime chat and corpus writes with `AgentRuntimeWrite`.
 `ScheduledRun` credential. Applications drive `poll` with their clock and
 cancellation token. Polling admits newly due schedules while earlier runs are
 active, up to the shared worker limit. `tick(now)` waits for the runs from one
-due scan. Each slot has one winner. When the provider truncates or filters a
+due scan. Each scan admits a schedule at most once, even if a clock change
+makes its next slot visible on a later page. Each slot has one winner.
+When the provider truncates or filters a
 reply, the log retains the partial model text and its interruption reason, and
 the receipt records failure.
 Reconciliation records expired unfinished runs as `Unknown` after ownership

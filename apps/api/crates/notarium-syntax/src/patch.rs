@@ -131,8 +131,8 @@ fn check_disjoint(
     Ok(())
 }
 pub fn apply(source: &str, plan: &CarrierPatchPlan) -> DomainResult<String> {
-    validate(source, plan)?;
-    let mut result = String::new();
+    let bytes = validate(source, plan)?;
+    let mut result = String::with_capacity(bytes);
     let mut cursor = 0;
     for edit in &plan.edits {
         result.push_str(&source[cursor..edit.bytes.0.start()]);
@@ -143,7 +143,7 @@ pub fn apply(source: &str, plan: &CarrierPatchPlan) -> DomainResult<String> {
     Ok(result)
 }
 
-fn validate(source: &str, plan: &CarrierPatchPlan) -> DomainResult<()> {
+fn validate(source: &str, plan: &CarrierPatchPlan) -> DomainResult<usize> {
     if content_digest(source) != plan.base_content_hash {
         return Err(DomainError::validation(ValidationReason::SourceMismatch));
     }
@@ -156,6 +156,8 @@ fn validate(source: &str, plan: &CarrierPatchPlan) -> DomainResult<()> {
         plan.edits.iter().map(|e| (e.origin, e.bytes.0)),
     )?;
     let mut units = UnitCursor::default();
+    let mut retained = source.len();
+    let mut added = 0usize;
     for edit in &plan.edits {
         let bytes = edit.bytes.0;
         if (edit.origin == CarrierEditOrigin::Body && bytes.start() < plan.body_range.start())
@@ -168,8 +170,14 @@ fn validate(source: &str, plan: &CarrierPatchPlan) -> DomainResult<()> {
         {
             return Err(DomainError::validation(ValidationReason::SourceMismatch));
         }
+        retained -= bytes.len();
+        added = added.saturating_add(edit.replacement.len());
     }
-    Ok(())
+    let size = retained.saturating_add(added);
+    if size > notarium_core::document::MAX_BLOB_BYTES {
+        return Err(DomainError::validation(ValidationReason::InvalidRange));
+    }
+    Ok(size)
 }
 
 pub fn body_plan(

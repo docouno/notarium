@@ -59,3 +59,39 @@ pub fn with_endings_spans(source: &str) -> impl Iterator<Item = (usize, usize)> 
 pub fn with_endings(source: &str) -> impl Iterator<Item = &str> {
     with_endings_spans(source).map(|(start, end)| &source[start..end])
 }
+
+/// Reapply container indentation only after accounting for its physical
+/// size. The first line can start in a fragment that already has a prefix.
+pub(crate) fn prefixed(
+    text: &str,
+    prefix: &str,
+    prefix_first: bool,
+    budget: usize,
+) -> notarium_core::DomainResult<String> {
+    let count = if prefix.is_empty() {
+        0
+    } else {
+        with_endings(text)
+            .count()
+            .saturating_sub(usize::from(!prefix_first))
+    };
+    let bytes = text
+        .len()
+        .saturating_add(count.saturating_mul(prefix.len()));
+    if bytes > budget {
+        return Err(notarium_core::DomainError::validation(
+            notarium_core::error::ValidationReason::InvalidRange,
+        ));
+    }
+    if count == 0 {
+        return Ok(text.to_owned());
+    }
+    let mut result = String::with_capacity(bytes);
+    for (index, line) in with_endings(text).enumerate() {
+        if index != 0 || prefix_first {
+            result.push_str(prefix);
+        }
+        result.push_str(line);
+    }
+    Ok(result)
+}

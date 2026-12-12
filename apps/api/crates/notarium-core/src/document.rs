@@ -6,6 +6,10 @@ use crate::{
     value::YamlValue,
 };
 use serde::{Deserialize, Serialize};
+
+/// Maximum uncompressed size of one canonical blob, including a complete note.
+pub const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContainerKind {
     BlockQuote,
