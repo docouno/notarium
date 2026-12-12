@@ -8001,6 +8001,20 @@ pub(super) async fn get_note_metadata_impl(
     ))
 }
 
+struct BatchNoteMetadata {
+    parent_folder_id: notarium_core::ids::FolderId,
+    slug: String,
+    title: String,
+    doc_class: DocClass,
+    lifecycle: Lifecycle,
+    content_digest: Option<ContentDigest>,
+    byte_size: u64,
+    logical_updated_at: Option<notarium_core::value::Timestamp>,
+    actor_id: String,
+    created_at_sec: i64,
+    created_at_nsec: i32,
+}
+
 pub(super) async fn get_note_metadata_batch_impl(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
@@ -8127,13 +8141,24 @@ pub(super) async fn get_note_metadata_batch_impl(
                             rev_ids.push(target_rev.clone());
                         }
                     }
-                    let mut remaining = notarium_core::document::MAX_BATCH_METADATA_BYTES;
-                    let revs = super::common::load_note_revisions_batch_tx(
+                    let revs = super::common::load_note_revision_facts_batch_tx(
                         tx,
                         &scope.space_id,
                         &rev_ids,
                         None,
-                        &mut remaining,
+                        |note, row| BatchNoteMetadata {
+                            parent_folder_id: note.parent_folder_id,
+                            slug: note.slug,
+                            title: note.title,
+                            doc_class: note.doc_class,
+                            lifecycle: note.lifecycle,
+                            content_digest: note.content_digest,
+                            byte_size: note.byte_size,
+                            logical_updated_at: note.logical_updated_at,
+                            actor_id: row.actor_id.clone(),
+                            created_at_sec: row.created_at_sec,
+                            created_at_nsec: row.created_at_nsec,
+                        },
                     )
                     .await?;
 
@@ -8205,8 +8230,7 @@ pub(super) async fn get_note_metadata_batch_impl(
                             out.push(None);
                             continue;
                         }
-                        let env = RevisionMetadataEnvelope::decode(&rev_row.raw_metadata)?;
-                        let RevisionMetadataPayload::Note(nm) = env.payload else {
+                        let Some(nm) = rev_row.snapshot()? else {
                             return Err(internal_not_committed(
                                 "corrupt_note_rev_payload",
                                 "expected Note metadata payload",
@@ -8291,16 +8315,16 @@ pub(super) async fn get_note_metadata_batch_impl(
                         let provenance = ancestry.note_provenance(
                             &req.note,
                             &nm.slug,
-                            nm.title,
-                            notarium_core::ids::PrincipalId::parse(&rev_row.actor_id)?,
+                            nm.title.clone(),
+                            notarium_core::ids::PrincipalId::parse(&nm.actor_id)?,
                             nm.logical_updated_at
                                 .unwrap_or(crate::codec::decode_timestamp_parts(
-                                    rev_row.created_at_sec,
-                                    rev_row.created_at_nsec,
+                                    nm.created_at_sec,
+                                    nm.created_at_nsec,
                                 )?),
                         );
                         let parent_opt = (nm.parent_folder_id != space_rec.root_folder_id)
-                            .then_some(nm.parent_folder_id);
+                            .then(|| nm.parent_folder_id.clone());
                         out.push(Some((
                             req.note,
                             target_rev_id,

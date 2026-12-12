@@ -295,3 +295,96 @@ async fn l6_numeric_move_canonicalizes_group_keys_and_preserves_neighbor_ranks()
     }
     fixtures.drop_pg_schema(&schema).await;
 }
+
+#[tokio::test]
+async fn sqlite_rollback_rank_metadata_budget() {
+    use notarium_canonical::codec::group_key_hex;
+    use notarium_core::document::MAX_BATCH_METADATA_BYTES;
+
+    let root = TempDataRoot::new("rank-metadata-budget");
+    let config = CanonicalConfig::local_default(sample_installation_id(65), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let owner = sample_principal_id(65);
+    let (scope, _) = seed_space(
+        &store,
+        sample_space_id(65),
+        sample_incarnation(65),
+        owner.clone(),
+    )
+    .await;
+    let human = owner_ctx(&scope, owner.clone());
+    let run = sample_run_id(65);
+    let agent = agent_run_ctx(&human, run.clone());
+    let view = sample_note_id(65);
+    let card = sample_note_id(66);
+    for (ctx, note, slug) in [(agent, &view, "board"), (human.clone(), &card, "card")] {
+        store
+            .create_note(
+                ctx,
+                next_mutation(
+                    &scope,
+                    &owner,
+                    CreateNote {
+                        note: note.clone(),
+                        slug: slug.into(),
+                        parent: None,
+                        class: DocClass::UserDoc,
+                        carrier: "Body".into(),
+                        folder_page: false,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+
+    // The group keys fit with the small note snapshot. Adding the view, card
+    // and placement identities to each rank revision exceeds the output budget.
+    let before = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let (group, digest) = group_key_hex(&GroupKey::Value(ScalarValue::String(
+        "x".repeat(MAX_BATCH_METADATA_BYTES / 128 - 128),
+    )))
+    .unwrap();
+    assert!(group.len() * 128 + 4096 < MAX_BATCH_METADATA_BYTES);
+    let mut db = root.open_raw_sqlite().await;
+    sqlx::query(
+        "WITH RECURSIVE keys(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM keys WHERE n < 128)
+         INSERT INTO view_rank_overlays
+         SELECT ?1, ?2, printf('v_%032x', n), ?3, ?4, ?5, '000000000007',
+                printf('rev_%032x', n), printf('rev_%032x', n), ?6, NULL, ?7 FROM keys",
+    )
+    .bind(scope.space_id.as_str())
+    .bind(view.as_str())
+    .bind(card.as_str())
+    .bind(group)
+    .bind(digest)
+    .bind(owner.as_str())
+    .bind(before.get() as i64)
+    .execute(&mut db)
+    .await
+    .unwrap();
+
+    let command = next_mutation(&scope, &owner, run);
+    let rejected = store
+        .rollback_agent_run_by_id(human.clone(), command.clone())
+        .await;
+    assert_validation_err(&rejected, ValidationReason::BudgetExceeded);
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        before
+    );
+    let removed =
+        sqlx::query("DELETE FROM view_rank_overlays WHERE view_key <> printf('v_%032x', 1)")
+            .execute(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(removed.rows_affected(), 127);
+    drop(db);
+    let committed = store
+        .rollback_agent_run_by_id(human, command)
+        .await
+        .unwrap();
+    assert_eq!(committed.value.trashed[0].note, view);
+    assert_eq!(committed.receipt.seq().get(), before.get() + 2);
+    runtime.shutdown().await.unwrap();
+}

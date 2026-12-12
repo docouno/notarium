@@ -418,9 +418,46 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     }))
 }
 
+fn push_project(
+    items: &mut Vec<(String, Value)>,
+    remaining: &mut usize,
+    handle: String,
+    item: Value,
+) -> Result<(), PortError> {
+    let separator = usize::from(!items.is_empty());
+    notarium_core::document::charge_metadata(remaining, item.to_string().len() + separator)?;
+    items.push((handle, item));
+    Ok(())
+}
+
+#[test]
+fn space_projects_budget_spans_spaces_and_counts_json_separators() {
+    let first = json!({"spaceId": "a", "name": "α"});
+    let second = json!({"spaceId": "b", "name": "Beta \"2\""});
+    let bytes = json!([first, second]).to_string().len() - 2;
+    let mut remaining = bytes;
+    let mut items = Vec::new();
+    push_project(&mut items, &mut remaining, "a/x".into(), first).unwrap();
+    let mut short = remaining - 1;
+    let rejected = push_project(&mut items, &mut short, "b/y".into(), second.clone());
+    assert!(matches!(
+        rejected,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    ));
+    assert_eq!(items.len(), 1);
+    push_project(&mut items, &mut remaining, "b/y".into(), second).unwrap();
+    assert_eq!(remaining, 0);
+}
+
 async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     const MAX_PROJECTS: usize = 4096;
     let spaces = readable_spaces(call).await?;
+    // A disclosure covers one Space. The combined response also includes
+    // project handles, repeated Space IDs and the enclosing JSON object.
+    let mut output = json!({ "projects": [] });
+    let mut remaining = notarium_core::document::MAX_BATCH_METADATA_BYTES;
+    notarium_core::document::charge_metadata(&mut remaining, output.to_string().len())?;
     let mut items = Vec::new();
     let mut pending_taints = Vec::new();
     let mut failed_foreign: Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)> =
@@ -441,7 +478,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                         "slug": card.project_slug,
                         "name": card.name,
                     });
-                    items.push((handle, item));
+                    push_project(&mut items, &mut remaining, handle, item)?;
                 }
             }
             EgressTarget::InAppProvider { .. } => {
@@ -496,7 +533,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                                 "slug": slug,
                                 "name": name,
                             });
-                            items.push((handle, item));
+                            push_project(&mut items, &mut remaining, handle, item)?;
                         }
                         continue;
                     }
@@ -542,7 +579,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                                 "slug": slug,
                                 "name": name,
                             });
-                            items.push((handle, item));
+                            push_project(&mut items, &mut remaining, handle, item)?;
                         }
                     }
                 }
@@ -572,7 +609,8 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     for taint in pending_taints {
         taint.commit()?;
     }
-    Ok(json!({ "projects": items.into_iter().map(|(_, value)| value).collect::<Vec<_>>() }))
+    output["projects"] = Value::Array(items.into_iter().map(|(_, value)| value).collect());
+    Ok(output)
 }
 
 struct PendingMetadataTaint {
@@ -884,14 +922,16 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
         } else {
             context.episode.active_role.as_ref()
         };
-        let role = ability_tools::render_session_role(call, &context.episode, role_ref).await?;
+        // The requested binding was validated before StartEpisode. Its optional
+        // rendering may need a fresh catalog scan to resolve attached skills.
+        let role = match ability_tools::render_session_role(call, &context.episode, role_ref).await {
+            Err(error) if optional_catalog_overflow(call, &error) => None,
+            result => result?,
+        };
         let abilities = match ability_tools::session_ability_summaries(call, &context.episode).await
         {
             Ok(abilities) => abilities,
-            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                if diagnostic.reason == ValidationReason::BudgetExceeded
-                    && !call.egress_overflowed() =>
-            {
+            Err(error) if optional_catalog_overflow(call, &error) => {
                 ability_tools::SessionAbilities {
                     items: Vec::new(),
                     truncated: true,
@@ -991,6 +1031,15 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
     }
     .await
     .map_err(|error| super::note_tools::post_commit_error(SESSION_LABEL, error))
+}
+
+fn optional_catalog_overflow(call: &ToolCallContext<'_>, error: &PortError) -> bool {
+    !call.egress_overflowed()
+        && matches!(
+            error,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        )
 }
 
 fn selector(
@@ -1142,6 +1191,7 @@ async fn project_bundle(
                 ValidationReason::NotReady
                     | ValidationReason::CursorStale
                     | ValidationReason::GenerationMismatch
+                    | ValidationReason::BudgetExceeded
             ) =>
         {
             output["index"]["countsAvailable"] = json!(false);

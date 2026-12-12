@@ -12,6 +12,7 @@ use notarium_core::{
     DomainError, DomainResult,
     auth::{EngineAuthContext, Space, SpaceGrant, SpaceKind, SpaceLifecycle},
     classes::DocClass,
+    document::MAX_BATCH_METADATA_BYTES,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
     model::{HistoryScope, LifecycleMask},
@@ -689,21 +690,21 @@ pub(crate) async fn select_view_window(
     .await?;
     if let Some(required_tags) = verify_tags.filter(|tags| !tags.is_empty()) {
         let mut verified = Bitmap::new();
+        // The output limit does not bound the number of bucket collisions.
+        // Check the whole scan against one budget before reading each page.
+        let mut remaining = MAX_BATCH_METADATA_BYTES;
         for page in dense_pages(&matching) {
-            let rows = input.store.hydrate(input.scope, input.cut, &page).await?;
-            for (note, expected) in rows.into_iter().zip(&page) {
-                let note = note
-                    .filter(|row| row.dense_id == *expected)
-                    .ok_or_else(stale_cut)?;
-                let inline: Vec<String> = crate::derived::decode_payload(&note.tags_msgpack)?;
-                let raw: Option<BTreeMap<String, notarium_core::value::YamlValue>> =
-                    crate::derived::decode_payload(&note.raw_fields_msgpack)?;
-                let effective: BTreeSet<String> =
-                    crate::runtime::records::effective_tags(&inline, raw.as_ref())
-                        .into_iter()
-                        .collect();
-                if required_tags.is_subset(&effective) {
-                    verified.add(note.dense_id);
+            let rows = input
+                .store
+                .hydrate_tag_candidates(input.scope, input.cut, &page, &mut remaining)
+                .await?;
+            for (note, dense) in rows.into_iter().zip(page) {
+                let note = note.ok_or_else(stale_cut)?;
+                if required_tags
+                    .iter()
+                    .all(|tag| note.tags.binary_search(tag).is_ok())
+                {
+                    verified.add(dense);
                 }
             }
         }

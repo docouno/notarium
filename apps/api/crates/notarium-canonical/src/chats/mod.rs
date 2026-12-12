@@ -1581,6 +1581,18 @@ async fn create_chat_impl(
                     }
                 }
 
+                let meta = ThreadRevisionMetadata {
+                    thread_id: input.thread.clone(),
+                    kind: input.kind,
+                    owner_id: input.owner.clone(),
+                    project_folder_id: input.project_folder.clone(),
+                    title: input.title.clone(),
+                    head_leaf_seq: ThreadEntrySeq::ZERO,
+                    tainted,
+                    taint_mask: caller_taint_bits,
+                }
+                .encode_for_creation()?;
+
                 let seq = item_ctx.alloc_next_seq()?;
                 let rev_id = new_revision_id()?;
                 let now_ts = now_utc_timestamp()?;
@@ -1648,20 +1660,6 @@ async fn create_chat_impl(
                         .map_err(|err| internal_not_committed("pg_create_chat", err.to_string()))?;
                     }
                 }
-
-                let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(
-                    ThreadRevisionMetadata {
-                        thread_id: input.thread.clone(),
-                        kind: input.kind,
-                        owner_id: input.owner.clone(),
-                        project_folder_id: input.project_folder.clone(),
-                        title: input.title.clone(),
-                        head_leaf_seq: ThreadEntrySeq::ZERO,
-                        tainted,
-                        taint_mask: caller_taint_bits,
-                    },
-                ))
-                .encode()?;
 
                 let run_opt = extract_agent_run_from_auth(&auth);
                 insert_revision_row(

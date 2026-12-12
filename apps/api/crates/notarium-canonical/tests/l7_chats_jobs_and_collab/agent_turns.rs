@@ -58,6 +58,65 @@ async fn setup(
     (scope, owner, thread)
 }
 
+#[tokio::test]
+async fn chat_creation_reserves_revision_space_for_head_and_taint_growth() {
+    use notarium_canonical::codec::{
+        MAX_MSGPACK_DECODE_BYTES, RevisionMetadataEnvelope, RevisionMetadataPayload,
+        ThreadRevisionMetadata,
+    };
+
+    let root = TempDataRoot::new("chat-revision-size");
+    let cfg = CanonicalConfig::local_default(sample_installation_id(0xa1), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    let (scope, owner, _) =
+        setup(&store, 0xa1, SpaceKind::Personal, ChatThreadKind::Personal).await;
+    let ctx = owner_ctx(&scope, owner.clone());
+    let thread = sample_thread_id(0xa2);
+    let capacity = |head_leaf_seq, taint_mask| {
+        // The probe and the boundary titles all use a MessagePack str32 prefix.
+        let probe_len = 65_536;
+        let probe =
+            RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(ThreadRevisionMetadata {
+                thread_id: thread.clone(),
+                kind: ChatThreadKind::Personal,
+                owner_id: owner.clone(),
+                project_folder_id: None,
+                title: "x".repeat(probe_len),
+                head_leaf_seq,
+                tainted: taint_mask != 0,
+                taint_mask,
+            }));
+        MAX_MSGPACK_DECODE_BYTES - (probe.encode().unwrap().len() - probe_len)
+    };
+    let create = |len| {
+        next_mutation(
+            &scope,
+            &owner,
+            CreateChat {
+                thread: thread.clone(),
+                kind: ChatThreadKind::Personal,
+                owner: owner.clone(),
+                project_folder: None,
+                title: "x".repeat(len),
+            },
+        )
+    };
+    let initial = capacity(ThreadEntrySeq::ZERO, 0);
+    let safe = capacity(ThreadEntrySeq::MAX, u32::MAX);
+    assert_eq!(initial, capacity(ThreadEntrySeq::new(127).unwrap(), 0));
+    assert_eq!(initial, capacity(ThreadEntrySeq::new(128).unwrap(), 0) + 1);
+    for len in [initial, safe + 1] {
+        let result = store.create_chat(ctx.clone(), create(len)).await;
+        assert_validation_err(&result.map(|_| ()), ValidationReason::InvalidRange);
+    }
+    // Both failures must leave the same ID available at the exact safe boundary.
+    let created = store.create_chat(ctx, create(safe)).await.unwrap().value;
+    assert_eq!(created.title.len(), safe);
+    assert_eq!(created.head, ThreadEntrySeq::ZERO);
+    assert_eq!(created.taint_mask, 0);
+    runtime.shutdown().await.unwrap();
+}
+
 async fn original_human_classifier(store: &CanonicalStore) {
     let (scope, alice, thread) =
         setup(store, 0xa1, SpaceKind::Shared, ChatThreadKind::SpaceGroup).await;

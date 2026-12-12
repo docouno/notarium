@@ -49,10 +49,22 @@ Concise responses omit the outline and its flag.
 
 List cards and ability catalogs each have a 128 MiB budget for batched
 metadata. Cards count the encoded title, slug, tags, raw fields and view
-blocks. Catalog scans count the revision snapshots they load. A small
-`limit` can still require scanning a large set of candidates. If a batch
-exceeds its budget, the call fails with `BudgetExceeded` and returns no
-partial page. Narrow the scope before retrying.
+blocks. Bucketed tag lookups also check the candidate scan before loading
+each page, skipping view blocks during tag verification. Ability catalog
+scans count the revision snapshots they load. A small `limit` can still
+require scanning a large set of candidates. If a batch exceeds its budget,
+the call fails with `BudgetExceeded` and returns no partial page. Narrow the
+scope before retrying.
+
+Folder and project listings check batched names and descriptions as they
+read them. Folder disclosures count the encoded JSON for each requested
+occurrence. `get_my_projects` checks each Space's project list and the
+combined JSON result across Spaces against the same 128 MiB limit.
+
+For committed `link_many` items the receipt reader extracts the required
+metadata from each revision as it arrives. Raw and evaluated fields do
+not accumulate across the batch. Provider checks also retain only the
+fields needed to verify each source.
 
 `create_note` creates missing intermediate folders atomically with the note in
 one canonical command (`create_note_at`), requires an unused destination and
@@ -132,6 +144,10 @@ atomically on write, `edit_ability` separates canonical content edits from
 per-user `muted` toggles and applies combined rename-plus-edit updates in one
 atomic canonical `RenameNote` command, and `start_session` validates role
 activation budgets and persists `active_role` atomically inside `StartEpisode`.
+Once the episode is committed, optional catalog or index data can exceed
+the batch budget without losing the session ID. The response then marks
+the affected section with `role_unavailable`, `abilitiesTruncated` or
+`index.countsAvailable=false`. A later call can load the section again.
 Effective precedence is project, Space, Instance, then System; runtime
 activation pins exact canonical note revisions. Under in-app provider execution,
 project-confined providers stay strictly inside their consented project (plus
@@ -315,10 +331,11 @@ notes skipped because of manual edits or an active room. Purging a referenced
 note erases new receipt details. The remaining envelope contains the receipt
 token and empty result lists.
 
-Rollback allows 128 MiB of encoded note snapshots as input and a separate
-128 MiB for the resulting note revisions and run record. The current schema
-can make the output larger than the input. If either budget is exceeded,
-the entire rollback fails with `BudgetExceeded` and no changes commit.
+Rollback allows 128 MiB for encoded note snapshots and the group keys of
+removed board ranks. A separate 128 MiB covers the resulting note revisions,
+rank removals and run record. Each rank counts once even if both endpoints
+are affected. The current schema can make the output larger than the input.
+If either budget is exceeded, the entire rollback fails with `BudgetExceeded` and no changes commit.
 This means a sufficiently large run can have no automatic rollback.
 
 PostgreSQL restores large runs in batches within one transaction. It frees

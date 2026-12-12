@@ -1008,7 +1008,54 @@ mod tests {
             "colliding bucket tag must not leak into BoardDelta ranks"
         );
 
+        // A one-row note listing still has to verify both bucket candidates.
+        // Each candidate fits on its own. Together their normalized inline
+        // tags exceed the metadata budget before the output limit is applied.
+        {
+            let db = rusqlite::Connection::open(root.derived(gen1)).unwrap();
+            let extra = "i\u{307}".repeat(22 * 1024 * 1024);
+            for (dense, tag) in [
+                (matching_dense, "alpha"),
+                (colliding_dense, colliding_tag.as_str()),
+            ] {
+                let tags = encode(&[tag, extra.as_str()]);
+                assert_eq!(
+                    db.execute(
+                        "UPDATE projected_notes SET tags_msgpack = ? WHERE dense_id = ?",
+                        rusqlite::params![tags, dense],
+                    )
+                    .unwrap(),
+                    1
+                );
+            }
+        }
+        let result = query::select_view_window(
+            WindowInput {
+                index: &index,
+                store: &store,
+                scope: &scope,
+                cut: seq,
+                candidates: &bucket_hits,
+                filter: &descriptor.filter.predicate,
+                sort: &descriptor.sort,
+                group_by: None,
+                columns: &[],
+                board: false,
+                ranks: &BTreeMap::new(),
+                overlay: &BTreeMap::new(),
+                after: None,
+                limit: PageLimit::new(1).unwrap(),
+            },
+            None,
+            index.tags_bucketed().then_some(&descriptor.source.tags),
+        )
+        .await;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(
+            result,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ));
     }
 }

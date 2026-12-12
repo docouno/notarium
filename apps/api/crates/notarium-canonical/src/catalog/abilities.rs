@@ -923,8 +923,14 @@ pub(super) async fn list_project_abilities(
                 batch_ids.extend(unique_projects.iter().cloned());
                 batch_ids.sort();
                 batch_ids.dedup();
-                let preloaded =
-                    load_folder_heads_batch_tx(tx, &space.scope.space_id, &batch_ids).await?;
+                let mut folder_remaining = MAX_BATCH_METADATA_BYTES;
+                let preloaded = load_folder_heads_batch_tx(
+                    tx,
+                    &space.scope.space_id,
+                    &batch_ids,
+                    &mut folder_remaining,
+                )
+                .await?;
                 let mut cache = FolderAncestryCache::default();
                 for row in preloaded.values() {
                     cache.insert_preloaded_row(space.scope.space_id.clone(), row.clone());
@@ -964,6 +970,7 @@ pub(super) async fn list_project_abilities(
                     tx,
                     &space.scope.space_id,
                     &eligible_projects,
+                    &mut folder_remaining,
                 )
                 .await?;
                 let mut ab_to_project = BTreeMap::new();

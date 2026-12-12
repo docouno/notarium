@@ -7928,6 +7928,83 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_session_role_catalog_budget() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_session_role_catalog_budget(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_session_role_catalog_budget() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_session_role_catalog_budget(true).await;
+}
+
+async fn exercise_session_role_catalog_budget(pg: bool) {
+    let mut fixture = RuntimeFixture::open_named(pg, "session_role_budget").await;
+    let writer = fixture.pat(BearerScope::Write, false).await;
+    let bind = json!({"session":{"name":"research-session"}, "role":"system:research"});
+    let first = call(&fixture, &writer, 1, "start_session", bind.clone())
+        .await
+        .unwrap()
+        .structured_content;
+    assert_eq!(
+        first["activeRole"]["skills"][0]["name"],
+        "research-evidence"
+    );
+    let resume = json!({"session":{"id":first["session"]["id"]}});
+
+    // Only the attached skill lookup now exceeds the catalog budget.
+    let original = fixture.registry.clone();
+    fixture.registry = Arc::new(ToolRegistry::new(
+        fixture.control_plane.clone(),
+        Arc::new(HookedCatalog {
+            inner: Arc::new(SystemAbilityCatalog::new(Arc::new(
+                fixture.canonical.clone(),
+            ))),
+            hide_folder_space: None,
+            fail_system_skill_budget: true,
+            fail_locate_note_transient: None,
+        }),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    ));
+    let fresh = json!({"session":{"name":"new-session"}, "role":"system:research"});
+    assert!(matches!(
+        call(&fixture, &writer, 2, "start_session", fresh.clone()).await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    ));
+    for (key, args) in [(3, resume.clone()), (1, bind)] {
+        let limited = call(&fixture, &writer, key, "start_session", args)
+            .await
+            .unwrap()
+            .structured_content;
+        assert_eq!(limited["session"]["id"], first["session"]["id"]);
+        assert_eq!(
+            limited["session"]["diagnostics"],
+            json!(["role_unavailable"])
+        );
+        assert!(limited.get("activeRole").is_none());
+    }
+
+    fixture.registry = original;
+    let restored = call(&fixture, &writer, 4, "start_session", resume)
+        .await
+        .unwrap()
+        .structured_content;
+    assert_eq!(restored["activeRole"], first["activeRole"]);
+    let opened = call(&fixture, &writer, 5, "start_session", fresh)
+        .await
+        .unwrap()
+        .structured_content;
+    assert_eq!(opened["session"]["state"], "new");
+    fixture.close().await;
+}
+
 fn ability_probe_ctx(
     local: &super::runtime_ability_cases::LoopbackProvider,
     auth: EngineAuthContext,

@@ -181,6 +181,30 @@ impl DerivedStore {
         ids: &[u32],
         remaining: &mut usize,
     ) -> Result<Vec<Option<ListCardRow>>, PortError> {
+        self.hydrate_card_rows(scope, cut, ids, remaining, true)
+            .await
+    }
+
+    /// The tag filter needs the sorted effective tags, never the view blocks.
+    pub(crate) async fn hydrate_tag_candidates(
+        &self,
+        scope: &HistoryScope,
+        cut: SpaceSeq,
+        ids: &[u32],
+        remaining: &mut usize,
+    ) -> Result<Vec<Option<ListCardRow>>, PortError> {
+        self.hydrate_card_rows(scope, cut, ids, remaining, false)
+            .await
+    }
+
+    async fn hydrate_card_rows(
+        &self,
+        scope: &HistoryScope,
+        cut: SpaceSeq,
+        ids: &[u32],
+        remaining: &mut usize,
+        include_views: bool,
+    ) -> Result<Vec<Option<ListCardRow>>, PortError> {
         if ids.is_empty() {
             self.check_cut(scope, cut).await?;
             return Ok(Vec::new());
@@ -231,10 +255,19 @@ impl DerivedStore {
                     for &id in &req_ids {
                         *counts.entry(id).or_default() += 1;
                     }
+                    let (view_size, view_column, kinds) = if include_views {
+                        (
+                            " + octet_length(view_blocks_msgpack)",
+                            ", view_blocks_msgpack",
+                            &kinds[..],
+                        )
+                    } else {
+                        ("", "", &kinds[..kinds.len() - 1])
+                    };
                     let sizes = format!(
                         "SELECT dense_id, CAST(octet_length(title) AS BIGINT) + octet_length(slug)
                             + octet_length(tags_msgpack) + octet_length(raw_fields_msgpack)
-                            + octet_length(view_blocks_msgpack) {source}"
+                            {view_size} {source}"
                     );
                     for raw in tx
                         .select(&sizes, params.clone(), &[Kind::Integer; 2])
@@ -249,10 +282,10 @@ impl DerivedStore {
                     let sql = format!(
                         "SELECT dense_id, note_id, rev_id, parent_folder_id,
                                 doc_class, lifecycle, content_digest, title, slug,
-                                tags_msgpack, raw_fields_msgpack, view_blocks_msgpack
+                                tags_msgpack, raw_fields_msgpack{view_column}
                          {source}"
                     );
-                    let rows = tx.select(&sql, params, &kinds).await?;
+                    let rows = tx.select(&sql, params, kinds).await?;
                     let mut map = BTreeMap::new();
                     for raw in rows {
                         let mut cols = raw.into_iter();
@@ -277,9 +310,11 @@ impl DerivedStore {
                                     )?;
                                     crate::runtime::records::effective_tags(&inline, raw.as_ref())
                                 },
-                                view_type: crate::nota::first_view_type(&take::<Vec<u8>>(
-                                    &mut cols,
-                                )?)?,
+                                view_type: if include_views {
+                                    crate::nota::first_view_type(&take::<Vec<u8>>(&mut cols)?)?
+                                } else {
+                                    None
+                                },
                             },
                         );
                     }

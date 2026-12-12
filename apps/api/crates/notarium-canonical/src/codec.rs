@@ -435,6 +435,20 @@ pub struct ThreadRevisionMetadata {
     pub taint_mask: u32,
 }
 
+impl ThreadRevisionMetadata {
+    pub(crate) fn encode_for_creation(self) -> Result<Vec<u8>, PortError> {
+        // The title and scope stay fixed. Only the head and taint mask can
+        // grow in MessagePack. The boolean always takes one byte.
+        let initial = encode_msgpack(&(self.head_leaf_seq, self.taint_mask))?.len();
+        let widest = encode_msgpack(&(ThreadEntrySeq::MAX, u32::MAX))?.len();
+        let bytes = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(self)).encode()?;
+        if bytes.len() + (widest - initial) > MAX_MSGPACK_DECODE_BYTES {
+            return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+        }
+        Ok(bytes)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RankRevisionMetadata {
     pub view_note_id: NoteId,

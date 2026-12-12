@@ -2825,3 +2825,46 @@ async fn non_note_envelope_rejects_an_oversized_project_rename_atomically() {
     assert!(!saved.replayed);
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn sqlite_space_projects_budget_preserves_the_public_proof() {
+    use notarium_core::{
+        classes::ClassEgressFence,
+        ports::{AccountContext, CatalogDisclosure, ControlCatalogPort},
+    };
+
+    let temp = TempDataRoot::new("space-projects-budget");
+    let cfg = CanonicalConfig::local_default(sample_installation_id(45), temp.data_root());
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    let (scope, active_epoch, owner, ctx) = l1_seed_space(&store, 45).await;
+    let account = AccountContext::new(ctx.auth().clone(), ctx.budget.clone());
+    let source = CatalogDisclosure::SpaceProjects(scope.clone());
+    let id = 46;
+    let name = "Alpha \"β\"";
+    let first = CreateFolderSpec {
+        scope: scope.clone(),
+        active_epoch,
+        folder_id: sample_folder_id(id),
+        parent: None,
+        slug: format!("project-{id}"),
+        display_name: name.to_owned(),
+        is_project: true,
+        project_slug: Some(format!("project-{id}")),
+        actor: owner.clone(),
+        timestamp: None,
+    };
+    let expected = serde_json::json!({
+        "id": scope.space_id,
+        "slug": "l1-space-45",
+        "kind": SpaceKind::Personal,
+        "projects": [{"folderId": first.folder_id, "projectSlug": first.slug, "name": name}],
+    });
+    store.create_folder(first).await.unwrap();
+    let proof = store.disclosure(account.clone(), source).await.unwrap();
+    assert_eq!(
+        ClassEgressFence::mcp_metadata(&proof, account.auth()).unwrap(),
+        expected.to_string()
+    );
+
+    runtime.shutdown().await.unwrap();
+}

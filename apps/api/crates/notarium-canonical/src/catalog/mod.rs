@@ -232,7 +232,12 @@ impl ControlCatalogPort for CanonicalStore {
         ctx: AccountContext,
         folders: Vec<FolderRef>,
     ) -> PortFuture<'_, Vec<notarium_core::classes::CanonicalMetadataContent>> {
-        Box::pin(egress::folder_disclosures(self, ctx, folders))
+        Box::pin(egress::folder_disclosures(
+            self,
+            ctx,
+            folders,
+            notarium_core::document::MAX_BATCH_METADATA_BYTES,
+        ))
     }
     fn existing_projects(
         &self,
@@ -267,6 +272,7 @@ impl ControlCatalogPort for CanonicalStore {
                         (SpaceId, FolderId),
                         crate::runtime::FolderHeadRow,
                     >::new();
+                    let mut remaining = notarium_core::document::MAX_BATCH_METADATA_BYTES;
                     for (space_id, mut folder_ids) in by_space {
                         match load_space_record(tx, &space_id).await {
                             Ok(record) if record.space.lifecycle == SpaceLifecycle::Active => {
@@ -283,15 +289,16 @@ impl ControlCatalogPort for CanonicalStore {
                         }
                         folder_ids.sort();
                         folder_ids.dedup();
-                        for chunk in folder_ids.chunks(200) {
-                            let rows = crate::domain::common::load_folder_heads_batch_tx(
-                                tx, &space_id, chunk,
-                            )
-                            .await?;
-                            for (fid, row) in rows {
-                                ancestry.insert_preloaded_row(space_id.clone(), row.clone());
-                                preloaded.insert((space_id.clone(), fid), row);
-                            }
+                        let rows = crate::domain::common::load_folder_heads_batch_tx(
+                            tx,
+                            &space_id,
+                            &folder_ids,
+                            &mut remaining,
+                        )
+                        .await?;
+                        for (fid, row) in rows {
+                            ancestry.insert_preloaded_row(space_id.clone(), row.clone());
+                            preloaded.insert((space_id.clone(), fid), row);
                         }
                     }
                     let mut out = Vec::with_capacity(projects.len());
@@ -529,6 +536,7 @@ impl ControlCatalogPort for CanonicalStore {
                         folder_ids.push(FolderId::parse(id)?);
                     }
                     let mut ancestry_cache = crate::domain::common::FolderAncestryCache::default();
+                    let mut remaining = notarium_core::document::MAX_BATCH_METADATA_BYTES;
                     let preloaded_rows = if folder_ids.is_empty() {
                         std::collections::BTreeMap::new()
                     } else {
@@ -539,6 +547,7 @@ impl ControlCatalogPort for CanonicalStore {
                             tx,
                             &rec.space.id,
                             &folder_ids,
+                            &mut remaining,
                         )
                         .await?
                     };

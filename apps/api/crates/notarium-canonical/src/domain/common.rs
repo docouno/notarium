@@ -1599,6 +1599,7 @@ type RawFolderTuple = (
 
 fn decode_folder_head_tuple(
     raw: RawFolderTuple,
+    remaining: &mut usize,
 ) -> Result<crate::runtime::FolderHeadRow, PortError> {
     let (
         fid_raw,
@@ -1617,6 +1618,10 @@ fn decode_folder_head_tuple(
         head_rev_raw,
         updated_seq_raw,
     ) = raw;
+    charge_metadata(remaining, display_name.len())?;
+    if let Some(text) = &description {
+        charge_metadata(remaining, text.len())?;
+    }
     let folder_id = FolderId::parse(&fid_raw)
         .map_err(|_| internal_not_committed("corrupt_folder_id", "invalid folder_id"))?;
     let parent_folder_id = parent_raw
@@ -1656,19 +1661,21 @@ pub(crate) async fn load_folder_heads_batch_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     folder_ids: &[FolderId],
+    remaining: &mut usize,
 ) -> Result<BTreeMap<FolderId, crate::runtime::FolderHeadRow>, PortError> {
     let mut out = BTreeMap::new();
     if folder_ids.is_empty() {
         return Ok(out);
     }
+    let postgres = tx.is_postgres();
     for chunk in folder_ids.chunks(200) {
-        let rows: Vec<RawFolderTuple> = match tx {
+        let ids: Vec<&str> = chunk.iter().map(FolderId::as_str).collect();
+        let mut rows = match tx {
             BackendConn::Sqlite(conn) => {
-                let ids: Vec<&str> = chunk.iter().map(FolderId::as_str).collect();
                 let encoded = serde_json::to_string(&ids).map_err(|err| {
                     internal_not_committed("encode_folder_heads_batch", err.to_string())
                 })?;
-                let fetched = sqlx::query(
+                sqlx::query_as::<_, RawFolderTuple>(
                     "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
                             is_project, project_slug, project_slug_fold, description,
                             cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
@@ -1678,37 +1685,10 @@ pub(crate) async fn load_folder_heads_batch_tx(
                 )
                 .bind(space_id.as_str())
                 .bind(encoded)
-                .fetch_all(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("sqlite_folder_heads_batch", err.to_string())
-                })?;
-                fetched
-                    .into_iter()
-                    .map(|r| {
-                        (
-                            r.get("folder_id"),
-                            r.get("parent_folder_id"),
-                            r.get::<i64, _>("is_root") as i32,
-                            r.get("slug"),
-                            r.get("slug_fold"),
-                            r.get("display_name"),
-                            r.get::<i64, _>("is_project") as i32,
-                            r.get("project_slug"),
-                            r.get("project_slug_fold"),
-                            r.get("description"),
-                            r.get("cover_note_id"),
-                            r.get("write_lock_json"),
-                            r.get("lifecycle_state"),
-                            r.get("head_rev_id"),
-                            r.get("updated_seq"),
-                        )
-                    })
-                    .collect()
+                .fetch(&mut **conn)
             }
             BackendConn::Postgres(conn) => {
-                let ids: Vec<&str> = chunk.iter().map(FolderId::as_str).collect();
-                let fetched = sqlx::query(
+                sqlx::query_as::<_, RawFolderTuple>(
                     "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
                             is_project, project_slug, project_slug_fold, description,
                             cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
@@ -1717,35 +1697,17 @@ pub(crate) async fn load_folder_heads_batch_tx(
                 )
                 .bind(space_id.as_str())
                 .bind(&ids)
-                .fetch_all(&mut **conn)
-                .await
-                .map_err(|err| crate::runtime::pg_read_error("pg_folder_heads_batch", err))?;
-                fetched
-                    .into_iter()
-                    .map(|r| {
-                        (
-                            r.get("folder_id"),
-                            r.get("parent_folder_id"),
-                            r.get("is_root"),
-                            r.get("slug"),
-                            r.get("slug_fold"),
-                            r.get("display_name"),
-                            r.get("is_project"),
-                            r.get("project_slug"),
-                            r.get("project_slug_fold"),
-                            r.get("description"),
-                            r.get("cover_note_id"),
-                            r.get("write_lock_json"),
-                            r.get("lifecycle_state"),
-                            r.get("head_rev_id"),
-                            r.get("updated_seq"),
-                        )
-                    })
-                    .collect()
+                .fetch(&mut **conn)
             }
         };
-        for raw in rows {
-            let row = decode_folder_head_tuple(raw)?;
+        while let Some(raw) = rows.try_next().await.map_err(|err| {
+            if postgres {
+                crate::runtime::pg_read_error("pg_folder_heads_batch", err)
+            } else {
+                internal_not_committed("sqlite_folder_heads_batch", err.to_string())
+            }
+        })? {
+            let row = decode_folder_head_tuple(raw, remaining)?;
             out.insert(row.folder_id.clone(), row);
         }
     }
@@ -1756,18 +1718,20 @@ pub(crate) async fn load_active_abilities_folders_batch_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     parent_ids: &[FolderId],
+    remaining: &mut usize,
 ) -> Result<BTreeMap<FolderId, crate::runtime::FolderHeadRow>, PortError> {
     let mut out = BTreeMap::new();
     if parent_ids.is_empty() {
         return Ok(out);
     }
+    let postgres = tx.is_postgres();
     let ids: Vec<&str> = parent_ids.iter().map(FolderId::as_str).collect();
-    let rows: Vec<RawFolderTuple> = match tx {
+    let mut rows = match tx {
         BackendConn::Sqlite(conn) => {
             let encoded = serde_json::to_string(&ids).map_err(|err| {
                 internal_not_committed("encode_abilities_folders_batch", err.to_string())
             })?;
-            let fetched = sqlx::query(
+            sqlx::query_as::<_, RawFolderTuple>(
                 "SELECT fh.folder_id, fh.parent_folder_id, fh.is_root, fh.slug, fh.slug_fold,
                         fh.display_name, fh.is_project, fh.project_slug, fh.project_slug_fold,
                         fh.description, fh.cover_note_id, fh.write_lock_json, fh.lifecycle_state,
@@ -1784,37 +1748,10 @@ pub(crate) async fn load_active_abilities_folders_batch_tx(
             .bind(space_id.as_str())
             .bind(encoded)
             .bind(notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| {
-                internal_not_committed("sqlite_abilities_folders_batch", err.to_string())
-            })?;
-            fetched
-                .into_iter()
-                .map(|r| {
-                    (
-                        r.get("folder_id"),
-                        r.get("parent_folder_id"),
-                        r.get::<i64, _>("is_root") as i32,
-                        r.get("slug"),
-                        r.get("slug_fold"),
-                        r.get("display_name"),
-                        r.get::<i64, _>("is_project") as i32,
-                        r.get("project_slug"),
-                        r.get("project_slug_fold"),
-                        r.get("description"),
-                        r.get("cover_note_id"),
-                        r.get("write_lock_json"),
-                        r.get("lifecycle_state"),
-                        r.get("head_rev_id"),
-                        r.get("updated_seq"),
-                    )
-                })
-                .collect()
+            .fetch(&mut **conn)
         }
-        BackendConn::Postgres(conn) => {
-            let fetched = sqlx::query(
-                "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
+        BackendConn::Postgres(conn) => sqlx::query_as::<_, RawFolderTuple>(
+            "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
                         is_project, project_slug, project_slug_fold, description,
                         cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
                  FROM folder_heads
@@ -1824,39 +1761,20 @@ pub(crate) async fn load_active_abilities_folders_batch_tx(
                    AND lifecycle_state = 'active'
                    AND is_root = 0
                    AND is_project = 0",
-            )
-            .bind(space_id.as_str())
-            .bind(&ids)
-            .bind(notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| crate::runtime::pg_read_error("pg_abilities_folders_batch", err))?;
-            fetched
-                .into_iter()
-                .map(|r| {
-                    (
-                        r.get("folder_id"),
-                        r.get("parent_folder_id"),
-                        r.get("is_root"),
-                        r.get("slug"),
-                        r.get("slug_fold"),
-                        r.get("display_name"),
-                        r.get("is_project"),
-                        r.get("project_slug"),
-                        r.get("project_slug_fold"),
-                        r.get("description"),
-                        r.get("cover_note_id"),
-                        r.get("write_lock_json"),
-                        r.get("lifecycle_state"),
-                        r.get("head_rev_id"),
-                        r.get("updated_seq"),
-                    )
-                })
-                .collect()
-        }
+        )
+        .bind(space_id.as_str())
+        .bind(&ids)
+        .bind(notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
+        .fetch(&mut **conn),
     };
-    for raw in rows {
-        let row = decode_folder_head_tuple(raw)?;
+    while let Some(raw) = rows.try_next().await.map_err(|err| {
+        if postgres {
+            crate::runtime::pg_read_error("pg_abilities_folders_batch", err)
+        } else {
+            internal_not_committed("sqlite_abilities_folders_batch", err.to_string())
+        }
+    })? {
+        let row = decode_folder_head_tuple(raw, remaining)?;
         if let Some(parent_id) = row.parent_folder_id.clone() {
             out.insert(parent_id, row);
         }
@@ -1894,6 +1812,45 @@ const NOTE_REVISIONS_BATCH_SQLITE: &str =
      WHERE space_id = ?1 AND +entity_type = 'note'
        AND rev_id IN (SELECT value FROM json_each(?2))";
 
+pub(crate) struct NoteRevisionFacts<T> {
+    pub entity_key: String,
+    pub visibility_seq: i64,
+    snapshot: Result<Option<T>, PortError>,
+}
+
+impl<T> NoteRevisionFacts<T> {
+    pub fn snapshot(&self) -> Result<Option<&T>, PortError> {
+        self.snapshot
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(Clone::clone)
+    }
+}
+
+pub(crate) async fn load_note_revision_facts_batch_tx<T>(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    rev_ids: &[RevisionId],
+    incarnation: Option<&[u8]>,
+    project: impl Fn(crate::codec::NoteRevisionMetadata, &NoteRevisionMetaRow) -> T,
+) -> Result<BTreeMap<RevisionId, NoteRevisionFacts<T>>, PortError> {
+    map_note_revisions_batch_tx(tx, space_id, rev_ids, incarnation, |row| {
+        // Drop schema fields on each iteration. Report decode and payload errors only
+        // after the caller has checked live access and matched the requested note.
+        let snapshot =
+            RevisionMetadataEnvelope::decode(&row.raw_metadata).map(|env| match env.payload {
+                RevisionMetadataPayload::Note(note) => Some(project(note, &row)),
+                _ => None,
+            });
+        Ok(NoteRevisionFacts {
+            entity_key: row.entity_key,
+            visibility_seq: row.visibility_seq,
+            snapshot,
+        })
+    })
+    .await
+}
+
 pub(crate) async fn load_note_revisions_batch_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
@@ -1901,6 +1858,20 @@ pub(crate) async fn load_note_revisions_batch_tx(
     incarnation: Option<&[u8]>,
     remaining: &mut usize,
 ) -> Result<BTreeMap<RevisionId, NoteRevisionMetaRow>, PortError> {
+    map_note_revisions_batch_tx(tx, space_id, rev_ids, incarnation, |row| {
+        charge_metadata(remaining, row.raw_metadata.len())?;
+        Ok(row)
+    })
+    .await
+}
+
+async fn map_note_revisions_batch_tx<T>(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    rev_ids: &[RevisionId],
+    incarnation: Option<&[u8]>,
+    mut project: impl FnMut(NoteRevisionMetaRow) -> Result<T, PortError>,
+) -> Result<BTreeMap<RevisionId, T>, PortError> {
     let mut out = BTreeMap::new();
     if rev_ids.is_empty() {
         return Ok(out);
@@ -1965,20 +1936,17 @@ pub(crate) async fn load_note_revisions_batch_tx(
                 internal_not_committed("sqlite_note_revs_batch", error.to_string())
             }
         })? {
-            charge_metadata(remaining, raw_metadata.len())?;
+            let projected = project(NoteRevisionMetaRow {
+                entity_key,
+                raw_metadata,
+                visibility_seq,
+                actor_id,
+                created_at_sec,
+                created_at_nsec,
+            })?;
             let rev_id = RevisionId::parse(&rev_raw)
                 .map_err(|_| internal_not_committed("corrupt_note_rev_batch", "invalid rev_id"))?;
-            out.insert(
-                rev_id,
-                NoteRevisionMetaRow {
-                    entity_key,
-                    raw_metadata,
-                    visibility_seq,
-                    actor_id,
-                    created_at_sec,
-                    created_at_nsec,
-                },
-            );
+            out.insert(rev_id, projected);
         }
     }
     Ok(out)
@@ -4300,4 +4268,89 @@ async fn batch_metadata_survives_revision_query_boundaries() {
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::BudgetExceeded
     ));
+}
+
+#[tokio::test]
+async fn receipt_and_egress_metadata_survive_large_evaluated_fields() {
+    use notarium_core::{document::MAX_BATCH_METADATA_BYTES, query::FieldObservation};
+    use sqlx::Connection;
+
+    let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let space = SpaceId::from_bytes([1; 16]);
+    let incarnation = [2_u8; 16];
+    let note = NoteId::from_bytes([3; 16]);
+    let revs: Vec<_> = (1..=33)
+        .map(|id| RevisionId::from_bytes([id; 16]))
+        .collect();
+    let metadata = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
+        crate::codec::NoteRevisionMetadata {
+            folder_page: false,
+            note_id: note.clone(),
+            parent_folder_id: FolderId::from_bytes([4; 16]),
+            is_root_child: true,
+            slug: "note".into(),
+            slug_fold: "note".into(),
+            title: "Note".into(),
+            doc_class: DocClass::UserDoc,
+            lifecycle: Lifecycle::Active,
+            visibility_mask: 0,
+            byte_size: 10,
+            content_digest: Some(ContentDigest::from_bytes([5; 32])),
+            schema_revision: Some(RevisionId::from_bytes([40; 16])),
+            raw_fields: Some(BTreeMap::new()),
+            evaluated_fields: BTreeMap::from([(
+                "k".repeat(MAX_BATCH_METADATA_BYTES / revs.len() + 1),
+                FieldObservation::Absent,
+            )]),
+            diagnostics: Vec::new(),
+            logical_updated_at: None,
+        },
+    ))
+    .encode()
+    .unwrap();
+    assert!(metadata.len() * revs.len() > MAX_BATCH_METADATA_BYTES);
+    // Store one payload while yielding a full snapshot for each revision.
+    sqlx::query(
+        "CREATE TABLE snapshot AS SELECT ?1 AS space_id, ?2 AS history_incarnation,
+                 'note' AS entity_type, ?3 AS entity_key, ?4 AS metadata_msgpack,
+                 1 AS visibility_seq, 'a' AS actor_id, 0 AS created_at_sec, 0 AS created_at_nsec",
+    )
+    .bind(space.as_str())
+    .bind(incarnation.as_slice())
+    .bind(note.as_str())
+    .bind(metadata)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TABLE ids (rev_id TEXT)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    for rev in &revs {
+        sqlx::query("INSERT INTO ids VALUES (?1)")
+            .bind(rev.as_str())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    sqlx::query("CREATE VIEW revisions AS SELECT * FROM snapshot CROSS JOIN ids")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut tx = BackendConn::Sqlite(&mut conn);
+    for scope in [None, Some(incarnation.as_slice())] {
+        let rows = load_note_revision_facts_batch_tx(&mut tx, &space, &revs, scope, |note, _| {
+            note.content_digest
+        })
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), revs.len());
+        assert_eq!(rows[&revs[0]].entity_key, note.as_str());
+        assert_eq!(
+            rows[&revs[0]].snapshot().unwrap(),
+            Some(&Some(ContentDigest::from_bytes([5; 32])))
+        );
+    }
 }

@@ -1039,8 +1039,18 @@ async fn execute_unified_rollback_tx(
                 && has_any_overlays_in_space_tx(tx, &scope_cl.space_id).await?
         }
     };
+    // Rank tombstones and notes share the same two rollback budgets.
+    // The current schema can enlarge restored notes even for a small input.
+    let mut output_remaining = MAX_BATCH_METADATA_BYTES;
     let rank_removals = if has_ov {
-        rank_removal::plan_tx(tx, &scope_cl.space_id, &final_eligible).await?
+        rank_removal::plan_tx(
+            tx,
+            &scope_cl.space_id,
+            &final_eligible,
+            &mut input_remaining,
+            &mut output_remaining,
+        )
+        .await?
     } else {
         Vec::new()
     };
@@ -1107,8 +1117,6 @@ async fn execute_unified_rollback_tx(
         metadata_msgpack: Vec<u8>,
         agent_run_id: Option<AgentRunId>,
     }
-    // Restoring under the current schema can enlarge even a small input.
-    let mut output_remaining = MAX_BATCH_METADATA_BYTES;
     let mut pending_rev_rows: Vec<PendingSingleRev> = Vec::with_capacity(final_eligible.len() + 1);
     let mut pending_trash_heads: Vec<TrashedHeadUpdateItem<'_>> =
         Vec::with_capacity(trash_note_count as usize);

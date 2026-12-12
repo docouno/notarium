@@ -247,6 +247,8 @@ rule under their writer savepoints.
   identity data and the rollback timestamp. Creating or editing content
   enforces the [64 KiB note title limit](syntax.md#note-titles) separately.
   Other revision envelopes have a 4 MiB limit on both write and read.
+  Chat creation reserves room inside that limit for the largest encoded
+  entry sequence and taint mask so later appends can advance the head.
   Other MessagePack messages keep the 4 MiB default or their own smaller limits.
   Every row written by an atomic command shares `visibility_seq` equal
   to that command's `CommandSeqRange::end()`. Historical reads select

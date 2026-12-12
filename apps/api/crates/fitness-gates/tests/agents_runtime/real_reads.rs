@@ -236,6 +236,29 @@ async fn exercise_project_scoped_mcp_reads_follow_committed_changes(pg: bool) {
     assert_eq!(overview["index"]["noteCount"], 2);
     assert_eq!(overview["knownValues"]["tags"], json!(["library"]));
 
+    // A project index can exceed its metadata budget after the episode commits.
+    *fixture.projections.fail_next_project_counts.lock().unwrap() = Some(DomainError::validation(
+        notarium_core::error::ValidationReason::BudgetExceeded,
+    ));
+    let start = || {
+        call(
+            &fixture,
+            &scoped,
+            15,
+            "start_session",
+            json!({"project":project}),
+        )
+    };
+    let limited = start().await.unwrap().structured_content;
+    assert!(limited["session"]["id"].is_string());
+    assert_eq!(limited["project"]["id"], json!(project_id));
+    assert_eq!(limited["project"]["index"]["countsAvailable"], false);
+    assert!(limited["project"]["index"].get("noteCount").is_none());
+    assert!(limited["project"].get("knownValues").is_none());
+    let replay = start().await.unwrap().structured_content;
+    assert_eq!(replay["session"]["id"], limited["session"]["id"]);
+    assert_eq!(replay["project"]["index"]["noteCount"], 2);
+
     let directory = call(
         &fixture,
         &scoped,

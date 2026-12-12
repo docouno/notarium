@@ -3775,31 +3775,47 @@ async fn run_purge_and_mint_suite(
         )
         .await
         .expect("get_note_metadata after rollback");
+    let pinned = GetNote {
+        note: rb_note.clone(),
+        revision: Some(head_doc.document.revision().clone()),
+        causal: causal_rb,
+    };
     let meta_batch = store
         .get_note_metadata_batch(
             ctx.clone(),
-            vec![GetNote {
-                note: rb_note.clone(),
-                revision: Some(head_doc.document.revision().clone()),
-                causal: causal_rb,
-            }],
+            vec![
+                pinned.clone(),
+                GetNote {
+                    revision: Some(rb_edited.value.revision.clone()),
+                    ..pinned.clone()
+                },
+                pinned,
+            ],
         )
         .await
         .expect("get_note_metadata_batch after rollback");
     assert_ne!(head_doc.document.revision(), &rb_edited.value.revision);
     assert_eq!(head_doc.provenance.unwrap().modified_at, t1_modified);
     assert_eq!(pinned_doc.provenance.unwrap().modified_at, t1_modified);
-    assert_eq!(meta_one.provenance.unwrap().modified_at, t1_modified);
+    let provenance = meta_one.provenance.as_ref().unwrap();
+    assert_eq!(provenance.modified_at, t1_modified);
+    assert_eq!(meta_batch.len(), 3);
     assert_eq!(
-        meta_batch[0]
-            .as_ref()
-            .unwrap()
-            .provenance
-            .as_ref()
-            .unwrap()
-            .modified_at,
-        t1_modified
+        meta_batch[1].as_ref().unwrap().metadata.revision(),
+        &rb_edited.value.revision
     );
+    for index in [0, 2] {
+        let actual = meta_batch[index].as_ref().unwrap();
+        assert_eq!(actual.metadata.revision(), meta_one.metadata.revision());
+        assert_eq!(actual.metadata.digest(), meta_one.metadata.digest());
+        assert_eq!(actual.parent, meta_one.parent);
+        assert_eq!(actual.byte_size, meta_one.byte_size);
+        let source = actual.provenance.as_ref().unwrap();
+        assert_eq!(source.modified_at, provenance.modified_at);
+        assert_eq!(source.principal, provenance.principal);
+        assert_eq!(source.path, provenance.path);
+        assert_eq!(source.title, provenance.title);
+    }
     let ChangeReadResult::Log(rb_log) = store
         .recent_activity(
             ctx.clone(),

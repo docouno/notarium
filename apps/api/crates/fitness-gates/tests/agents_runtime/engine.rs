@@ -76,6 +76,7 @@ pub struct ProjectionFixtures {
     pub(super) real: OnceLock<super::real_reads::DerivedReads>,
     pub admitted_sql_effects: AtomicUsize,
     pub(super) get_note_calls: AtomicUsize,
+    pub(super) fail_next_project_counts: Mutex<Option<DomainError>>,
     seed: Mutex<Option<ProjectionFixture>>,
     directory: Mutex<BTreeMap<EffectiveReadId, NoteQuery>>,
     before_note_read: Mutex<Option<MutationPause>>,
@@ -896,6 +897,9 @@ impl NoteReadPort for TestEngine {
         project: FolderRef,
         causal: CausalBasis,
     ) -> PortFuture<'_, ProjectNoteCounts> {
+        if let Some(error) = self.1.fail_next_project_counts.lock().unwrap().take() {
+            return Box::pin(async move { Err(error.into()) });
+        }
         if let Some(real) = self.1.real.get() {
             return real.notes.project_note_counts(ctx, project, causal);
         }
