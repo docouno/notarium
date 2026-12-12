@@ -491,12 +491,10 @@ pub(super) async fn validate_confirmed_view_with_schema_journal(
     scope: &SpaceContext,
     journal_label: &str,
     changed: &str,
-    note: &NoteId,
     view_key: &ViewKey,
 ) -> Result<Option<RevisionId>, PortError> {
     let changed_body = Carrier::scan(changed)?.body;
     let changed_md = markdown::analyze(changed, changed_body)?;
-    let reparsed = notarium_syntax::nota::analyze(changed, changed_body, note, &changed_md, false)?;
     let ((), schema_revision) = with_journaled_view_schema(
         call,
         scope,
@@ -504,7 +502,7 @@ pub(super) async fn validate_confirmed_view_with_schema_journal(
         Some("notarium.mcp.confirmed-edit-note.v1"),
         None,
         |fields| {
-            notarium_syntax::nota::spec::compile_views(&reparsed.blocks, fields).get(view_key)?;
+            nota::validate_proposed_view(&changed_md, view_key, fields)?;
             Ok(())
         },
     )

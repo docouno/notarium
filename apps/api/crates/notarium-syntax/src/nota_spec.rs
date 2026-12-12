@@ -201,8 +201,7 @@ pub fn compile_inputs<'a>(
 }
 
 /// Validate a single ready view configuration against the Space field schema.
-/// External crates must validate through `compile_views` so sibling duplicate
-/// and pending-fence invariants cannot be bypassed.
+/// Public callers use `compile_views` or `validate_proposed_view` for sibling ID checks.
 pub(crate) fn validate_view_config(
     config: &YamlValue,
     id: &ViewKey,

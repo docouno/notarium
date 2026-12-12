@@ -2762,3 +2762,66 @@ async fn postgres_collab_unclosed_partial_index_used_by_production_queries() {
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&pg_schema).await;
 }
+
+#[tokio::test]
+async fn non_note_envelope_rejects_an_oversized_project_rename_atomically() {
+    use notarium_canonical::codec::MAX_MSGPACK_DECODE_BYTES;
+    use notarium_core::{
+        ids::{CommandKey, ContentDigest},
+        ports::{Mutation, NoteWritePort, Preconditions, RenameProject},
+        receipt::CommandIdentity,
+    };
+
+    let temp = TempDataRoot::new("project-envelope-limit");
+    let cfg = CanonicalConfig::local_default(sample_installation_id(44), temp.data_root());
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    let (scope, active_epoch, owner, ctx) = l1_seed_space(&store, 44).await;
+    let folder = sample_folder_id(45);
+    let (_, revision, seq) = store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch,
+            folder_id: folder.clone(),
+            parent: None,
+            slug: "project".into(),
+            display_name: "Project".into(),
+            is_project: true,
+            project_slug: Some("project".into()),
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let rename = |display_name| Mutation {
+        identity: CommandIdentity {
+            scope: scope.clone(),
+            actor: owner.clone(),
+            key: CommandKey::from_bytes([1; 16]),
+            hash: ContentDigest::from_bytes([1; 32]),
+        },
+        preconditions: Preconditions {
+            revision: Some(revision.clone()),
+            ..Preconditions::default()
+        },
+        input: RenameProject {
+            folder: folder.clone(),
+            name: "renamed".into(),
+            display_name: Some(display_name),
+        },
+    };
+    let oversized = rename("x".repeat(MAX_MSGPACK_DECODE_BYTES));
+    let rejected = store.rename_project(ctx.clone(), oversized).await;
+    assert_validation_err(&rejected, ValidationReason::InvalidRange);
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        seq
+    );
+
+    // Neither the old revision nor the command key was consumed.
+    let saved = store
+        .rename_project(ctx, rename("Renamed".into()))
+        .await
+        .unwrap();
+    assert!(!saved.replayed);
+    runtime.shutdown().await.unwrap();
+}

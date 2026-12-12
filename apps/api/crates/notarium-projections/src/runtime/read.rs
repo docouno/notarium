@@ -18,6 +18,7 @@ use notarium_core::{
     DomainError, DomainResult,
     auth::{AuthenticatedCredential, PrincipalKind, ResourceFacts, SpaceLifecycle},
     classes::{ClassEgressFence, ClassifiedMetadata, DocClass},
+    document::{MAX_BATCH_METADATA_BYTES, charge_metadata},
     error::{Diagnostic, PortError, ValidationReason},
     ids::*,
     model::{
@@ -588,6 +589,7 @@ impl ProjectionEngine {
         };
         let index = self.open_index_async(base).await?;
         let mut overlays = BTreeMap::new();
+        let mut remaining = MAX_BATCH_METADATA_BYTES;
         for (ordinal, note) in notes.into_iter().enumerate() {
             let cutoff = note.receipt.seq();
             let folder = &note.note.metadata.parent_folder_id;
@@ -614,6 +616,7 @@ impl ProjectionEngine {
                 source.as_deref(),
                 &base.fields,
             )?;
+            charge_list_metadata(&mut remaining, &projected.row)?;
             let ranks = note
                 .ranks
                 .into_iter()
@@ -1119,6 +1122,10 @@ impl ProjectionEngine {
                             .visible_tags(&members, MAX_PROJECT_BOOTSTRAP_VALUES)
                             .map_err(super::checkpoint_error)?
                     };
+                    let mut remaining = MAX_BATCH_METADATA_BYTES;
+                    let indexed_tags = indexed_tags
+                        .map(|tags| own_visible_tags(tags, &mut remaining))
+                        .transpose()?;
                     let mut tags = BTreeSet::new();
                     let mut categories = BTreeSet::new();
                     let memory_members = &members & &memory;
@@ -1130,7 +1137,7 @@ impl ProjectionEngine {
                         scanned_memory += page.len();
                         for row in cut
                             .store
-                            .hydrate_list_rows(ctx.scope(), seq, &page)
+                            .hydrate_list_rows(ctx.scope(), seq, &page, &mut remaining)
                             .await?
                             .into_iter()
                             .flatten()
@@ -1157,7 +1164,7 @@ impl ProjectionEngine {
                             scanned += page.len();
                             for row in cut
                                 .store
-                                .hydrate_list_rows(ctx.scope(), seq, &page)
+                                .hydrate_list_rows(ctx.scope(), seq, &page, &mut remaining)
                                 .await?
                                 .into_iter()
                                 .flatten()
@@ -1450,13 +1457,24 @@ impl ProjectionEngine {
         overlay: &BTreeMap<u32, ProjectedNote>,
     ) -> Result<Vec<Option<ListCardPlan>>, PortError> {
         let scope = ctx.scope();
-        let mut rows = cut
-            .store
-            .hydrate_list_rows(scope, cut.cut.projected_seq, ids)
-            .await?;
-        for (slot, dense) in rows.iter_mut().zip(ids) {
+        let mut remaining = MAX_BATCH_METADATA_BYTES;
+        let mut base_ids = Vec::with_capacity(ids.len());
+        for dense in ids {
             if let Some(row) = overlay.get(dense) {
-                *slot = Some(ListCardRow {
+                charge_list_metadata(&mut remaining, row)?;
+            } else {
+                base_ids.push(*dense);
+            }
+        }
+        let mut base = cut
+            .store
+            .hydrate_list_rows(scope, cut.cut.projected_seq, &base_ids, &mut remaining)
+            .await?
+            .into_iter();
+        let mut rows = Vec::with_capacity(ids.len());
+        for dense in ids {
+            if let Some(row) = overlay.get(dense) {
+                rows.push(Some(ListCardRow {
                     space_id: row.space_id.clone(),
                     note_id: row.note_id.clone(),
                     rev_id: row.rev_id.clone(),
@@ -1468,7 +1486,9 @@ impl ProjectionEngine {
                     slug: row.slug.clone(),
                     tags: row_tags(row)?,
                     view_type: crate::nota::first_view_type(&row.view_blocks_msgpack)?,
-                });
+                }));
+            } else {
+                rows.push(base.next().ok_or_else(stale)?);
             }
         }
         let pending = rows
@@ -1774,6 +1794,26 @@ fn remember_value(values: &mut BTreeSet<String>, value: String) {
     if values.len() > MAX_PROJECT_BOOTSTRAP_VALUES {
         values.pop_last();
     }
+}
+
+fn own_visible_tags(tags: Vec<&str>, remaining: &mut usize) -> DomainResult<Vec<String>> {
+    for tag in &tags {
+        charge_metadata(remaining, tag.len())?;
+    }
+    Ok(tags.into_iter().map(str::to_owned).collect())
+}
+
+fn charge_list_metadata(remaining: &mut usize, row: &ProjectedNote) -> DomainResult<()> {
+    for bytes in [
+        row.title.len(),
+        row.slug.len(),
+        row.tags_msgpack.len(),
+        row.raw_fields_msgpack.len(),
+        row.view_blocks_msgpack.len(),
+    ] {
+        charge_metadata(remaining, bytes)?;
+    }
+    Ok(())
 }
 
 fn row_tags(row: &ProjectedNote) -> Result<Vec<String>, PortError> {
@@ -3585,6 +3625,20 @@ impl StructuralReadPort for ProjectionEngine {
 #[cfg(test)]
 mod subtree_tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_tags_share_the_list_card_byte_budget() {
+        let mut remaining = 5;
+        let tags = own_visible_tags(vec!["ab", "界"], &mut remaining).unwrap();
+        assert_eq!(tags, ["ab", "界"]);
+        assert_eq!(remaining, 0);
+        let mut remaining = 4;
+        assert!(matches!(
+            own_visible_tags(vec!["ab", "界"], &mut remaining),
+            Err(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ));
+    }
 
     #[test]
     fn owned_bitmap_iterator_stays_exhausted_after_any_final_batch() {

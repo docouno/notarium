@@ -47,6 +47,13 @@ The detailed `get_note` response includes the first 1024 headings in
 The complete Markdown remains available in `structuredContent.content`.
 Concise responses omit the outline and its flag.
 
+List cards and ability catalogs each have a 128 MiB budget for batched
+metadata. Cards count the encoded title, slug, tags, raw fields and view
+blocks. Catalog scans count the revision snapshots they load. A small
+`limit` can still require scanning a large set of candidates. If a batch
+exceeds its budget, the call fails with `BudgetExceeded` and returns no
+partial page. Narrow the scope before retrying.
+
 `create_note` creates missing intermediate folders atomically with the note in
 one canonical command (`create_note_at`), requires an unused destination and
 accepts the legacy optional `versionToken`. `create_notes` commits each item
@@ -307,6 +314,12 @@ note named in the stored response against current access, including
 notes skipped because of manual edits or an active room. Purging a referenced
 note erases new receipt details. The remaining envelope contains the receipt
 token and empty result lists.
+
+Rollback allows 128 MiB of encoded note snapshots as input and a separate
+128 MiB for the resulting note revisions and run record. The current schema
+can make the output larger than the input. If either budget is exceeded,
+the entire rollback fails with `BudgetExceeded` and no changes commit.
+This means a sufficiently large run can have no automatic rollback.
 
 PostgreSQL restores large runs in batches within one transaction. It frees
 all affected names before restoring any of them, so a name swap can cross

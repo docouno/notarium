@@ -177,6 +177,114 @@ async fn seed_default_space(
     (rec.scope, root_folder_id)
 }
 
+async fn check_encrypted_field_budget(store: &CanonicalStore) {
+    use notarium_core::{patch::CarrierEditOrigin, span::ByteSpan};
+    use notarium_syntax::{carrier::Carrier, encrypted, patch};
+
+    let owner = sample_principal_id(1);
+    let (scope, _) = seed_default_space(
+        store,
+        sample_space_id(1),
+        sample_incarnation(1),
+        owner.clone(),
+    )
+    .await;
+    let ctx = owner_ctx(&scope, owner.clone(), false, false);
+    let note = sample_note_id(1);
+    let create = |carrier| {
+        next_mutation(
+            &scope,
+            &owner,
+            CreateNote {
+                note: note.clone(),
+                parent: None,
+                slug: "secret".to_owned(),
+                class: DocClass::EncryptedNote,
+                carrier,
+                folder_page: false,
+            },
+        )
+    };
+
+    // The root, three keys, two scalar values and the list account for seven nodes.
+    let exact = valid_encrypted_carrier("Vault Key").replacen(
+        "title:",
+        &format!("items: [{}]\ntitle:", "a,".repeat(8185)),
+        1,
+    );
+    let at = exact.find(']').unwrap();
+    let insert = ByteSpan::new(at, at).unwrap();
+    let plan = patch::plan(
+        &exact,
+        Carrier::scan(&exact).unwrap().body,
+        vec![(CarrierEditOrigin::Header, insert, "a,".to_owned())],
+    )
+    .unwrap();
+    let over = patch::apply(&exact, &plan).unwrap();
+    // Existing carriers must remain readable regardless of the write limit.
+    encrypted::validate(&over).unwrap();
+
+    let rejected = store.create_note(ctx.clone(), create(over)).await;
+    assert_validation_err(&rejected, ValidationReason::BudgetExceeded);
+    let created = store
+        .create_note(ctx.clone(), create(exact.clone()))
+        .await
+        .unwrap();
+    let edit = next_mutation_rev(
+        &scope,
+        &owner,
+        created.value.revision.clone(),
+        EditNote {
+            note: note.clone(),
+            plan,
+        },
+    );
+    let rejected = store.edit_note(ctx.clone(), edit).await;
+    assert_validation_err(&rejected, ValidationReason::BudgetExceeded);
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        created.receipt.seq()
+    );
+    let saved = store
+        .get_note(
+            ctx.clone(),
+            GetNote {
+                note,
+                revision: None,
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.document.revision(), &created.value.revision);
+    assert_eq!(saved.document.class(), DocClass::EncryptedNote);
+    assert!(saved.document.explicit_read(ctx.auth()).unwrap() == exact);
+    assert!(saved.fields.is_empty());
+    assert_eq!(saved.provenance.unwrap().title, "secret");
+}
+
+#[tokio::test]
+async fn sqlite_encrypted_field_budget() {
+    let root = TempDataRoot::new("encrypted-field-budget");
+    let cfg = CanonicalConfig::local_default(sample_installation_id(1), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    check_encrypted_field_budget(&store).await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_encrypted_field_budget() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(2), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    check_encrypted_field_budget(&store).await;
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
 /// Stops one real object GET after receiving its bytes, before the reader can return them.
 #[derive(Debug)]
 struct PausedObjectRead {

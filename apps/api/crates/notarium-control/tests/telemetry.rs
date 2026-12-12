@@ -2048,16 +2048,17 @@ async fn recover_pending_operations(pg: bool) {
         .observer
         .text("SELECT personal_space_id FROM users WHERE is_admin=1")
         .await;
-    let member = |space_id| TargetRecord::SpaceMembers {
+    let member = |space_id, admission: &str| TargetRecord::SpaceMembers {
         space_id,
         user_id: owner.to_string(),
         role: "owner".into(),
-        admission: "pending".into(),
+        admission: admission.into(),
         revision: 0,
         created_at: fixture.clock.0.load(Ordering::SeqCst),
     };
-    cut.push(member(personal));
-    cut.push(member(instance));
+    let personal_owner = member(personal.clone(), "active");
+    cut.push(member(personal, "pending"));
+    cut.push(member(instance, "pending"));
     reject_transition(&fixture, &cut).await;
     cut.pop();
     fixture
@@ -2249,26 +2250,31 @@ async fn recover_pending_operations(pg: bool) {
     // Both Personal and Shared can report Active. Restore their actual
     // receipts, including the older archive of the same Shared Space.
     let auth = recovered.trusted_none(perimeter(), budget()).await.unwrap();
-    let personal = recovered
-        .list_spaces(
-            AccountContext::new(auth.clone(), budget()),
-            ControlPageRequest::new(10, None).unwrap(),
-        )
+    let account = AccountContext::new(auth.clone(), budget());
+    let (personal_ctx, request) =
+        Box::pin(fixture.interrupt_personal_activation(&recovered, &account)).await;
+    // Resuming activation changes admission only. A missing member would
+    // leave the Personal Space active without its owner after recovery.
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='migrating'")
+        .await;
+    fixture
+        .observer
+        .execute("DELETE FROM space_members WHERE space_id IN (SELECT space_id FROM space_admission WHERE state='closing')")
+        .await;
+    reject_transition(&fixture, &[]).await;
+    fixture
+        .store
+        .import_target_batch(restore_ctx(), &[personal_owner])
         .await
-        .unwrap()
-        .items
-        .into_iter()
-        .find(|item| item.space.kind == SpaceKind::Personal)
         .unwrap();
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='ready'")
+        .await;
     let personal = recovered
-        .change_space_lifecycle(
-            SpaceContext::new(auth.clone(), personal.history, budget()).unwrap(),
-            SpaceLifecycleChange {
-                command: CommandKey::from_bytes([5; 16]),
-                lifecycle: SpaceLifecycle::Active,
-                expected: ControlRevision::ZERO,
-            },
-        )
+        .change_space_lifecycle(personal_ctx, request)
         .await
         .unwrap();
     let management = recovered

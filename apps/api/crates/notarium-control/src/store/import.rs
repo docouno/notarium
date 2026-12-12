@@ -132,6 +132,8 @@ async fn check_space_admissions(
     // operation payloads. Equal cardinality then rules out orphan admissions.
     // The creation receipt can expire. The singleton must remain independent
     // of personal Spaces and memberships even after retention removes it.
+    // Lifecycle recovery never creates memberships, so a closing Space
+    // needs a member before it can become active again.
     let (admissions, invalid_admission) = rows!(
         tx, (i64, bool), fetch_one,
         "SELECT count(*), EXISTS (
@@ -144,7 +146,7 @@ async fn check_space_admissions(
                 OR EXISTS (SELECT 1 FROM users p WHERE p.personal_space_id=i.space_id)
                 OR EXISTS (SELECT 1 FROM space_members m WHERE m.space_id=i.space_id))
              OR EXISTS (SELECT 1 FROM space_admission a
-                WHERE a.state='active'
+                WHERE a.state IN ('active','closing')
                   AND NOT EXISTS (SELECT 1 FROM instance_space i WHERE i.space_id=a.space_id)
                   AND NOT EXISTS (SELECT 1 FROM space_members m WHERE m.space_id=a.space_id))
          FROM space_admission WHERE state IN ('pending','closing')",
@@ -158,7 +160,7 @@ async fn check_space_admissions(
                 OR EXISTS (SELECT 1 FROM v1_control.users p WHERE p.personal_space_id=i.space_id)
                 OR EXISTS (SELECT 1 FROM v1_control.space_members m WHERE m.space_id=i.space_id))
              OR EXISTS (SELECT 1 FROM v1_control.space_admission a
-                WHERE a.state='active'
+                WHERE a.state IN ('active','closing')
                   AND NOT EXISTS (SELECT 1 FROM v1_control.instance_space i WHERE i.space_id=a.space_id)
                   AND NOT EXISTS (SELECT 1 FROM v1_control.space_members m WHERE m.space_id=a.space_id))
          FROM v1_control.space_admission WHERE state IN ('pending','closing')";

@@ -370,7 +370,7 @@ fn analyze_carrier_metadata(
     prepared: impl FnOnce() -> Result<PreparedBlobSource, PortError>,
 ) -> Result<PreparedCarrierInfo, PortError> {
     let (raw_fields, diagnostics, headings) = if class == DocClass::EncryptedNote {
-        notarium_syntax::encrypted::validate(carrier)?;
+        notarium_syntax::encrypted::validate_for_write(carrier)?;
         (None, Vec::new(), Vec::new())
     } else if let Some((fields, diag_opt, body_start)) = preparsed_hdr
         && let Ok(body_span) = ByteSpan::new(body_start, carrier.len())
@@ -8127,11 +8127,13 @@ pub(super) async fn get_note_metadata_batch_impl(
                             rev_ids.push(target_rev.clone());
                         }
                     }
+                    let mut remaining = notarium_core::document::MAX_BATCH_METADATA_BYTES;
                     let revs = super::common::load_note_revisions_batch_tx(
                         tx,
                         &scope.space_id,
                         &rev_ids,
                         None,
+                        &mut remaining,
                     )
                     .await?;
 

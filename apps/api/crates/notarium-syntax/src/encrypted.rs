@@ -17,9 +17,24 @@ fn invalid() -> DomainError {
 }
 
 pub fn validate(source: &str) -> DomainResult<EncryptedCarrierValidated> {
+    validate_carrier(source, false)
+}
+
+/// Check new content without exposing encrypted note fields to metadata consumers.
+pub fn validate_for_write(source: &str) -> DomainResult<EncryptedCarrierValidated> {
+    validate_carrier(source, true)
+}
+
+fn validate_carrier(
+    source: &str,
+    enforce_field_budget: bool,
+) -> DomainResult<EncryptedCarrierValidated> {
     let header = frontmatter::analyze(source, DocClass::EncryptedNote)?;
     if !header.writable {
         return Err(invalid());
+    }
+    if enforce_field_budget {
+        frontmatter::validate_field_budget(header.fields.as_ref())?;
     }
     let analysis = markdown::analyze(source, header.carrier.body)?;
     let age: Vec<_> = analysis.fences.iter().filter(|f| f.info == "age").collect();

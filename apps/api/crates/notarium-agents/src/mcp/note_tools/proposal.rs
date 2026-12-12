@@ -1980,7 +1980,6 @@ pub(in crate::mcp) async fn apply_proposal(
                         &fenced,
                         "confirmed-edit-note-view-schema",
                         &changed,
-                        &route.note,
                         &view_key,
                     )
                     .await?,

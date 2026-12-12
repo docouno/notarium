@@ -12,6 +12,17 @@ pub const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
 /// UTF-8 bytes in the selected, trimmed title of a newly authored note revision.
 pub const MAX_NOTE_TITLE_BYTES: usize = 64 * 1024;
 
+/// Maximum encoded metadata held for a batch. One full note revision fits.
+pub const MAX_BATCH_METADATA_BYTES: usize = 2 * MAX_BLOB_BYTES;
+
+/// Reserve bytes before retaining the next record in the batch.
+pub fn charge_metadata(remaining: &mut usize, bytes: usize) -> DomainResult<()> {
+    *remaining = remaining
+        .checked_sub(bytes)
+        .ok_or_else(|| DomainError::validation(ValidationReason::BudgetExceeded))?;
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContainerKind {
     BlockQuote,
@@ -139,4 +150,17 @@ pub enum ChunkPlan {
     Deferred {
         blocks: Vec<ByteSpan>,
     },
+}
+
+#[test]
+fn batch_metadata_allows_exact_fit_and_preserves_credit_on_failure() {
+    let mut remaining = MAX_BATCH_METADATA_BYTES;
+    charge_metadata(&mut remaining, MAX_BATCH_METADATA_BYTES - 1).unwrap();
+    assert_eq!(
+        charge_metadata(&mut remaining, usize::MAX),
+        Err(DomainError::validation(ValidationReason::BudgetExceeded))
+    );
+    charge_metadata(&mut remaining, 1).unwrap();
+    assert_eq!(remaining, 0);
+    assert!(charge_metadata(&mut remaining, 1).is_err());
 }

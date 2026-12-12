@@ -286,6 +286,61 @@ async fn test_trashed_and_active_folder_path_uniqueness(store: &DerivedStore) {
     assert_eq!(found.folder_id, active_id);
 }
 
+async fn test_list_card_byte_budget(store: &DerivedStore) {
+    use std::collections::BTreeMap;
+
+    use notarium_core::{
+        document::{MAX_BATCH_METADATA_BYTES, ViewBlock, ViewState},
+        span::ByteSpan,
+        value::YamlValue,
+    };
+
+    let history = scope(0x95, 0x96);
+    let mut row = note(&history, "short", 1);
+    // Each vector fits even at 200 slots. Together they exceed the batch
+    // budget, while SQL only has to store and read one distinct row.
+    let payload = YamlValue::String("界".repeat(116 * 1024));
+    row.raw_fields_msgpack = encode(&Some(BTreeMap::from([("extra", payload.clone())]))).unwrap();
+    row.view_blocks_msgpack = encode(&[crate::nota::ViewInput::from(ViewBlock {
+        span: ByteSpan::new(0, 1).unwrap(),
+        state: ViewState::Ready,
+        id: Some(ViewKey::from_bytes([1; 16])),
+        raw_yaml: String::new(),
+        config: Some(YamlValue::Mapping(BTreeMap::from([
+            ("type".to_owned(), YamlValue::String("table".to_owned())),
+            ("options".to_owned(), payload),
+        ]))),
+        diagnostics: Vec::new(),
+    })])
+    .unwrap();
+    store
+        .apply(&SpaceApply {
+            expected: None,
+            watermark: water(&history, seq(1)),
+            mutations: vec![DerivedMutation::UpsertNote(Box::new(row))],
+        })
+        .await
+        .unwrap();
+
+    let mut remaining = MAX_BATCH_METADATA_BYTES;
+    let rows = store
+        .hydrate_list_rows(&history, seq(1), &[1, 91, 1], &mut remaining)
+        .await
+        .unwrap();
+    let kinds: Vec<_> = rows
+        .iter()
+        .map(|row| row.as_ref().and_then(|row| row.view_type.as_deref()))
+        .collect();
+    assert_eq!(kinds, [Some("table"), None, Some("table")]);
+    assert!(matches!(
+        store
+            .hydrate_list_rows(&history, seq(1), &[1; 200], &mut remaining)
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    ));
+}
+
 async fn test_notes_page_byte_budget(store: &DerivedStore) {
     let history = scope(0x91, 0x92);
     let mut watermark = water(&history, seq(1));
@@ -1039,6 +1094,7 @@ async fn sqlite_projection_state_and_short_reads() {
     test_storage(&store).await;
     test_trashed_and_active_folder_path_uniqueness(&store).await;
     test_long_lookup_keys(&store).await;
+    test_list_card_byte_budget(&store).await;
     test_notes_page_byte_budget(&store).await;
     test_replay_link_page_byte_budget(&store).await;
     test_replay_publication(&store).await;
@@ -1123,6 +1179,7 @@ async fn postgres_projection_state_and_short_reads() {
     test_trashed_and_active_folder_path_uniqueness(&store).await;
     test_postgres_seed_batches(&store).await;
     test_long_lookup_keys(&store).await;
+    test_list_card_byte_budget(&store).await;
     test_notes_page_byte_budget(&store).await;
     test_replay_link_page_byte_budget(&store).await;
     test_replay_publication(&store).await;

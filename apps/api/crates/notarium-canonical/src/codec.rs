@@ -22,10 +22,9 @@ use notarium_syntax::unicode::lookup_key;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const MAX_MSGPACK_DECODE_BYTES: usize = 4 * 1024 * 1024;
-// Historical metadata can hold a full-carrier heading plus raw and evaluated
+// Historical notes can hold a full-carrier heading plus raw and evaluated
 // fields, identity and clocks. New writes validate the title separately.
-// Other MessagePack payloads retain their smaller, independent limits.
-const MAX_REVISION_METADATA_BYTES: usize = 2 * notarium_core::document::MAX_BLOB_BYTES;
+const MAX_NOTE_REVISION_METADATA_BYTES: usize = 2 * notarium_core::document::MAX_BLOB_BYTES;
 pub const EFFECT_PAYLOAD_BUDGET_BYTES: usize = 64 * 1024;
 pub const EFFECT_MAX_NOTES: usize = 8;
 
@@ -336,16 +335,29 @@ impl RevisionMetadataEnvelope {
         }
     }
 
+    fn byte_limit(&self) -> usize {
+        match &self.payload {
+            RevisionMetadataPayload::Note(_) => MAX_NOTE_REVISION_METADATA_BYTES,
+            _ => MAX_MSGPACK_DECODE_BYTES,
+        }
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, PortError> {
         let bytes = encode_msgpack(self)?;
-        if bytes.len() > MAX_REVISION_METADATA_BYTES {
+        if bytes.len() > self.byte_limit() {
             return Err(DomainError::validation(ValidationReason::InvalidRange).into());
         }
         Ok(bytes)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, PortError> {
-        let decoded: Self = decode_msgpack_bounded(bytes, MAX_REVISION_METADATA_BYTES)?;
+        let decoded: Self = decode_msgpack_bounded(bytes, MAX_NOTE_REVISION_METADATA_BYTES)?;
+        if bytes.len() > decoded.byte_limit() {
+            return Err(internal_not_committed(
+                "msgpack_size_limit",
+                "revision metadata exceeds its payload limit",
+            ));
+        }
         if decoded.version != Self::VERSION {
             return Err(internal_not_committed(
                 "unsupported_revision_metadata_version",
@@ -584,5 +596,53 @@ fn convert_yaml_scalar(
         (YamlValue::Bool(b), None) => Ok(ScalarValue::Bool(*b)),
         (YamlValue::Number(n), None) => Ok(ScalarValue::Number(n.clone())),
         (_, None) => Err(ValidationReason::InvalidState),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread_revision(size: usize) -> RevisionMetadataEnvelope {
+        let envelope = |title| {
+            RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(ThreadRevisionMetadata {
+                thread_id: ChatThreadId::from_bytes([1; 16]),
+                kind: ChatThreadKind::Personal,
+                owner_id: PrincipalId::from_bytes([2; 16]),
+                project_folder_id: None,
+                title,
+                head_leaf_seq: ThreadEntrySeq::ZERO,
+                tainted: false,
+                taint_mask: 0,
+            }))
+        };
+        // Both strings use a str32 prefix, so only their content length changes.
+        let probe = encode_msgpack(&envelope("x".repeat(size))).unwrap();
+        let overhead = probe.len() - size;
+        envelope("x".repeat(size - overhead))
+    }
+
+    #[test]
+    fn non_note_envelope_encode_limit() {
+        let exact = thread_revision(MAX_MSGPACK_DECODE_BYTES);
+        let bytes = exact.encode().unwrap();
+        assert_eq!(bytes.len(), MAX_MSGPACK_DECODE_BYTES);
+        assert!(RevisionMetadataEnvelope::decode(&bytes).unwrap() == exact);
+
+        let over = thread_revision(MAX_MSGPACK_DECODE_BYTES + 1);
+        let error = DomainError::validation(ValidationReason::InvalidRange);
+        assert_eq!(over.encode().err(), Some(PortError::Domain(error)));
+    }
+
+    #[test]
+    fn non_note_envelope_decode_limit() {
+        // Construct a stored row independently of the write-side check.
+        let over = thread_revision(MAX_MSGPACK_DECODE_BYTES + 1);
+        let bytes = encode_msgpack(&over).unwrap();
+        assert_eq!(bytes.len(), MAX_MSGPACK_DECODE_BYTES + 1);
+        assert!(matches!(
+            RevisionMetadataEnvelope::decode(&bytes),
+            Err(PortError::Internal(_))
+        ));
     }
 }

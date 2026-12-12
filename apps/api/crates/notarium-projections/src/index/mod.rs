@@ -185,32 +185,29 @@ impl IndexView {
 
     /// Exact direct-tag postings are already sorted in each index layer.
     /// Bucketed checkpoints require verification against the projected rows.
-    pub(crate) fn visible_tags(
-        &self,
+    pub(crate) fn visible_tags<'a>(
+        &'a self,
         visible: &Bitmap,
         limit: usize,
-    ) -> Result<Option<Vec<String>>, IndexError> {
+    ) -> Result<Option<Vec<&'a str>>, IndexError> {
         if self.tags_bucketed() {
             return Ok(None);
         }
-        let prefix = [TAG_NAMESPACE];
-        let mut tags = std::collections::BTreeSet::new();
+        // Borrow keys across layers until the final selection is byte-checked.
+        const PREFIX: &[u8] = &[TAG_NAMESPACE];
+        let mut tags = std::collections::BTreeSet::<&str>::new();
         let mut error = None;
-        let mut visit = |key: &[u8]| {
+        let mut visit = |key: &'a [u8]| {
             let Ok(tag) = std::str::from_utf8(&key[1..]) else {
                 error = Some(IndexError::Untrusted("invalid tag posting"));
                 return false;
             };
-            if tags.len() == limit
-                && tags
-                    .last()
-                    .is_some_and(|last: &String| tag >= last.as_str())
-            {
+            if tags.len() == limit && tags.last().is_some_and(|last| tag >= *last) {
                 return false;
             }
             match self.ordinary_posting_in(key, visible) {
                 Ok(rows) if !rows.is_empty() => {
-                    tags.insert(tag.to_owned());
+                    tags.insert(tag);
                     if tags.len() > limit {
                         tags.pop_last();
                     }
@@ -223,13 +220,13 @@ impl IndexView {
             }
             true
         };
-        self.base.visit_posting_keys(&prefix, &mut visit);
+        self.base.visit_posting_keys(PREFIX, &mut visit);
         for layer in self.l0.iter_layers_newest_first() {
             for key in layer
                 .postings
-                .range(prefix.to_vec()..)
+                .range(PREFIX.to_vec()..)
                 .map(|(key, _)| key)
-                .take_while(|key| key.starts_with(&prefix))
+                .take_while(|key| key.starts_with(PREFIX))
             {
                 if !visit(key) {
                     break;

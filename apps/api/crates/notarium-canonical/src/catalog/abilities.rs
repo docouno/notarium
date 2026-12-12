@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures_util::TryStreamExt;
 use notarium_core::{
     DomainError,
     auth::{EngineAuthContext, SpaceKind, SpaceLifecycle},
     classes::{AbilityKind, ClassifiedMetadata, DocClass},
+    document::{MAX_BATCH_METADATA_BYTES, charge_metadata},
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceId, SpaceSeq},
     model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
@@ -13,7 +15,6 @@ use notarium_core::{
     },
 };
 use notarium_syntax::ability::{ABILITIES_FOLDER_SLUG, parse_ability_frontmatter};
-use sqlx::Row;
 
 use crate::{
     CanonicalStore, SpaceRecord,
@@ -109,6 +110,7 @@ pub(super) async fn preload_ability_notes_batch_tx(
     space: &SpaceRecord,
     note_ids: &[NoteId],
     ancestry_cache: &mut FolderAncestryCache,
+    remaining: &mut usize,
 ) -> Result<PreloadedAbilityNotes, PortError> {
     if note_ids.is_empty() {
         return Ok(PreloadedAbilityNotes {
@@ -141,6 +143,7 @@ pub(super) async fn preload_ability_notes_batch_tx(
             &space.scope.space_id,
             &rev_ids,
             Some(space.scope.incarnation.as_bytes().as_slice()),
+            remaining,
         )
         .await?
     };
@@ -372,6 +375,7 @@ async fn scan_abilities_folder_tx(
     ancestry_cache: &mut FolderAncestryCache,
     out: &mut Vec<AbilitySummary>,
     ignore_keeper_pin_mask: bool,
+    remaining: &mut usize,
 ) -> Result<(), PortError> {
     if !auth
         .spaces()
@@ -398,8 +402,7 @@ async fn scan_abilities_folder_tx(
             None
         };
     let fetch_limit = MAX_ABILITIES_PER_FOLDER + 1;
-    #[allow(clippy::type_complexity)]
-    let rows: Vec<(
+    type RawAbility = (
         String,
         String,
         String,
@@ -408,8 +411,10 @@ async fn scan_abilities_folder_tx(
         String,
         i64,
         Option<Vec<u8>>,
-    )> = match (&mut *tx, keeper_pins) {
-        (BackendConn::Sqlite(c), None) => sqlx::query(
+    );
+    let postgres = tx.is_postgres();
+    let mut stream = match (&mut *tx, keeper_pins) {
+        (BackendConn::Sqlite(c), None) => sqlx::query_as::<_, RawAbility>(
             "SELECT nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id, nh.content_blake3,
                     nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
                FROM note_heads nh
@@ -427,28 +432,12 @@ async fn scan_abilities_folder_tx(
         .bind(space.scope.space_id.as_str())
         .bind(folder_id.as_str())
         .bind(fetch_limit)
-        .fetch_all(&mut **c)
-        .await
-        .map_err(|e| internal_not_committed("sqlite_list_space_abilities", e.to_string()))?
-        .into_iter()
-        .map(|r| {
-            (
-                r.get(0),
-                r.get(1),
-                r.get(2),
-                r.get(3),
-                r.get(4),
-                r.get(5),
-                r.get(6),
-                r.get(7),
-            )
-        })
-        .collect(),
+        .fetch(&mut **c),
         (BackendConn::Sqlite(c), Some(pins)) => {
             let encoded = serde_json::to_string(&pins).map_err(|err| {
                 internal_not_committed("encode_keeper_ability_pins", err.to_string())
             })?;
-            sqlx::query(
+            sqlx::query_as::<_, RawAbility>(
                 "SELECT nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id, nh.content_blake3,
                         nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
                    FROM json_each(?4) AS kp
@@ -469,25 +458,9 @@ async fn scan_abilities_folder_tx(
             .bind(folder_id.as_str())
             .bind(fetch_limit)
             .bind(encoded)
-            .fetch_all(&mut **c)
-            .await
-            .map_err(|e| internal_not_committed("sqlite_list_space_abilities", e.to_string()))?
-            .into_iter()
-            .map(|r| {
-                (
-                    r.get(0),
-                    r.get(1),
-                    r.get(2),
-                    r.get(3),
-                    r.get(4),
-                    r.get(5),
-                    r.get(6),
-                    r.get(7),
-                )
-            })
-            .collect()
+            .fetch(&mut **c)
         }
-        (BackendConn::Postgres(c), None) => sqlx::query(
+        (BackendConn::Postgres(c), None) => sqlx::query_as::<_, RawAbility>(
             "SELECT nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id, nh.content_blake3,
                     nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
                FROM note_heads nh
@@ -505,24 +478,8 @@ async fn scan_abilities_folder_tx(
         .bind(space.scope.space_id.as_str())
         .bind(folder_id.as_str())
         .bind(fetch_limit)
-        .fetch_all(&mut **c)
-        .await
-        .map_err(|e| pg_read_error("pg_list_space_abilities", e))?
-        .into_iter()
-        .map(|r| {
-            (
-                r.get(0),
-                r.get(1),
-                r.get(2),
-                r.get(3),
-                r.get(4),
-                r.get(5),
-                r.get(6),
-                r.get(7),
-            )
-        })
-        .collect(),
-        (BackendConn::Postgres(c), Some(pins)) => sqlx::query(
+        .fetch(&mut **c),
+        (BackendConn::Postgres(c), Some(pins)) => sqlx::query_as::<_, RawAbility>(
             "SELECT nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id, nh.content_blake3,
                     nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
                FROM note_heads nh
@@ -541,25 +498,21 @@ async fn scan_abilities_folder_tx(
         .bind(space.scope.space_id.as_str())
         .bind(folder_id.as_str())
         .bind(fetch_limit)
-        .bind(&pins)
-        .fetch_all(&mut **c)
-        .await
-        .map_err(|e| pg_read_error("pg_list_space_abilities", e))?
-        .into_iter()
-        .map(|r| {
-            (
-                r.get(0),
-                r.get(1),
-                r.get(2),
-                r.get(3),
-                r.get(4),
-                r.get(5),
-                r.get(6),
-                r.get(7),
-            )
-        })
-        .collect(),
+        .bind(pins)
+        .fetch(&mut **c),
     };
+    let mut rows = Vec::new();
+    while let Some(row) = stream.try_next().await.map_err(|error| {
+        if postgres {
+            pg_read_error("pg_list_space_abilities", error)
+        } else {
+            internal_not_committed("sqlite_list_space_abilities", error.to_string())
+        }
+    })? {
+        charge_metadata(remaining, row.7.as_ref().map_or(0, Vec::len))?;
+        rows.push(row);
+    }
+    drop(stream);
     if rows.len() > MAX_ABILITIES_PER_FOLDER as usize {
         return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
     }
@@ -626,6 +579,7 @@ pub(super) async fn list_space_abilities(
                 let can_read_skills = grant.read_classes.contains(&DocClass::Skill);
                 let mut cache = FolderAncestryCache::default();
                 let mut out = Vec::new();
+                let mut remaining = MAX_BATCH_METADATA_BYTES;
                 let can_read_root_abilities = space.space.kind == SpaceKind::Instance
                     || grant.project_root.is_none()
                     || (matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
@@ -646,7 +600,15 @@ pub(super) async fn list_space_abilities(
                         AbilityScope::Space(space.scope.space_id.clone())
                     };
                     scan_abilities_folder_tx(
-                        tx, &auth, &space, &root_ab, ab_scope, &mut cache, &mut out, false,
+                        tx,
+                        &auth,
+                        &space,
+                        &root_ab,
+                        ab_scope,
+                        &mut cache,
+                        &mut out,
+                        false,
+                        &mut remaining,
                     )
                     .await?;
                 }
@@ -675,7 +637,15 @@ pub(super) async fn list_space_abilities(
                             folder_id: project_id,
                         });
                         scan_abilities_folder_tx(
-                            tx, &auth, &space, &proj_ab, ab_scope, &mut cache, &mut out, false,
+                            tx,
+                            &auth,
+                            &space,
+                            &proj_ab,
+                            ab_scope,
+                            &mut cache,
+                            &mut out,
+                            false,
+                            &mut remaining,
                         )
                         .await?;
                     }
@@ -726,9 +696,9 @@ async fn batch_scan_project_abilities_tx(
             None
         };
     let ab_ids: Vec<&str> = ab_to_project.keys().map(FolderId::as_str).collect();
+    let mut remaining = MAX_BATCH_METADATA_BYTES;
     let fetch_limit = MAX_PROJECT_ABILITIES_BATCH + 1;
-    #[allow(clippy::type_complexity)]
-    let rows: Vec<(
+    type RawAbility = (
         String,
         String,
         String,
@@ -738,12 +708,14 @@ async fn batch_scan_project_abilities_tx(
         String,
         i64,
         Option<Vec<u8>>,
-    )> = match (&mut *tx, keeper_pins) {
+    );
+    let postgres = tx.is_postgres();
+    let mut stream = match (&mut *tx, keeper_pins) {
         (BackendConn::Sqlite(c), None) => {
             let encoded = serde_json::to_string(&ab_ids).map_err(|err| {
                 internal_not_committed("encode_abilities_notes_batch", err.to_string())
             })?;
-            sqlx::query(
+            sqlx::query_as::<_, RawAbility>(
                 "SELECT nh.parent_folder_id, nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id,
                         nh.content_blake3, nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
                  FROM json_each(?2) AS j
@@ -763,24 +735,7 @@ async fn batch_scan_project_abilities_tx(
             .bind(space.scope.space_id.as_str())
             .bind(encoded)
             .bind(fetch_limit)
-            .fetch_all(&mut **c)
-            .await
-            .map_err(|e| internal_not_committed("sqlite_list_project_abilities", e.to_string()))?
-            .into_iter()
-            .map(|r| {
-                (
-                    r.get(0),
-                    r.get(1),
-                    r.get(2),
-                    r.get(3),
-                    r.get(4),
-                    r.get(5),
-                    r.get(6),
-                    r.get(7),
-                    r.get(8),
-                )
-            })
-            .collect()
+            .fetch(&mut **c)
         }
         (BackendConn::Sqlite(c), Some(pins)) => {
             let encoded_ab = serde_json::to_string(&ab_ids).map_err(|err| {
@@ -789,7 +744,7 @@ async fn batch_scan_project_abilities_tx(
             let encoded_pins = serde_json::to_string(&pins).map_err(|err| {
                 internal_not_committed("encode_keeper_ability_pins", err.to_string())
             })?;
-            sqlx::query(
+            sqlx::query_as::<_, RawAbility>(
                 "SELECT nh.parent_folder_id, nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id,
                         nh.content_blake3, nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
                  FROM json_each(?4) AS kp
@@ -811,26 +766,9 @@ async fn batch_scan_project_abilities_tx(
             .bind(encoded_ab)
             .bind(fetch_limit)
             .bind(encoded_pins)
-            .fetch_all(&mut **c)
-            .await
-            .map_err(|e| internal_not_committed("sqlite_list_project_abilities", e.to_string()))?
-            .into_iter()
-            .map(|r| {
-                (
-                    r.get(0),
-                    r.get(1),
-                    r.get(2),
-                    r.get(3),
-                    r.get(4),
-                    r.get(5),
-                    r.get(6),
-                    r.get(7),
-                    r.get(8),
-                )
-            })
-            .collect()
+            .fetch(&mut **c)
         }
-        (BackendConn::Postgres(c), None) => sqlx::query(
+        (BackendConn::Postgres(c), None) => sqlx::query_as::<_, RawAbility>(
             "SELECT nh.parent_folder_id, nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id,
                     nh.content_blake3, nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
              FROM note_heads nh
@@ -849,25 +787,8 @@ async fn batch_scan_project_abilities_tx(
         .bind(space.scope.space_id.as_str())
         .bind(&ab_ids)
         .bind(fetch_limit)
-        .fetch_all(&mut **c)
-        .await
-        .map_err(|e| pg_read_error("pg_list_project_abilities", e))?
-        .into_iter()
-        .map(|r| {
-            (
-                r.get(0),
-                r.get(1),
-                r.get(2),
-                r.get(3),
-                r.get(4),
-                r.get(5),
-                r.get(6),
-                r.get(7),
-                r.get(8),
-            )
-        })
-        .collect(),
-        (BackendConn::Postgres(c), Some(pins)) => sqlx::query(
+        .fetch(&mut **c),
+        (BackendConn::Postgres(c), Some(pins)) => sqlx::query_as::<_, RawAbility>(
             "SELECT nh.parent_folder_id, nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id,
                     nh.content_blake3, nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
              FROM note_heads nh
@@ -887,26 +808,21 @@ async fn batch_scan_project_abilities_tx(
         .bind(space.scope.space_id.as_str())
         .bind(&ab_ids)
         .bind(fetch_limit)
-        .bind(&pins)
-        .fetch_all(&mut **c)
-        .await
-        .map_err(|e| pg_read_error("pg_list_project_abilities", e))?
-        .into_iter()
-        .map(|r| {
-            (
-                r.get(0),
-                r.get(1),
-                r.get(2),
-                r.get(3),
-                r.get(4),
-                r.get(5),
-                r.get(6),
-                r.get(7),
-                r.get(8),
-            )
-        })
-        .collect(),
+        .bind(pins)
+        .fetch(&mut **c),
     };
+    let mut rows = Vec::new();
+    while let Some(row) = stream.try_next().await.map_err(|error| {
+        if postgres {
+            pg_read_error("pg_list_project_abilities", error)
+        } else {
+            internal_not_committed("sqlite_list_project_abilities", error.to_string())
+        }
+    })? {
+        charge_metadata(&mut remaining, row.8.as_ref().map_or(0, Vec::len))?;
+        rows.push(row);
+    }
+    drop(stream);
     if rows.len() > MAX_PROJECT_ABILITIES_BATCH as usize {
         return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
     }
@@ -1168,6 +1084,7 @@ pub(super) async fn ability_summaries(
             Box::pin(async move {
                 let mut spaces = BTreeMap::new();
                 let mut preloaded_by_space = BTreeMap::new();
+                let mut remaining = MAX_BATCH_METADATA_BYTES;
                 let mut cache = FolderAncestryCache::default();
                 for (space_id, mut note_ids) in by_space {
                     if auth
@@ -1183,8 +1100,14 @@ pub(super) async fn ability_summaries(
                     }
                     note_ids.sort();
                     note_ids.dedup();
-                    let batch =
-                        preload_ability_notes_batch_tx(tx, &space, &note_ids, &mut cache).await?;
+                    let batch = preload_ability_notes_batch_tx(
+                        tx,
+                        &space,
+                        &note_ids,
+                        &mut cache,
+                        &mut remaining,
+                    )
+                    .await?;
                     if !batch.fenced.is_empty() || batch.heads.len() != note_ids.len() {
                         return Err(DomainError::ResourceNotFound.into());
                     }
@@ -1363,6 +1286,7 @@ pub(super) async fn pin_schedule_checked(
                     }
                     let mut abilities = Vec::with_capacity(refs.len());
                     let mut live_ancestry = FolderAncestryCache::default();
+                    let mut remaining = MAX_BATCH_METADATA_BYTES;
                     if project_unavailable {
                         (
                             target_rec.scope.clone(),
@@ -1393,6 +1317,7 @@ pub(super) async fn pin_schedule_checked(
                                         space_rec,
                                         &note_ids,
                                         &mut live_ancestry,
+                                        &mut remaining,
                                     )
                                     .await?;
                                     preloaded_refs.insert(space_id, batch);
@@ -1499,6 +1424,7 @@ pub(super) async fn pin_schedule_checked(
                                     &refs,
                                     &muted,
                                     &mut live_ancestry,
+                                    &mut remaining,
                                 )
                                 .await?
                             {
@@ -1682,6 +1608,7 @@ pub(super) async fn verify_schedule_shadowing_tx(
     refs: &[AbilityRef],
     muted: &BTreeSet<AbilityIdentity>,
     live_ancestry: &mut FolderAncestryCache,
+    remaining: &mut usize,
 ) -> Result<bool, PortError> {
     let needs_slug_check = abilities.iter().any(|item| {
         item.kind == AbilityKind::Role
@@ -1722,6 +1649,7 @@ pub(super) async fn verify_schedule_shadowing_tx(
                     live_ancestry,
                     &mut live_catalog,
                     true,
+                    remaining,
                 )
                 .await?;
             }
@@ -1744,6 +1672,7 @@ pub(super) async fn verify_schedule_shadowing_tx(
                     live_ancestry,
                     &mut live_catalog,
                     true,
+                    remaining,
                 )
                 .await?;
             }
@@ -1811,7 +1740,8 @@ pub(super) async fn verify_schedule_shadowing_tx(
             continue;
         };
         let batch =
-            preload_ability_notes_batch_tx(tx, role_space_rec, &note_ids, live_ancestry).await?;
+            preload_ability_notes_batch_tx(tx, role_space_rec, &note_ids, live_ancestry, remaining)
+                .await?;
         for note_id in &note_ids {
             if batch.fenced.contains(note_id) {
                 continue;

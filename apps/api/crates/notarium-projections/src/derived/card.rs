@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use notarium_core::{
     DomainError,
     classes::DocClass,
+    document::charge_metadata,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, HistoryIncarnation, NoteId, RevisionId, SpaceSeq},
     model::{HistoryScope, Lifecycle},
@@ -178,6 +179,7 @@ impl DerivedStore {
         scope: &HistoryScope,
         cut: SpaceSeq,
         ids: &[u32],
+        remaining: &mut usize,
     ) -> Result<Vec<Option<ListCardRow>>, PortError> {
         if ids.is_empty() {
             self.check_cut(scope, cut).await?;
@@ -203,40 +205,54 @@ impl DerivedStore {
             Kind::Bytes,
             Kind::Bytes,
         ];
-        self.database
+        let mut budget = *remaining;
+        let (rows, left) = self
+            .database
             .read(move |mut tx| {
                 Box::pin(async move {
                     let row = watermark(&mut tx, &scope.space_id)
                         .await?
                         .ok_or_else(not_ready)?;
                     assert_cut(&row, &scope, cut)?;
-                    let rows = if tx.postgres() {
+                    let mut params = vec![value(&scope.space_id)];
+                    let filter = if tx.postgres() {
                         let pg_ids = req_ids.iter().map(|&id| i64::from(id)).collect();
-                        tx.select(
-                            "SELECT dense_id, note_id, rev_id, parent_folder_id,
-                                    doc_class, lifecycle, content_digest, title, slug,
-                                    tags_msgpack, raw_fields_msgpack, view_blocks_msgpack
-                             FROM projected_notes
-                             WHERE space_id = ? AND dense_id = ANY(?)",
-                            vec![value(&scope.space_id), SqlValue::IntArray(pg_ids)],
-                            &kinds,
-                        )
-                        .await?
+                        params.push(SqlValue::IntArray(pg_ids));
+                        "dense_id = ANY(?)".to_owned()
                     } else {
                         let padded = pad_sqlite_in(&req_ids);
-                        let sql = format!(
-                            "SELECT dense_id, note_id, rev_id, parent_folder_id,
-                                    doc_class, lifecycle, content_digest, title, slug,
-                                    tags_msgpack, raw_fields_msgpack, view_blocks_msgpack
-                             FROM projected_notes
-                             WHERE space_id = ? AND dense_id IN ({})",
-                            placeholders(padded.len()),
-                        );
-                        let mut params = Vec::with_capacity(1 + padded.len());
-                        params.push(value(&scope.space_id));
                         params.extend(padded.iter().map(value));
-                        tx.select(&sql, params, &kinds).await?
+                        format!("dense_id IN ({})", placeholders(padded.len()))
                     };
+                    let source = format!("FROM projected_notes WHERE space_id = ? AND {filter}");
+                    // Charge each requested slot, including duplicates but not
+                    // SQLite padding, before fetching any payload in this snapshot.
+                    let mut counts = BTreeMap::<u32, usize>::new();
+                    for &id in &req_ids {
+                        *counts.entry(id).or_default() += 1;
+                    }
+                    let sizes = format!(
+                        "SELECT dense_id, CAST(octet_length(title) AS BIGINT) + octet_length(slug)
+                            + octet_length(tags_msgpack) + octet_length(raw_fields_msgpack)
+                            + octet_length(view_blocks_msgpack) {source}"
+                    );
+                    for raw in tx
+                        .select(&sizes, params.clone(), &[Kind::Integer; 2])
+                        .await?
+                    {
+                        let mut cols = raw.into_iter();
+                        let id = take::<u32>(&mut cols)?;
+                        let bytes = usize::try_from(take::<u64>(&mut cols)?).unwrap_or(usize::MAX);
+                        let count = *counts.get(&id).ok_or_else(invalid_row)?;
+                        charge_metadata(&mut budget, bytes.saturating_mul(count))?;
+                    }
+                    let sql = format!(
+                        "SELECT dense_id, note_id, rev_id, parent_folder_id,
+                                doc_class, lifecycle, content_digest, title, slug,
+                                tags_msgpack, raw_fields_msgpack, view_blocks_msgpack
+                         {source}"
+                    );
+                    let rows = tx.select(&sql, params, &kinds).await?;
                     let mut map = BTreeMap::new();
                     for raw in rows {
                         let mut cols = raw.into_iter();
@@ -267,10 +283,22 @@ impl DerivedStore {
                             },
                         );
                     }
-                    Ok(req_ids.iter().map(|id| map.get(id).cloned()).collect())
+                    let mut rows = Vec::with_capacity(req_ids.len());
+                    for id in req_ids {
+                        let count = counts.get_mut(&id).ok_or_else(invalid_row)?;
+                        *count -= 1;
+                        rows.push(if *count == 0 {
+                            map.remove(&id)
+                        } else {
+                            map.get(&id).cloned()
+                        });
+                    }
+                    Ok((rows, budget))
                 })
             })
-            .await
+            .await?;
+        *remaining = left;
+        Ok(rows)
     }
 }
 

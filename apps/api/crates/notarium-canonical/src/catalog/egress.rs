@@ -804,6 +804,7 @@ async fn verify_approved_abilities_tx(
         SpaceId,
         BTreeMap<NoteId, crate::domain::common::NoteHeadRow>,
     > = BTreeMap::new();
+    let mut remaining = notarium_core::document::MAX_BATCH_METADATA_BYTES;
     for (space_id, mut note_ids) in notes_by_space {
         let Some(record) = ability_spaces.get(&space_id) else {
             return Err(DomainError::ResourceNotFound.into());
@@ -819,6 +820,7 @@ async fn verify_approved_abilities_tx(
                 record,
                 &note_ids,
                 live_ancestry,
+                &mut remaining,
             )
             .await?;
             if !batch.fenced.is_empty() {
@@ -941,6 +943,7 @@ async fn verify_approved_abilities_tx(
             approved,
             mutes,
             live_ancestry,
+            &mut remaining,
         )
         .await?
         {
@@ -1141,6 +1144,7 @@ async fn verify_disclosure_origins_tx(
         SpaceId,
         BTreeMap<RevisionId, crate::domain::common::NoteRevisionMetaRow>,
     > = BTreeMap::new();
+    let mut remaining = notarium_core::document::MAX_BATCH_METADATA_BYTES;
     for (space_id, (mut note_ids, mut rev_ids)) in notes_by_space {
         let record = disclosure_spaces
             .get(&space_id)
@@ -1168,6 +1172,7 @@ async fn verify_disclosure_origins_tx(
             &space_id,
             &rev_ids,
             Some(record.scope.incarnation.as_bytes().as_slice()),
+            &mut remaining,
         )
         .await?;
         preloaded_note_heads.insert(space_id.clone(), heads);

@@ -90,6 +90,36 @@ pub fn effective_view_id(block: &ViewBlock) -> Option<ViewKey> {
         .or_else(|| recover_top_level_id(&block.raw_yaml))
 }
 
+fn unique_view<'a>(
+    markdown: &'a MarkdownAnalysis,
+    key: &ViewKey,
+) -> DomainResult<(&'a FencedBlock, YamlValue)> {
+    // Keep only the target mapping. An incomplete or malformed sibling
+    // can still reserve its ID, so check the entire set before editing.
+    let fences = markdown.fences.iter().filter(|f| f.info == "nota");
+    let mut matches = fences.filter_map(|fence| {
+        let block = parse_block(fence);
+        (effective_view_id(&block).as_ref() == Some(key)).then_some((fence, block.config))
+    });
+    let (fence, config) = matches.next().ok_or_else(invalid_view)?;
+    if matches.next().is_some() {
+        return Err(DomainError::validation(ValidationReason::DuplicateViewId));
+    }
+    Ok((fence, config.ok_or_else(invalid_view)?))
+}
+
+/// Recheck one proposed view against the confirmation schema, including
+/// duplicate IDs, without retaining or compiling unrelated configurations.
+pub fn validate_proposed_view(
+    markdown: &MarkdownAnalysis,
+    key: &ViewKey,
+    schema: &BTreeMap<String, FieldSchema>,
+) -> DomainResult<()> {
+    let (_, config) = unique_view(markdown, key)?;
+    spec::validate_view_config(&config, key, schema)?;
+    Ok(())
+}
+
 /// Edit one ready block and validate the resulting specification against `schema`.
 /// The stable view ID and the bytes outside the target block are preserved,
 /// including when the fence is nested in Markdown.
@@ -104,29 +134,10 @@ pub fn patch_view_block(
     let header = frontmatter::analyze(source, class)?;
     let body = header.carrier.body;
     let markdown = crate::markdown::analyze(source, body)?;
-    let parsed = analyze(source, body, &view.note, &markdown, false)?;
-    let matching_ids = parsed
-        .blocks
-        .iter()
-        .filter(|block| effective_view_id(block).as_ref() == Some(&view.key))
-        .count();
-    if matching_ids > 1 {
-        return Err(DomainError::validation(ValidationReason::DuplicateViewId));
-    }
-    let (index, target) = parsed
-        .blocks
-        .iter()
-        .enumerate()
-        .find(|(_, block)| block.state == ViewState::Ready && block.id.as_ref() == Some(&view.key))
-        .ok_or_else(invalid_view)?;
-    let Some(YamlValue::Mapping(mut expected)) = target.config.clone() else {
+    let (fence, config) = unique_view(&markdown, &view.key)?;
+    let YamlValue::Mapping(mut expected) = config else {
         return Err(invalid_view());
     };
-    let fence = markdown
-        .fences
-        .iter()
-        .find(|fence| fence.span == target.span)
-        .ok_or_else(invalid_view)?;
 
     let mut nested_expected = Vec::new();
     for (key, group) in [("source", &edits.source), ("options", &edits.options)] {
@@ -151,7 +162,7 @@ pub fn patch_view_block(
     let expected_value = YamlValue::Mapping(expected);
     spec::validate_view_config(&expected_value, &view.key, schema)?;
 
-    let eol = crate::lines::detect_eol(target.span.slice(source)?);
+    let eol = crate::lines::detect_eol(fence.span.slice(source)?);
     let mut remaining = MAX_BLOB_BYTES;
     let physical = frontmatter::edit_nested_mapping(
         &fence.text,
@@ -170,25 +181,26 @@ pub fn patch_view_block(
     let changed = patch::apply(source, &plan)?;
     let changed_body = crate::carrier::Carrier::scan(&changed)?.body;
     let changed_markdown = crate::markdown::analyze(&changed, changed_body)?;
-    let reparsed = analyze(&changed, changed_body, &view.note, &changed_markdown, false)?;
-    if parsed.blocks.len() != reparsed.blocks.len()
-        || parsed
-            .blocks
-            .iter()
-            .zip(&reparsed.blocks)
-            .enumerate()
-            .any(|(i, (before, after))| {
-                if i == index {
-                    after.state != ViewState::Ready
-                        || after.config.as_ref() != Some(&expected_value)
-                } else {
-                    before.raw_yaml != after.raw_yaml || before.state != after.state
-                }
-            })
-    {
+    frontmatter::validate_field_budget(header.fields.as_ref())?;
+    crate::markdown::note_title(header.fields.as_ref(), &changed_markdown.headings)?;
+
+    // The target must still decode to the validated mapping. Identical
+    // sibling text and closure preserve all other IDs and diagnostics.
+    let mut actual = changed_markdown.fences.iter().filter(|f| f.info == "nota");
+    for before in markdown.fences.iter().filter(|f| f.info == "nota") {
+        let after = actual.next().ok_or_else(invalid_view)?;
+        let preserved = if before.span == fence.span {
+            after.closed && yaml::parse(&after.text).ok().as_ref() == Some(&expected_value)
+        } else {
+            before.closed == after.closed && before.text == after.text
+        };
+        if !preserved {
+            return Err(invalid_view());
+        }
+    }
+    if actual.next().is_some() {
         return Err(invalid_view());
     }
-    spec::compile_views(&reparsed.blocks, schema).get(&view.key)?;
     Ok(plan)
 }
 
@@ -261,6 +273,39 @@ fn diagnostic(reason: ValidationReason) -> Diagnostic {
         location: None,
     }
 }
+
+fn parse_block(fence: &FencedBlock) -> ViewBlock {
+    let mut block = ViewBlock {
+        span: fence.span,
+        state: ViewState::Invalid,
+        id: None,
+        raw_yaml: fence.text.clone(),
+        config: None,
+        diagnostics: vec![],
+    };
+    if !fence.closed {
+        block.state = ViewState::Pending;
+        block
+            .diagnostics
+            .push(diagnostic(ValidationReason::PendingView));
+    } else {
+        if let Ok(YamlValue::Mapping(fields)) = yaml::parse(&fence.text) {
+            if let Some(YamlValue::String(value)) = fields.get("id") {
+                block.id = ViewKey::parse(value).ok();
+            }
+            block.config = Some(YamlValue::Mapping(fields));
+        }
+        if block.id.is_some() {
+            block.state = ViewState::Ready;
+        } else {
+            block
+                .diagnostics
+                .push(diagnostic(ValidationReason::InvalidView));
+        }
+    }
+    block
+}
+
 pub fn analyze(
     source: &str,
     body: ByteSpan,
@@ -278,50 +323,8 @@ pub fn analyze(
     let mut counts = BTreeMap::new();
     let mut uncertain = false;
     for fence in &fences {
-        let mut block = ViewBlock {
-            span: fence.span,
-            state: ViewState::Invalid,
-            id: None,
-            raw_yaml: fence.text.clone(),
-            config: None,
-            diagnostics: vec![],
-        };
-        if !fence.closed {
-            block.state = ViewState::Pending;
-            block
-                .diagnostics
-                .push(diagnostic(ValidationReason::PendingView));
-            uncertain = true;
-        } else {
-            match yaml::parse(&fence.text) {
-                Ok(YamlValue::Mapping(fields)) => {
-                    match fields.get("id") {
-                        Some(YamlValue::String(value)) => match ViewKey::parse(value) {
-                            Ok(id) => {
-                                block.id = Some(id);
-                                block.state = ViewState::Ready;
-                            }
-                            Err(_) => block
-                                .diagnostics
-                                .push(diagnostic(ValidationReason::InvalidView)),
-                        },
-                        Some(_) => block
-                            .diagnostics
-                            .push(diagnostic(ValidationReason::InvalidView)),
-                        None => block
-                            .diagnostics
-                            .push(diagnostic(ValidationReason::InvalidView)),
-                    }
-                    block.config = Some(YamlValue::Mapping(fields));
-                }
-                _ => {
-                    block
-                        .diagnostics
-                        .push(diagnostic(ValidationReason::InvalidView));
-                    uncertain = true;
-                }
-            }
-        }
+        let block = parse_block(fence);
+        uncertain |= block.config.is_none();
         if let Some(id) = effective_view_id(&block) {
             *counts.entry(id.clone()).or_insert(0usize) += 1;
             reserved.insert(id);
@@ -738,6 +741,101 @@ mod tests {
         );
         let no_folder = source.replace("  folder: tasks\n", "");
         assert!(patch_view_block(&no_folder, DocClass::UserDoc, &view, &patch, &schema).is_err());
+    }
+
+    fn table_view() -> (super::ViewRef, String) {
+        let view = super::ViewRef {
+            note: super::NoteId::from_bytes([6; 16]),
+            key: ViewKey::from_bytes([7; 16]),
+        };
+        let block = format!("```nota\nid: {}\ntype: table\n```", view.key);
+        (view, block)
+    }
+
+    fn switch_to_list(source: &str, view: &super::ViewRef) -> super::DomainResult<String> {
+        let edits = super::ViewBlockPatch {
+            common: vec![set("type", "list")],
+            ..Default::default()
+        };
+        let plan = super::patch_view_block(
+            source,
+            super::DocClass::UserDoc,
+            view,
+            &edits,
+            &std::collections::BTreeMap::new(),
+        )?;
+        super::patch::apply(source, &plan)
+    }
+
+    #[test]
+    fn view_patch_rechecks_title_after_shortening_the_document() {
+        use super::{DomainError, ValidationReason};
+
+        let (view, block) = table_view();
+        // The two links leave one byte of reference expansion budget for
+        // the H1. Shortening "table" to "list" makes its brackets literal.
+        let source = format!(
+            "[a] [a]\n\n# {}[a]\n\n{block}\n\n[a]: {}\n",
+            "x".repeat(65_535),
+            "y".repeat(65_620),
+        );
+        assert_eq!(
+            switch_to_list(&source, &view).err(),
+            Some(DomainError::validation(ValidationReason::TitleTooLong))
+        );
+        let explicit = format!("---\ntitle: Short\n---\n{source}");
+        assert_eq!(
+            switch_to_list(&explicit, &view).unwrap(),
+            explicit.replace("type: table", "type: list")
+        );
+    }
+
+    #[test]
+    fn view_patch_checks_the_note_field_budget() {
+        use super::{DomainError, ValidationReason};
+
+        let (view, block) = table_view();
+        let source = |n| format!("---\nitems: [{}]\n---\n{block}\n", "a,".repeat(n));
+        switch_to_list(&source(8189), &view).unwrap();
+        assert_eq!(
+            switch_to_list(&source(8190), &view).err(),
+            Some(DomainError::validation(ValidationReason::BudgetExceeded))
+        );
+    }
+
+    #[test]
+    fn view_patch_preserves_large_invalid_and_pending_siblings() {
+        use super::{DomainError, ValidationReason};
+
+        let (view, block) = table_view();
+        let other = ViewKey::from_bytes([8; 16]);
+        let pending = ViewKey::from_bytes([9; 16]);
+        let source = format!(
+            "```nota\nid: {other}\ntype: list\nmeta: [{}]\n```\n\n{block}\n\n\
+             ```nota\nbad: [\n```\n\n```nota\nid: {pending}\ntype: table\n",
+            "{a: },".repeat(3000),
+        );
+        assert_eq!(
+            switch_to_list(&source, &view).unwrap(),
+            source.replacen("type: table", "type: list", 1)
+        );
+        let confirm = |text: &str| {
+            let body = crate::carrier::Carrier::scan(text)?.body;
+            let markdown = crate::markdown::analyze(text, body)?;
+            super::validate_proposed_view(&markdown, &view.key, &Default::default())
+        };
+        confirm(&source).unwrap();
+        for sibling in [other, pending] {
+            let duplicate = source.replace(sibling.as_str(), view.key.as_str());
+            assert_eq!(
+                confirm(&duplicate).err(),
+                Some(DomainError::validation(ValidationReason::DuplicateViewId))
+            );
+            assert_eq!(
+                switch_to_list(&duplicate, &view).err(),
+                Some(DomainError::validation(ValidationReason::DuplicateViewId))
+            );
+        }
     }
 
     #[test]

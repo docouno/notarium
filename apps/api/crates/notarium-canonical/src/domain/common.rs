@@ -3,10 +3,12 @@ use std::{
     sync::{Arc, Mutex as StdMutex},
 };
 
+use futures_util::TryStreamExt;
 use notarium_core::{
     DomainError,
     auth::{EngineAuthContext, PrincipalKind, ResourceFacts, Space},
     classes::DocClass,
+    document::charge_metadata,
     error::{PortError, ValidationReason},
     ids::{
         AgentRunId, ContentDigest, FolderId, HistoryIncarnation, LeaseEpoch, LineageEpoch, NoteId,
@@ -1897,75 +1899,58 @@ pub(crate) async fn load_note_revisions_batch_tx(
     space_id: &SpaceId,
     rev_ids: &[RevisionId],
     incarnation: Option<&[u8]>,
+    remaining: &mut usize,
 ) -> Result<BTreeMap<RevisionId, NoteRevisionMetaRow>, PortError> {
     let mut out = BTreeMap::new();
     if rev_ids.is_empty() {
         return Ok(out);
     }
     type RawRev = (String, String, Vec<u8>, i64, String, i64, i32);
+    let postgres = tx.is_postgres();
     for chunk in rev_ids.chunks(200) {
-        let rows: Vec<RawRev> = match (&mut *tx, incarnation) {
+        let ids: Vec<&str> = chunk.iter().map(RevisionId::as_str).collect();
+        let mut rows = match (&mut *tx, incarnation) {
             (BackendConn::Sqlite(conn), Some(inc)) => {
-                let ids: Vec<&str> = chunk.iter().map(RevisionId::as_str).collect();
                 let encoded = serde_json::to_string(&ids)
                     .map_err(|err| internal_not_committed("encode_rev_batch", err.to_string()))?;
-                sqlx::query_as(NOTE_REVISIONS_BATCH_WITH_INC_SQLITE)
+                sqlx::query_as::<_, RawRev>(NOTE_REVISIONS_BATCH_WITH_INC_SQLITE)
                     .bind(space_id.as_str())
                     .bind(inc)
                     .bind(encoded)
-                    .fetch_all(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("sqlite_note_revs_batch", err.to_string())
-                    })?
+                    .fetch(&mut **conn)
             }
             (BackendConn::Sqlite(conn), None) => {
-                let ids: Vec<&str> = chunk.iter().map(RevisionId::as_str).collect();
                 let encoded = serde_json::to_string(&ids)
                     .map_err(|err| internal_not_committed("encode_rev_batch", err.to_string()))?;
-                sqlx::query_as(NOTE_REVISIONS_BATCH_SQLITE)
+                sqlx::query_as::<_, RawRev>(NOTE_REVISIONS_BATCH_SQLITE)
                     .bind(space_id.as_str())
                     .bind(encoded)
-                    .fetch_all(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("sqlite_note_revs_batch", err.to_string())
-                    })?
+                    .fetch(&mut **conn)
             }
-            (BackendConn::Postgres(conn), Some(inc)) => {
-                let ids: Vec<&str> = chunk.iter().map(RevisionId::as_str).collect();
-                sqlx::query_as(
-                    "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
+            (BackendConn::Postgres(conn), Some(inc)) => sqlx::query_as::<_, RawRev>(
+                "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
                             created_at_sec, created_at_nsec
                      FROM revisions
                      WHERE space_id = $1 AND history_incarnation = $2
                        AND entity_type = 'note'
                        AND rev_id = ANY($3::text[])",
-                )
-                .bind(space_id.as_str())
-                .bind(inc)
-                .bind(&ids)
-                .fetch_all(&mut **conn)
-                .await
-                .map_err(|err| crate::runtime::pg_read_error("pg_note_revs_batch", err))?
-            }
-            (BackendConn::Postgres(conn), None) => {
-                let ids: Vec<&str> = chunk.iter().map(RevisionId::as_str).collect();
-                sqlx::query_as(
-                    "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
+            )
+            .bind(space_id.as_str())
+            .bind(inc)
+            .bind(&ids)
+            .fetch(&mut **conn),
+            (BackendConn::Postgres(conn), None) => sqlx::query_as::<_, RawRev>(
+                "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
                             created_at_sec, created_at_nsec
                      FROM revisions
                      WHERE space_id = $1 AND entity_type = 'note'
                        AND rev_id = ANY($2::text[])",
-                )
-                .bind(space_id.as_str())
-                .bind(&ids)
-                .fetch_all(&mut **conn)
-                .await
-                .map_err(|err| crate::runtime::pg_read_error("pg_note_revs_batch", err))?
-            }
+            )
+            .bind(space_id.as_str())
+            .bind(&ids)
+            .fetch(&mut **conn),
         };
-        for (
+        while let Some((
             rev_raw,
             entity_key,
             raw_metadata,
@@ -1973,8 +1958,14 @@ pub(crate) async fn load_note_revisions_batch_tx(
             actor_id,
             created_at_sec,
             created_at_nsec,
-        ) in rows
-        {
+        )) = rows.try_next().await.map_err(|error| {
+            if postgres {
+                crate::runtime::pg_read_error("pg_note_revs_batch", error)
+            } else {
+                internal_not_committed("sqlite_note_revs_batch", error.to_string())
+            }
+        })? {
+            charge_metadata(remaining, raw_metadata.len())?;
             let rev_id = RevisionId::parse(&rev_raw)
                 .map_err(|_| internal_not_committed("corrupt_note_rev_batch", "invalid rev_id"))?;
             out.insert(
@@ -4270,4 +4261,43 @@ mod room_fence_bounds_tests {
         assert!(table.is_room_fenced(&space_id, &n2));
         assert!(!table.is_room_fenced(&space_id, &n1));
     }
+}
+
+#[tokio::test]
+async fn batch_metadata_survives_revision_query_boundaries() {
+    use sqlx::Connection;
+
+    let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let space = SpaceId::from_bytes([1; 16]);
+    let rev = RevisionId::from_bytes([2; 16]);
+    sqlx::query(
+        "CREATE TABLE revisions AS SELECT ?1 AS space_id, ?2 AS rev_id,
+                 'note' AS entity_type, 'n' AS entity_key, x'0102' AS metadata_msgpack,
+                 1 AS visibility_seq, 'a' AS actor_id, 0 AS created_at_sec, 0 AS created_at_nsec",
+    )
+    .bind(space.as_str())
+    .bind(rev.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let mut tx = BackendConn::Sqlite(&mut conn);
+    let mut remaining = 3;
+    // A second query in the same operation must not reset the allowance.
+    load_note_revisions_batch_tx(
+        &mut tx,
+        &space,
+        std::slice::from_ref(&rev),
+        None,
+        &mut remaining,
+    )
+    .await
+    .unwrap();
+    assert_eq!(remaining, 1);
+    assert!(matches!(
+        load_note_revisions_batch_tx(&mut tx, &space, &[rev], None, &mut remaining).await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    ));
 }

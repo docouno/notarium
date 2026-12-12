@@ -3677,3 +3677,166 @@ async fn postgres_rollback_batches_large_metadata_and_keeps_slug_swaps_atomic() 
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }
+
+#[tokio::test]
+async fn sqlite_rollback_metadata_budget_on_input() {
+    check_rollback_metadata_budget(true).await;
+}
+
+#[tokio::test]
+async fn sqlite_rollback_metadata_budget_after_schema_growth() {
+    check_rollback_metadata_budget(false).await;
+}
+
+async fn check_rollback_metadata_budget(large_input: bool) {
+    use notarium_canonical::UpdateSpaceSchema;
+    use notarium_core::query::{FieldSchema, FieldType};
+
+    let root = TempDataRoot::new("l6-rollback-metadata");
+    let config = CanonicalConfig::local_default(sample_installation_id(49), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let owner = sample_principal_id(49);
+    let (scope, _) = seed_space(
+        &store,
+        sample_space_id(49),
+        sample_incarnation(49),
+        owner.clone(),
+    )
+    .await;
+    let human = owner_ctx(&scope, owner.clone());
+    let run = sample_run_id(49);
+    let agent = agent_run_ctx(&human, run.clone());
+
+    // A missing field is stored once per evaluated snapshot. Each descriptor
+    // fits 4 MiB, but 33 snapshots together exceed the 128 MiB batch limit.
+    let schema = |large: bool, expected_schema_revision| {
+        let field = FieldSchema {
+            kind: FieldType::Map,
+            nullable: true,
+        };
+        let width = if large { 128 * 1024 * 1024 / 33 + 1 } else { 1 };
+        next_mutation(
+            &scope,
+            &owner,
+            UpdateSpaceSchema {
+                schema_note: sample_note_id(50),
+                parent: None,
+                slug: "schema".into(),
+                carrier: "# Schema\n".into(),
+                schema: BTreeMap::from([("k".repeat(width), field)]),
+                expected_schema_revision,
+            },
+        )
+    };
+    let initial = store
+        .update_space_schema(human.clone(), schema(large_input, None))
+        .await
+        .unwrap();
+    let create = |id| {
+        next_mutation(
+            &scope,
+            &owner,
+            CreateNote {
+                note: sample_note_id(id),
+                parent: None,
+                slug: format!("original-{id}"),
+                class: DocClass::UserDoc,
+                carrier: "---\nstatus: draft\n---\n# Short\n".into(),
+                folder_page: false,
+            },
+        )
+    };
+    for id in 1..=33 {
+        store.create_note(human.clone(), create(id)).await.unwrap();
+        store
+            .move_note(
+                agent.clone(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    notarium_core::ports::MoveNote {
+                        note: sample_note_id(id),
+                        parent: None,
+                        slug: format!("moved-{id}"),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    // A run-created note would be trashed before the first restore.
+    store.create_note(agent, create(34)).await.unwrap();
+    let current = store
+        .update_space_schema(
+            human.clone(),
+            schema(!large_input, Some(initial.value.schema_revision)),
+        )
+        .await
+        .unwrap();
+    let command = next_mutation(&scope, &owner, run);
+    let before = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    if large_input {
+        let mut grants = human.auth().spaces().clone();
+        let grant = grants.get_mut(&scope.space_id).unwrap();
+        grant.read_classes.remove(&DocClass::UserDoc);
+        grant.write_classes.remove(&DocClass::UserDoc);
+        let restricted = SpaceContext::new(
+            EngineAuthContext::for_human(VerifiedHuman::attest(
+                owner.clone(),
+                GrantId::from_bytes([7; 16]),
+                grants,
+                true,
+            )),
+            scope.clone(),
+            make_budget(),
+        )
+        .unwrap();
+        assert!(matches!(
+            store
+                .rollback_agent_run_by_id(restricted, command.clone())
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+    }
+    let rejected = store
+        .rollback_agent_run_by_id(human.clone(), command.clone())
+        .await;
+    assert_validation_err(&rejected, ValidationReason::BudgetExceeded);
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        before
+    );
+    let mut db = root.open_raw_sqlite().await;
+    let unchanged: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM note_heads WHERE lifecycle_state = 'active'
+         AND (slug LIKE 'moved-%' OR slug = 'original-34')",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(unchanged, 34);
+    drop(db);
+
+    if !large_input {
+        store
+            .update_space_schema(
+                human.clone(),
+                schema(false, Some(current.value.schema_revision)),
+            )
+            .await
+            .unwrap();
+        let committed = store
+            .rollback_agent_run_by_id(human.clone(), command.clone())
+            .await
+            .unwrap();
+        assert_eq!(committed.value.restored.len(), 33);
+        assert_eq!(committed.value.trashed.len(), 1);
+        let replay = store
+            .rollback_agent_run_by_id(human, command)
+            .await
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(committed.receipt, replay.receipt);
+    }
+    runtime.shutdown().await.unwrap();
+}

@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use futures_util::TryStreamExt;
 use notarium_core::{
     DomainError,
     auth::EngineAuthContext,
     classes::DocClass,
+    document::{MAX_BATCH_METADATA_BYTES, charge_metadata},
     error::{Diagnostic, PortError, ValidationReason},
     ids::{
         AgentRunId, ContentDigest, FolderId, HistoryIncarnation, LeaseEpoch, NoteId, RevisionId,
@@ -486,7 +488,7 @@ async fn discover_room_plan_tx(
     ensure_chat_run_not_active_tx(tx, &srec.space, auth, run).await?;
 
     let actual_run_rev = load_run_revision_only_tx(tx, &srec.scope, run).await?;
-    let histories = load_direct_rollback_histories(tx, &scope.space_id, run).await?;
+    let (histories, _) = load_direct_rollback_histories(tx, &scope.space_id, run, auth).await?;
     let touched: Vec<NoteId> = histories.keys().cloned().collect();
     let states = load_rollback_note_states(
         tx,
@@ -671,7 +673,8 @@ async fn execute_unified_rollback_tx(
     };
     let actual_run_rev = scoped_run_revision(&scope_cl, &inc_bytes, &run_rev_raw)?;
 
-    let histories = load_direct_rollback_histories(tx, &scope_cl.space_id, &run).await?;
+    let (histories, mut input_remaining) =
+        load_direct_rollback_histories(tx, &scope_cl.space_id, &run, &auth).await?;
     let touched: Vec<NoteId> = histories.keys().cloned().collect();
     let states = if has_note_states {
         let ids = touched.iter().map(NoteId::as_str).collect();
@@ -806,6 +809,7 @@ async fn execute_unified_rollback_tx(
                         history.first_seq,
                     )
                     .await?;
+                    charge_metadata(&mut input_remaining, origin_bytes.len())?;
                     let origin_meta = decode_rollback_note(&origin_bytes, &nid)?;
                     if origin_meta.parent_folder_id != head.parent_folder_id {
                         needs_destination_auth = true;
@@ -1103,6 +1107,8 @@ async fn execute_unified_rollback_tx(
         metadata_msgpack: Vec<u8>,
         agent_run_id: Option<AgentRunId>,
     }
+    // Restoring under the current schema can enlarge even a small input.
+    let mut output_remaining = MAX_BATCH_METADATA_BYTES;
     let mut pending_rev_rows: Vec<PendingSingleRev> = Vec::with_capacity(final_eligible.len() + 1);
     let mut pending_trash_heads: Vec<TrashedHeadUpdateItem<'_>> =
         Vec::with_capacity(trash_note_count as usize);
@@ -1170,6 +1176,7 @@ async fn execute_unified_rollback_tx(
 
         let meta =
             encode_rollback_note(metadata, None, anc.is_root_child, RollbackRevision::Trash)?;
+        charge_metadata(&mut output_remaining, meta.len())?;
 
         pending_rev_rows.push(PendingSingleRev {
             rev_id: trev.clone(),
@@ -1292,6 +1299,7 @@ async fn execute_unified_rollback_tx(
                 logical_updated_at: *pre_updated_at,
             },
         )?;
+        charge_metadata(&mut output_remaining, meta.len())?;
 
         pending_rev_rows.push(PendingSingleRev {
             rev_id: rrev.clone(),
@@ -1328,6 +1336,7 @@ async fn execute_unified_rollback_tx(
         },
     ))
     .encode()?;
+    charge_metadata(&mut output_remaining, run_meta.len())?;
     pending_rev_rows.push(PendingSingleRev {
         rev_id: new_run_rev.clone(),
         entity_type: "agent_run",
@@ -1950,7 +1959,8 @@ async fn load_direct_rollback_histories(
     tx: &mut BackendConn<'_>,
     space: &SpaceId,
     run: &AgentRunId,
-) -> Result<BTreeMap<NoteId, DirectRollbackHistory>, PortError> {
+    auth: &EngineAuthContext,
+) -> Result<(BTreeMap<NoteId, DirectRollbackHistory>, usize), PortError> {
     // Command visibility is monotonic, with space_seq ordering events inside a command.
     // The newest non-run revision is either a foreign edit after the first touch
     // or the exact predecessor to restore. Only a run-created note needs its head payload.
@@ -1982,63 +1992,66 @@ async fn load_direct_rollback_histories(
         Option<i32>,
         Option<Vec<u8>>,
     );
-    let rows: Vec<Row> = match tx {
-        BackendConn::Postgres(conn) => sqlx::query_as(PG_SQL)
+    let postgres = tx.is_postgres();
+    let mut rows = match tx {
+        BackendConn::Postgres(conn) => sqlx::query_as::<_, Row>(PG_SQL)
             .bind(space.as_str())
             .bind(run.as_str())
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| crate::runtime::pg_read_error("pg_rollback_history", err))?,
-        BackendConn::Sqlite(conn) => sqlx::query_as(SQLITE_SQL)
+            .fetch(&mut **conn),
+        BackendConn::Sqlite(conn) => sqlx::query_as::<_, Row>(SQLITE_SQL)
             .bind(space.as_str())
             .bind(run.as_str())
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_rollback_history", err.to_string()))?,
+            .fetch(&mut **conn),
     };
-    rows.into_iter()
-        .map(
-            |(
-                id,
-                first_seq_raw,
+    let read_error = |err: sqlx::Error| {
+        if postgres {
+            crate::runtime::pg_read_error("pg_rollback_history", err)
+        } else {
+            internal_not_committed("sqlite_rollback_history", err.to_string())
+        }
+    };
+    let mut histories = BTreeMap::new();
+    let mut remaining = MAX_BATCH_METADATA_BYTES;
+    while let Some(row) = rows.try_next().await.map_err(read_error)? {
+        let (id, first_seq_raw, foreign_edit, rev, metadata, pre_sec, pre_nsec, current) = row;
+        let size = metadata.as_ref().map_or(0, Vec::len) + current.as_ref().map_or(0, Vec::len);
+        if let Err(error) = charge_metadata(&mut remaining, size) {
+            // The normal source checks run after this scan. On early exit,
+            // check every touched note without fetching any more snapshots.
+            drop(rows);
+            let record = load_space_record(tx, space).await?;
+            authorize_rollback_run_replay_tx(tx, &record, auth, run).await?;
+            return Err(error.into());
+        }
+        let note = NoteId::parse(&id)
+            .map_err(|_| internal_not_committed("corrupt_rev_nid", "invalid note_id"))?;
+        let first_seq = i64_to_space_seq(first_seq_raw)?;
+        let prior = rev
+            .zip(metadata)
+            .map(|(rev, meta)| {
+                let rev = RevisionId::parse(&rev)
+                    .map_err(|_| internal_not_committed("corrupt_rev_id", "invalid rev_id"))?;
+                let pre_ts = pre_sec
+                    .zip(pre_nsec)
+                    .map(|(s, ns)| Timestamp::from_unix_parts(s, ns as u32))
+                    .transpose()
+                    .map_err(|_| {
+                        internal_not_committed("corrupt_rev_ts", "invalid pre timestamp")
+                    })?;
+                Ok::<_, PortError>((rev, meta, pre_ts))
+            })
+            .transpose()?;
+        histories.insert(
+            note,
+            DirectRollbackHistory {
+                first_seq,
                 foreign_edit,
-                rev,
-                metadata,
-                pre_sec,
-                pre_nsec,
-                current_metadata,
-            )| {
-                let note = NoteId::parse(&id)
-                    .map_err(|_| internal_not_committed("corrupt_rev_nid", "invalid note_id"))?;
-                let first_seq = i64_to_space_seq(first_seq_raw)?;
-                let prior = rev
-                    .zip(metadata)
-                    .map(|(rev, meta)| {
-                        let rev = RevisionId::parse(&rev).map_err(|_| {
-                            internal_not_committed("corrupt_rev_id", "invalid rev_id")
-                        })?;
-                        let pre_ts = pre_sec
-                            .zip(pre_nsec)
-                            .map(|(s, ns)| Timestamp::from_unix_parts(s, ns as u32))
-                            .transpose()
-                            .map_err(|_| {
-                                internal_not_committed("corrupt_rev_ts", "invalid pre timestamp")
-                            })?;
-                        Ok::<_, PortError>((rev, meta, pre_ts))
-                    })
-                    .transpose()?;
-                Ok((
-                    note,
-                    DirectRollbackHistory {
-                        first_seq,
-                        foreign_edit,
-                        prior,
-                        current_metadata,
-                    },
-                ))
+                prior,
+                current_metadata: current,
             },
-        )
-        .collect()
+        );
+    }
+    Ok((histories, remaining))
 }
 
 async fn upsert_agent_run_head_row_only_sqlite_tx(
