@@ -230,8 +230,17 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
     assert!(!root.derived(next).exists());
     {
         let db = rusqlite::Connection::open(&old_db).unwrap();
-        db.execute("UPDATE derived_schema_meta SET schema_version = 0", [])
-            .unwrap();
+        // Recreate the previous candidate layout, which had no key ordinal.
+        db.execute_batch(
+            "ALTER TABLE candidate_lookup_keys RENAME TO new_candidates;
+             CREATE TABLE candidate_lookup_keys AS
+               SELECT space_id, tier, scope_folder_dense_id, leaf_norm_key, target_dense_id,
+                      target_note_id, created_at_sec, created_at_nsec FROM new_candidates;
+             DROP TABLE new_candidates;
+             UPDATE derived_schema_meta SET schema_version = 5;",
+        )
+        .unwrap();
+        assert!(contains_victim(&db));
     }
     let prepared = DerivedStore::open_sqlite(&root, next).await.unwrap();
     let abandoned = prepare_abandoned_candidate(&prepared, &control, &old_descriptor).await;
@@ -312,6 +321,18 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
             if diagnostic.reason == ValidationReason::CursorStale
     ));
     assert!(old_db.exists(), "the held snapshot pins its old files");
+    {
+        let db = rusqlite::Connection::open(&old_db).unwrap();
+        assert!(!contains_victim(&db));
+        let remaining: i64 = db
+            .query_row(
+                "SELECT count(*) FROM candidate_lookup_keys WHERE target_note_id = ?",
+                [victim.note.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
     drop(old);
     tokio::time::timeout(Duration::from_secs(4), async {
         while old_db.exists() {

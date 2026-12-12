@@ -35,6 +35,7 @@ impl ResolutionIndex for DerivedStore {
             value(&query.folder),
             value(&query.leaf.to_owned()),
         ];
+        self.add_prefix_bound(&mut filter, &mut params, "leaf_norm_key", "=", query.leaf);
         if query.min_tier == query.max_tier {
             if let Some(after) = after
                 && after.tier > query.max_tier
@@ -119,9 +120,9 @@ impl ResolutionIndex for DerivedStore {
                 self.select_current(filter, params).await
             }
             AliasKey::Title => {
-                // Index: projected_note_alias_title (space_id, old_title_norm, old_parent_folder_id, old_slug_fold, created_seq, target_note_id)
                 let mut filter = String::from("WHERE space_id = ? AND old_title_norm = ?");
                 let mut params = vec![value(space), value(&leaf.to_owned())];
+                self.add_prefix_bound(&mut filter, &mut params, "old_title_norm", "=", leaf);
                 if let Some(after) = after {
                     filter.push_str(" AND (old_parent_folder_id, old_slug_fold, created_seq, target_note_id) > (?, ?, ?, ?)");
                     params.extend([
@@ -386,6 +387,7 @@ impl DerivedStore {
             LinkAddress::Leaf(leaf) => {
                 filter.push_str(" AND leaf_norm_key = ?");
                 params.push(value(&leaf.to_owned()));
+                self.add_prefix_bound(&mut filter, &mut params, "leaf_norm_key", "=", leaf);
             }
             LinkAddress::Target(dense) => {
                 filter.push_str(" AND resolved_dense_id = ?");
@@ -451,6 +453,7 @@ impl DerivedStore {
         if !prefix.is_empty() && after.is_none_or(|after| after.prefix == prefix) {
             let mut filter = String::from("WHERE space_id = ? AND dir_norm_prefix = ?");
             let mut params = vec![value(space), value(&prefix.to_owned())];
+            self.add_prefix_bound(&mut filter, &mut params, "dir_norm_prefix", "=", prefix);
             if let Some(after) = after {
                 filter.push_str(" AND (src_dense_id, link_ord) > (?, ?)");
                 params.extend([value(&after.source), value(&after.ordinal)]);
@@ -469,6 +472,13 @@ impl DerivedStore {
             if let Some(after) = child_after
                 && !after.prefix.is_empty()
             {
+                self.add_prefix_bound(
+                    &mut filter,
+                    &mut params,
+                    "dir_norm_prefix",
+                    ">=",
+                    &after.prefix,
+                );
                 filter.push_str(" AND (dir_norm_prefix, src_dense_id, link_ord) > (?, ?, ?)");
                 params.extend([
                     value(&after.prefix),
@@ -477,12 +487,18 @@ impl DerivedStore {
                 ]);
             } else {
                 filter.push_str(" AND dir_norm_prefix > ''");
+                self.add_prefix_bound(&mut filter, &mut params, "dir_norm_prefix", ">", "");
             }
         } else {
             // Both dialects use bytewise collation. Avoid redundant lower bounds
             // so the B-tree seeks directly to the cursor position.
             let lower = format!("{prefix}/");
             let upper = format!("{prefix}0");
+            // Truncated lower and upper bounds can be equal on long paths.
+            let seek =
+                child_after.map_or(lower.as_str(), |cursor| cursor.prefix.as_str().max(&lower));
+            self.add_prefix_bound(&mut filter, &mut params, "dir_norm_prefix", ">=", seek);
+            self.add_prefix_bound(&mut filter, &mut params, "dir_norm_prefix", "<=", &upper);
             if let Some(after) = child_after
                 && after.prefix >= lower
             {
@@ -500,7 +516,16 @@ impl DerivedStore {
                 params.extend([value(&lower), value(&upper)]);
             }
         }
-        filter.push_str(" ORDER BY dir_norm_prefix, src_dense_id, link_ord LIMIT ?");
+        filter.push_str(" ORDER BY ");
+        if self.database.is_postgres() {
+            // The prefix is monotone under C collation. Let PostgreSQL
+            // use the index for the leading order and sort ties exactly.
+            filter.push_str(&format!(
+                "substr(dir_norm_prefix, 1, {}), ",
+                super::schema::KEY_CHARS
+            ));
+        }
+        filter.push_str("dir_norm_prefix, src_dense_id, link_ord LIMIT ?");
         let remaining = usize::from(limit.get()) - rows.len();
         params.push(value(&(remaining as u16)));
         rows.extend(self.select_current::<ProjectedLink>(filter, params).await?);

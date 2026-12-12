@@ -185,6 +185,13 @@ filenames, titles and frontmatter slugs within the live folder, then historical
 note aliases scoped to that folder. If a directory segment no longer exists,
 the folder-move aliases can resolve it when each segment and the final note are
 unambiguous. Active candidates tie-break by creation time and then note ID.
+
+Derived schema 6 stores each note's sorted set of link candidates by dense
+note ID and position within the set. PostgreSQL indexes the first 256
+characters of long titles, link names and directory paths. Lookups compare
+the complete text and page in full key order, so names with a common prefix
+remain distinct. SQLite uses the full strings in its indexes.
+
 A folder move updates matching path references and keeps the unqualified
 title candidates. For a subtree moving between active ancestors, the projector
 shifts the subtree membership bitmap and active note count across the affected
@@ -238,9 +245,9 @@ until asynchronous catch-up applies the erasure, scrubs derived rows and
 in-memory event queues, and (for note `Purge`/`MintAndPurge`) unlinks obsolete
 local `.mmap` checkpoints. Cleanup covers the same history in current, candidate
 and retained generations, including generations pinned by another Space.
-Recovery also applies offline erasures. SQL cleanup requires the current
-table layout and still runs if only the index format or Unicode versions
-are obsolete. Incompatible tables stay unavailable until their generation
+Recovery also applies offline erasures. SQL cleanup supports derived
+schemas 5 and 6, even if the index format or Unicode versions are obsolete.
+Startup rebuilds schema 5 in a fresh generation before serving reads. Incompatible tables stay unavailable until their generation
 can be reclaimed after the last handle closes. Portable backups carry canonical data and exclude
 installation-local projection cache bindings.
 

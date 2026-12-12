@@ -23,6 +23,25 @@ pub(crate) struct GroupRankRange<'a> {
 }
 
 impl DerivedStore {
+    /// Keep the full comparison for exact matches, bytewise ranges and
+    /// pagination. The additional condition can only narrow the index scan.
+    pub(super) fn add_prefix_bound(
+        &self,
+        filter: &mut String,
+        params: &mut Vec<SqlValue>,
+        column: &'static str,
+        op: &'static str,
+        text: &str,
+    ) {
+        use super::schema::KEY_CHARS;
+        use std::fmt::Write;
+        if self.database.is_postgres() {
+            write!(filter, " AND substr({column}, 1, {KEY_CHARS}) {op} ?")
+                .expect("writing a String");
+            params.push(value(&text.chars().take(KEY_CHARS).collect::<String>()));
+        }
+    }
+
     pub async fn watermarks(
         &self,
         space: &SpaceId,
@@ -116,6 +135,8 @@ impl DerivedStore {
             let upper = format!("{path}0");
             filter.push_str(" AND norm_path_prefix >= ? AND norm_path_prefix < ?");
             args.extend([value(&lower), value(&upper)]);
+            self.add_prefix_bound(&mut filter, &mut args, "norm_path_prefix", ">=", &lower);
+            self.add_prefix_bound(&mut filter, &mut args, "norm_path_prefix", "<=", &upper);
         }
         let rows = self
             .at_cut::<FolderIdentity>(scope, cut, filter, args, "ORDER BY folder_id")
@@ -690,14 +711,17 @@ impl DerivedStore {
         cut: SpaceSeq,
         normalized_path: &str,
     ) -> Result<Option<ProjectedFolder>, PortError> {
+        let mut filter = String::from("norm_path_prefix = ?");
+        let mut args = vec![value(&normalized_path.to_owned())];
+        self.add_prefix_bound(
+            &mut filter,
+            &mut args,
+            "norm_path_prefix",
+            "=",
+            normalized_path,
+        );
         let mut rows = self
-            .at_cut::<ProjectedFolder>(
-                scope,
-                cut,
-                "norm_path_prefix = ?",
-                vec![value(&normalized_path.to_owned())],
-                "LIMIT 2",
-            )
+            .at_cut::<ProjectedFolder>(scope, cut, filter, args, "LIMIT 2")
             .await?;
         if rows.len() > 1 {
             return Err(invalid_row());

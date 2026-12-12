@@ -11,6 +11,17 @@ pub fn minimal_edit(
     span: ByteSpan,
     replacement: &str,
 ) -> DomainResult<(CarrierEditOrigin, ByteSpan, String)> {
+    let (span, text) = minimal_edit_ref(source, span, replacement)?;
+    Ok((origin, span, text.to_owned()))
+}
+
+/// Return the changed span in the original carrier and the corresponding
+/// slice of the replacement without copying either string.
+pub fn minimal_edit_ref<'a>(
+    source: &str,
+    span: ByteSpan,
+    replacement: &'a str,
+) -> DomainResult<(ByteSpan, &'a str)> {
     let original = span.slice(source)?;
     let mut prefix = original
         .bytes()
@@ -32,9 +43,8 @@ pub fn minimal_edit(
         suffix -= 1;
     }
     Ok((
-        origin,
         ByteSpan::new(span.start() + prefix, span.end() - suffix)?,
-        replacement[prefix..replacement.len() - suffix].into(),
+        &replacement[prefix..replacement.len() - suffix],
     ))
 }
 

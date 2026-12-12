@@ -286,6 +286,111 @@ async fn test_trashed_and_active_folder_path_uniqueness(store: &DerivedStore) {
     assert_eq!(found.folder_id, active_id);
 }
 
+async fn test_long_lookup_keys(store: &DerivedStore) {
+    // All keys share the same prefix, including the first 256 Unicode characters.
+    // Random-looking components keep the path larger than a PostgreSQL index item.
+    let mut path = "資料/".repeat(4);
+    for i in 0u16..56 {
+        path.push_str(&blake3::hash(&i.to_be_bytes()).to_hex());
+        path.push('/');
+    }
+    path.push_str("parent");
+    let child = format!("{path}/child");
+    let neighbor = format!("{path}!neighbor");
+    let history = scope(0xe1, 0xe2);
+    let mut wm = water(&history, seq(1));
+    wm.next_dense_folder_id = 4;
+    let mut rows = vec![DerivedMutation::UpsertFolder(folder(&history, None))];
+    for (i, key) in [&path, &neighbor, &child].into_iter().enumerate() {
+        let n = 1 + i as u32;
+        rows.push(DerivedMutation::UpsertFolder(ProjectedFolder {
+            folder_id: FolderId::from_bytes([10 + n as u8; 16]),
+            dense_folder_id: n,
+            norm_path_prefix: Some(key.clone()),
+            ..folder(&history, None)
+        }));
+        rows.push(DerivedMutation::UpsertLink(ProjectedLink {
+            space_id: history.space_id.clone(),
+            src_dense_id: 1,
+            link_ord: n,
+            src_folder_id: root_folder(),
+            raw_target: format!("{key}/{key}"),
+            target_kind_tag: 0,
+            dir_norm_prefix: key.clone(),
+            leaf_norm_key: key.clone(),
+            uses_relative_prefix: false,
+            resolved_dense_id: None,
+            resolved_tier: None,
+        }));
+        rows.push(DerivedMutation::UpsertCandidate(CandidateLookupKey {
+            space_id: history.space_id.clone(),
+            key_ord: u64::from(n),
+            tier: 50,
+            scope_folder_dense_id: -1,
+            leaf_norm_key: key.clone(),
+            target_dense_id: 1,
+            target_note_id: note_id(),
+            created_at_sec: 0,
+            created_at_nsec: 0,
+        }));
+    }
+    store
+        .apply(&SpaceApply {
+            expected: None,
+            watermark: wm,
+            mutations: rows,
+        })
+        .await
+        .expect("publish long folder, candidate and link keys");
+    let parent = store
+        .folder_by_path(&history, seq(1), &path)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent.dense_folder_id, 1);
+    let descendants = store
+        .active_descendants(&history, seq(1), &parent.folder_id, &path)
+        .await
+        .unwrap();
+    assert_eq!(descendants, [FolderId::from_bytes([13; 16])]);
+    let space = &history.space_id;
+    let limit = PageLimit::new(1).unwrap();
+    let prefix = LinkAddress::Prefix(&path);
+    let first = store.link_page(space, prefix, None, limit).await.unwrap();
+    assert_eq!(first[0].link_ord, 1);
+    let cursor = LinkPosition::from(&first[0]);
+    let page = store
+        .link_page(space, prefix, Some(&cursor), limit)
+        .await
+        .unwrap();
+    assert_eq!(page[0].link_ord, 3);
+    assert!(
+        store
+            .link_page(space, prefix, Some(&LinkPosition::from(&page[0])), limit)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let by_leaf = store
+        .link_page(space, LinkAddress::Leaf(&neighbor), None, limit)
+        .await
+        .unwrap();
+    assert_eq!(by_leaf[0].link_ord, 2);
+    for leaf in [&path, &child, &neighbor] {
+        let query = CandidateQuery {
+            space,
+            folder: -1,
+            leaf,
+            min_tier: 50,
+            max_tier: 50,
+            exact_note: None,
+        };
+        let candidates = store.candidates(query, None, 2).await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(&candidates[0].leaf_norm_key, leaf);
+    }
+}
+
 async fn test_storage(store: &DerivedStore) {
     let local = scope(1, 2);
     let source = scope(2, 3);
@@ -333,6 +438,7 @@ async fn test_storage(store: &DerivedStore) {
     )))];
     let candidate = CandidateLookupKey {
         space_id: local.space_id.clone(),
+        key_ord: 0,
         tier: 20,
         scope_folder_dense_id: -1,
         leaf_norm_key: "earlier-name".into(),
@@ -542,6 +648,7 @@ async fn test_storage(store: &DerivedStore) {
         }),
         DerivedMutation::UpsertCandidate(CandidateLookupKey {
             space_id: local.space_id.clone(),
+            key_ord: 0,
             tier: 2,
             scope_folder_dense_id: 0,
             leaf_norm_key: "old".to_owned(),
@@ -804,6 +911,7 @@ async fn sqlite_projection_state_and_short_reads() {
         .unwrap();
     test_storage(&store).await;
     test_trashed_and_active_folder_path_uniqueness(&store).await;
+    test_long_lookup_keys(&store).await;
     test_replay_publication(&store).await;
     test_short_reads(&store).await;
     let control = GenerationControl::open_sqlite(&scratch.data())
@@ -885,6 +993,7 @@ async fn postgres_projection_state_and_short_reads() {
     test_storage(&store).await;
     test_trashed_and_active_folder_path_uniqueness(&store).await;
     test_postgres_seed_batches(&store).await;
+    test_long_lookup_keys(&store).await;
     test_replay_publication(&store).await;
     test_short_reads(&store).await;
     let control = GenerationControl::open_postgres(pool.clone(), &prefix)

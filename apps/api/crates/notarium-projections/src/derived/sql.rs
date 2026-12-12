@@ -588,6 +588,10 @@ impl Database {
         }
     }
 
+    pub(super) fn is_postgres(&self) -> bool {
+        matches!(&self.0, Backend::Postgres { .. })
+    }
+
     pub(super) fn postgres_config(&self) -> Option<(PgPool, &str)> {
         match &self.0 {
             Backend::Postgres { pool, schema } => Some((pool.clone(), schema)),

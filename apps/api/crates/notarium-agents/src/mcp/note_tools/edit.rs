@@ -14,6 +14,7 @@ use notarium_core::{
 use notarium_syntax::{
     carrier::Carrier,
     frontmatter::{self, FieldEdit},
+    live,
     markdown::{self, SectionSelector},
     nota::{self, ViewBlockPatch},
     patch,
@@ -299,9 +300,11 @@ impl EditInput {
         let new_header = &changed[..after.body.start()];
         if old_header != new_header {
             frontmatter::analyze_edit(old_header, new_header, class, false)?;
-            // A prose replacement can introduce a semantically empty but
-            // uneditable YAML root. Use the same probe as the room merger.
-            if carrier.header.is_none() && after.header.is_some() {
+            // A leading LF can change a closing CR into CRLF. Unless the
+            // room projects that separator itself, it needs a writable base
+            // and a writable result even when the YAML fields are unchanged.
+            if !live::is_room_separator_extension(original, &changed, &carrier, &after) {
+                frontmatter::patch_frontmatter(old_header, class, &[])?;
                 frontmatter::patch_frontmatter(new_header, class, &[])?;
             }
         }
@@ -885,6 +888,62 @@ mod tests {
                     .any(|e| e.origin == CarrierEditOrigin::Header)
             );
         }
+    }
+
+    #[test]
+    fn prose_edits_distinguish_raw_header_changes_from_room_separators() {
+        use notarium_syntax::live::raw_header_plan_between;
+
+        let route = note_route();
+        let replace = |original: &str, content: &str| {
+            let input: EditInput = decode(json!({
+                "ref": route.note, "operation": "replace", "content": content,
+            }))
+            .unwrap();
+            input.plan(original, DocClass::UserDoc, &route, &BTreeMap::new())
+        };
+
+        // One LF completes the closing CR. The room sees a raw header
+        // change even though the YAML and its semantic fields are unchanged.
+        for root in ["null", "~", "!!map {}"] {
+            let source = format!("---\n{root}\n---\rDraft");
+            for content in ["\nBody", "\n"] {
+                assert_eq!(
+                    replace(&source, content).unwrap_err(),
+                    invalid(ValidationReason::FmNotWritable),
+                    "{root:?} with {content:?}"
+                );
+            }
+        }
+
+        // Two LFs leave an LF in the body. Projecting it after a bare CR
+        // generates the same separator without editing the raw header.
+        for (original, content, expected) in [
+            (
+                "---\nnull\n---\rDraft",
+                "\n\nBody",
+                "---\nnull\n---\r\n\nBody",
+            ),
+            ("---\nnull\n---", "Body", "---\nnull\n---\nBody"),
+            ("---\n~\n---\rDraft", "Body", "---\n~\n---\rBody"),
+            (
+                "---\n!!map {}\n---\r\nx",
+                "\ny",
+                "---\n!!map {}\n---\r\n\ny",
+            ),
+        ] {
+            let plan = replace(original, content).unwrap();
+            let changed = patch::apply(original, &plan).unwrap();
+            assert_eq!(changed, expected);
+            let id = notarium_core::ids::HeaderIdentity::from_bytes([1; 16]);
+            let raw = raw_header_plan_between(original, &changed, DocClass::UserDoc, id).unwrap();
+            assert!(raw.is_none());
+        }
+
+        let editable = "---\nstatus: todo\n---\rDraft";
+        let plan = replace(editable, "\nBody").unwrap();
+        let changed = patch::apply(editable, &plan).unwrap();
+        assert_eq!(changed, "---\nstatus: todo\n---\r\nBody");
     }
 
     #[test]

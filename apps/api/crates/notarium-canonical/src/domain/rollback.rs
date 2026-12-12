@@ -1360,19 +1360,29 @@ async fn execute_unified_rollback_tx(
 
     match tx {
         BackendConn::Postgres(conn) => {
-            execute_pg_rollback_domain_writes_cte(
-                conn,
-                &scope_cl,
-                &run,
-                &new_run_rev,
-                vis_i64,
-                sec,
-                nsec,
-                auth.principal().as_str(),
-                &pending_restore_heads,
-                &rev_items,
-            )
-            .await?;
+            // Slug swaps may span batches. Release all destinations before the first restore.
+            vacate_pg_restore_heads(conn, &scope_cl.space_id, &pending_restore_heads).await?;
+            let mut heads = pending_restore_heads.as_slice();
+            let mut revisions = rev_items.as_slice();
+            while !revisions.is_empty() {
+                let (head_count, revision_count) = pg_rollback_batch_lengths(heads, revisions);
+                execute_pg_rollback_domain_writes_cte(
+                    conn,
+                    &scope_cl,
+                    &run,
+                    &new_run_rev,
+                    vis_i64,
+                    sec,
+                    nsec,
+                    auth.principal().as_str(),
+                    &heads[..head_count],
+                    &revisions[..revision_count],
+                )
+                .await?;
+                heads = &heads[head_count..];
+                revisions = &revisions[revision_count..];
+            }
+            debug_assert!(heads.is_empty());
         }
         BackendConn::Sqlite(conn) => {
             update_note_heads_restored_batch_sqlite_tx(
@@ -2458,6 +2468,56 @@ async fn bump_closed_collab_session_lineage_tx(
     .await
 }
 
+async fn vacate_pg_restore_heads(
+    conn: &mut sqlx::PgConnection,
+    space_id: &SpaceId,
+    restore_heads: &[RestoredHeadUpdateItem<'_>],
+) -> Result<(), PortError> {
+    if restore_heads.len() > 1 && restore_heads.iter().any(|i| i.lifecycle_str == "active") {
+        let ids: Vec<_> = restore_heads.iter().map(|h| h.note_id.as_str()).collect();
+        sqlx::query(
+            "UPDATE note_heads
+             SET lifecycle_state = 'trashed'
+             WHERE space_id = $1 AND note_id = ANY($2) AND lifecycle_state = 'active'",
+        )
+        .bind(space_id.as_str())
+        .bind(ids)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| internal_not_committed("pg_rb_direct_vacate_head", err.to_string()))?;
+    }
+    Ok(())
+}
+
+// PostgreSQL limits the entire Bind message to just under 1 GiB. Keep
+// restore heads with their revisions and send a larger single row alone.
+fn pg_rollback_batch_lengths(
+    heads: &[RestoredHeadUpdateItem<'_>],
+    revisions: &[RevisionInsertItem<'_>],
+) -> (usize, usize) {
+    const TARGET_BYTES: usize = 1024 * 1024;
+    let mut total = 0;
+    let mut restored = 0;
+    for (index, revision) in revisions.iter().enumerate() {
+        // Allow for IDs, digests, scalar values and array framing per row.
+        let mut bytes = revision.metadata_msgpack.len() + 1024;
+        // Only restores have a head in this list. Trash heads were updated
+        // earlier and the final run revision has no note head.
+        if revision.restored_from_rev_id.is_some() {
+            let head = &heads[restored];
+            debug_assert_eq!(&head.rev_id, revision.rev_id);
+            bytes +=
+                head.title.len() + head.title_fold.len() + head.slug.len() + head.slug_fold.len();
+        }
+        if index > 0 && total + bytes > TARGET_BYTES {
+            return (restored, index);
+        }
+        total += bytes;
+        restored += usize::from(revision.restored_from_rev_id.is_some());
+    }
+    (restored, revisions.len())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_pg_rollback_domain_writes_cte(
     conn: &mut sqlx::PgConnection,
@@ -2523,19 +2583,6 @@ async fn execute_pg_rollback_domain_writes_cte(
         rv_digests.push(it.content_blake3.as_ref().map(|d| d.as_bytes().as_slice()));
         rv_metas.push(it.metadata_msgpack);
         rv_runs.push(it.agent_run_id.map(AgentRunId::as_str));
-    }
-
-    if restore_heads.len() > 1 && restore_heads.iter().any(|i| i.lifecycle_str == "active") {
-        sqlx::query(
-            "UPDATE note_heads
-             SET lifecycle_state = 'trashed'
-             WHERE space_id = $1 AND note_id = ANY($2) AND lifecycle_state = 'active'",
-        )
-        .bind(scope.space_id.as_str())
-        .bind(&rh_note_ids)
-        .execute(&mut *conn)
-        .await
-        .map_err(|err| internal_not_committed("pg_rb_direct_vacate_head", err.to_string()))?;
     }
 
     let carrier_digests = || {
@@ -2629,7 +2676,9 @@ async fn execute_pg_rollback_domain_writes_cte(
         upsert_run AS (
             INSERT INTO agent_run_heads (
                 space_id, history_incarnation, run_id, run_revision, last_seq, updated_at_sec, updated_at_nsec
-            ) VALUES ($1, $2, $7, $8, $3, $4, $5)
+            )
+            SELECT $1, $2, $7, $8, $3, $4, $5
+            FROM ins_revs WHERE entity_type = 'agent_run'
             ON CONFLICT (space_id, run_id) DO UPDATE SET
                 history_incarnation = EXCLUDED.history_incarnation,
                 run_revision = EXCLUDED.run_revision,

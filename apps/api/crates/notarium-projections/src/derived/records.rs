@@ -336,8 +336,9 @@ impl ProjectedViewRank {
 
 record! {
     pub struct CandidateLookupKey = "candidate_lookup_keys";
-    key(space_id, tier, scope_folder_dense_id, leaf_norm_key, target_dense_id) {
+    key(space_id, target_dense_id, key_ord) {
         space_id: SpaceId,
+        key_ord: u64,
         tier: u32,
         scope_folder_dense_id: i64,
         leaf_norm_key: String,
@@ -430,8 +431,7 @@ pub(super) fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, PortEr
 }
 
 // Derived blobs are produced by this engine and already resident after a
-// scoped SQL lookup. Their logical values can exceed the canonical metadata
-// envelope's unrelated 4 MiB decode cap.
+// scoped SQL lookup. Their size is independent of the canonical codecs.
 pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, PortError> {
     rmp_serde::from_slice(bytes).map_err(|_| super::invalid_row())
 }

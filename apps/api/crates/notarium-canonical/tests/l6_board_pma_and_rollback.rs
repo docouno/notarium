@@ -3537,3 +3537,138 @@ async fn l6_rollback_sibling_slug_swap_and_chains_dual_dialect_parity() {
         fixtures.drop_pg_schema(&schema).await;
     }
 }
+
+#[tokio::test]
+async fn postgres_rollback_batches_large_metadata_and_keeps_slug_swaps_atomic() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let config = fixtures
+        .open_pg_s3_config(sample_installation_id(47), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let owner = sample_principal_id(47);
+    let (scope, _) = seed_space(
+        &store,
+        sample_space_id(47),
+        sample_incarnation(47),
+        owner.clone(),
+    )
+    .await;
+    let human = owner_ctx(&scope, owner.clone());
+    let run = sample_run_id(47);
+    let agent = agent_run_ctx(&human, run.clone());
+    let mut notes = [sample_note_id(47), sample_note_id(48)];
+    notes.sort();
+    let [a, b] = notes;
+    // Each restore sends the heading as title, folded title and revision metadata.
+    // Two such rows exceed the 1 MiB batch target. Both reference the same blob.
+    let heading = "x".repeat(192 * 1024);
+    for (note, slug) in [(&a, "alpha"), (&b, "beta")] {
+        store
+            .create_note(
+                human.clone(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    CreateNote {
+                        note: note.clone(),
+                        parent: None,
+                        slug: slug.into(),
+                        class: DocClass::UserDoc,
+                        carrier: format!("# {heading}\n"),
+                        folder_page: false,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    for (note, slug) in [(&a, "temporary"), (&b, "alpha"), (&a, "beta")] {
+        store
+            .move_note(
+                agent.clone(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    notarium_core::ports::MoveNote {
+                        note: note.clone(),
+                        parent: None,
+                        slug: slug.into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut db = fixtures.open_raw_pg().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO {schema};
+         CREATE TABLE rollback_writes (target TEXT);
+         CREATE FUNCTION count_write() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO rollback_writes VALUES (TG_TABLE_NAME); RETURN NULL; END; $$;
+         CREATE TRIGGER count_batches AFTER INSERT ON revisions
+             FOR EACH STATEMENT EXECUTE FUNCTION count_write();
+         CREATE TRIGGER count_heads AFTER INSERT OR UPDATE ON agent_run_heads
+             FOR EACH ROW EXECUTE FUNCTION count_write();
+         CREATE FUNCTION skip_ref() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RETURN NULL; END; $$;
+         CREATE TRIGGER drop_last_ref BEFORE INSERT ON blob_references
+             FOR EACH ROW WHEN (NEW.owner_id = '{}') EXECUTE FUNCTION skip_ref()",
+        b.as_str()
+    )))
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let command = next_mutation(&scope, &owner, run);
+    let before = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    store
+        .rollback_agent_run_by_id(human.clone(), command.clone())
+        .await
+        .expect_err("a missing reference in the second batch must abort the first batch");
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        before
+    );
+    sqlx::query("DROP TRIGGER drop_last_ref ON blob_references")
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    let committed = store
+        .rollback_agent_run_by_id(human.clone(), command.clone())
+        .await
+        .unwrap();
+    let replay = store
+        .rollback_agent_run_by_id(human, command)
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(committed.receipt, replay.receipt);
+    assert_eq!(committed.value.restored.len(), 2);
+    for (note, slug) in [(&a, "alpha"), (&b, "beta")] {
+        let restored = committed
+            .value
+            .restored
+            .iter()
+            .find(|r| &r.note == note)
+            .unwrap();
+        let meta = note_metadata_at(&store, &scope, restored, &committed.receipt).await;
+        assert_eq!(meta.slug, slug);
+        assert!(meta.title == heading);
+    }
+    let counts: (i64, i64, i64, bool) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM rollback_writes WHERE target = 'revisions'),
+                (SELECT COUNT(*) FROM rollback_writes WHERE target = 'agent_run_heads'),
+                (SELECT COUNT(*) FROM note_heads h JOIN blob_references r
+                 ON r.owner_id = h.note_id AND r.owner_rev_id = h.head_rev_id
+                 AND r.content_blake3 = h.content_blake3),
+                (SELECT ref_count = (SELECT COUNT(*) FROM blob_references) FROM blob_catalog)",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(counts, (2, 1, 2, true));
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}

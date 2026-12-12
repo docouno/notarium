@@ -393,10 +393,14 @@ pub(crate) fn candidate_keys(
     for alias_key in frontmatter_aliases {
         keys.insert((AUTHORED_ALIAS, GLOBAL_FOLDER, alias_key));
     }
+    // A changed target replaces its entire sorted candidate set. Key rows
+    // by position so even several aliases with a shared long prefix coexist.
     keys.into_iter()
+        .enumerate()
         .map(
-            |(tier, scope_folder_dense_id, leaf_norm_key)| CandidateLookupKey {
+            |(ordinal, (tier, scope_folder_dense_id, leaf_norm_key))| CandidateLookupKey {
                 space_id: space.clone(),
+                key_ord: ordinal as u64,
                 tier,
                 scope_folder_dense_id,
                 leaf_norm_key,

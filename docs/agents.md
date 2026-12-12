@@ -97,10 +97,10 @@ Tools return `versionToken` for optimistic-concurrency preconditions on
 subsequent mutations (`edit_note`, `edit_ability`, `remember_*`), while
 read-only provenance records (`start_session` profile)
 report the observed `revision`.
-When a text replacement introduces frontmatter, `edit_note` checks that the
-new header supports structured edits before offering a preview. Explicit
-null and tagged roots fail this check. Body edits under an existing opaque
-header preserve the original header bytes.
+When a replacement changes the raw header, `edit_note` checks that the
+original and resulting headers support structured edits before offering a
+preview. Explicit null and tagged roots fail this check. Body edits can
+preserve an opaque header, including the separator added by the room.
 `edit_note.view` accepts nested YAML mappings such as `nota` filter trees.
 It checks the patch before looking up the note. For example, a patch cannot
 remove the required `type`. A partial edit can inherit fields from the
@@ -200,7 +200,9 @@ applying the write.
 The owner inspects and applies the proposal with current interactive authority
 through typed `ProposedDiffPreview` and `ConfirmedDiffOutcome` responses.
 Before offering an edit, the tool checks the resulting frontmatter against
-the same protected-field rules used for the write. When an edit introduces
+the same protected-field rules used for the write. For large replacements
+the preview skips the unchanged prefix and suffix when locating the edit
+window. Confirmation applies the original plan. When an edit introduces
 frontmatter, connected editors receive only the prose in the shared body.
 Creating or moving a folder cover into a folder with a different cover
 returns `PathConflict`.
@@ -285,6 +287,10 @@ note named in the stored response against current access, including
 notes skipped because of manual edits or an active room. Purging a referenced
 note erases new receipt details. The remaining envelope contains the receipt
 token and empty result lists.
+
+PostgreSQL restores large runs in batches within one transaction. It frees
+all affected names before restoring any of them, so a name swap can cross
+batch boundaries. A failure in any batch rolls back the entire operation.
 
 ## Stream replay and runtime ownership
 

@@ -245,20 +245,23 @@ fn unified_preview_from_plan(
     const MAX_CONTEXT_LINE_BYTES: usize = 512;
     const LARGE_REGION_THRESHOLD: usize = 8 * 1024;
     const INLINE_WINDOW_BYTES: usize = 128;
+    const MAX_SPLICE_BYTES: usize = 4096;
     const NO_NEWLINE_MARKER: &str = "\n\\ No newline at end of file\n";
 
     let active_edits: Vec<(usize, usize, &str)> = plan
         .edits
         .iter()
         .filter_map(|edit| {
-            let start = edit.bytes.0.start();
-            let end = edit.bytes.0.end();
-            let old_slice = before.get(start..end)?;
-            if old_slice == edit.replacement.as_str() {
-                None
+            let span = edit.bytes.0;
+            let text = edit.replacement.as_str();
+            // A whole-body replacement can hide a tiny change beyond the
+            // snippet cap. Narrow only the preview before mapping line breaks.
+            let (span, text) = if span.len().max(text.len()) > MAX_SPLICE_BYTES {
+                notarium_syntax::patch::minimal_edit_ref(before, span, text).ok()?
             } else {
-                Some((start, end, edit.replacement.as_str()))
-            }
+                (span, text)
+            };
+            (span.slice(before).ok()? != text).then_some((span.start(), span.end(), text))
         })
         .collect();
     if active_edits.is_empty() {
@@ -841,7 +844,7 @@ fn unified_preview_from_plan(
                             active_edits[edit.replacement].2
                         };
                         let room = LARGE_REGION_THRESHOLD.saturating_sub(snippet.len());
-                        let end = floor_char_boundary(text, room.min(4096));
+                        let end = floor_char_boundary(text, room.min(MAX_SPLICE_BYTES));
                         snippet.push_str(&text[..end]);
                         if end < text.len() {
                             snippet.push_str("...");
@@ -904,18 +907,70 @@ fn unified_preview_from_plan(
 }
 
 #[cfg(test)]
-#[test]
-fn preview_large_body_replacement_with_new_frontmatter_matches_the_plan() {
+fn preview_note_route() -> NoteRoute {
     use notarium_core::ids::{HistoryIncarnation, SpaceId};
 
-    let route = NoteRoute {
+    NoteRoute {
         scope: HistoryScope {
             space_id: SpaceId::from_bytes([1; 16]),
             incarnation: HistoryIncarnation::from_bytes([2; 16]),
         },
         note: NoteId::from_bytes([3; 16]),
         revision: RevisionId::from_bytes([4; 16]),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_large_body_replacement_shows_the_changed_text() {
+    let route = preview_note_route();
+    let preview = |before: &str, after: &str| {
+        let input: EditInput = decode(json!({
+            "ref": route.note, "operation": "replace", "content": after,
+        }))
+        .unwrap();
+        input.validate().unwrap();
+        let plan = input
+            .plan(before, DocClass::UserDoc, &route, &BTreeMap::new())
+            .unwrap();
+        let rendered = unified_preview_from_plan(before, &plan).unwrap();
+        assert_eq!(notarium_syntax::patch::apply(before, &plan).unwrap(), after);
+        rendered
     };
+
+    let prefix = "x".repeat(9000);
+    let tail = preview(&format!("{prefix}OLD\n"), &format!("{prefix}NEW\n"));
+    assert!(tail.diff.contains("OLD\n+..."));
+    assert!(tail.diff.ends_with("NEW\n"));
+
+    // The differing first and last scalars share partial UTF-8 bytes.
+    let suffix = "界".repeat(3000);
+    let middle = preview(
+        &format!("{prefix}🎯OLDé{suffix}\r\n"),
+        &format!("{prefix}🎁NEWΩ{suffix}\r\n"),
+    );
+    assert!(middle.truncated);
+    assert!(middle.diff.contains("🎯OLDé"));
+    assert!(middle.diff.contains("🎁NEWΩ"));
+
+    // Deleting X joins a bare CR and LF across the trimmed boundaries.
+    let lines = "line\r\n".repeat(1500);
+    let separated = format!("{lines}a\rX\nb\r\n");
+    let joined = preview(&separated, &format!("{lines}a\r\nb\r\n"));
+    assert!(!joined.truncated);
+    assert!(joined.diff.ends_with("-a\n-X\n+a\r\n b\r\n"));
+
+    let marker = "\\ No newline at end of file\n";
+    let added = preview(&prefix, &format!("{prefix}\n"));
+    assert!(added.diff.contains(&format!("{marker}+...")));
+    let removed = preview(&format!("{prefix}\n"), &prefix);
+    assert!(removed.diff.ends_with(marker));
+}
+
+#[cfg(test)]
+#[test]
+fn preview_large_body_replacement_with_new_frontmatter_matches_the_plan() {
+    let route = preview_note_route();
     let before = format!("OLD\n{}", "x".repeat(9000));
     let input: EditInput = decode(json!({
         "ref": route.note, "fields": { "status": "done" },
