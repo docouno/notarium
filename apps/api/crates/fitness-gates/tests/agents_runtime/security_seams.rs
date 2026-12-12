@@ -908,10 +908,17 @@ async fn live_collab_room_accepts_mcp_and_confirmed_edits(
         .await
         .unwrap();
     let key = CommandKey::from_bytes([70; 16]);
+    // Adding the first header must leave just the approved prose in Y.Text.
+    let approved_body = {
+        use yrs::{GetString, Transact};
+        let body = client_body.get_string(&client_doc.transact());
+        format!("{body}\nConfirmed edit inside live room.")
+    };
+    let approved = format!("---\ntitle: New\n---\n{approved_body}");
     let args = json!({
         "ref": note_id,
-        "operation": "append",
-        "content": "Confirmed edit inside live room.",
+        "operation": "replace",
+        "content": approved,
         "versionToken": rev_after_mcp,
     });
     let model = fixture
@@ -1011,11 +1018,7 @@ async fn live_collab_room_accepts_mcp_and_confirmed_edits(
     {
         use yrs::{GetString, Transact};
         let peer_text = client_body.get_string(&client_doc.transact());
-        assert!(
-            peer_text.contains("Edited via ExternalMcp in active room.")
-                && peer_text.contains("Confirmed edit inside live room."),
-            "client Yrs doc must contain BOTH ExternalMcp and confirmed-proposal broadcasts, got: {peer_text:?}"
-        );
+        assert_eq!(peer_text, approved_body);
     }
     assert_eq!(fixture.collab.active_room_count(), 1);
     drop(room_peer);
@@ -1033,8 +1036,7 @@ async fn live_collab_room_accepts_mcp_and_confirmed_edits(
         .await
         .unwrap();
     let text = snap.document.explicit_read(owner.auth()).unwrap();
-    assert!(text.contains("Edited via ExternalMcp in active room."));
-    assert!(text.contains("Confirmed edit inside live room."));
+    assert_eq!(text, approved);
 }
 
 async fn stalled_provider_ttfb_does_not_block_same_space_writes(

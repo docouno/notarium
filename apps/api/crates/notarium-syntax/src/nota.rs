@@ -659,6 +659,65 @@ mod tests {
     }
 
     #[test]
+    fn implicit_sort_must_be_compatible_with_the_other_uses_of_its_field() {
+        use super::ViewBlockPatch;
+
+        let validate = |sort: &str, filter: &str| {
+            ViewBlockPatch {
+                common: vec![set("sort", sort), set("filter", filter)],
+                ..Default::default()
+            }
+            .validate()
+        };
+        let list = "{contains: {key: x, value: todo}}";
+        let missing = "{eq: {key: x, value: null}}";
+        let date = "{eq: {key: x, value: '2026-02-04'}}";
+        for (sort, filter) in [
+            ("[{field: id}]", list),
+            ("[{field: x}]", list),
+            ("[{field: x, nullable: false}]", missing),
+            ("[{field: x}, {field: x, type: bool}]", date),
+            (
+                "[{field: x}]",
+                "{any: [{eq: {key: x, value: 1}}, {not: {eq: {key: x, value: true}}}]}",
+            ),
+        ] {
+            assert!(validate(sort, filter).is_err(), "{sort} {filter}");
+        }
+        for (sort, filter) in [
+            ("[{field: x, type: string}]", list),
+            ("[{field: id, type: string}, {field: updated_at}]", list),
+            ("[{field: x}]", missing),
+            ("[{field: x}, {field: x, type: string}]", date),
+            ("[{field: x}, {field: x, type: date}]", date),
+            ("[{field: y}, {field: z}]", list),
+        ] {
+            validate(sort, filter).unwrap();
+        }
+        let mut patch = ViewBlockPatch {
+            common: vec![
+                set("type", "board"),
+                set("group_by", "x"),
+                set("sort", "[{field: x}]"),
+            ],
+            options: vec![set("columns", "[true, 1]")],
+            ..Default::default()
+        };
+        assert!(patch.validate().is_err());
+        patch.common[1] = set("group_by", "y");
+        patch.validate().unwrap();
+        patch.common = vec![
+            set("type", "calendar"),
+            set("date_field", "x"),
+            set("sort", "[{field: x}]"),
+            set("filter", "{number_range: {key: x, lower: {value: 1}}}"),
+        ];
+        assert!(patch.validate().is_err());
+        patch.common[3] = set("filter", date);
+        patch.validate().unwrap();
+    }
+
+    #[test]
     fn view_patch_only_checks_columns_when_the_kind_is_known_to_be_board() {
         let mut patch = super::ViewBlockPatch {
             source: vec![set("folder", "tasks")],

@@ -3,6 +3,41 @@ use notarium_core::{
     DomainError, DomainResult, error::ValidationReason, ids::*, patch::*, span::*,
 };
 
+/// Keep the unchanged UTF-8 prefix and suffix out of a single replacement.
+/// The returned coordinates refer to the original carrier.
+pub fn minimal_edit(
+    source: &str,
+    origin: CarrierEditOrigin,
+    span: ByteSpan,
+    replacement: &str,
+) -> DomainResult<(CarrierEditOrigin, ByteSpan, String)> {
+    let original = span.slice(source)?;
+    let mut prefix = original
+        .bytes()
+        .zip(replacement.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !original.is_char_boundary(prefix) || !replacement.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let mut suffix = original[prefix..]
+        .bytes()
+        .rev()
+        .zip(replacement[prefix..].bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !original.is_char_boundary(original.len() - suffix)
+        || !replacement.is_char_boundary(replacement.len() - suffix)
+    {
+        suffix -= 1;
+    }
+    Ok((
+        origin,
+        ByteSpan::new(span.start() + prefix, span.end() - suffix)?,
+        replacement[prefix..replacement.len() - suffix].into(),
+    ))
+}
+
 pub fn plan(
     source: &str,
     body_range: ByteSpan,

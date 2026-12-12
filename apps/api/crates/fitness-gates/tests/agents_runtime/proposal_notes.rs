@@ -99,7 +99,7 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
                 "links":[{"relation":"related", "toTitle":"Conflicting draft"}]},
             {"title":"Conflicting draft", "fileName":"approved-draft", "body":"Conflicting content.", "path":path},
             {"title":"Sibling draft", "body":"Shares a newly materialized prefix.", "path":"drafts/sibling"},
-            {"title":"Companion draft", "body":"Shares the full destination.", "path":path},
+            {"title":"Companion draft", "body":"Shares the full destination.\n\n```text\nOpen fence.\n", "path":path},
         ],
     })).await;
     assert!(destination().await.unwrap().is_none());
@@ -138,6 +138,48 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
     assert_eq!(results[2]["ok"], true);
     assert_eq!(results[3]["ok"], true);
     let note = NoteId::parse(results[0]["noteId"].as_str().unwrap()).unwrap();
+
+    // Link proposals pin metadata. Confirmation checks whether the Markdown
+    // would hide the new link inside the source's unclosed code fence.
+    let source = &results[3];
+    let (link, _) = pending_note_action(
+        fixture,
+        personal,
+        provider_id,
+        model_id,
+        58,
+        "link",
+        json!({"from":source["noteId"], "to":note, "relation":"related"}),
+    )
+    .await;
+    let preview = fixture
+        .registry
+        .preview_proposed_diff(owner.clone(), link.clone())
+        .await
+        .unwrap();
+    let edge = &preview.change.as_ref().unwrap()["links"][0];
+    assert_eq!(edge["source"]["expectedRevision"], source["versionToken"]);
+    assert_eq!(edge["target"]["noteId"], results[0]["noteId"]);
+    let error = fixture
+        .registry
+        .apply_proposed_diff(owner.clone(), link)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "validation_failed");
+    let after = call(
+        fixture,
+        owner,
+        61,
+        "get_note",
+        json!({"ref":source["noteId"], "responseFormat":"concise"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        after.structured_content["versionToken"],
+        source["versionToken"]
+    );
+
     let folder = destination().await.unwrap().unwrap();
     let snapshot = fixture
         .canonical

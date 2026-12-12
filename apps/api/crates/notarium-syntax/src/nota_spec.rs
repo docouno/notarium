@@ -6,7 +6,7 @@
 use crate::{nota::effective_view_id, unicode::lookup_key};
 use notarium_core::{
     DomainError, DomainResult,
-    classes::DocClass,
+    classes::{DocClass, authorize_field_key},
     document::{ViewBlock, ViewState},
     error::ValidationReason,
     ids::{FolderId, ViewKey},
@@ -230,6 +230,11 @@ pub(super) fn validate_patch(patch: &super::ViewBlockPatch) -> DomainResult<()> 
             .any(|edit| matches!(edit, FieldEdit::Unset { key } if key == name))
     };
     let mut kind = None;
+    let mut group_by = None;
+    let mut date_field = None;
+    let mut filter = None;
+    let mut sort = Vec::new();
+    let mut columns = Vec::new();
     for edit in &patch.common {
         let FieldEdit::Set { key, value } = edit else {
             if edit.key() == "type" {
@@ -240,15 +245,10 @@ pub(super) fn validate_patch(patch: &super::ViewBlockPatch) -> DomainResult<()> 
         match key.as_str() {
             "version" => validate_version(Some(value))?,
             "type" => kind = Some(parse_kind(value)?),
-            "group_by" | "date_field" => {
-                view_field(value)?;
-            }
-            "filter" => {
-                parse_filter(Some(value), &BTreeMap::new())?;
-            }
-            "sort" => {
-                parse_sort_keys(value, None)?;
-            }
+            "group_by" => group_by = Some(view_field(value)?),
+            "date_field" => date_field = Some(view_field(value)?),
+            "filter" => filter = Some(parse_filter(Some(value), &BTreeMap::new())?),
+            "sort" => sort = parse_sort_keys(value)?,
             _ => {}
         }
     }
@@ -262,8 +262,34 @@ pub(super) fn validate_patch(patch: &super::ViewBlockPatch) -> DomainResult<()> 
             if let FieldEdit::Set { key, value } = edit
                 && key == "columns"
             {
-                parse_column_values(Some(value), None)?;
+                columns = parse_column_values(Some(value), None)?;
             }
+        }
+    }
+    // Only an implicit field sort forces a declaration. Each field is
+    // independent, so intersect its scalar types without building schemas.
+    for field in &sort {
+        let name = field.name;
+        if field.kind.is_some() || name == "updated_at" {
+            continue;
+        }
+        authorize_field_key(name)?;
+        let same = sort.iter().filter(|key| key.name == name);
+        let nullable = same.clone().find_map(|key| key.nullable).unwrap_or(true);
+        let compatible = |ty| {
+            same.clone().all(|key| key.matches(ty, nullable))
+                && (kind != Some(ViewKind::Calendar) || date_field.as_deref() != Some(name)
+                    || calendar_type(ty))
+                && (group_by.as_deref() != Some(name) || columns.iter().all(|column|
+                    matches!(column, GroupKey::Value(value) if accepts_literal(ty, true, value))))
+                && filter.as_ref().is_none_or(|f| accepts_filter(&f.predicate, name, ty, nullable))
+        };
+        use ScalarType::*;
+        if ![String, Bool, Number, Date, Timestamp]
+            .into_iter()
+            .any(compatible)
+        {
+            return Err(unsupported_sort());
         }
     }
     if !patch.source.is_empty() {
@@ -272,6 +298,34 @@ pub(super) fn validate_patch(patch: &super::ViewBlockPatch) -> DomainResult<()> 
         parse_source(&source, !removed(&patch.source, "folder"))?;
     }
     Ok(())
+}
+
+fn calendar_type(kind: ScalarType) -> bool {
+    matches!(kind, ScalarType::Date | ScalarType::Timestamp)
+}
+
+// Without a declaration scalar() infers dates from strings. A declared
+// string field would keep the same literal as text.
+fn accepts_literal(kind: ScalarType, nullable: bool, value: &ScalarValue) -> bool {
+    kind.accepts(value)
+        || (nullable && *value == ScalarValue::Null)
+        || (kind == ScalarType::String
+            && matches!(value, ScalarValue::Date(_) | ScalarValue::Timestamp(_)))
+}
+
+fn accepts_filter(p: &Predicate, field: &str, kind: ScalarType, nullable: bool) -> bool {
+    match p {
+        Predicate::All(items) | Predicate::Any(items) => items
+            .iter()
+            .all(|item| accepts_filter(item, field, kind, nullable)),
+        Predicate::Not(item) => accepts_filter(item, field, kind, nullable),
+        Predicate::Eq { key, value } => key != field || accepts_literal(kind, nullable, value),
+        Predicate::Contains { key, .. } => key != field,
+        Predicate::NumberRange { key, .. } => key != field || kind == ScalarType::Number,
+        Predicate::DateRange { key, .. } => key != field || kind == ScalarType::Date,
+        Predicate::TimestampRange { key, .. } => key != field || kind == ScalarType::Timestamp,
+        Predicate::Exists { .. } | Predicate::IsAbsent { .. } | Predicate::IsBad { .. } => true,
+    }
 }
 
 fn validate_version(version: Option<&YamlValue>) -> DomainResult<()> {
@@ -336,10 +390,7 @@ fn compile_ready(
             .filter(|field| !field.is_empty())
             .ok_or_else(invalid_view)?;
         if schema.get(field).is_some_and(|declaration| {
-            !matches!(
-                declaration.kind,
-                FieldType::Scalar(ScalarType::Date | ScalarType::Timestamp)
-            )
+            !matches!(declaration.kind, FieldType::Scalar(kind) if calendar_type(kind))
         }) {
             return Err(invalid_view());
         }
@@ -362,7 +413,13 @@ fn compile_ready(
         filter,
         sort: fields
             .get("sort")
-            .map(|value| SortSpec::new(parse_sort_keys(value, Some(schema))?))
+            .map(|value| {
+                let keys = parse_sort_keys(value)?
+                    .into_iter()
+                    .map(|key| key.bind(schema))
+                    .collect::<DomainResult<_>>()?;
+                SortSpec::new(keys)
+            })
             .transpose()?
             .unwrap_or_default(),
         group_by,
@@ -523,22 +580,50 @@ fn parse_class(value: &YamlValue) -> DomainResult<DocClass> {
     }
 }
 
-fn parse_sort_keys(
-    value: &YamlValue,
-    schema: Option<&BTreeMap<String, FieldSchema>>,
-) -> DomainResult<Vec<SortKey>> {
-    fn consistent<T: Eq>(mut values: impl Iterator<Item = T>) -> bool {
-        values
-            .next()
-            .is_none_or(|first| values.all(|value| value == first))
+struct SortField<'a> {
+    name: &'a str,
+    kind: Option<ScalarType>,
+    nullable: Option<bool>,
+    direction: Direction,
+}
+
+impl SortField<'_> {
+    fn matches(&self, kind: ScalarType, nullable: bool) -> bool {
+        self.kind.is_none_or(|ty| ty == kind) && self.nullable.is_none_or(|value| value == nullable)
     }
 
+    fn bind(self, schema: &BTreeMap<String, FieldSchema>) -> DomainResult<SortKey> {
+        let column = if self.name == "updated_at" {
+            SortColumn::UpdatedAt
+        } else {
+            let field = match schema.get(self.name) {
+                Some(field) if matches!(field.kind, FieldType::Scalar(kind) if self.matches(kind, field.nullable)) => {
+                    field.clone()
+                }
+                Some(_) => return Err(unsupported_sort()),
+                None => FieldSchema {
+                    kind: FieldType::Scalar(self.kind.ok_or_else(unsupported_sort)?),
+                    nullable: self.nullable.unwrap_or(true),
+                },
+            };
+            SortColumn::Field {
+                key: self.name.to_owned(),
+                schema: field,
+            }
+        };
+        Ok(SortKey {
+            column,
+            direction: self.direction,
+        })
+    }
+}
+
+fn parse_sort_keys(value: &YamlValue) -> DomainResult<Vec<SortField<'_>>> {
     let keys = sequence(value)?;
     if keys.is_empty() || keys.len() > 8 {
         return Err(DomainError::validation(ValidationReason::InvalidLimit));
     }
     let mut result = Vec::with_capacity(keys.len());
-    let mut unbound = Vec::new();
     for key in keys {
         let key = mapping(key)?;
         if key
@@ -556,61 +641,18 @@ fn parse_sort_keys(
             Some("desc") => Direction::Desc,
             _ => return Err(invalid_view()),
         };
-        let column = if name == "updated_at" {
-            if let Some(explicit) = optional_string(key, "type")?
-                && parse_scalar_type(explicit)? != ScalarType::Timestamp
-            {
-                return Err(unsupported_sort());
-            }
-            if key.get("nullable").map(boolean).transpose()? == Some(true) {
-                return Err(unsupported_sort());
-            }
-            SortColumn::UpdatedAt
-        } else {
-            let explicit = optional_string(key, "type")?
+        let field = SortField {
+            name,
+            kind: optional_string(key, "type")?
                 .map(parse_scalar_type)
-                .transpose()?
-                .map(FieldType::Scalar);
-            let nullable = key.get("nullable").map(boolean).transpose()?;
-            // Preflight still parses every key, including those after a field
-            // whose type is supplied only by the live Space schema.
-            let Some(schema) = schema else {
-                unbound.push((name, explicit, nullable));
-                continue;
-            };
-            let field_schema = match (schema.get(name), explicit) {
-                (Some(field), explicit) => {
-                    if explicit.is_some_and(|expected| expected != field.kind)
-                        || nullable.is_some_and(|expected| expected != field.nullable)
-                    {
-                        return Err(unsupported_sort());
-                    }
-                    field.clone()
-                }
-                (None, Some(kind)) if !name.is_empty() => FieldSchema {
-                    kind,
-                    nullable: nullable.unwrap_or(true),
-                },
-                (None, _) => return Err(unsupported_sort()),
-            };
-            SortColumn::Field {
-                key: name.to_owned(),
-                schema: field_schema,
-            }
+                .transpose()?,
+            nullable: key.get("nullable").map(boolean).transpose()?,
+            direction,
         };
-        result.push(SortKey { column, direction });
-    }
-    // An implicit type requires one Space declaration for all occurrences
-    // of that field. Fully typed keys can also target undeclared fields.
-    for (name, kind, _) in &unbound {
-        if kind.is_none() {
-            let same = unbound.iter().filter(|(other, ..)| other == name);
-            if !consistent(same.clone().filter_map(|(_, kind, _)| kind.as_ref()))
-                || !consistent(same.filter_map(|(_, _, nullable)| *nullable))
-            {
-                return Err(unsupported_sort());
-            }
+        if name == "updated_at" && !field.matches(ScalarType::Timestamp, false) {
+            return Err(unsupported_sort());
         }
+        result.push(field);
     }
     Ok(result)
 }

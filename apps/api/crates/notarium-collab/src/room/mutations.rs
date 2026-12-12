@@ -214,7 +214,7 @@ impl Room {
         }
 
         let projection =
-            self.header_projection(header, board_fields, &live_fm, pending, header_id)?;
+            self.header_projection(header, board_fields, &live_fm, pending, header_id, body)?;
         let mut body = body.filter(|body| !body.edits.is_empty()).cloned();
 
         // An autonomous run must never adopt earlier human keystrokes as its
@@ -383,6 +383,7 @@ impl Room {
         live_fm: &AppliedFm,
         pending_fields: BTreeMap<String, Option<YamlValue>>,
         header_identity: notarium_core::ids::HeaderIdentity,
+        body: Option<&BodyPatchPlan>,
     ) -> Result<HeaderProjection, PortError> {
         let (fields, raw) = match header {
             Some(HeaderMutation::RawHeader(raw)) => (Some(&raw.semantic_delta), Some(raw)),
@@ -419,7 +420,7 @@ impl Room {
             .map(|raw| {
                 let state = HeaderState {
                     header_identity: header_identity.clone(),
-                    base_carrier: self.carrier.header_merge_source().to_owned(),
+                    base_carrier: self.carrier.header_merge_source(body).to_owned(),
                     pending_fields,
                 };
                 merge_raw_header(&state, raw, DocClass::UserDoc, header_identity)

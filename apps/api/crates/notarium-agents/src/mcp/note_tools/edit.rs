@@ -303,6 +303,36 @@ impl EditInput {
         if nota_fences(original, carrier.body)? != nota_fences(&changed, after.body)? {
             return Err(invalid(ValidationReason::InvalidView));
         }
+        // The room applies header and body splices separately. A leading BOM,
+        // new frontmatter or LF after a closing CR can move bytes out of the
+        // body. Keep precise edits unless the parsed boundary actually moved.
+        let planned_header_len = plan
+            .edits
+            .iter()
+            .filter(|edit| edit.origin == CarrierEditOrigin::Header)
+            .fold(old_header.len(), |len, edit| {
+                len - edit.bytes.0.len() + edit.replacement.len()
+            });
+        if planned_header_len != new_header.len() {
+            return Ok(patch::plan(
+                original,
+                carrier.body,
+                vec![
+                    patch::minimal_edit(
+                        original,
+                        CarrierEditOrigin::Header,
+                        ByteSpan::new(0, old_header.len())?,
+                        new_header,
+                    )?,
+                    patch::minimal_edit(
+                        original,
+                        CarrierEditOrigin::Body,
+                        carrier.body,
+                        after.body.slice(&changed)?,
+                    )?,
+                ],
+            )?);
+        }
         Ok(plan)
     }
 }
@@ -809,8 +839,32 @@ mod tests {
             }
         }
         let editable = "---\ntitle: New\n---\nBody";
-        let plan = replace("Draft", editable).unwrap();
-        assert_eq!(patch::apply("Draft", &plan).unwrap(), editable);
+        for (original, content, expected) in [
+            ("Draft", editable, editable),
+            (
+                "\u{feff}Draft",
+                editable,
+                "\u{feff}---\ntitle: New\n---\nBody",
+            ),
+            ("Draft", "\u{feff}Body", "\u{feff}Body"),
+            ("Draft", "---\ntitle: New\n---", "---\ntitle: New\n---"),
+            ("---\r---\rDraft", "\nBody", "---\r---\r\nBody"),
+            ("---\r---\rDraft", "\n\nBody", "---\r---\r\n\nBody"),
+        ] {
+            let plan = replace(original, content).unwrap();
+            assert_eq!(patch::apply(original, &plan).unwrap(), expected);
+            let id = notarium_core::ids::BodyIdentity::from_bytes([1; 16]);
+            let body_plan = patch::body_plan(original, &plan, id.clone()).unwrap();
+            let body = plan.body_range.slice(original).unwrap();
+            let live = patch::apply_body(body, &id, &body_plan).unwrap();
+            let after = Carrier::scan(expected).unwrap();
+            assert_eq!(live, after.body.slice(expected).unwrap());
+            assert!(
+                plan.edits
+                    .iter()
+                    .any(|e| e.origin == CarrierEditOrigin::Header)
+            );
+        }
     }
 
     #[test]
@@ -891,6 +945,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prepending_frontmatter_keeps_unchanged_prose_out_of_the_proposal() {
+        let route = note_route();
+        let body = "📝".repeat(70_000);
+        let prefix = "---\ntitle: New\n---\nIntro";
+        let input: EditInput = decode(json!({
+            "ref": route.note, "operation": "prepend", "content": prefix,
+        }))
+        .unwrap();
+        let plan = input
+            .plan(&body, DocClass::UserDoc, &route, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            patch::apply(&body, &plan).unwrap(),
+            format!("{prefix}\n\n{body}")
+        );
+        assert!(plan.edits.iter().all(|edit| edit.bytes.0.is_empty()));
+        assert!(
+            plan.edits
+                .iter()
+                .all(|edit| edit.replacement.len() <= prefix.len())
+        );
     }
 
     #[test]

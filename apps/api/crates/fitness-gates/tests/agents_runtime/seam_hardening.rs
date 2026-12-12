@@ -16759,6 +16759,21 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
                 } }
             } }),
         ),
+        (
+            "edit_note",
+            json!({ "ref": fake_note, "view": {
+                "viewRef": missing_view, "common": { "set": {
+                    "sort": [{ "field": "tags" }],
+                    "filter": { "contains": { "key": "tags", "value": "todo" } }
+                } }
+            } }),
+        ),
+        (
+            "edit_note",
+            json!({ "ref": s2_hidden_note, "view": {
+                "viewRef": foreign_view, "common": { "set": { "sort": [{ "field": "id" }] } }
+            } }),
+        ),
         // The portable filename includes the extension. Each folder component
         // has its own byte limit, even when the whole path fits the schema.
         (

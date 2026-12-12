@@ -100,7 +100,10 @@ report the observed `revision`.
 `edit_note.view` accepts nested YAML mappings such as `nota` filter trees.
 It checks the patch before looking up the note. For example, a patch cannot
 remove the required `type`. A partial edit can inherit fields from the
-existing block. The merged view must satisfy the Space schema before commit.
+existing block. Sorting a custom field without an explicit type requires
+a scalar declaration. The patch cannot also use `contains` on that field,
+which requires a list. The merged view must satisfy the Space schema before
+commit.
 
 `SystemAbilityCatalog` exposes the shipped `research` and `grooming` roles and
 their supporting skills. Supply the same decorated catalog to control inventory
@@ -193,8 +196,18 @@ applying the write.
 The owner inspects and applies the proposal with current interactive authority
 through typed `ProposedDiffPreview` and `ConfirmedDiffOutcome` responses.
 Before offering an edit, the tool checks the resulting frontmatter against
-the same protected-field rules used for the write. Creating or moving a
-folder cover into a folder with a different cover returns `PathConflict`.
+the same protected-field rules used for the write. When an edit introduces
+frontmatter, connected editors receive only the prose in the shared body.
+Creating or moving a folder cover into a folder with a different cover
+returns `PathConflict`.
+
+For `link` and `link_many`, the preview identifies the source revision and
+the intended target from metadata. Preparing a batch does not require
+parsing up to 100 source documents for link placement. At confirmation,
+Canonical checks that the inserted link would be visible in the Markdown.
+For example, an unclosed code fence can cause `validation_failed` and leave
+the source unchanged. A batch reports this failure on the affected item.
+
 Proposal payloads live in the typed `chat_proposals` SQL table without
 sentinel framing inside message text, are read via `ChatPort::read_chat_proposal`
 under interactive `DirectHuman` personal-owner authority (separate from

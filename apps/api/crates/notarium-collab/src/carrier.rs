@@ -193,8 +193,24 @@ impl RoomCarrierState {
         ))
     }
 
-    pub(crate) fn header_merge_source(&self) -> &str {
-        &self.header_source
+    pub(crate) fn header_merge_source(&self, body: Option<&BodyPatchPlan>) -> &str {
+        // A sentinel preserves the old body's EOL on header removal. Omit
+        // it if this command deletes the whole body, or a new closing fence
+        // without a trailing newline would run into the sentinel.
+        let base = self.base_header.carrier.body;
+        if body.is_some_and(|plan| {
+            plan.edits.iter().all(|edit| edit.replacement.is_empty())
+                && plan
+                    .edits
+                    .iter()
+                    .map(|edit| edit.bytes.0.len())
+                    .sum::<usize>()
+                    == base.len()
+        }) {
+            &self.header_source[..base.start()]
+        } else {
+            &self.header_source
+        }
     }
 
     pub(crate) fn matches_base(&self, candidate: &str) -> bool {
@@ -705,6 +721,44 @@ mod tests {
     }
 
     #[test]
+    fn replacing_all_prose_with_header_only_keeps_the_exact_closing_fence() {
+        use notarium_core::{ids::HeaderIdentity, patch::CarrierEditOrigin};
+        use notarium_syntax::live::{
+            RoomCarrierState as LiveHeaderState, merge_raw_header, raw_header_plan_between,
+        };
+
+        let before = "Draft\r\n";
+        let after = "---\ntitle: New\n---";
+        let rev = RevisionId::from_bytes([1; 16]);
+        let id = HeaderIdentity::from_bytes([2; 16]);
+        let (state, _) =
+            RoomCarrierState::from_carrier(rev, content_digest(before), before).unwrap();
+        let body = state.base_header.carrier.body;
+        let delete = patch::plan(
+            before,
+            body,
+            vec![(CarrierEditOrigin::Body, body, String::new())],
+        )
+        .unwrap();
+        let plan = patch::body_plan(before, &delete, BodyIdentity::from_bytes([3; 16])).unwrap();
+        let header = raw_header_plan_between(before, after, DocClass::UserDoc, id.clone())
+            .unwrap()
+            .unwrap();
+        let merged = merge_raw_header(
+            &LiveHeaderState {
+                header_identity: id.clone(),
+                base_carrier: state.header_merge_source(Some(&plan)).to_owned(),
+                pending_fields: BTreeMap::new(),
+            },
+            &header,
+            DocClass::UserDoc,
+            id,
+        )
+        .unwrap();
+        assert_eq!(project_body(&merged.final_carrier, "").unwrap(), after);
+    }
+
+    #[test]
     fn raw_header_merge_handles_empty_note_and_preserves_crlf_on_header_removal() {
         use notarium_core::ids::HeaderIdentity;
         use notarium_syntax::live::{
@@ -723,7 +777,7 @@ mod tests {
         let merged = merge_raw_header(
             &LiveHeaderState {
                 header_identity: header_id.clone(),
-                base_carrier: state.header_merge_source().to_owned(),
+                base_carrier: state.header_merge_source(None).to_owned(),
                 pending_fields: BTreeMap::new(),
             },
             &plan,
@@ -748,7 +802,7 @@ mod tests {
         let merged_crlf = merge_raw_header(
             &LiveHeaderState {
                 header_identity: header_id2.clone(),
-                base_carrier: crlf_state.header_merge_source().to_owned(),
+                base_carrier: crlf_state.header_merge_source(None).to_owned(),
                 pending_fields: BTreeMap::new(),
             },
             &remove_plan,
@@ -771,7 +825,7 @@ mod tests {
         let merged_mixed = merge_raw_header(
             &LiveHeaderState {
                 header_identity: header_id3.clone(),
-                base_carrier: mixed_state.header_merge_source().to_owned(),
+                base_carrier: mixed_state.header_merge_source(None).to_owned(),
                 pending_fields: BTreeMap::new(),
             },
             &mixed_remove,
@@ -820,7 +874,7 @@ mod tests {
         let merged_cr = merge_raw_header(
             &LiveHeaderState {
                 header_identity: header_id5.clone(),
-                base_carrier: cr_h_state.header_merge_source().to_owned(),
+                base_carrier: cr_h_state.header_merge_source(None).to_owned(),
                 pending_fields: BTreeMap::new(),
             },
             &cr_remove,
@@ -851,7 +905,7 @@ mod tests {
         let merged_cr_m_sentinel = merge_raw_header(
             &LiveHeaderState {
                 header_identity: header_id6.clone(),
-                base_carrier: cr_m_state.header_merge_source().to_owned(),
+                base_carrier: cr_m_state.header_merge_source(None).to_owned(),
                 pending_fields: BTreeMap::new(),
             },
             &cr_m_remove,
