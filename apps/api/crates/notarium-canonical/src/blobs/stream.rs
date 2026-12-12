@@ -24,7 +24,7 @@ use crate::{
 
 use super::{
     BlobBackendDriver, S3_MAX_RAW_CHUNK_BYTES, S3ManifestPart, TerminalMarkerMeta,
-    load_s3_manifest_parts_tx, s3::S3RawRequest,
+    load_s3_manifest_parts_tx, local::LocalBlobOpenOutcome, s3::S3RawRequest,
 };
 
 const COPY_BUFFER: usize = 64 * 1024;
@@ -40,18 +40,40 @@ impl CanonicalStore {
         digest: ContentDigest,
         output: &mpsc::Sender<Bytes>,
     ) -> Result<u64, PortError> {
+        // A dropped request must also release a blocking sender waiting on a
+        // full channel, including its local CAS shutdown gate.
+        let cancellation = budget.cancellation.child();
+        let _cancel = crate::backup::CancelOnDrop(cancellation.clone());
+        let stream = self.stream_publication(budget, hold, scope, digest, output, cancellation);
+        tokio::select! {
+            biased;
+            () = self.inner.backup_shutdown.cancelled() => Err(cancelled()),
+            result = super::run_blob_io_with_budget(Some(budget), stream) => result,
+        }
+    }
+
+    async fn stream_publication(
+        &self,
+        budget: &CallBudget,
+        hold: &BackupId,
+        scope: &HistoryScope,
+        digest: ContentDigest,
+        output: &mpsc::Sender<Bytes>,
+        cancellation: Cancellation,
+    ) -> Result<u64, PortError> {
         let owner = scope.clone();
         let hold = hold.clone();
-        let (raw, compressed, parts) = self
+        let (publication, raw, compressed, parts) = self
             .with_read_tx_budget(Some(budget), |tx| {
                 Box::pin(async move {
                     let (publication, raw, compressed, part_count) =
                         held_publication(tx, &hold, &owner, digest).await?;
+                    if !super::valid_publication(&publication) || raw > super::MAX_BLOB_DECODE_BYTES
+                    {
+                        return Err(invalid_digest());
+                    }
                     let parts = if tx.is_postgres() {
-                        if !(1..=65_536).contains(&part_count)
-                            || part_count as u64
-                                != raw.div_ceil(S3_MAX_RAW_CHUNK_BYTES as u64).max(1)
-                        {
+                        if part_count as u64 != raw.div_ceil(S3_MAX_RAW_CHUNK_BYTES as u64).max(1) {
                             return Err(invalid_digest());
                         }
                         let parts = load_s3_manifest_parts_tx(
@@ -65,27 +87,26 @@ impl CanonicalStore {
                     } else {
                         Vec::new()
                     };
-                    Ok((raw, compressed, parts))
+                    Ok((publication, raw, compressed, parts))
                 })
             })
             .await?;
-        let cancellation = budget.cancellation.clone();
         match &self.inner.blobs {
             BlobBackendDriver::Local(store) => {
                 let store = Arc::clone(store);
                 let space = scope.space_id.clone();
                 let output = output.clone();
-                let guard = tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => return Err(cancelled()),
-                    acquired = store.acquire_shared_guard(&space, digest) => acquired,
-                };
+                let guard = super::acquire_local_cas_read_gate(&store.op_gate()).await?;
                 self.inner
                     .backup_executor
                     .spawn_blocking(move || {
                         let _guard = guard;
-                        let file = store.open_compressed(&space, digest)?;
-                        if file.metadata().map_err(stream_io)?.len() != compressed {
+                        let LocalBlobOpenOutcome::Opened(file, len) =
+                            store.open_compressed(&space, &publication)?
+                        else {
+                            return Err(invalid_digest());
+                        };
+                        if len != compressed {
                             return Err(invalid_digest());
                         }
                         let mut full = blake3::Hasher::new();
@@ -102,19 +123,26 @@ impl CanonicalStore {
                     let bounds = zstd::zstd_safe::compress_bound(S3_MAX_RAW_CHUNK_BYTES) as u64;
                     if part.raw_size > S3_MAX_RAW_CHUNK_BYTES as u64
                         || part.compressed_size > bounds
-                        || (store.bucket_mode() == S3BucketMode::Enabled && version.is_none())
+                        || part.physical_key
+                            != super::s3_part_key(
+                                store.application_prefix(),
+                                &scope.space_id,
+                                &publication,
+                                part.part_index,
+                            )
                     {
                         return Err(invalid_digest());
                     }
-                    if !part.physical_key.starts_with(store.application_prefix()) {
-                        return Err(invalid_digest());
-                    }
+                    // A publication created before versioning was enabled lives
+                    // at the explicit S3 null version after the bucket upgrade.
+                    let request_version = version.as_deref().or_else(|| {
+                        (store.bucket_mode() == S3BucketMode::Enabled).then_some("null")
+                    });
                     let request = S3RawRequest {
                         method: Method::GET,
                         key: Some(part.physical_key),
-                        query: version
-                            .as_ref()
-                            .map(|id| ("versionId".to_owned(), id.clone()))
+                        query: request_version
+                            .map(|id| ("versionId".to_owned(), id.to_owned()))
                             .into_iter()
                             .collect(),
                         headers: Vec::new(),
@@ -127,9 +155,9 @@ impl CanonicalStore {
                     };
                     if response.status != 200
                         || response.body.len() as u64 != part.compressed_size
-                        || version
-                            .as_deref()
-                            .is_some_and(|id| response.version_id().as_deref() != Some(id))
+                        // MinIO may omit the header for a null version. Match
+                        // the same normalized version ID recorded at upload.
+                        || response.version_id() != version
                         || TerminalMarkerMeta::is_terminal_marker(&response.body)
                     {
                         return Err(invalid_digest());
@@ -186,9 +214,10 @@ async fn held_publication(
         FROM blob_catalog c JOIN blob_publications p
           ON p.space_id=c.space_id AND p.publication_id=c.current_publication_id
           AND p.content_blake3=c.content_blake3
-        WHERE c.space_id=$1 AND c.content_blake3=$2 AND p.state IN ('active','retiring')
-          AND EXISTS (SELECT 1 FROM backup_holds h WHERE h.space_id=c.space_id
-            AND h.backup_id=$3 AND h.history_incarnation=$4)";
+        JOIN backup_holds h ON h.space_id=c.space_id
+        WHERE c.space_id=$1 AND c.content_blake3=$2
+          AND h.backup_id=$3 AND h.history_incarnation=$4
+          AND (p.state='active' OR (p.state='retiring' AND h.scoped_export=0))";
     let result: Option<(String, i64, i64, i64)> = match tx {
         BackendConn::Sqlite(conn) => {
             sqlx::query_as(SELECT)
@@ -239,25 +268,10 @@ async fn attach_versions(
     .fetch_all(&mut **conn)
     .await
     .map_err(|err| crate::runtime::pg_read_error("held_cas_parts", err))?;
-    if parts.len() != versions.len() || !valid_publication(publication) {
+    if parts.len() != versions.len() {
         return Err(invalid_digest());
     }
-    for part in &parts {
-        let suffix = format!(
-            "spaces/{}/cas-v1/{publication}/{}",
-            scope.space_id, part.part_index
-        );
-        if !part.physical_key.ends_with(&suffix) {
-            return Err(invalid_digest());
-        }
-    }
     Ok(parts.into_iter().zip(versions).collect())
-}
-
-fn valid_publication(value: &str) -> bool {
-    value
-        .strip_prefix("pub_")
-        .is_some_and(|id| id.len() == 32 && id.bytes().all(|ch| ch.is_ascii_hexdigit()))
 }
 
 fn send_frame(

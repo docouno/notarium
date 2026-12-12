@@ -354,9 +354,8 @@ mod tests {
     };
 
     #[test]
-    fn full_history_cursor_and_key_report_round_trips() {
+    fn full_history_and_key_report_round_trips() {
         let histories = crate::backup_format::full_history_fixture();
-        let control_cursors = histories.iter().map(|c| c.scope.space_id.clone()).collect();
         let vector: serde_json::Value = serde_json::from_str(include_str!(
             "../../notarium-control/tests/fixtures/keyring/vectors.json"
         ))
@@ -389,21 +388,16 @@ mod tests {
             })
             .collect();
         let report = Report::Verified {
-            facts: SqliteFacts {
-                keys,
-                histories,
-                control_cursors,
-            },
+            facts: SqliteFacts { keys, histories },
             peak: DEFAULT_HEAP_BYTES,
         };
         let mut frame = Vec::new();
         write_message(&mut frame, &report).unwrap();
-        assert!(frame.len() > 12 * 1024 * 1024);
+        assert!(frame.len() <= MAX_BACKUP_METADATA_JSON_BYTES + 4);
         let Report::Verified { facts, .. } = read_message(&mut &frame[..]).unwrap() else {
             panic!("verified report")
         };
         assert_eq!(facts.histories.len(), MAX_BACKUP_SPACES);
-        assert_eq!(facts.control_cursors.len(), MAX_BACKUP_SPACES);
         assert_eq!(facts.keys.len(), MAX_BACKUP_KEYS);
     }
 }

@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use notarium_canonical::codec;
+use notarium_canonical::{codec, peers::archive_import::import_folder_key};
 use notarium_core::{
     DomainError,
     classes::DocClass,
@@ -13,7 +13,6 @@ use notarium_core::{
     ids::{ContentDigest, FolderId, JobId, NoteId},
     model::HistoryScope,
     ports::{Cancellation, ImportDiagnostic},
-    value::YamlValue,
 };
 use notarium_syntax::{
     encrypted, extract, frontmatter, markdown,
@@ -319,7 +318,7 @@ fn insert_directories(
     for component in components {
         push_component(&mut path, component);
         let mut key = parent.clone();
-        push_component(&mut key, &lookup_key(component));
+        push_component(&mut key, &import_folder_key(component, parent.is_empty())?);
         let existing: Option<(String, bool)> = tx
             .query_row(
                 "SELECT path, archive_entry IS NULL FROM entries WHERE key=?1",
@@ -367,7 +366,7 @@ fn insert_note(
         return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
     }
     let title = if class == DocClass::EncryptedNote {
-        encrypted::validate(&carrier)?;
+        encrypted::validate_for_write(&carrier)?;
         slug.to_owned()
     } else {
         let head = frontmatter::analyze(&carrier, class)?;
@@ -375,24 +374,7 @@ fn insert_note(
             return Err(invalid(diagnostic));
         }
         let parsed = markdown::analyze(&carrier, head.carrier.body)?;
-        let title_field = head
-            .fields
-            .as_ref()
-            .and_then(|fields| match fields.get("title") {
-                Some(YamlValue::String(title)) => Some(title.as_str()),
-                _ => None,
-            });
-        title_field
-            .map(str::trim)
-            .filter(|title| !title.is_empty())
-            .or_else(|| {
-                parsed
-                    .headings
-                    .iter()
-                    .find(|heading| heading.level == 1)
-                    .map(|heading| heading.title.trim())
-                    .filter(|title| !title.is_empty())
-            })
+        markdown::note_title(head.fields.as_ref(), &parsed.headings)?
             .unwrap_or(slug)
             .to_owned()
     };
@@ -480,7 +462,7 @@ fn rebind_links(
         PreflightError::for_entry(&path, || {
             let header = notarium_syntax::carrier::Carrier::scan(&carrier)?;
             let parsed = markdown::analyze(&carrier, header.body)?;
-            let links = extract::wikilinks(&carrier, &parsed)?;
+            let links = extract::import_wikilinks(&carrier, &parsed)?;
             let mut output = None::<String>;
             let mut copied = 0;
             let mut final_len = carrier.len();
@@ -493,7 +475,7 @@ fn rebind_links(
                 else {
                     continue;
                 };
-                if link.raw.contains(':') || link.raw.starts_with("//") || leaf_key.is_empty() {
+                if leaf_key.is_empty() {
                     continue;
                 }
                 let Some(id) = resolve_link(tx, &parent, absolute, &directory, &leaf_key)? else {
@@ -740,6 +722,24 @@ mod tests {
     }
 
     #[test]
+    fn rejects_an_incomplete_link_plan_before_any_rebinding() {
+        let scratch = Scratch::new();
+        for (name, body) in [
+            ("links", "[[Target]] ".repeat(4097)),
+            ("depth", format!("[[{}Target]]", "x/".repeat(129))),
+        ] {
+            assert_eq!(
+                prepare(
+                    zip(&[("Source.md", &body), ("Target.md", "# Target")]),
+                    &scratch.0.join(name),
+                )
+                .unwrap_err(),
+                invalid(ValidationReason::BudgetExceeded)
+            );
+        }
+    }
+
+    #[test]
     fn rejects_late_plaintext_and_rolls_back_the_plan() {
         let scratch = Scratch::new();
         let plan = scratch.0.join("plan.sqlite");
@@ -784,6 +784,19 @@ mod tests {
             .unwrap_err(),
             invalid(ValidationReason::UnsupportedArchiveEntry),
         );
+        for (name, entry, carrier) in [
+            ("skill", "policy.md", "---\nclass: skill\n---\n# Policy"),
+            ("ability", "project/.AbiLities/note.md", "# Policy"),
+        ] {
+            assert_eq!(
+                prepare(
+                    zip(&[("first.md", "# A"), (entry, carrier)]),
+                    &scratch.0.join(name)
+                )
+                .unwrap_err(),
+                invalid(ValidationReason::UnsupportedArchiveEntry),
+            );
+        }
         for (name, bytes) in [
             ("header", {
                 let mut bytes = zip(&[("first.md", "# A")]);

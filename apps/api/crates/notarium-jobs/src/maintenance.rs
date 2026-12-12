@@ -130,8 +130,9 @@ pub(crate) async fn bounded<T, F: Future<Output = Result<T, PortError>>>(
     let cancellation = Cancellation::default();
     let external = std::mem::replace(&mut ctx.budget.cancellation, cancellation.clone());
     let _cancel_on_drop = CancelOnDrop(cancellation.clone());
-    let work = work(ctx);
-    tokio::pin!(work);
+    // Keep the storage pipeline out of its caller's future. A single
+    // allocation per maintenance operation covers all phases and retries.
+    let mut work = Box::pin(work(ctx));
     tokio::select! {
         biased;
         result = &mut work => result,

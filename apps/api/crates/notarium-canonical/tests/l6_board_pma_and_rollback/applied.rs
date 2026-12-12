@@ -245,6 +245,7 @@ pub(super) async fn check(
                 scope,
                 actor,
                 CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     class: DocClass::UserDoc,
                     parent: None,
@@ -430,6 +431,7 @@ pub(super) async fn check(
     let answer = answer.unwrap();
     assert_eq!(answer.receipt, first.receipt);
     assert_eq!(answer.value.revision, first.value.revision);
+    assert!(!answer.replayed);
     assert_eq!(answer.value.rank_revision, first.value.rank_revision);
     assert_eq!(answer.value.rank, first.value.rank);
     assert_eq!(answer.value.group, first.value.group);
@@ -502,6 +504,8 @@ async fn check_board_conflict_replay(
             ));
         } else {
             let replayed = queued_result.unwrap();
+            assert!(!committed.replayed);
+            assert!(replayed.replayed);
             assert_eq!(replayed.receipt, committed.receipt);
             assert_eq!(replayed.value.rank_revision, committed.value.rank_revision);
         }
@@ -583,6 +587,7 @@ async fn check_planned_observation_conflict_replay(store: &CanonicalStore, ctx: 
                 ctx.scope(),
                 ctx.auth().principal(),
                 CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     parent: None,
                     slug: "planned-observation-race".into(),
@@ -676,6 +681,7 @@ async fn check_move_pin(store: &CanonicalStore, ctx: &SpaceContext, room: &Pause
         scope,
         actor,
         BatchItem::Create(CreateNote {
+            folder_page: false,
             note: note.clone(),
             parent: None,
             slug: "before-room-move".into(),
@@ -807,6 +813,7 @@ async fn check_rename_placement_and_deadline(
                 note: note.clone(),
                 slug: slug.into(),
                 title: None,
+                plan: None,
             },
         )
     };
@@ -937,6 +944,7 @@ async fn check_observation_conflict(
                                     note: base.note.clone(),
                                     slug: format!("observed-change-{i}"),
                                     title: None,
+                                    plan: None,
                                 },
                             ),
                         )
@@ -1046,6 +1054,7 @@ async fn check_room_command_commit(store: &CanonicalStore, ctx: &SpaceContext, r
                 scope,
                 actor,
                 CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     parent: None,
                     slug: "room-carrier-command".into(),
@@ -1132,26 +1141,7 @@ async fn check_room_command_commit(store: &CanonicalStore, ctx: &SpaceContext, r
         .unwrap();
     assert_eq!(closed.room_state, CollabRoomState::Closed);
     let rollback = store
-        .rollback_agent_run(
-            ctx.clone(),
-            next_mutation(
-                scope,
-                actor,
-                RollbackAgentRun {
-                    expected_run_revision: store
-                        .inspect_agent_run_revision_for_test(&scope.space_id, &run)
-                        .await
-                        .unwrap()
-                        .unwrap(),
-                    run,
-                    expected_entities: vec![NoteRevision {
-                        note: note.clone(),
-                        revision: settled.carrier_rev_id.clone(),
-                    }],
-                    associated_board_expectations: vec![],
-                },
-            ),
-        )
+        .rollback_agent_run_by_id(ctx.clone(), next_mutation(scope, actor, run))
         .await
         .unwrap();
     assert!(rollback.value.skipped_manual_edits.is_empty());
@@ -1248,6 +1238,8 @@ async fn check_room_command_commit(store: &CanonicalStore, ctx: &SpaceContext, r
     let ExternalObservationResult::Committed(queued) = queued.unwrap() else {
         panic!("the same queued observation must return its committed receipt");
     };
+    assert!(!applied.replayed);
+    assert!(queued.replayed);
     assert_eq!(queued.receipt, applied.receipt);
     assert_eq!(queued.value, applied.value);
     let checkpoint = store
@@ -1300,6 +1292,7 @@ async fn check_room_command_commit(store: &CanonicalStore, ctx: &SpaceContext, r
     else {
         panic!("the accepted observation must survive a later carrier settlement");
     };
+    assert!(replayed.replayed);
     assert_eq!(replayed.value, applied.value);
     assert_eq!(replayed.receipt, applied.receipt);
     assert_ne!(replayed.value.revision, later.carrier_rev_id);
@@ -1407,6 +1400,7 @@ async fn committed_room_observation_survives_process_exit() {
                 &scope,
                 &actor,
                 CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     parent: None,
                     slug: "crash-room-note".into(),

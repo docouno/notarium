@@ -1,6 +1,6 @@
 //! The immutable revision selected by the reader must belong to the retained head.
 use super::*;
-use notarium_canonical::codec::ability_kind_to_db;
+use notarium_canonical::codec::{chat_thread_kind_to_db, doc_class_to_db, lifecycle_to_db};
 use notarium_core::{
     ids::{AgentRunId, PrincipalId, RevisionId},
     model::Lifecycle,
@@ -28,7 +28,6 @@ pub(super) fn metadata(
         }
         (Note(n), "note") => n.note_id.as_str() == owner,
         (Thread(t), "thread") => t.thread_id.as_str() == owner,
-        (Ability(a), "ability") => a.ability_id.as_str() == owner,
         (Rank(r), "rank") => {
             owner == format!("{}:{}:{}", r.view_note_id, r.view_key, r.target_note_id)
         }
@@ -48,8 +47,34 @@ fn head_link(value: &RevisionMetadataPayload) -> Option<&str> {
         Folder(f) => f.parent_folder_id.as_ref().map(|p| p.as_str()),
         Note(n) => Some(n.parent_folder_id.as_str()),
         Thread(t) => t.project_folder_id.as_ref().map(|p| p.as_str()),
-        Ability(a) => Some(a.entrypoint_note_id.as_str()),
         AgentRun(_) | Rank(_) => None,
+    }
+}
+
+// Reader-visible note paths and authorization fields must describe the
+// selected revision. A thread may accumulate additional taint without a new
+// revision, so compare only the committed owner, kind and branch tip.
+fn head_witness(rev: &str, value: &RevisionMetadataPayload) -> Key {
+    let parent = head_link(value).unwrap_or("");
+    match value {
+        RevisionMetadataPayload::Note(n) => key(&[
+            rev,
+            parent,
+            doc_class_to_db(n.doc_class),
+            lifecycle_to_db(n.lifecycle),
+            &n.byte_size.to_string(),
+            &n.visibility_mask.to_string(),
+            &n.slug,
+            &n.slug_fold,
+        ]),
+        RevisionMetadataPayload::Thread(t) => key(&[
+            rev,
+            parent,
+            chat_thread_kind_to_db(t.kind),
+            t.owner_id.as_str(),
+            &t.head_leaf_seq.get().to_string(),
+        ]),
+        _ => key(&[rev, parent]),
     }
 }
 
@@ -76,28 +101,12 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
            (n.lifecycle_state='purged')<>EXISTS(SELECT 1 FROM revision_purge_fences p
              WHERE p.space_id=n.space_id AND p.note_id=n.note_id))
            OR EXISTS (SELECT 1 FROM revision_purge_fences p WHERE NOT EXISTS(
-             SELECT 1 FROM note_heads n WHERE n.space_id=p.space_id AND n.note_id=p.note_id AND n.lifecycle_state='purged'))
-           OR EXISTS (SELECT 1 FROM ability_packages a WHERE a.lifecycle_state='active' AND NOT EXISTS (
-             SELECT 1 FROM note_heads n WHERE n.space_id=a.space_id AND n.note_id=a.entrypoint_note_id
-               AND n.ability_id=a.ability_id AND n.doc_class='skill' AND n.lifecycle_state='active'))",
+             SELECT 1 FROM note_heads n WHERE n.space_id=p.space_id AND n.note_id=p.note_id AND n.lifecycle_state='purged'))",
         [], |r| r.get(0)).map_err(sql_error)?;
     if bad {
         return Err(invalid_history());
     }
 
-    let mut resources = db
-        .prepare(
-            "SELECT resource_key,content_blake3 FROM blob_references
-          WHERE owner_kind='ability_resource' AND space_id=?1 AND owner_id=?2 AND owner_rev_id=?3",
-        )
-        .map_err(sql_error)?;
-    let mut entrypoint = db
-        .prepare(
-            "SELECT rev_id,content_blake3,metadata_msgpack,visibility_seq,space_seq FROM revisions
-         WHERE space_id=?1 AND entity_type='note' AND entity_key=?2 AND visibility_seq<=?3
-         ORDER BY visibility_seq DESC,space_seq DESC LIMIT 2",
-        )
-        .map_err(sql_error)?;
     let mut all = db.prepare(
         "SELECT r.entity_type,r.entity_key,r.rev_id,r.metadata_msgpack,r.actor_id,r.agent_run_id,r.restored_from_rev_id,
                 s.last_seq>=r.visibility_seq AND s.history_incarnation=r.history_incarnation,
@@ -106,13 +115,8 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
                  WHEN 'folder' THEN EXISTS(SELECT 1 FROM folder_heads f WHERE f.space_id=r.space_id AND f.folder_id=r.entity_key)
                  WHEN 'note' THEN EXISTS(SELECT 1 FROM note_heads n WHERE n.space_id=r.space_id AND n.note_id=r.entity_key)
                  WHEN 'thread' THEN EXISTS(SELECT 1 FROM chat_threads t WHERE t.space_id=r.space_id AND t.thread_id=r.entity_key)
-                 WHEN 'ability' THEN EXISTS(SELECT 1 FROM ability_packages a WHERE a.space_id=r.space_id AND a.ability_id=r.entity_key)
                  WHEN 'agent_run' THEN EXISTS(SELECT 1 FROM agent_run_heads a WHERE a.space_id=r.space_id AND a.run_id=r.entity_key)
-                 ELSE 1 END, r.visibility_seq,
-                 CASE WHEN r.entity_type='ability' THEN
-                     (SELECT a.entrypoint_note_id FROM ability_packages a WHERE a.space_id=r.space_id AND a.ability_id=r.entity_key) END,
-                 CASE WHEN r.entity_type='ability' THEN
-                     (SELECT a.kind FROM ability_packages a WHERE a.space_id=r.space_id AND a.ability_id=r.entity_key AND a.manifest_rev_id=r.rev_id) END
+                 ELSE 1 END
          FROM revisions r LEFT JOIN spaces s ON s.space_id=r.space_id
          LEFT JOIN blob_catalog c ON r.entity_type='note' AND c.space_id=r.space_id AND c.content_blake3=r.content_blake3",
     ).map_err(sql_error)?;
@@ -153,40 +157,6 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
                     return Err(invalid(ValidationReason::InvalidDigest));
                 }
             }
-            RevisionMetadataPayload::Ability(a) => {
-                let space: String = row.get(8).map_err(sql_error)?;
-                let listed_kind: Option<String> = row.get(15).map_err(sql_error)?;
-                if a.entrypoint_note_id.as_str() != row.get::<_, String>(14).map_err(sql_error)?
-                    || listed_kind.is_some_and(|kind| kind != ability_kind_to_db(a.kind))
-                {
-                    return Err(invalid_history());
-                }
-                let stored: Option<Vec<u8>> = row.get(9).map_err(sql_error)?;
-                ability::sqlite(
-                    &mut entrypoint,
-                    &space,
-                    row.get(13).map_err(sql_error)?,
-                    &a,
-                    stored.as_deref(),
-                )?;
-                let mut expected = a.resources;
-                let mut refs = resources
-                    .query(params![space, owner, rev])
-                    .map_err(sql_error)?;
-                while let Some(r) = refs.next().map_err(sql_error)? {
-                    let path: String = r.get(0).map_err(sql_error)?;
-                    let digest: Vec<u8> = r.get(1).map_err(sql_error)?;
-                    if expected
-                        .remove(&path)
-                        .is_none_or(|hash| hash.as_bytes() != digest.as_slice())
-                    {
-                        return Err(invalid(ValidationReason::InvalidDigest));
-                    }
-                }
-                if !expected.is_empty() {
-                    return Err(invalid(ValidationReason::InvalidDigest));
-                }
-            }
             RevisionMetadataPayload::Folder(folder)
                 if folder.is_root
                     != (folder.folder_id.as_str()
@@ -197,28 +167,12 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
             _ => {}
         }
     }
-    if db
-        .query_row(
-            "SELECT 1 FROM blob_references r WHERE r.owner_kind='ability_resource' AND NOT EXISTS(
-           SELECT 1 FROM revisions v WHERE v.space_id=r.space_id AND v.rev_id=r.owner_rev_id
-              AND v.entity_type='ability' AND v.entity_key=r.owner_id) LIMIT 1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .map_err(sql_error)?
-        .is_some()
-    {
-        return Err(invalid(ValidationReason::InvalidDigest));
-    }
-
     let mut heads = db.prepare(
-        "SELECT space_id,'folder',folder_id,head_rev_id,parent_folder_id FROM folder_heads
-         UNION ALL SELECT space_id,'note',note_id,head_rev_id,parent_folder_id FROM note_heads WHERE lifecycle_state<>'purged'
-         UNION ALL SELECT space_id,'thread',thread_id,head_rev_id,project_folder_id FROM chat_threads
-         UNION ALL SELECT space_id,'ability',ability_id,manifest_rev_id,entrypoint_note_id FROM ability_packages WHERE lifecycle_state<>'purged'
-         UNION ALL SELECT space_id,'rank',view_note_id||':'||view_key||':'||target_note_id,rank_rev_id,NULL FROM view_rank_overlays
-         UNION ALL SELECT space_id,'agent_run',run_id,run_revision,NULL FROM agent_run_heads",
+        "SELECT space_id,'folder',folder_id,head_rev_id,parent_folder_id,NULL,NULL,NULL,NULL,NULL,NULL FROM folder_heads
+         UNION ALL SELECT space_id,'note',note_id,head_rev_id,parent_folder_id,doc_class,lifecycle_state,byte_size,visibility_mask,slug,slug_fold FROM note_heads WHERE lifecycle_state<>'purged'
+         UNION ALL SELECT space_id,'thread',thread_id,head_rev_id,project_folder_id,kind,owner_id,head_leaf_seq,NULL,NULL,NULL FROM chat_threads
+         UNION ALL SELECT space_id,'rank',view_note_id||':'||view_key||':'||target_note_id,rank_rev_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM view_rank_overlays
+         UNION ALL SELECT space_id,'agent_run',run_id,run_revision,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM agent_run_heads",
     ).map_err(sql_error)?;
     let mut latest = db
         .prepare(
@@ -261,6 +215,30 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
         );
         if rev != expected || head_link(&payload) != link.as_deref() {
             return Err(invalid_history());
+        }
+        match payload {
+            RevisionMetadataPayload::Note(n)
+                if row.get::<_, String>(5).map_err(sql_error)? != doc_class_to_db(n.doc_class)
+                    || row.get::<_, String>(6).map_err(sql_error)?
+                        != lifecycle_to_db(n.lifecycle)
+                    || u64::try_from(row.get::<_, i64>(7).map_err(sql_error)?).ok()
+                        != Some(n.byte_size)
+                    || row.get::<_, i32>(8).map_err(sql_error)? != n.visibility_mask
+                    || row.get::<_, String>(9).map_err(sql_error)? != n.slug
+                    || row.get::<_, String>(10).map_err(sql_error)? != n.slug_fold =>
+            {
+                return Err(invalid_history());
+            }
+            RevisionMetadataPayload::Thread(t)
+                if row.get::<_, String>(5).map_err(sql_error)?
+                    != chat_thread_kind_to_db(t.kind)
+                    || row.get::<_, String>(6).map_err(sql_error)? != t.owner_id.as_str()
+                    || u64::try_from(row.get::<_, i64>(7).map_err(sql_error)?).ok()
+                        != Some(t.head_leaf_seq.get()) =>
+            {
+                return Err(invalid_history());
+            }
+            _ => {}
         }
         if let Some(second) = versions.next().map_err(sql_error)?
             && (
@@ -305,12 +283,17 @@ struct Entity {
 #[derive(Default)]
 pub(super) struct Histories {
     entities: BTreeMap<Key, Entity>,
-    // Partition by (space, incarnation), so witnesses and maximum revision
-    // visibility meet without copying every Space into each partition.
-    cuts: BTreeMap<Key, (Option<i64>, i64)>,
-    anchor_rows: BTreeMap<Key, (Option<i64>, i64)>,
+    // Each Space and its room and revision sequence bounds meet in one
+    // partition. Room rows have a Space ID but no incarnation of their own.
+    cuts: BTreeMap<Key, SpaceCut>,
     collab: BTreeMap<Key, CollabBounds>,
-    pub(super) publications: super::ability::Publications,
+}
+
+#[derive(Default)]
+struct SpaceCut {
+    incarnation: Option<[u8; 16]>,
+    last_seq: Option<i64>,
+    used: i64,
 }
 
 #[derive(Default)]
@@ -322,11 +305,7 @@ struct CollabBounds {
 
 impl Histories {
     pub(super) fn len(&self) -> usize {
-        self.entities.len()
-            + self.cuts.len()
-            + self.anchor_rows.len()
-            + self.collab.len()
-            + self.publications.len()
+        self.entities.len() + self.cuts.len() + self.collab.len()
     }
 }
 
@@ -370,33 +349,26 @@ impl Partition<'_> {
         if self.full {
             return Ok(None);
         }
-        if matches!(table, "spaces" | "revisions" | "projection_rank_anchors") {
-            let space = string(&row[0])?;
-            let mut hash = blake3::Hasher::new();
-            scalar(&mut hash, b's', space.as_bytes());
-            scalar(&mut hash, b'i', bytes(&row[1])?);
-            let scope = *hash.finalize().as_bytes();
+        if matches!(table, "spaces" | "revisions" | "collab_sessions") {
+            let scope = key(&[string(&row[0])?]);
             if self.includes(&scope) {
-                let (cut, used) = self.history.cuts.entry(scope).or_default();
-                if table == "spaces" {
-                    *cut = Some(int(&row[9])?);
+                let cut = self.history.cuts.entry(scope).or_default();
+                if table == "collab_sessions" {
+                    cut.used = cut.used.max(int(&row[8])?);
                 } else {
-                    let seq_index = if table == "revisions" { 6 } else { 2 };
-                    *used = (*used).max(int(&row[seq_index])?);
-                }
-            }
-        }
-        if matches!(
-            table,
-            "projection_rank_anchors" | "projection_rank_anchor_rows"
-        ) {
-            let id = key(&[string(&row[0])?, "projection_rank_anchor"]);
-            if self.includes(&id) {
-                let (cut, used) = self.history.anchor_rows.entry(id).or_default();
-                if table == "projection_rank_anchors" {
-                    *cut = Some(int(&row[2])?);
-                } else {
-                    *used = (*used).max(int(&row[11])?);
+                    let incarnation = bytes(&row[1])?.try_into().map_err(|_| invalid_history())?;
+                    if cut
+                        .incarnation
+                        .replace(incarnation)
+                        .is_some_and(|old| old != incarnation)
+                    {
+                        return Err(invalid_history());
+                    }
+                    if table == "spaces" {
+                        cut.last_seq = Some(int(&row[9])?);
+                    } else {
+                        cut.used = cut.used.max(int(&row[6])?);
+                    }
                 }
             }
         }
@@ -432,16 +404,6 @@ impl Partition<'_> {
                     optional(&row[9])?,
                 )?;
                 let value = metadata(kind, owner, bytes(&row[11])?)?;
-                if let RevisionMetadataPayload::Ability(a) = &value {
-                    self.record_domain_key(
-                        "package_note",
-                        &[space, owner, a.entrypoint_note_id.as_str()],
-                        &[],
-                        REQUIRED,
-                        0,
-                        0,
-                    );
-                }
                 let state = self.history.entities.entry(id).or_default();
                 state.needs_owner = kind != "rank";
                 if let RevisionMetadataPayload::Folder(f) = &value
@@ -458,11 +420,7 @@ impl Partition<'_> {
                 {
                     state.at_zero = true;
                 }
-                let package_kind = match &value {
-                    RevisionMetadataPayload::Ability(manifest) => ability_kind_to_db(manifest.kind),
-                    _ => "",
-                };
-                let witness = key(&[rev, head_link(&value).unwrap_or(""), package_kind]);
+                let witness = head_witness(rev, &value);
                 match state.latest {
                     Some((old, _)) if old == order => state.tie = true,
                     Some((old, _)) if old > order => {}
@@ -486,7 +444,7 @@ impl Partition<'_> {
                 "note_heads" => (
                     "note",
                     string(&row[1])?.into(),
-                    string(&row[9])?,
+                    string(&row[8])?,
                     Some(string(&row[2])?),
                 ),
                 "chat_threads" => (
@@ -494,12 +452,6 @@ impl Partition<'_> {
                     string(&row[2])?.into(),
                     string(&row[8])?,
                     optional(&row[5])?,
-                ),
-                "ability_packages" => (
-                    "ability",
-                    string(&row[1])?.into(),
-                    string(&row[5])?,
-                    Some(string(&row[4])?),
                 ),
                 "view_rank_overlays" => (
                     "rank",
@@ -519,29 +471,32 @@ impl Partition<'_> {
         let space = string(&row[0])?;
         let id = key(&[space, kind, &owner]);
         if self.includes(&id) {
-            if table == "ability_packages" {
-                self.record_domain_key(
-                    "package_note",
-                    &[space, &owner, string(&row[4])?],
-                    &[],
-                    PRESENT,
-                    0,
-                    0,
-                );
-            }
             let state = self.history.entities.entry(id).or_default();
             state.has_owner = true;
-            if (table == "note_heads" && string(&row[12])? == "purged")
-                || (table == "ability_packages" && string(&row[7])? == "purged")
-            {
+            if table == "note_heads" && string(&row[11])? == "purged" {
                 return Ok(None);
             }
-            let listed_kind = if table == "ability_packages" {
-                string(&row[2])?
-            } else {
-                ""
-            };
-            state.head = Some(key(&[rev, link.unwrap_or(""), listed_kind]));
+            let parent = link.unwrap_or("");
+            state.head = Some(match table {
+                "note_heads" => key(&[
+                    rev,
+                    parent,
+                    string(&row[7])?,
+                    string(&row[11])?,
+                    &int(&row[10])?.to_string(),
+                    &int(&row[12])?.to_string(),
+                    string(&row[3])?,
+                    string(&row[4])?,
+                ]),
+                "chat_threads" => key(&[
+                    rev,
+                    parent,
+                    string(&row[3])?,
+                    string(&row[4])?,
+                    &int(&row[7])?.to_string(),
+                ]),
+                _ => key(&[rev, parent]),
+            });
             state.root = kind == "folder" && link.is_none();
         }
         Ok(None)
@@ -552,12 +507,7 @@ impl Partition<'_> {
             .history
             .cuts
             .values()
-            .any(|(cut, used)| cut.is_none_or(|last| last < *used))
-            || self
-                .history
-                .anchor_rows
-                .values()
-                .any(|(cut, used)| cut.is_none_or(|last| last < *used))
+            .any(|cut| cut.last_seq.is_none_or(|last| last < cut.used))
             || self.history.collab.values().any(|bounds| {
                 bounds.session.is_none_or(|(lease, snapshot)| {
                     bounds.wal_or_snapshot_lease > lease || bounds.has_coverage && !snapshot

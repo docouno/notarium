@@ -1,8 +1,5 @@
-use super::{BackupWitness, DecodedPostgresSpoolV1, PostgresSpoolValue, spool_tables};
-use crate::{
-    codec::internal_not_committed,
-    schema::manifest::{CANONICAL_SCHEMA_VERSION, checksum_tables},
-};
+use super::{BackupWitness, DecodedPostgresSpoolV1, PostgresSpoolValue, verified_spool_tables};
+use crate::codec::internal_not_committed;
 use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
@@ -21,25 +18,35 @@ pub async fn import_postgres_spool(
 ) -> Result<BackupWitness, PortError> {
     use crate::schema::manifest::TableSpec;
     use tokio::sync::mpsc;
-    enum SpoolItem {
+    enum Event {
         Row(TableSpec, Vec<PostgresSpoolValue>),
-        CheckpointChunk(u64, Vec<u8>),
+        Slice(u64, Vec<u8>),
     }
-    let (sender, mut rows) = mpsc::channel::<SpoolItem>(1);
+    let (sender, mut rows) = mpsc::channel::<Event>(1);
     let parser_cancel = cancellation.clone();
     let parser = tokio::task::spawn_blocking(move || {
-        super::scan_postgres_spool_v1_with_checkpoints(
+        let check = || {
+            if parser_cancel.is_cancelled() || sender.is_closed() {
+                return Err(crate::codec::cancelled_not_committed(
+                    "pg_spool_import",
+                    "restore cancelled",
+                ));
+            }
+            Ok(())
+        };
+        let send = |event| {
+            sender.blocking_send(event).map_err(|_| {
+                crate::codec::cancelled_not_committed("pg_spool_import", "restore receiver closed")
+            })
+        };
+        super::read_postgres_spool(
             input,
             bytes,
             bytes,
             row_limit,
+            false,
             |table, row| {
-                if parser_cancel.is_cancelled() {
-                    return Err(crate::codec::cancelled_not_committed(
-                        "pg_spool_import",
-                        "restore cancelled",
-                    ));
-                }
+                check()?;
                 if matches!(
                     table.name,
                     "archive_artifacts"
@@ -56,49 +63,37 @@ pub async fn import_postgres_spool(
                 ) {
                     return Ok(());
                 }
-                sender
-                    .blocking_send(SpoolItem::Row(table, row.to_vec()))
-                    .map_err(|_| {
-                        crate::codec::cancelled_not_committed(
-                            "pg_spool_import",
-                            "restore receiver closed",
-                        )
-                    })
+                send(Event::Row(table, std::mem::take(row)))
             },
-            |offset, bytes| {
-                if parser_cancel.is_cancelled() {
-                    return Err(crate::codec::cancelled_not_committed(
-                        "pg_spool_import",
-                        "restore cancelled",
-                    ));
-                }
-                sender
-                    .blocking_send(SpoolItem::CheckpointChunk(offset, bytes.to_vec()))
-                    .map_err(|_| {
-                        crate::codec::cancelled_not_committed(
-                            "pg_spool_import",
-                            "restore receiver closed",
-                        )
-                    })
+            |offset, slice| {
+                check()?;
+                send(Event::Slice(offset, std::mem::take(slice)))
             },
         )
+        .map(|spool| spool.witness)
     });
     let insert_rows = async {
+        let mut have_slice_table = false;
         let mut current: Option<TableSpec> = None;
         let mut columns = String::new();
         let mut statement = String::new();
-        let mut checkpoint_stage = false;
-        while let Some(item) = rows.recv().await {
-            let (table, row) = match item {
-                SpoolItem::Row(table, row) => (table, row),
-                SpoolItem::CheckpointChunk(offset, bytes) => {
-                    if !checkpoint_stage {
+        while let Some(event) = rows.recv().await {
+            let (table, row) = match event {
+                Event::Slice(offset, bytes) => {
+                    // Stage one checkpoint at a time in the unpublished target.
+                    // Assemble once in PostgreSQL, avoiding quadratic bytea appends.
+                    if !have_slice_table {
                         sqlx::query(
-                            "CREATE TEMP TABLE notarium_restore_checkpoint (part_offset BIGINT PRIMARY KEY, bytes BYTEA NOT NULL) ON COMMIT DROP",
-                        ).execute(&mut **target).await.map_err(import_error)?;
-                        checkpoint_stage = true;
+                            "CREATE TEMP TABLE notarium_restore_slices (
+                                part_offset BIGINT PRIMARY KEY, body BYTEA NOT NULL
+                            ) ON COMMIT DROP",
+                        )
+                        .execute(&mut **target)
+                        .await
+                        .map_err(import_error)?;
+                        have_slice_table = true;
                     }
-                    sqlx::query("INSERT INTO pg_temp.notarium_restore_checkpoint VALUES ($1,$2)")
+                    sqlx::query("INSERT INTO pg_temp.notarium_restore_slices VALUES ($1, $2)")
                         .bind(offset as i64)
                         .bind(bytes)
                         .execute(&mut **target)
@@ -106,6 +101,7 @@ pub async fn import_postgres_spool(
                         .map_err(import_error)?;
                     continue;
                 }
+                Event::Row(table, row) => (table, row),
             };
             if current.is_none_or(|previous| previous.name != table.name) {
                 if let Some(previous) = current {
@@ -137,7 +133,7 @@ pub async fn import_postgres_spool(
             let streamed = matches!(row.last(), Some(PostgresSpoolValue::StreamedSnapshot(_)));
             insert_row(target, &statement, row).await?;
             if streamed {
-                sqlx::query("TRUNCATE pg_temp.notarium_restore_checkpoint")
+                sqlx::query("TRUNCATE pg_temp.notarium_restore_slices")
                     .execute(&mut **target)
                     .await
                     .map_err(import_error)?;
@@ -194,6 +190,9 @@ async fn insert_row(
     query.push_values([row], |mut args, row| {
         for value in row {
             match value {
+                PostgresSpoolValue::StreamedSnapshot(_) => {
+                    args.push("(SELECT string_agg(body, ''::bytea ORDER BY part_offset) FROM pg_temp.notarium_restore_slices)");
+                }
                 PostgresSpoolValue::Null => {
                     args.push("NULL");
                 }
@@ -205,9 +204,6 @@ async fn insert_row(
                 }
                 PostgresSpoolValue::Bytes(v) => {
                     args.push_bind(v);
-                }
-                PostgresSpoolValue::StreamedSnapshot(_) => {
-                    args.push("(SELECT string_agg(bytes, ''::bytea ORDER BY part_offset) FROM pg_temp.notarium_restore_checkpoint)");
                 }
             }
         }
@@ -227,10 +223,8 @@ impl DecodedPostgresSpoolV1 {
         self,
         target: &mut Transaction<'_, Postgres>,
     ) -> Result<BackupWitness, PortError> {
-        let specs = spool_tables(self.schema_version);
-        if !(1..=CANONICAL_SCHEMA_VERSION).contains(&self.schema_version)
-            || self.witness.schema_version != self.schema_version
-            || self.manifest_checksum != checksum_tables(self.schema_version, specs.clone())
+        let specs = verified_spool_tables(self.schema_version, self.manifest_checksum)?;
+        if self.witness.schema_version != self.schema_version
             || specs.clone().count() != self.tables.len()
         {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
@@ -247,7 +241,7 @@ impl DecodedPostgresSpoolV1 {
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
             }
             let columns = table.columns.join(", ");
-            let staged = matches!(spec.name, "folder_heads" | "chat_entries");
+            let staged = self_referencing(spec.name);
             let dest = if staged {
                 // Immediate self-FKs check the whole final INSERT statement. Stage
                 // the rows so ordering and PostgreSQL's bind limit do not matter.
@@ -272,44 +266,9 @@ impl DecodedPostgresSpoolV1 {
                 {
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
                 }
-                let mut query = QueryBuilder::<Postgres>::new(insert.clone());
-                query.push_values([row], |mut args, row| {
-                    for value in row {
-                        match value {
-                            PostgresSpoolValue::Null => {
-                                args.push("NULL");
-                            }
-                            PostgresSpoolValue::Int(v) => {
-                                args.push_bind(v);
-                            }
-                            PostgresSpoolValue::Text(v) => {
-                                args.push_bind(v);
-                            }
-                            PostgresSpoolValue::Bytes(v) => {
-                                args.push_bind(v);
-                            }
-                            PostgresSpoolValue::StreamedSnapshot(_) => {
-                                unreachable!("materialized rows only")
-                            }
-                        }
-                    }
-                });
-                query
-                    .build()
-                    .execute(&mut *batch)
-                    .await
-                    .map_err(import_error)?;
+                insert_row(&mut batch, &insert, row).await?;
             }
-            if staged {
-                let apply = format!(
-                    "INSERT INTO {} ({columns}) SELECT {columns} FROM pg_temp.notarium_restore_rows; DROP TABLE pg_temp.notarium_restore_rows",
-                    spec.name
-                );
-                sqlx::raw_sql(sqlx::AssertSqlSafe(apply))
-                    .execute(&mut *batch)
-                    .await
-                    .map_err(import_error)?;
-            }
+            finish_staged_table(&mut batch, spec.name, &columns).await?;
         }
         batch.commit().await.map_err(import_error)?;
         Ok(self.witness)

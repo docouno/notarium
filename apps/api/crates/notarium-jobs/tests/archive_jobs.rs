@@ -14,6 +14,7 @@ use notarium_control::{
 };
 use notarium_core::{
     DomainError,
+    auth::{EngineAuthContext, JobDelegation, SecretString, VerifiedHuman},
     epoch::{DataRoot, EpochClassification, EpochReason, StorageEpochState},
     error::{PortError, ValidationReason},
     ids::*,
@@ -58,7 +59,7 @@ struct HandoffProbe {
     request: RequestId,
     origin: RevocationSelector,
     expires: i64,
-    registrations: Vec<Vec<RevocationSelector>>,
+    registrations: Vec<Vec<VersionedSelector>>,
 }
 
 #[derive(Default)]
@@ -69,6 +70,8 @@ struct TestLease {
 
 impl RevocationLease for TestLease {
     fn check(&self) -> Result<(), PortError> {
+        // Control checks the registration after releasing its locks. Expire
+        // the earlier session on the next check, at the canonical handoff.
         if let Some((clock, expires)) = &self.expiry
             && self.admitted.swap(true, Ordering::SeqCst)
         {
@@ -95,10 +98,10 @@ impl RevocationLease for WaitForArtifactExpiry {
 }
 
 impl SessionRevocationPort for TestRegistry {
-    fn register_provider(
+    fn register(
         &self,
         ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
+        selectors: Vec<VersionedSelector>,
         _: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>> {
         let advance = self
@@ -108,7 +111,7 @@ impl SessionRevocationPort for TestRegistry {
             .as_mut()
             .filter(|probe| ctx.budget.request == probe.request)
             .and_then(|probe| {
-                let origin_matches = selectors.contains(&probe.origin);
+                let origin_matches = selectors.iter().any(|entry| entry.selector == probe.origin);
                 probe.registrations.push(selectors);
                 origin_matches.then_some(probe.expires)
             });
@@ -120,26 +123,17 @@ impl SessionRevocationPort for TestRegistry {
         })
     }
 
-    fn fence_provider(
-        &self,
-        _: MaintenanceContext,
-        _: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        Box::pin(async { Ok(Box::<TestLease>::default() as Box<dyn RevocationLease>) })
+    fn is_active(&self, _: &RevocationSelector) -> bool {
+        false
     }
 
-    fn fence_inactive_provider(
-        &self,
-        _: MaintenanceContext,
-        _: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        Box::pin(async { Ok(Some(Box::<TestLease>::default() as Box<dyn RevocationLease>)) })
-    }
+    fn subscribe(&self, _: Arc<dyn RevocationSubscriber>) {}
 
     fn revoke(
         &self,
         _: MaintenanceContext,
         _: RevocationSelector,
+        _: AuthorityVersion,
         _: RevocationReason,
     ) -> PortFuture<'_, ()> {
         Box::pin(async { Ok(()) })
@@ -306,6 +300,7 @@ async fn sample_foreground(
         let request = mutation(
             &ctx,
             CreateNote {
+                folder_page: false,
                 note: id.clone(),
                 parent: None,
                 slug: format!("foreground-{}", id.as_str()),
@@ -353,6 +348,29 @@ async fn sample_foreground(
     saves
 }
 
+fn without_user_docs(ctx: &SpaceContext) -> SpaceContext {
+    use notarium_core::classes::DocClass;
+
+    let source = ctx.auth();
+    let mut grants = source.spaces().clone();
+    let restricted = grants.get_mut(&ctx.scope().space_id).unwrap();
+    restricted.read_classes.remove(&DocClass::UserDoc);
+    restricted.write_classes.remove(&DocClass::UserDoc);
+    let human = VerifiedHuman::attest(
+        source.principal().clone(),
+        source.grant().clone(),
+        grants,
+        false,
+    )
+    .with_credential(source.credential().unwrap().clone());
+    SpaceContext::new(
+        EngineAuthContext::for_human(human),
+        ctx.scope().clone(),
+        budget(),
+    )
+    .unwrap()
+}
+
 async fn exercise_local_archive_worker(entries: usize) {
     let fixture = FixtureRoot(DataRoot::new(
         std::env::temp_dir()
@@ -371,7 +389,7 @@ async fn exercise_local_archive_worker(entries: usize) {
         config.writer.max_staged_bytes = 4096;
     }
     let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
-    let owner = PrincipalId::from_bytes([12; 16]);
+    let password = codec::new_prefixed_hex_id("archive-test-").unwrap();
     let clock = Arc::new(TestClock {
         now: AtomicI64::new(SystemClock.now_ms().unwrap()),
         delay_once_ms: AtomicU64::new(0),
@@ -387,7 +405,7 @@ async fn exercise_local_archive_worker(entries: usize) {
             registry.clone(),
             clock.clone(),
             ControlConfig {
-                authentication: AuthenticationMode::TrustedNone { owner },
+                authentication: AuthenticationMode::Password,
                 resource_uri: "https://notarium.example/".into(),
                 max_auth_spaces: 10,
                 schedule_limits: notarium_core::ports::control::RunLimits::HARD_CEILING,
@@ -397,7 +415,7 @@ async fn exercise_local_archive_worker(entries: usize) {
         .await
         .unwrap(),
     );
-    let account = control_service
+    let bootstrap = control_service
         .bootstrap(
             EmptyRootAuthorization::from_classification(
                 installation.clone(),
@@ -412,27 +430,34 @@ async fn exercise_local_archive_worker(entries: usize) {
                 username: "operator".into(),
                 email: None,
                 display_name: "Operator".into(),
-                password: None,
+                password: Some(SecretString::new(password.clone())),
             },
         )
         .await
-        .unwrap()
-        .account;
+        .unwrap();
+    let account = bootstrap.account;
+    let session = bootstrap.session.unwrap();
     let scope = store
         .read_space(account.personal_space.as_ref().unwrap())
         .await
         .unwrap()
         .scope;
-    let auth = control_service
-        .trusted_none(
-            PerimeterAttestation::attest_checked()
+    let resolve = async |session: &IssuedSession| {
+        let auth = control_service
+            .resolve(PreAuthContext {
+                budget: budget(),
+                evidence: AuthEvidence::new(
+                    AuthEvidenceKind::Session,
+                    session.token.expose().into(),
+                )
                 .with_human_management()
                 .with_ability_write(),
-            budget(),
-        )
-        .await
-        .unwrap();
-    let ctx = SpaceContext::new(auth, scope.clone(), budget()).unwrap();
+            })
+            .await
+            .unwrap();
+        SpaceContext::new(auth, scope.clone(), budget()).unwrap()
+    };
+    let ctx = resolve(&session).await;
     let jobs = Arc::new(
         ArchiveJobs::new(
             store.clone(),
@@ -444,7 +469,16 @@ async fn exercise_local_archive_worker(entries: usize) {
     );
     if entries == 201 {
         drain_prequeued_exports(&jobs, &store, &ctx).await;
+        // A live session with a narrowed document grant cannot start an upload.
+        let mut input = Cursor::new(b"private".as_slice());
+        assert!(matches!(
+            jobs.stage_import(without_user_docs(&ctx), &mut input).await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ));
+        assert_eq!(input.position(), 0);
         stage_import_shares_the_upload_deadline(&jobs, &ctx, &clock, root).await;
+        Box::pin(source_upload_admission_precedes_read(&jobs, &ctx)).await;
+        Box::pin(check_pinned_source_cleanup(&jobs, &store, &ctx, root)).await;
     }
     let stop = Cancellation::default();
     let running = tokio::spawn(
@@ -456,206 +490,17 @@ async fn exercise_local_archive_worker(entries: usize) {
         .run(stop.clone()),
     );
 
-    let valid = || {
-        (0..entries).map(|index| {
-            (
-                format!("documents/entry-{index:05}.md"),
-                format!(
-                    "# Note {index}\n\nSee [[entry-{:05}]].\n",
-                    (index + 1) % entries
-                ),
-            )
-        })
-    };
-    if entries < 50_000 {
-        let invalid = zip(valid().chain(std::iter::once((
-            "../last.md".to_owned(),
-            "# Forbidden\n".to_owned(),
-        ))));
-        let rejected = import(&jobs, &store, &ctx, &invalid).await;
-        assert_eq!(
-            (rejected.state, rejected.completed_units),
-            (JobState::Failed, 0)
-        );
-        assert_eq!(
-            rejected.import_diagnostic,
-            Some(ImportDiagnostic {
-                reason: ValidationReason::InvalidPathComponent,
-                path: None,
-            })
-        );
-    }
-    if entries == 201 {
-        let rejected = import(
-            &jobs,
-            &store,
-            &ctx,
-            &zip([
-                ("first.md".into(), "# First".into()),
-                ("Folder/Cafe\u{301}.TXT".into(), "private content".into()),
-            ]),
-        )
-        .await;
-        assert_eq!(rejected.completed_units, 0);
-        assert_eq!(
-            rejected.import_diagnostic,
-            Some(ImportDiagnostic {
-                reason: ValidationReason::UnsupportedArchiveEntry,
-                path: Some("Folder/Café.TXT".into()),
-            })
-        );
-
-        use notarium_core::auth::{EngineAuthContext, VerifiedHuman};
-        let reader = VerifiedHuman::attest(
-            PrincipalId::from_bytes([90; 16]),
-            GrantId::from_bytes([91; 16]),
-            ctx.auth().spaces().clone(),
-            false,
-        );
-        let reader = SpaceContext::new(
-            EngineAuthContext::for_human(reader),
-            scope.clone(),
-            budget(),
-        )
-        .unwrap();
-        let derived = ctx
-            .auth()
-            .for_agent_run(
-                AgentRunId::from_bytes([92; 16]),
-                scope.space_id.clone(),
-                notarium_core::auth::ChatAudience::Shared,
-                ctx.auth().spaces().clone(),
-            )
-            .unwrap();
-        let derived = SpaceContext::new(derived, scope.clone(), budget()).unwrap();
-        assert!(
-            store
-                .get_job(derived, rejected.id.clone())
-                .await
-                .unwrap()
-                .import_diagnostic
-                .is_none()
-        );
-        let observed = store.get_job(reader, rejected.id).await.unwrap();
-        assert_eq!(observed.state, JobState::Failed);
-        assert!(observed.import_diagnostic.is_none());
-    }
-    assert_eq!(note_count(root, &scope), 0);
-
-    let baseline = if entries == 50_000 {
-        Some(sample_foreground(store.clone(), ctx.clone(), 1000).await)
-    } else {
-        None
-    };
-    let started = std::time::Instant::now();
-    let input = jobs
-        .stage_import(ctx.clone(), zip(valid()).as_slice())
-        .await
-        .unwrap();
-    let command = mutation(
-        &ctx,
-        ContentJobKind::Import {
-            artifact: input.clone(),
-        },
-    );
-    let accepted_job = jobs
-        .enqueue(ctx.clone(), command.clone())
-        .await
-        .unwrap()
-        .value;
-    let baseline_notes = if baseline.is_some() {
-        note_count(root, &scope)
-    } else {
-        0
-    };
-    let foreground = if baseline.is_some() {
-        // Start the paired sample after the first durable batch so the active
-        // run measures foreground work during import writes.
-        tokio::time::timeout(Duration::from_secs(120), async {
-            loop {
-                match store.get_job(ctx.clone(), accepted_job.id.clone()).await {
-                    Ok(job) if job.state == JobState::Running && job.completed_units > 1 => break,
-                    Ok(job) => assert!(matches!(job.state, JobState::Queued | JobState::Running)),
-                    Err(PortError::DeadlineExceeded(_) | PortError::Unavailable(_)) => {}
-                    Err(err) => panic!("cannot observe active import: {err:?}"),
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .unwrap();
-        Some(tokio::spawn(sample_foreground(
-            store.clone(),
-            ctx.clone(),
-            1000,
-        )))
-    } else {
-        None
-    };
-    let accepted = terminal(&store, &ctx, &accepted_job).await;
-    eprintln!("import of {entries} linked notes: {:?}", started.elapsed());
-    assert_eq!(accepted.state, JobState::Succeeded);
-    let db = rusqlite::Connection::open(root.canonical()).unwrap();
-    let remaining: i64 = db
-        .query_row(
-            "SELECT count(*) FROM archive_import_sources WHERE space_id=?1 AND job_id=?2",
-            rusqlite::params![scope.space_id.as_str(), accepted.id.as_str()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(remaining, 0);
-    drop(db);
-    if let (Some(baseline), Some(foreground)) = (baseline, foreground) {
-        let during = foreground.await.unwrap();
-        let memory = std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|status| {
-                status
-                    .lines()
-                    .find(|line| line.starts_with("VmHWM:"))
-                    .map(str::to_owned)
-            });
-        let wal = rusqlite::Connection::open(root.canonical())
-            .unwrap()
-            .query_row("PRAGMA wal_checkpoint(RESTART)", [], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })
-            .unwrap();
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "import_notes": entries, "baseline": baseline, "during_import": during,
-                "memory": memory, "restart_checkpoint": wal, "seconds": started.elapsed().as_secs_f64(),
-            })
-        );
-        assert_eq!(baseline["errors"], 0);
-        assert_eq!(during["errors"], 0);
-        assert_eq!(baseline["read"]["errors"], 0);
-        assert_eq!(during["read"]["errors"], 0);
-        assert_eq!(baseline["read"]["count"], 1000);
-        assert_eq!(during["read"]["count"], 1000);
-        assert_eq!(
-            note_count(root, &scope),
-            entries as i64 + baseline_notes + 1000
-        );
-        assert_eq!(wal.0, 0);
+    let (input, command, accepted) =
+        Box::pin(import_documents(entries, root, &jobs, &store, &ctx)).await;
+    if entries == 50_000 {
         stop.cancel();
         running.await.unwrap().unwrap();
         control.close().await;
         runtime.shutdown().await.unwrap();
         return;
     }
-    assert_eq!(note_count(root, &scope), entries as i64);
 
-    let archive_chat = if entries == 10_000 {
-        Some(seed_archive_sections(&store, &ctx).await)
-    } else {
-        None
-    };
+    let (thread, retained_body) = Box::pin(seed_archive_sections(&store, &ctx)).await;
     let started = std::time::Instant::now();
     let artifact = jobs
         .enqueue(
@@ -682,61 +527,71 @@ async fn exercise_local_archive_worker(entries: usize) {
         store.export_descriptor_bytes_read_for_test() - descriptor_before,
         encoded_len(id)
     );
-    let mut selected_caller = None;
-    if entries == 201 {
-        let expires = clock.now.load(Ordering::SeqCst) + 86_400_000;
-        let issue = async |name: &str, expires_at_ms, expected| {
-            let pat = control_service
-                .create_pat(
-                    AccountContext::new(ctx.auth().clone(), budget()),
-                    CreatePat {
-                        name: name.into(),
-                        scope: BearerScope::Write,
-                        selected_spaces: None,
-                        expires_at_ms: Some(expires_at_ms),
-                        expected,
-                    },
-                )
-                .await
-                .unwrap();
-            let auth = control_service
-                .resolve(PreAuthContext {
-                    budget: budget(),
-                    evidence: AuthEvidence::new(
-                        AuthEvidenceKind::Pat,
-                        pat.value.token.expose().into(),
-                    ),
-                })
-                .await
-                .unwrap();
-            (
-                SpaceContext::new(auth, scope.clone(), budget()).unwrap(),
-                pat.revision,
+    let check_sessions = async {
+        // Bearer grants cannot access deferred content, even with full write consent.
+        let pat = control_service
+            .create_pat(
+                AccountContext::new(ctx.auth().clone(), budget()),
+                CreatePat {
+                    name: "archive bearer".into(),
+                    scope: BearerScope::Write,
+                    ability_write: false,
+                    selected_spaces: None,
+                    expires_at_ms: None,
+                    expected: account.revision,
+                },
             )
-        };
-        let (early, revision) = issue("early archive", expires, account.revision).await;
-        let (later, _) = issue("later archive", expires + 86_400_000, revision).await;
-        let publish = async |source: &SpaceContext| {
-            let job = jobs
-                .enqueue(
-                    source.clone(),
-                    mutation(source, ContentJobKind::ExportSpace { encrypted: false }),
-                )
-                .await
-                .unwrap()
-                .value;
-            terminal(&store, source, &job).await.artifacts[0].clone()
-        };
-        let early_export = publish(&early).await;
-        let later_export = publish(&later).await;
-        selected_caller = Some(early.clone());
+            .await
+            .unwrap();
+        let bearer = control_service
+            .resolve(PreAuthContext {
+                budget: budget(),
+                evidence: AuthEvidence::new(AuthEvidenceKind::Pat, pat.value.token.expose().into()),
+            })
+            .await
+            .unwrap();
+        let bearer = SpaceContext::new(bearer, scope.clone(), budget()).unwrap();
+        assert!(JobDelegation::capture(bearer.auth(), &scope).is_none());
+        let mut input = Cursor::new(b"private".as_slice());
+        assert!(jobs.stage_import(bearer.clone(), &mut input).await.is_err());
+        assert_eq!(input.position(), 0);
+        assert!(jobs.open_export(bearer.clone(), id).await.is_err());
+        assert!(
+            jobs.enqueue(
+                bearer.clone(),
+                mutation(&bearer, ContentJobKind::ExportSpace { encrypted: false })
+            )
+            .await
+            .is_err()
+        );
+
+        // Advance the clock before issuing the second session so only the
+        // earlier credential expires during each handoff.
+        clock.now.fetch_add(60_000, Ordering::SeqCst);
+        let later_session = control_service
+            .login(
+                budget(),
+                PasswordLogin {
+                    identifier: account.username,
+                    password: SecretString::new(password),
+                },
+            )
+            .await
+            .unwrap();
+        let expires = session.expires_at_ms;
+        assert!(later_session.expires_at_ms > expires);
+        let later = resolve(&later_session).await;
+        let submitted = jobs
+            .enqueue(
+                later.clone(),
+                mutation(&later, ContentJobKind::ExportSpace { encrypted: false }),
+            )
+            .await
+            .unwrap()
+            .value;
+        let later_export = terminal(&store, &later, &submitted).await.artifacts[0].clone();
         let before_expiry = clock.now.load(Ordering::SeqCst);
-        for (caller, origin, artifact) in [
-            (&early, &ctx, id),
-            (&ctx, &early, &early_export),
-            (&early, &later, &later_export),
-            (&later, &early, &early_export),
-        ] {
+        for (caller, origin, artifact) in [(&ctx, &later, &later_export), (&later, &ctx, id)] {
             let descriptor_before = store.export_descriptor_bytes_read_for_test();
             let reader = jobs.open_export(caller.clone(), artifact).await.unwrap();
             let admitted_bytes = store.export_descriptor_bytes_read_for_test();
@@ -755,11 +610,15 @@ async fn exercise_local_archive_worker(entries: usize) {
             let chunk = reader
                 .read_chunk_into(call, 0, 1, out.reserve_owned().await.unwrap())
                 .await;
-            clock.now.store(before_expiry, Ordering::SeqCst);
-            assert!(matches!(
-                chunk,
-                Err(PortError::Domain(DomainError::AuthenticationFailed))
-            ));
+            let observed = clock.now.swap(before_expiry, Ordering::SeqCst);
+            assert_eq!(observed, expires, "handoff probe did not run: {chunk:?}");
+            assert!(
+                matches!(
+                    chunk,
+                    Err(PortError::Domain(DomainError::AuthenticationFailed))
+                ),
+                "expired handoff: {chunk:?}"
+            );
             assert!(recv.try_recv().is_err());
             let batches = registry
                 .handoff_probe
@@ -769,16 +628,18 @@ async fn exercise_local_archive_worker(entries: usize) {
                 .unwrap()
                 .registrations;
             assert_eq!(batches.len(), 1);
-            let expected = [
-                RevocationSelector::Principal(caller.auth().principal().clone()),
-                RevocationSelector::Space(scope.space_id.clone()),
-                RevocationSelector::Membership {
-                    space: scope.space_id.clone(),
-                    principal: caller.auth().principal().clone(),
-                },
-                RevocationSelector::Grant(caller.auth().grant().clone()),
-                origin_grant,
-            ];
+            let mut expected = caller
+                .auth()
+                .selectors_for_revocation([&scope.space_id])
+                .unwrap();
+            expected.extend(
+                origin
+                    .auth()
+                    .selectors_for_revocation([&scope.space_id])
+                    .unwrap(),
+            );
+            expected.sort();
+            expected.dedup();
             assert_eq!(batches[0].len(), expected.len());
             assert!(
                 expected
@@ -793,15 +654,9 @@ async fn exercise_local_archive_worker(entries: usize) {
 
         // A single credential may have different stored ceilings on the
         // submission and download. Sharing its lease must preserve both.
-        let mut grants = early.auth().spaces().clone();
-        grants
-            .get_mut(&scope.space_id)
-            .unwrap()
-            .read_classes
-            .remove(&notarium_core::classes::DocClass::UserDoc);
-        let narrow = early.auth().for_pat(grants).unwrap();
-        let wide = notarium_core::auth::JobDelegation::capture(early.auth(), &scope).unwrap();
-        let narrow = notarium_core::auth::JobDelegation::capture(&narrow, &scope).unwrap();
+        let restricted = without_user_docs(&ctx);
+        let wide = JobDelegation::capture(ctx.auth(), &scope).unwrap();
+        let narrow = JobDelegation::capture(restricted.auth(), &scope).unwrap();
         for (caller, origin, caller_can_read) in [(&wide, &narrow, true), (&narrow, &wide, false)] {
             let (current, source, _lease) = control_service
                 .register_archive_readers(budget(), caller, origin)
@@ -815,7 +670,13 @@ async fn exercise_local_archive_worker(entries: usize) {
             assert_eq!(can_read(&current), caller_can_read);
             assert_eq!(can_read(&source.unwrap()), !caller_can_read);
         }
-    }
+        later
+    };
+    let selected_caller = if entries == 201 {
+        Some(Box::pin(check_sessions).await)
+    } else {
+        None
+    };
     let admitted_bytes = store.export_descriptor_bytes_read_for_test();
     let metadata = download.metadata();
     let (sender, mut chunks) = tokio::sync::mpsc::channel(1);
@@ -844,58 +705,7 @@ async fn exercise_local_archive_worker(entries: usize) {
     );
     assert!(bytes.ends_with(&last));
     assert_eq!(metadata.etag.as_bytes(), blake3::hash(&bytes).as_bytes());
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
-    let mut carrier = String::new();
-    archive
-        .by_name("documents/entry-00000.md")
-        .unwrap()
-        .read_to_string(&mut carrier)
-        .unwrap();
-    assert!(carrier.contains("[["));
-    assert!(!carrier.contains("[[entry-00001]]"));
-    if let Some((thread, retained_body)) = archive_chat {
-        let read_entry = |archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name| {
-            let mut result = String::new();
-            archive
-                .by_name(name)
-                .unwrap()
-                .read_to_string(&mut result)
-                .unwrap();
-            result
-        };
-        assert_eq!(
-            read_entry(&mut archive, ".notarium/fields/schema.yaml"),
-            "# Archived field schema\n",
-        );
-        assert_eq!(
-            read_entry(
-                &mut archive,
-                ".notarium/abilities/archive-skill/scripts/helper.txt"
-            ),
-            "packaged resource\n",
-        );
-        let chat = read_entry(&mut archive, &format!("chats/{thread}.jsonl"));
-        let rows = chat
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(rows[1]["body"], retained_body);
-        assert_eq!(rows[2]["parent_seq"], rows[1]["entry_seq"]);
-        assert_eq!(rows[2]["kind"], "redacted");
-        assert_eq!(rows[2]["body"], serde_json::Value::Null);
-        assert_eq!(rows[3]["parent_seq"], rows[1]["entry_seq"]);
-        assert_eq!(rows[3]["body"], "alternate branch");
-        assert_eq!(
-            archive
-                .file_names()
-                .filter(|name| name.as_ref().unwrap().starts_with("documents/entry-"))
-                .count(),
-            entries
-        );
-    } else {
-        assert_eq!(archive.len(), entries);
-    }
-
+    check_export_contents(bytes, &thread, &retained_body, entries);
     let db = rusqlite::Connection::open(root.canonical()).unwrap();
     let note = db
         .query_row(
@@ -904,7 +714,7 @@ async fn exercise_local_archive_worker(entries: usize) {
             |row| row.get::<_, String>(0),
         )
         .unwrap();
-    let selected_reader = if entries == 201 {
+    let check_selection = async |other_session: SpaceContext| {
         db.execute(
             "WITH RECURSIVE counts(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM counts WHERE i<10000)
              INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
@@ -935,8 +745,7 @@ async fn exercise_local_archive_worker(entries: usize) {
             (completed.state, completed.completed_units),
             (JobState::Succeeded, 1)
         );
-        // A legitimate imported title can fill nearly four MiB. Updating just
-        // the title preserves the selection's active class and ancestry.
+        // A maximum-sized title preserves the active class and ancestry.
         let old_title: (String, String) = db
             .query_row(
                 "SELECT title,title_fold FROM note_heads WHERE space_id=?1 AND note_id=?2",
@@ -944,24 +753,25 @@ async fn exercise_local_archive_worker(entries: usize) {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        let title = format!("b{}aa", "漢".repeat(1_397_971));
+        let title = "a".repeat(notarium_core::document::MAX_NOTE_TITLE_BYTES);
         db.execute(
             "UPDATE note_heads SET title=?1,title_fold=?1 WHERE space_id=?2 AND note_id=?3",
             rusqlite::params![&title, scope.space_id.as_str(), &note],
         )
         .unwrap();
-        let pat_ctx = selected_caller.unwrap();
         let publication = store
-            .open_committed_export(pat_ctx.clone(), &completed.artifacts[0], async |origin| {
-                control_service.refresh_archive_job(budget(), origin).await
-            })
+            .open_committed_export(
+                other_session.clone(),
+                &completed.artifacts[0],
+                async |origin| control_service.refresh_archive_job(budget(), origin).await,
+            )
             .await
             .unwrap();
         assert!(
             store
                 .authorize_export_chunk(
                     &publication,
-                    (pat_ctx.clone(), None, Box::<TestLease>::default())
+                    (other_session.clone(), None, Box::<TestLease>::default())
                 )
                 .await
                 .is_err()
@@ -971,31 +781,17 @@ async fn exercise_local_archive_worker(entries: usize) {
                 .authorize_export_chunk(
                     &publication,
                     (
-                        pat_ctx.clone(),
-                        Some(pat_ctx.clone()),
+                        other_session.clone(),
+                        Some(other_session.clone()),
                         Box::<TestLease>::default()
                     ),
                 )
                 .await
                 .is_err()
         );
-        let restrict = |account: &SpaceContext| {
-            let mut grants = account.auth().spaces().clone();
-            grants
-                .get_mut(&scope.space_id)
-                .unwrap()
-                .read_classes
-                .remove(&notarium_core::classes::DocClass::UserDoc);
-            SpaceContext::new(
-                account.auth().for_pat(grants).unwrap(),
-                scope.clone(),
-                budget(),
-            )
-            .unwrap()
-        };
         for (caller, source) in [
-            (restrict(&pat_ctx), ctx.clone()),
-            (pat_ctx.clone(), restrict(&ctx)),
+            (without_user_docs(&other_session), ctx.clone()),
+            (other_session.clone(), without_user_docs(&ctx)),
         ] {
             assert!(matches!(
                 store
@@ -1017,7 +813,7 @@ async fn exercise_local_archive_worker(entries: usize) {
             )
             .unwrap();
         let selected_download = jobs
-            .open_export(pat_ctx, &completed.artifacts[0])
+            .open_export(other_session, &completed.artifacts[0])
             .await
             .unwrap();
         let opened_descriptor = store.export_descriptor_bytes_read_for_test();
@@ -1156,7 +952,10 @@ async fn exercise_local_archive_worker(entries: usize) {
             store.export_policy_reads_for_test(),
             (before_move.0, before_move.1 + 2)
         );
-        Some(selected_download)
+        selected_download
+    };
+    let selected_reader = if let Some(other_session) = selected_caller {
+        Some(Box::pin(check_selection(other_session)).await)
     } else {
         None
     };
@@ -1233,15 +1032,283 @@ async fn exercise_local_archive_worker(entries: usize) {
             .any(|entry| entry.file_name().to_string_lossy().contains(id.as_str()))
     );
     if entries == 201 {
-        check_import_admission(&jobs, &store, &ctx, root).await;
+        Box::pin(check_import_admission(&jobs, &store, &ctx, root)).await;
     }
     stop.cancel();
     running.await.unwrap().unwrap();
     if entries == 10_000 {
-        probe_slow_cut(&jobs, &store, &ctx, root).await;
+        Box::pin(probe_slow_cut(&jobs, &store, &ctx, root)).await;
     }
     control.close().await;
     runtime.shutdown().await.unwrap();
+}
+
+async fn import_documents(
+    entries: usize,
+    root: &DataRoot,
+    jobs: &ArchiveJobs,
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+) -> (ArtifactId, Mutation<ContentJobKind>, ContentJob) {
+    let scope = ctx.scope();
+    let valid = || {
+        (0..entries).map(|index| {
+            (
+                format!("documents/entry-{index:05}.md"),
+                format!(
+                    "# Note {index}\n\nSee [[entry-{:05}]].\n",
+                    (index + 1) % entries
+                ),
+            )
+        })
+    };
+    if entries < 50_000 {
+        let invalid = zip(valid().chain(std::iter::once((
+            "../last.md".to_owned(),
+            "# Forbidden\n".to_owned(),
+        ))));
+        let rejected = import(jobs, store, ctx, &invalid).await;
+        assert_eq!(
+            (rejected.state, rejected.completed_units),
+            (JobState::Failed, 0)
+        );
+        assert_eq!(
+            rejected.import_diagnostic,
+            Some(ImportDiagnostic {
+                reason: ValidationReason::InvalidPathComponent,
+                path: None,
+            })
+        );
+    }
+    if entries == 201 {
+        let rejected = import(
+            jobs,
+            store,
+            ctx,
+            &zip([
+                ("first.md".into(), "# First".into()),
+                ("Folder/Cafe\u{301}.TXT".into(), "private content".into()),
+            ]),
+        )
+        .await;
+        assert_eq!(rejected.completed_units, 0);
+        assert_eq!(
+            rejected.import_diagnostic,
+            Some(ImportDiagnostic {
+                reason: ValidationReason::UnsupportedArchiveEntry,
+                path: Some("Folder/Café.TXT".into()),
+            })
+        );
+
+        let reader = VerifiedHuman::attest(
+            PrincipalId::from_bytes([90; 16]),
+            GrantId::from_bytes([91; 16]),
+            ctx.auth().spaces().clone(),
+            false,
+        );
+        let reader = SpaceContext::new(
+            EngineAuthContext::for_human(reader),
+            scope.clone(),
+            budget(),
+        )
+        .unwrap();
+        let derived = ctx
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([92; 16]),
+                scope.space_id.clone(),
+                notarium_core::auth::ChatAudience::Shared,
+                ctx.auth().spaces().clone(),
+            )
+            .unwrap();
+        let derived = SpaceContext::new(derived, scope.clone(), budget()).unwrap();
+        assert!(matches!(
+            store.get_job(derived, rejected.id.clone()).await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+        let observed = store.get_job(reader, rejected.id).await.unwrap();
+        assert_eq!(observed.state, JobState::Failed);
+        assert!(observed.import_diagnostic.is_none());
+    }
+    assert_eq!(note_count(root, scope), 0);
+
+    let baseline = if entries == 50_000 {
+        Some(sample_foreground(store.clone(), ctx.clone(), 1000).await)
+    } else {
+        None
+    };
+    let started = std::time::Instant::now();
+    let input = jobs
+        .stage_import(ctx.clone(), zip(valid()).as_slice())
+        .await
+        .unwrap();
+    let command = mutation(
+        ctx,
+        ContentJobKind::Import {
+            artifact: input.clone(),
+        },
+    );
+    let accepted_job = jobs
+        .enqueue(ctx.clone(), command.clone())
+        .await
+        .unwrap()
+        .value;
+    let baseline_notes = if baseline.is_some() {
+        note_count(root, scope)
+    } else {
+        0
+    };
+    let foreground = if baseline.is_some() {
+        // Start the paired sample after the first durable batch so the active
+        // run measures foreground work during import writes.
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                match store.get_job(ctx.clone(), accepted_job.id.clone()).await {
+                    Ok(job) if job.state == JobState::Running && job.completed_units > 1 => break,
+                    Ok(job) => assert!(matches!(job.state, JobState::Queued | JobState::Running)),
+                    Err(PortError::DeadlineExceeded(_) | PortError::Unavailable(_)) => {}
+                    Err(err) => panic!("cannot observe active import: {err:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        Some(tokio::spawn(sample_foreground(
+            store.clone(),
+            ctx.clone(),
+            1000,
+        )))
+    } else {
+        None
+    };
+    let accepted = terminal(store, ctx, &accepted_job).await;
+    eprintln!("import of {entries} linked notes: {:?}", started.elapsed());
+    assert_eq!(accepted.state, JobState::Succeeded);
+    let remaining: i64 = rusqlite::Connection::open(root.canonical())
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM archive_import_sources WHERE space_id=?1 AND job_id=?2",
+            rusqlite::params![scope.space_id.as_str(), accepted.id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+    if let (Some(baseline), Some(foreground)) = (baseline, foreground) {
+        let during = foreground.await.unwrap();
+        let memory = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find(|line| line.starts_with("VmHWM:"))
+                    .map(str::to_owned)
+            });
+        let wal = rusqlite::Connection::open(root.canonical())
+            .unwrap()
+            .query_row("PRAGMA wal_checkpoint(RESTART)", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap();
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "import_notes": entries, "baseline": baseline, "during_import": during,
+                "memory": memory, "restart_checkpoint": wal, "seconds": started.elapsed().as_secs_f64(),
+            })
+        );
+        assert_eq!(baseline["errors"], 0);
+        assert_eq!(during["errors"], 0);
+        assert_eq!(baseline["read"]["errors"], 0);
+        assert_eq!(during["read"]["errors"], 0);
+        assert_eq!(baseline["read"]["count"], 1000);
+        assert_eq!(during["read"]["count"], 1000);
+        assert_eq!(
+            note_count(root, scope),
+            entries as i64 + baseline_notes + 1000
+        );
+        assert_eq!(wal.0, 0);
+    } else {
+        assert_eq!(note_count(root, scope), entries as i64);
+    }
+    (input, command, accepted)
+}
+
+fn check_export_contents(
+    bytes: Vec<u8>,
+    thread: &ChatThreadId,
+    retained_body: &str,
+    entries: usize,
+) {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut carrier = String::new();
+    archive
+        .by_name("documents/entry-00000.md")
+        .unwrap()
+        .read_to_string(&mut carrier)
+        .unwrap();
+    assert!(carrier.contains("[["));
+    assert!(!carrier.contains("[[entry-00001]]"));
+    {
+        let read_entry = |archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name| {
+            let mut result = String::new();
+            archive
+                .by_name(name)
+                .unwrap()
+                .read_to_string(&mut result)
+                .unwrap();
+            result
+        };
+        assert_eq!(
+            read_entry(&mut archive, ".notarium/fields/schema.yaml"),
+            "# Archived field schema\n",
+        );
+        assert_eq!(
+            read_entry(&mut archive, "archive-project/.abilities/archive-skill.md"),
+            SKILL_CARRIER,
+        );
+        let chat = read_entry(&mut archive, &format!("chats/{thread}.jsonl"));
+        let rows = chat
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[1]["body"], retained_body);
+        assert_eq!(rows[2]["parent_seq"], rows[1]["entry_seq"]);
+        assert_eq!(rows[2]["kind"], "redacted");
+        assert_eq!(rows[2]["body"], serde_json::Value::Null);
+        assert_eq!(rows[3]["parent_seq"], rows[1]["entry_seq"]);
+        assert_eq!(rows[3]["body"], "alternate branch");
+        for pair in rows[3..].windows(2) {
+            assert_eq!(pair[1]["parent_seq"], pair[0]["entry_seq"]);
+        }
+        assert_eq!(rows[4]["kind"], "model");
+        assert_eq!(rows[4]["body"], retained_body);
+        assert_eq!(rows[4]["tool_calls"][0]["name"], "get_note");
+        assert_eq!(rows[5]["kind"], "tool");
+        assert_eq!(
+            rows[5]["tool_call_id"],
+            CommandKey::from_bytes([42; 16]).as_str()
+        );
+        assert_eq!(rows[5]["tool_call_id"], rows[4]["tool_calls"][0]["id"]);
+        assert_eq!(rows[5]["body"], "tool output");
+        assert_eq!(rows[6]["interruption"], "Length");
+        assert_eq!(rows[6]["body"], "partial answer");
+        assert_eq!(rows[7]["kind"], "compaction");
+        assert_eq!(rows[7]["compacts_through"], rows[1]["entry_seq"]);
+        assert_eq!(rows[7]["body"], "summary");
+        assert_eq!(
+            archive
+                .file_names()
+                .filter(|name| name.as_ref().unwrap().starts_with("documents/entry-"))
+                .count(),
+            entries
+        );
+    }
 }
 
 async fn check_import_admission(
@@ -1259,16 +1326,34 @@ async fn check_import_admission(
     archive.start_file("budget/last.md", stored).unwrap();
     archive.write_all(b"# ").unwrap();
     archive
-        .write_all(&vec![b'a'; codec::MAX_MSGPACK_DECODE_BYTES])
+        .write_all(&vec![
+            b'a';
+            notarium_core::document::MAX_NOTE_TITLE_BYTES + 1
+        ])
         .unwrap();
     let bytes = archive.finish().unwrap().into_inner();
     let job = import(jobs, store, ctx, &bytes).await;
     assert_eq!((job.state, job.completed_units), (JobState::Failed, 0));
     assert_eq!(
         job.import_diagnostic.unwrap().reason,
-        ValidationReason::BudgetExceeded
+        ValidationReason::TitleTooLong
     );
     assert_eq!(note_count(root, ctx.scope()), initial);
+    for path in ["budget/Index.md", "budget/.Abilities/unsafe.md"] {
+        let job = import(
+            jobs,
+            store,
+            ctx,
+            &zip([
+                ("budget/first.md".into(), "# First".into()),
+                (path.into(), "# Reserved".into()),
+            ]),
+        )
+        .await;
+        assert_eq!((job.state, job.completed_units), (JobState::Failed, 0));
+        assert_eq!(job.import_diagnostic.unwrap().path.as_deref(), Some(path));
+        assert_eq!(note_count(root, ctx.scope()), initial);
+    }
     let db = rusqlite::Connection::open(root.canonical()).unwrap();
     assert_eq!(
         db.query_row(
@@ -1329,7 +1414,105 @@ async fn check_import_admission(
         ValidationReason::BudgetExceeded
     );
 
+    // Preflight must bind an existing folder before checking its children.
+    let job = import(
+        jobs,
+        store,
+        ctx,
+        &zip([("reuse/Seed.md".into(), "# Seed".into())]),
+    )
+    .await;
+    assert_eq!((job.state, job.completed_units), (JobState::Succeeded, 2));
+    let before = note_count(root, ctx.scope());
+    let job = import(
+        jobs,
+        store,
+        ctx,
+        &zip([
+            ("early.md".into(), "# Early".into()),
+            ("reuse/Seed.md".into(), "# Duplicate".into()),
+        ]),
+    )
+    .await;
+    assert_eq!((job.state, job.completed_units), (JobState::Failed, 0));
+    let failure = job.import_diagnostic.unwrap();
+    assert_eq!(failure.reason, ValidationReason::ArchivePathConflict);
+    assert_eq!(failure.path.as_deref(), Some("reuse/Seed.md"));
+    assert_eq!(note_count(root, ctx.scope()), before);
+
     check_imported_lifecycle_boundary(jobs, store, ctx, &db).await;
+}
+
+async fn check_pinned_source_cleanup(
+    jobs: &ArchiveJobs,
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    root: &DataRoot,
+) {
+    use notarium_canonical::peers::{
+        archive_import::ArchiveObjectKind, archive_uploads::AbandonedArchiveUpload,
+    };
+
+    let input = zip([("shared.md".into(), "# Shared".into())]);
+    let artifact = jobs
+        .stage_import(ctx.clone(), input.as_slice())
+        .await
+        .unwrap();
+    let mut queued = Vec::new();
+    for _ in 0..2 {
+        let kind = ContentJobKind::Import {
+            artifact: artifact.clone(),
+        };
+        let job = jobs
+            .enqueue(ctx.clone(), mutation(ctx, kind))
+            .await
+            .unwrap();
+        queued.push(job.value);
+    }
+
+    // A stale cleanup callback cannot erase the locators of either queued import.
+    let db = rusqlite::Connection::open(root.canonical()).unwrap();
+    let namespace: Vec<u8> = db
+        .query_row(
+            "SELECT object_namespace FROM archive_uploads
+             WHERE artifact_id=?1 AND state='pinned'",
+            [artifact.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    store
+        .finish_archive_upload_cleanup(
+            &budget(),
+            AbandonedArchiveUpload {
+                scope: ctx.scope().clone(),
+                id: artifact.clone(),
+                namespace: ContentDigest::from_bytes(namespace.try_into().unwrap()),
+                bytes: input.len() as u64,
+                kind: ArchiveObjectKind::Source,
+            },
+        )
+        .await
+        .unwrap();
+    let locators = || {
+        db.query_row(
+            "SELECT count(*) FROM archive_import_sources WHERE space_id=?1 AND artifact_id=?2",
+            [ctx.scope().space_id.as_str(), artifact.as_str()],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(locators(), queued.len() as i64);
+    while let Some(job) = queued.pop() {
+        let cancel = CancelJob {
+            job: job.id,
+            expected_lease: job.lease,
+        };
+        store
+            .cancel_job(ctx.clone(), mutation(ctx, cancel))
+            .await
+            .unwrap();
+        assert_eq!(locators(), queued.len() as i64);
+    }
 }
 
 async fn check_imported_lifecycle_boundary(
@@ -1338,125 +1521,93 @@ async fn check_imported_lifecycle_boundary(
     ctx: &SpaceContext,
     db: &rusqlite::Connection,
 ) {
-    // The title and its digest fill exactly 4 MiB with the original named Active
-    // state and slug "a". The one-byte state frees six bytes, exactly the
-    // growth of slug and slug_fold when the slug is "aaaa".
-    let carrier = format!("# b{}aa", "漢".repeat(1_397_971));
-    let limit = codec::MAX_MSGPACK_DECODE_BYTES;
-    for (slug, legacy) in [("a", true), ("aaaa", false)] {
-        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        archive
-            .start_file(
-                format!("{slug}.md"),
-                zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Stored),
-            )
-            .unwrap();
-        archive.write_all(carrier.as_bytes()).unwrap();
-        let job = import(jobs, store, ctx, &archive.finish().unwrap().into_inner()).await;
-        assert_eq!((job.state, job.completed_units), (JobState::Succeeded, 1));
-
-        let (id, revision, bytes): (String, String, Vec<u8>) = db.query_row(
-            "SELECT n.note_id,n.head_rev_id,r.metadata_msgpack FROM note_heads n JOIN revisions r
-             ON r.space_id=n.space_id AND r.rev_id=n.head_rev_id WHERE n.space_id=?1 AND n.slug=?2",
-            [ctx.scope().space_id.as_str(), slug],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).unwrap();
-        let id = NoteId::parse(&id).unwrap();
-        if legacy {
-            let mut wire: serde_json::Value = codec::decode_msgpack_bounded(&bytes, limit).unwrap();
-            assert_eq!(wire["payload"]["data"]["lifecycle"], 0);
-            let compact = codec::RevisionMetadataEnvelope::decode(&bytes).unwrap();
-            // A generic map encoder may emit the payload before its kind.
-            let reordered = codec::encode_msgpack(&wire).unwrap();
-            assert_eq!(
-                codec::RevisionMetadataEnvelope::decode(&reordered).unwrap(),
-                compact
-            );
-            wire["payload"]["data"]["lifecycle"] = serde_json::json!("Active");
-            let original = codec::encode_msgpack(&wire).unwrap();
-            assert_eq!(original.len(), limit);
-            assert_eq!(
-                codec::RevisionMetadataEnvelope::decode(&original).unwrap(),
-                compact
-            );
-            assert_eq!(
-                db.execute(
-                    "UPDATE revisions SET metadata_msgpack=?1 WHERE rev_id=?2 AND space_id=?3",
-                    rusqlite::params![original, revision, ctx.scope().space_id.as_str()],
-                )
-                .unwrap(),
-                1
-            );
-        } else {
-            assert_eq!(bytes.len(), limit);
-            let mut envelope = codec::RevisionMetadataEnvelope::decode(&bytes).unwrap();
-            assert_eq!(envelope.encode().unwrap(), bytes);
-            for state in [Lifecycle::Active, Lifecycle::Trashed, Lifecycle::Purged] {
-                let codec::RevisionMetadataPayload::Note(note) = &mut envelope.payload else {
-                    panic!("expected a note")
-                };
-                note.lifecycle = state;
-                let encoded = envelope.encode().unwrap();
-                assert_eq!(encoded.len(), limit);
-                assert_eq!(
-                    codec::RevisionMetadataEnvelope::decode(&encoded).unwrap(),
-                    envelope
-                );
-            }
-            let codec::RevisionMetadataPayload::Note(note) = &mut envelope.payload else {
-                panic!("expected a note")
-            };
-            note.title.push('x');
-            assert!(
-                matches!(envelope.encode(), Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })) if diagnostic.reason == ValidationReason::BudgetExceeded)
-            );
-        }
-        let mut current = RevisionId::parse(&revision).unwrap();
-        for (disposition, expected) in [
-            (None, Lifecycle::Active),
-            (Some(DeleteDisposition::Trash), Lifecycle::Trashed),
-            (Some(DeleteDisposition::Restore), Lifecycle::Active),
-        ] {
-            if let Some(disposition) = disposition {
-                let committed = store
-                    .delete_note(
-                        ctx.clone(),
-                        mutation(
-                            ctx,
-                            DeleteNote {
-                                note: id.clone(),
-                                disposition,
-                            },
-                        ),
-                    )
-                    .await
-                    .unwrap();
-                current = committed.value.revision;
-                let size: i64 = db.query_row(
-                    "SELECT length(metadata_msgpack) FROM revisions WHERE space_id=?1 AND rev_id=?2",
-                    [ctx.scope().space_id.as_str(), current.as_str()],
-                    |row| row.get(0),
-                ).unwrap();
-                assert_eq!(usize::try_from(size).unwrap(), bytes.len());
-            }
-            let snapshot = store
-                .get_note(
+    // A new note exactly at the title limit must survive later lifecycle edits.
+    let carrier = format!(
+        "# {}a",
+        "漢".repeat(notarium_core::document::MAX_NOTE_TITLE_BYTES / 3)
+    );
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    archive
+        .start_file(
+            "boundary.md",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+    archive.write_all(carrier.as_bytes()).unwrap();
+    let job = import(jobs, store, ctx, &archive.finish().unwrap().into_inner()).await;
+    assert_eq!((job.state, job.completed_units), (JobState::Succeeded, 1));
+    let (id, revision): (String, String) = db
+        .query_row(
+            "SELECT note_id, head_rev_id FROM note_heads WHERE space_id=?1 AND slug='boundary'",
+            [ctx.scope().space_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let id = NoteId::parse(&id).unwrap();
+    let mut current = RevisionId::parse(&revision).unwrap();
+    for (disposition, expected) in [
+        (None, Lifecycle::Active),
+        (Some(DeleteDisposition::Trash), Lifecycle::Trashed),
+        (Some(DeleteDisposition::Restore), Lifecycle::Active),
+    ] {
+        if let Some(disposition) = disposition {
+            current = store
+                .delete_note(
                     ctx.clone(),
-                    GetNote {
-                        note: id.clone(),
-                        revision: Some(current.clone()),
-                        causal: CausalBasis::Exact(ReceiptSet::default()),
-                    },
+                    mutation(
+                        ctx,
+                        DeleteNote {
+                            note: id.clone(),
+                            disposition,
+                        },
+                    ),
                 )
                 .await
-                .unwrap();
-            assert_eq!(snapshot.document.lifecycle(), expected);
-            assert_eq!(
-                snapshot.document.explicit_read(ctx.auth()).unwrap(),
-                carrier
-            );
+                .unwrap()
+                .value
+                .revision;
         }
+        let snapshot = store
+            .get_note(
+                ctx.clone(),
+                GetNote {
+                    note: id.clone(),
+                    revision: Some(current.clone()),
+                    causal: CausalBasis::Exact(ReceiptSet::default()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.document.lifecycle(), expected);
+        assert_eq!(
+            snapshot.document.explicit_read(ctx.auth()).unwrap(),
+            carrier
+        );
+    }
+}
+
+async fn source_upload_admission_precedes_read(jobs: &ArchiveJobs, ctx: &SpaceContext) {
+    use tokio::io::AsyncWriteExt;
+
+    let (mut first, first_input) = tokio::io::duplex(1);
+    let (mut second, second_input) = tokio::io::duplex(1);
+    tokio::select! {
+        result = jobs.stage_import(ctx.clone(), first_input) => panic!("first ended early: {result:?}"),
+        result = jobs.stage_import(ctx.clone(), second_input) => panic!("second ended early: {result:?}"),
+        () = async {
+            // Writing two bytes to each one-byte pipe proves both readers
+            // hold admission. Keep both pipes open until the third returns.
+            first.write_all(b"ab").await.unwrap();
+            second.write_all(b"ab").await.unwrap();
+            let mut third = Cursor::new(b"private".as_slice());
+            assert!(matches!(
+                jobs.stage_import(ctx.clone(), &mut third).await,
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == ValidationReason::BudgetExceeded
+            ));
+            assert_eq!(third.position(), 0);
+        } => {}
     }
 }
 
@@ -1578,6 +1729,7 @@ async fn probe_slow_cut(
             mutation(
                 ctx,
                 CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     parent: None,
                     slug: "slow-sink".into(),
@@ -1689,12 +1841,14 @@ async fn probe_slow_cut(
     );
 }
 
+const SKILL_CARRIER: &str = "---\nclass: skill\nkind: skill\nname: archive-skill\ndescription: Archive test\n---\n# Archive skill\n";
+
 async fn seed_archive_sections(
     store: &CanonicalStore,
     ctx: &SpaceContext,
 ) -> (ChatThreadId, String) {
     use notarium_canonical::{CreateFolderSpec, UpdateSpaceSchema};
-    use notarium_core::classes::{AbilityKind, DocClass};
+    use notarium_core::classes::DocClass;
 
     let owner = ctx.auth().principal().clone();
     let space = &ctx.scope().space_id;
@@ -1733,37 +1887,20 @@ async fn seed_archive_sections(
         .await
         .unwrap();
     store
-        .create_note(
+        .create_note_at(
             ctx.clone(),
             mutation(
                 ctx,
-                CreateNote {
-                    note: entrypoint.clone(),
-                    parent: Some(project),
+                CreateNoteAt {
+                    folder_page: false,
+                    note: entrypoint,
+                    destination: NoteDestination::EnsureSuffix {
+                        base: Some(project),
+                        suffix: ".abilities".to_owned(),
+                    },
                     class: DocClass::Skill,
                     slug: "archive-skill".into(),
-                    carrier: "---\nclass: skill\n---\n# Archive skill\n".into(),
-                },
-            ),
-        )
-        .await
-        .unwrap();
-    let resource = "packaged resource\n";
-    store
-        .publish_ability_package(
-            ctx.clone(),
-            mutation(
-                ctx,
-                PublishAbilityPackage {
-                    ability: AbilityId::from_bytes(codec::ordered_id_16().unwrap()),
-                    kind: AbilityKind::Skill,
-                    entrypoint,
-                    files: vec![AbilityFile {
-                        path: "scripts/helper.txt".into(),
-                        content: resource.into(),
-                        digest: notarium_syntax::content_digest(resource),
-                    }],
-                    expected_package_revision: None,
+                    carrier: SKILL_CARRIER.into(),
                 },
             ),
         )
@@ -1787,8 +1924,8 @@ async fn seed_archive_sections(
         )
         .await
         .unwrap();
-    let retained = "A staged chat body with a quote \" and a newline.\n".repeat(20);
-    let staged = store.stage_chat_blob(ctx.clone(), &retained).await.unwrap();
+    let retained = "A staged chat body with a quote \" and a newline.\n".repeat(800);
+    assert!(retained.len() as u64 > ChatInputBody::INLINE_MAX_BYTES);
     let append = |parent, body| {
         mutation(
             ctx,
@@ -1797,6 +1934,12 @@ async fn seed_archive_sections(
                 parent,
                 kind: ChatEntryKind::Human,
                 body,
+                tool_calls: Vec::new(),
+                compacts_through: None,
+                egress_delta: None,
+                interruption: None,
+                proposed_diff: None,
+                proposed_effect: None,
                 referenced_notes: Vec::new(),
                 tainted: false,
             },
@@ -1805,7 +1948,7 @@ async fn seed_archive_sections(
     let parent = store
         .append_chat(
             ctx.clone(),
-            append(ThreadEntrySeq::ZERO, ChatInputBody::Staged(staged)),
+            append(ThreadEntrySeq::ZERO, ChatInputBody::Text(retained.clone())),
         )
         .await
         .unwrap()
@@ -1849,6 +1992,7 @@ async fn seed_archive_sections(
                 thread: thread.clone(),
                 leaf: alternate,
                 before: None,
+                after: None,
                 max_entries: PageLimit::new(1).unwrap(),
             },
         )
@@ -1870,5 +2014,73 @@ async fn seed_archive_sections(
         )
         .await
         .unwrap();
+
+    // Both the inline and CAS-backed model envelopes must become structured
+    // JSONL entries, with call identities and the compaction boundary intact.
+    let run = AgentRunId::from_bytes(codec::ordered_id_16().unwrap());
+    let agent = ctx
+        .auth()
+        .for_agent_run(
+            run.clone(),
+            space.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap();
+    let agent = SpaceContext::new(agent, ctx.scope().clone(), budget()).unwrap();
+    assert_eq!(
+        store
+            .claim_active_run(
+                agent.clone(),
+                ClaimChatRun {
+                    thread: thread.clone(),
+                    run: run.clone(),
+                    expected_leaf: alternate,
+                    previous_run: None,
+                },
+            )
+            .await
+            .unwrap(),
+        ClaimChatRunOutcome::Claimed,
+    );
+    let call_id = CommandKey::from_bytes([42; 16]);
+    let mut model = append(alternate, ChatInputBody::Text(retained.clone()));
+    model.input.kind = ChatEntryKind::Model;
+    model.input.tool_calls.push(ProviderToolCall {
+        id: ProviderToolCallId::new(call_id.to_string()).unwrap(),
+        name: "get_note".into(),
+        arguments: Default::default(),
+    });
+    let model = store.append_chat(agent.clone(), model).await.unwrap().value;
+    assert!(matches!(model.body, ChatBody::Blob(_)));
+    let mut tool = append(model.seq, ChatInputBody::Text("tool output".into()));
+    tool.input.kind = ChatEntryKind::Tool { call_id };
+    let tool = store.append_chat(agent.clone(), tool).await.unwrap().value;
+    let mut partial = append(tool.seq, ChatInputBody::Text("partial answer".into()));
+    partial.input.kind = ChatEntryKind::Model;
+    partial.input.interruption = Some(CompletionFinish::Length);
+    let partial = store
+        .append_chat(agent.clone(), partial)
+        .await
+        .unwrap()
+        .value;
+    let mut summary = append(partial.seq, ChatInputBody::Text("summary".into()));
+    summary.input.kind = ChatEntryKind::Compaction;
+    summary.input.compacts_through = Some(parent);
+    store.append_chat(agent.clone(), summary).await.unwrap();
+    assert_eq!(
+        store
+            .finish_run_if_queue_empty(
+                agent,
+                ChatRunRequest {
+                    thread: thread.clone(),
+                    expected_run: run,
+                },
+            )
+            .await
+            .unwrap()
+            .outcome,
+        FinishChatRunOutcome::Cleared,
+    );
     (thread, retained)
 }

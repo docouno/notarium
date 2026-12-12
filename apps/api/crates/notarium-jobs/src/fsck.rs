@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     io::{self, Read, Seek, SeekFrom},
     path::Path,
 };
@@ -7,6 +6,7 @@ use std::{
 use notarium_canonical::{
     CanonicalStore,
     backup::{PostgresSpoolValue, scan_postgres_spool_v1_with_checkpoints, verify_schema_witness},
+    blobs::{MAX_BLOB_DECODE_BYTES, MAX_LOCAL_COMPRESSED_READ_BYTES, valid_publication},
 };
 use notarium_control::{
     backup::{ControlBackup, SpoolReader},
@@ -305,7 +305,6 @@ fn verify_databases(
     if control.len() != manifest.control.bytes || canonical.len() != manifest.canonical.bytes {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
-    let mut control_cursors = BTreeSet::new();
     let mut native_peak = None;
     let (keys, histories) = match manifest.backend {
         BackupArtifactKind::SqliteSnapshotV1 => {
@@ -318,27 +317,17 @@ fn verify_databases(
                 &budget.cancellation,
             )?;
             native_peak = Some(peak);
-            control_cursors = facts.control_cursors;
             (
                 verify_backup_keys(keyring, facts.keys, budget.clone())?,
                 facts.histories,
             )
         }
         BackupArtifactKind::PostgresSpoolV1 => {
-            let keys =
-                verify_control_spool(control, manifest, keyring, budget, &mut control_cursors)?;
+            let keys = verify_control_spool(control, manifest, keyring, budget)?;
             let histories = verify_canonical_spool(canonical, manifest, budget, options, cas)?;
             (keys, histories)
         }
     };
-    for space in control_cursors {
-        if histories
-            .binary_search_by(|cursor| cursor.scope.space_id.cmp(&space))
-            .is_err()
-        {
-            return Err(invalid(ValidationReason::HistoryIncarnationMismatch));
-        }
-    }
     Ok(Databases {
         histories,
         keys,
@@ -353,7 +342,6 @@ const MAX_BACKUP_KEY_FIELDS_BYTES: usize = MAX_BACKUP_KEYS * 256;
 pub(crate) struct SqliteFacts {
     pub(crate) keys: Vec<BackupKeyRow>,
     pub(crate) histories: Vec<ChangeCursor>,
-    pub(crate) control_cursors: BTreeSet<SpaceId>,
 }
 
 pub(crate) fn inspect_sqlite(
@@ -363,7 +351,6 @@ pub(crate) fn inspect_sqlite(
     cancellation: &notarium_core::ports::Cancellation,
     index: Option<&mut CasIndex>,
 ) -> Result<SqliteFacts, PortError> {
-    let mut control_cursors = BTreeSet::new();
     let keys = with_database(control, manifest.control.bytes, cancellation, |db| {
         check_sqlite_control(db)?;
         check_integrity(db)?;
@@ -376,17 +363,6 @@ pub(crate) fn inspect_sqlite(
             || state != "ready"
         {
             return Err(invalid(ValidationReason::InvalidState));
-        }
-        for sql in [
-            "SELECT DISTINCT space_id FROM mcp_delta_owner_cursors",
-            "SELECT DISTINCT space_id FROM mcp_delta_session_cursors",
-        ] {
-            let mut query = db.prepare(sql).map_err(sql_error)?;
-            let mut rows = query.query([]).map_err(sql_error)?;
-            while let Some(row) = rows.next().map_err(sql_error)? {
-                let id: String = row.get(0).map_err(sql_error)?;
-                record_cursor(&mut control_cursors, &id)?;
-            }
         }
         let mut controls = db
             .prepare(
@@ -414,6 +390,8 @@ pub(crate) fn inspect_sqlite(
         Ok(keys)
     })?;
     let histories = with_database(canonical, manifest.canonical.bytes, cancellation, |db| {
+        // Reject replacement views before querying any archive-owned object.
+        check_sqlite_canonical(db)?;
         let (install, epoch, version, checksum, state): (String, i64, u32, Vec<u8>, String) = db.query_row(
             "SELECT installation_id,epoch_version,schema_version,manifest_checksum,migration_state
              FROM schema_meta WHERE singleton_id=1",
@@ -426,9 +404,8 @@ pub(crate) fn inspect_sqlite(
         {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        check_sqlite_canonical(db, version)?;
         check_integrity(db)?;
-        verify_sqlite_references(db, version, index, cancellation)?;
+        verify_sqlite_references(db, index, cancellation)?;
         let mut query = db
             .prepare("SELECT space_id,history_incarnation,last_seq FROM spaces ORDER BY space_id")
             .map_err(sql_error)?;
@@ -443,11 +420,7 @@ pub(crate) fn inspect_sqlite(
         }
         Ok(history)
     })?;
-    Ok(SqliteFacts {
-        keys,
-        histories,
-        control_cursors,
-    })
+    Ok(SqliteFacts { keys, histories })
 }
 
 fn check_integrity(db: &Connection) -> Result<(), PortError> {
@@ -478,9 +451,17 @@ fn check_integrity(db: &Connection) -> Result<(), PortError> {
     Ok(())
 }
 
+// Local restore uses this identifier as a path component. Accept only the
+// canonical writer's generated publication names, both here and at write time.
+pub(crate) fn check_local_publication_id(publication: &str) -> Result<(), PortError> {
+    if !valid_publication(publication) {
+        return Err(invalid(ValidationReason::InvalidArchive));
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_sqlite_references(
     db: &Connection,
-    version: u32,
     mut index: Option<&mut CasIndex>,
     cancellation: &notarium_core::ports::Cancellation,
 ) -> Result<(), PortError> {
@@ -499,13 +480,14 @@ pub(crate) fn verify_sqlite_references(
     if missing_root {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    check_sqlite_blob_owners(db, version, cancellation)?;
+    check_sqlite_blob_owners(db, cancellation)?;
     let lost: bool = db.query_row(
         "SELECT EXISTS (SELECT 1 FROM blob_references r
             LEFT JOIN blob_catalog c ON c.space_id=r.space_id AND c.content_blake3=r.content_blake3
             LEFT JOIN blob_publications p ON p.space_id=r.space_id AND p.publication_id=r.publication_id
             WHERE c.content_blake3 IS NULL OR p.publication_id IS NULL OR p.content_blake3<>r.content_blake3
-               OR c.admission_state<>'open' OR c.blob_state<>'active'
+               OR c.admission_state<>'open' OR c.blob_state<>'active' OR c.quarantined_at_ms IS NOT NULL
+               OR p.codec<>'local_zstd_v1' OR p.part_count<>1
                OR p.state<>'active' OR p.manifest_sealed<>1 OR p.raw_size<>c.raw_size
                OR c.current_publication_id IS DISTINCT FROM p.publication_id)",
         [], |row| row.get(0),
@@ -515,7 +497,8 @@ pub(crate) fn verify_sqlite_references(
     }
     let mut query = db.prepare(
         "SELECT c.space_id,c.content_blake3,c.raw_size,c.ref_count,
-            (SELECT count(*) FROM blob_references r WHERE r.space_id=c.space_id AND r.content_blake3=c.content_blake3)
+            (SELECT count(*) FROM blob_references r WHERE r.space_id=c.space_id AND r.content_blake3=c.content_blake3),
+            c.current_publication_id
          FROM blob_catalog c ORDER BY c.space_id,c.content_blake3",
     ).map_err(sql_error)?;
     let mut rows = query.query([]).map_err(sql_error)?;
@@ -526,9 +509,12 @@ pub(crate) fn verify_sqlite_references(
         if ref_count != count {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        if count > 0
-            && let Some(index) = index.as_deref_mut()
-        {
+        if count == 0 {
+            continue;
+        }
+        let publication: String = row.get(5).map_err(sql_error)?;
+        check_local_publication_id(&publication)?;
+        if let Some(index) = index.as_deref_mut() {
             let id: String = row.get(0).map_err(sql_error)?;
             let raw: i64 = row.get(2).map_err(sql_error)?;
             let hash: Vec<u8> = row.get(1).map_err(sql_error)?;
@@ -547,7 +533,6 @@ fn verify_control_spool(
     manifest: &Manifest,
     keyring: &Path,
     budget: &CallBudget,
-    cursors: &mut BTreeSet<SpaceId>,
 ) -> Result<Vec<KeyCanary>, PortError> {
     let mut reader = SpoolReader::open(input.clone())?;
     let witness = reader.witness().clone();
@@ -603,10 +588,6 @@ fn verify_control_spool(
                     canary,
                 });
             }
-            TargetRecord::McpDeltaOwnerCursors { space_id, .. }
-            | TargetRecord::McpDeltaSessionCursors { space_id, .. } => {
-                record_cursor(cursors, &space_id)?
-            }
             _ => {}
         }
     }
@@ -632,11 +613,6 @@ fn verify_control_spool(
         Ok(())
     })?;
     Ok(keys)
-}
-
-fn record_cursor(cursors: &mut BTreeSet<SpaceId>, space: &str) -> Result<(), PortError> {
-    cursors.insert(SpaceId::parse(space)?);
-    check_history_count(cursors.len())
 }
 
 fn canary_identity(key: &KeyCanary) -> (&str, u64, bool, ContentDigest, bool) {
@@ -692,9 +668,6 @@ fn verify_canonical_spool(
                     }
                     schema_version = u32::try_from(*version)
                         .map_err(|_| invalid(ValidationReason::InvalidState))?;
-                    if schema_version != notarium_canonical::CANONICAL_SCHEMA_VERSION {
-                        return Err(invalid(ValidationReason::InvalidState));
-                    }
                     verify_schema_witness(schema_version, checksum)?;
                 }
                 ("spaces", [Text(id), Bytes(history), _, _, _, _, _, _, _, Int(seq), ..]) => {
@@ -732,9 +705,6 @@ fn verify_canonical_spool(
             options.max_pg_row_bytes,
             |table, row| {
                 check_cancelled(&budget.cancellation)?;
-                if let Some(result) = keys.publication_pass(table, row) {
-                    return result;
-                }
                 if let (
                     "blob_catalog",
                     [
@@ -906,6 +876,12 @@ fn check_index_and_data(
         {
             return Err(invalid(ValidationReason::InvalidArchive));
         }
+        // Restoring a Local archive installs this frame verbatim. It must
+        // remain readable through the same bounded CAS reader after restore.
+        if record.raw > MAX_BLOB_DECODE_BYTES || record.compressed > MAX_LOCAL_COMPRESSED_READ_BYTES
+        {
+            return Err(invalid(ValidationReason::BudgetExceeded));
+        }
         total_raw = total_raw
             .checked_add(record.raw)
             .filter(|size| *size <= crate::backup_format::raw_cas_limit(options.max_archive_bytes))
@@ -1066,6 +1042,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cas_index_rejects_unreadable_sizes_before_decoding() {
+        let budget = CallBudget {
+            request: notarium_core::ids::RequestId::from_bytes([1; 16]),
+            remaining: std::time::Duration::from_secs(10),
+            cancellation: Default::default(),
+        };
+        for (raw, compressed) in [
+            (MAX_BLOB_DECODE_BYTES + 1, 1),
+            (1, MAX_LOCAL_COMPRESSED_READ_BYTES + 1),
+        ] {
+            let mut bytes = CAS_INDEX_MAGIC.to_vec();
+            bytes.extend_from_slice(&1_u64.to_be_bytes());
+            CasRecord {
+                space: SpaceId::from_bytes([1; 16]),
+                digest: ContentDigest::from_bytes([2; 32]),
+                offset: 0,
+                compressed,
+                raw,
+            }
+            .write(&mut bytes)
+            .unwrap();
+            let source = ArchiveInput::new(io::Cursor::new(bytes)).unwrap().source;
+            let mut index = CasIndex::open(source, CAS_HEADER_BYTES + CAS_RECORD_BYTES).unwrap();
+            let data = ArchiveInput::new(io::Cursor::new([0_u8])).unwrap().source;
+            assert_eq!(
+                check_index_and_data(&mut index, data, &budget, &BackupOptions::default()),
+                Err(invalid(ValidationReason::BudgetExceeded))
+            );
+        }
+    }
+
+    #[test]
+    fn local_publication_id_must_be_a_generated_path_component() {
+        check_local_publication_id("pub_0123456789abcdef0123456789abcdef").unwrap();
+        for invalid in [
+            "../blob",
+            "pub_../0123456789abcdef0123456789abcdef",
+            "pub_0123456789abcdef0123456789abcde/",
+            "pub_0123456789abcdef0123456789abcdeF",
+            "pub_01234567",
+        ] {
+            assert!(check_local_publication_id(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn sqlite_empty_space_requires_its_root() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(notarium_canonical::schema::SQLITE_BASELINE_DDL)
@@ -1073,7 +1095,7 @@ mod tests {
         db.execute(
             "INSERT INTO spaces VALUES(
                 'test-space',zeroblob(16),'missing-root','test','test','shared',
-                'owner','active',1,0,'{}',0,0
+                'owner','active',1,0,0,'{}',0,0
             )",
             [],
         )
@@ -1089,14 +1111,6 @@ mod tests {
             .unwrap(),
             0,
         );
-        assert!(
-            verify_sqlite_references(
-                &db,
-                notarium_canonical::CANONICAL_SCHEMA_VERSION,
-                None,
-                &Default::default()
-            )
-            .is_err()
-        );
+        assert!(verify_sqlite_references(&db, None, &Default::default()).is_err());
     }
 }

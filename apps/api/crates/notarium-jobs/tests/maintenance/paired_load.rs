@@ -1,4 +1,5 @@
 use super::*;
+use notarium_core::model::NoteRef;
 use std::collections::BTreeSet;
 
 const FOREGROUND_PAIRS: usize = 4;
@@ -200,6 +201,7 @@ async fn foreground(
                     scope,
                     owner,
                     CreateNote {
+                        folder_page: false,
                         note,
                         parent: None,
                         slug,
@@ -210,26 +212,90 @@ async fn foreground(
             )
             .await
             .unwrap();
-        let appended = canonical
-            .append_chat(
-                auth(scope, owner),
-                command(
-                    scope,
-                    owner,
-                    AppendChat {
-                        thread: target.thread.clone(),
-                        parent: target.leaf,
-                        kind: ChatEntryKind::Human,
-                        body: ChatInputBody::Text("Foreground append".into()),
-                        referenced_notes: Vec::new(),
-                        tainted: false,
-                    },
-                ),
-            )
-            .await
-            .unwrap();
-        target.leaf = appended.value.seq;
+        append_chat(canonical, owner, target, Vec::new()).await;
     }
+}
+
+async fn append_chat(
+    canonical: &CanonicalStore,
+    owner: &PrincipalId,
+    target: &mut WriteTarget,
+    referenced_notes: Vec<NoteRef>,
+) {
+    let scope = &target.scope;
+    let appended = canonical
+        .append_chat(
+            auth(scope, owner),
+            command(
+                scope,
+                owner,
+                AppendChat {
+                    thread: target.thread.clone(),
+                    parent: target.leaf,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("Foreground append".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes,
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    target.leaf = appended.value.seq;
+}
+
+pub(super) async fn sample_chat(
+    canonical: &CanonicalStore,
+    scope: &HistoryScope,
+    owner: &PrincipalId,
+    note_id: NoteId,
+) -> ChatRead {
+    let mut target = write_target(canonical, scope.clone(), owner).await;
+    let reference = NoteRef {
+        space_id: scope.space_id.clone(),
+        note_id,
+    };
+    append_chat(canonical, owner, &mut target, vec![reference]).await;
+    ChatRead {
+        thread: target.thread,
+        leaf: target.leaf,
+        before: None,
+        after: None,
+        max_entries: PageLimit::new(1).unwrap(),
+    }
+}
+
+pub(super) async fn check_restored_chat(
+    canonical: &CanonicalStore,
+    scope: &HistoryScope,
+    owner: &PrincipalId,
+    read: &ChatRead,
+    note_id: NoteId,
+) {
+    let branch = canonical
+        .read_chat(auth(scope, owner), read.clone())
+        .await
+        .unwrap();
+    assert_eq!(branch.thread.owner, *owner);
+    assert_eq!(branch.thread.head, read.leaf);
+    assert_eq!(branch.entries.len(), 1);
+    assert_eq!(
+        branch.entries[0].referenced_notes,
+        [NoteRef {
+            space_id: scope.space_id.clone(),
+            note_id,
+        }]
+    );
+    assert_eq!(
+        branch.entries[0].body,
+        ChatBody::Inline("Foreground append".into())
+    );
 }
 
 struct WriteTarget {

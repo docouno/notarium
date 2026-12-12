@@ -15,10 +15,9 @@ use notarium_core::{
     ids::*,
     ports::*,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::collections::BTreeSet;
+
+mod archive;
 
 const TOUCH_WINDOW_MS: i64 = 60 * 60 * 1000;
 
@@ -39,26 +38,12 @@ pub(super) fn selected(
         })
         .transpose()
 }
-fn restrict(
-    context: &EngineAuthContext,
-    scope: &str,
-    selected: Option<BTreeSet<SpaceId>>,
-) -> Result<BTreeMap<SpaceId, SpaceGrant>, PortError> {
-    if !matches!(scope, "read" | "write") {
-        return Err(denied());
+fn bearer_scope(value: &str) -> Result<BearerScope, PortError> {
+    match value {
+        "read" => Ok(BearerScope::Read),
+        "write" => Ok(BearerScope::Write),
+        _ => Err(denied()),
     }
-    Ok(context
-        .spaces()
-        .iter()
-        .filter(|(id, _)| selected.as_ref().is_none_or(|ids| ids.contains(*id)))
-        .map(|(id, grant)| {
-            let mut grant = grant.clone();
-            if scope == "read" {
-                grant.write_classes.clear();
-            }
-            (id.clone(), grant)
-        })
-        .collect())
 }
 fn is_search_indexing(auth: &EngineAuthContext) -> bool {
     auth.kind() == &PrincipalKind::SearchIndexing
@@ -68,250 +53,112 @@ fn is_search_indexing(auth: &EngineAuthContext) -> bool {
         )
 }
 
-pub(super) async fn credential_registration(
+/// Credential validation precedes membership queries. Write callers hold the
+/// owner lock; authoring can then take exclusive Space locks in stable order.
+pub(super) enum CredentialAuthority {
+    Human {
+        credential: AuthenticatedCredential,
+        source: GrantId,
+        expires_at_ms: Option<i64>,
+    },
+    Bearer {
+        credential: BearerCredential,
+        source: GrantId,
+        scope: BearerScope,
+        ability_write: bool,
+        selected_spaces: Option<BTreeSet<SpaceId>>,
+    },
+}
+
+pub(super) async fn credential_expiry(
     tx: &mut Transaction,
     credential: &AuthenticatedCredential,
-    selectors: &mut Vec<RevocationSelector>,
 ) -> Result<Option<i64>, PortError> {
-    let expires = match credential {
-        AuthenticatedCredential::Session(id) => {
-            selectors.push(RevocationSelector::Session(id.clone()));
-            Some(
-                rows!(tx, (i64,), fetch_one,
-                "SELECT expires_at FROM sessions WHERE session_id=$1",
-                "SELECT expires_at FROM v1_control.sessions WHERE session_id=$1"; id.as_str())?
-                .0,
-            )
-        }
-        AuthenticatedCredential::Pat(id) => {
-            rows!(tx, (Option<i64>,), fetch_one,
+    match credential {
+        AuthenticatedCredential::Session(id) => Ok(Some(rows!(
+            tx, (i64,), fetch_one,
+            "SELECT expires_at FROM sessions WHERE session_id=$1",
+            "SELECT expires_at FROM v1_control.sessions WHERE session_id=$1"; id.as_str()
+        )?.0)),
+        AuthenticatedCredential::Pat(id) => Ok(rows!(
+            tx, (Option<i64>,), fetch_one,
             "SELECT expires_at FROM pats WHERE token_id=$1",
-            "SELECT expires_at FROM v1_control.pats WHERE token_id=$1"; id.as_str())?
-            .0
-        }
-        AuthenticatedCredential::OAuth {
-            token,
-            grant,
-            family,
-        } => {
-            selectors.push(RevocationSelector::OAuthAccess(token.clone()));
-            selectors.push(RevocationSelector::OAuthGrant(grant.clone()));
-            selectors.extend(family.clone().map(RevocationSelector::OAuthFamily));
-            Some(rows!(tx, (i64,), fetch_one,
-                "SELECT expires_at FROM oauth_access_tokens WHERE token_id=$1",
-                "SELECT expires_at FROM v1_control.oauth_access_tokens WHERE token_id=$1"; token.as_str())?.0)
-        }
-        AuthenticatedCredential::TrustedNone | AuthenticatedCredential::SearchIndexing { .. } => {
-            None
-        }
-        AuthenticatedCredential::ScheduledRun { schedule, run, .. } => {
-            selectors.push(RevocationSelector::Schedule(schedule.clone()));
-            selectors.push(RevocationSelector::ScheduledRun(run.clone()));
-            Some(rows!(tx, (i64,), fetch_one,
-                "SELECT expires_at FROM agent_schedule_runs WHERE run_id=$1",
-                "SELECT expires_at FROM v1_control.agent_schedule_runs WHERE run_id=$1"; run.as_str())?.0)
-        }
-    };
-    Ok(expires)
-}
-
-/// Natural credential expiry does not emit a registry event. Check it at
-/// the same effect boundary as explicit revocation using Control's clock.
-struct ExpiringArchiveLease {
-    registry: Box<dyn RevocationLease>,
-    clock: Arc<dyn super::ControlClock>,
-    expires_at_ms: i64,
-}
-
-impl RevocationLease for ExpiringArchiveLease {
-    fn check(&self) -> Result<(), PortError> {
-        self.registry.check()?;
-        if self.clock.now_ms()? >= self.expires_at_ms {
-            return Err(denied());
-        }
-        Ok(())
+            "SELECT expires_at FROM v1_control.pats WHERE token_id=$1"; id.as_str()
+        )?.0),
+        AuthenticatedCredential::OAuth { token, .. } => Ok(Some(rows!(
+            tx, (i64,), fetch_one,
+            "SELECT expires_at FROM oauth_access_tokens WHERE token_id=$1",
+            "SELECT expires_at FROM v1_control.oauth_access_tokens WHERE token_id=$1"; token.as_str()
+        )?.0)),
+        AuthenticatedCredential::ScheduledRun { run, .. } => Ok(Some(rows!(
+            tx, (i64,), fetch_one,
+            "SELECT expires_at FROM agent_schedule_runs WHERE run_id=$1",
+            "SELECT expires_at FROM v1_control.agent_schedule_runs WHERE run_id=$1"; run.as_str()
+        )?.0)),
+        AuthenticatedCredential::TrustedNone | AuthenticatedCredential::SearchIndexing { .. } => Ok(None),
     }
 }
 
 impl ControlService {
+    pub(super) async fn revalidate_chat_viewer(
+        &self,
+        ctx: AccountContext,
+    ) -> Result<(EngineAuthContext, Option<std::time::Instant>), PortError> {
+        if !matches!(
+            ctx.auth().kind(),
+            PrincipalKind::DirectHuman | PrincipalKind::Pat | PrincipalKind::OAuth { .. }
+        ) {
+            return Err(denied());
+        }
+        if ctx.auth().in_app_provider().is_some() || ctx.auth().is_proposal_read() {
+            return Err(access_denied());
+        }
+        let budget = OperationBudget::new(ctx.budget.clone());
+        self.current_auth_with_expiry(&budget, &ctx.budget.request, ctx.auth())
+            .await
+    }
+
+    pub(super) async fn current_auth_with_expiry(
+        &self,
+        budget: &OperationBudget,
+        request: &RequestId,
+        authority: &EngineAuthContext,
+    ) -> Result<(EngineAuthContext, Option<std::time::Instant>), PortError> {
+        let (mut tx, auth) = self
+            .open_revalidated_read(budget, request, authority)
+            .await?;
+        let expiry = budget
+            .run(
+                credential_expiry(tx.inner_mut(), auth.credential().ok_or_else(denied)?),
+                CommitEffect::NotCommitted,
+            )
+            .await?;
+        budget
+            .run(tx.rollback(), CommitEffect::NotCommitted)
+            .await?;
+        let deadline = if let Some(expiry) = expiry {
+            let start = std::time::Instant::now();
+            let now = self.clock.now_ms()?;
+            if expiry <= now {
+                return Err(denied());
+            }
+            Some(
+                start
+                    .checked_add(std::time::Duration::from_millis(expiry.abs_diff(now)))
+                    .ok_or_else(denied)?,
+            )
+        } else {
+            None
+        };
+        Ok((auth, deadline))
+    }
+
     pub(super) fn reject_search_indexing(&self, auth: &EngineAuthContext) -> Result<(), PortError> {
         if is_search_indexing(auth) {
             return Err(access_denied());
         }
         Ok(())
     }
-
-    /// Acquire active revocation registration under the same authority locks
-    /// used for synchronous effects. A runner drops it after stopping work.
-    pub async fn register_archive_job(
-        &self,
-        budget: CallBudget,
-        delegation: &JobDelegation,
-    ) -> Result<(SpaceContext, Box<dyn RevocationLease>), PortError> {
-        let (ctx, _, registration) = self
-            .register_archive_readers(budget, delegation, delegation)
-            .await?;
-        Ok((ctx, registration))
-    }
-
-    /// Register all selectors before releasing either credential's authority
-    /// locks. Both ceilings share one revocation lease and one expiry check.
-    pub async fn register_archive_readers(
-        &self,
-        budget: CallBudget,
-        caller: &JobDelegation,
-        origin: &JobDelegation,
-    ) -> Result<(SpaceContext, Option<SpaceContext>, Box<dyn RevocationLease>), PortError> {
-        if origin.principal() != caller.principal() || origin.scope() != caller.scope() {
-            return Err(denied());
-        }
-        let operation = OperationBudget::new(budget.clone());
-        let mut tx = self.store.write(operation.clone()).await?;
-        let (caller_auth, origin_auth, lease) = operation
-            .run(
-                async {
-                    let current_user = user(tx.inner_mut(), caller.principal().as_str()).await?;
-                    let scope = caller.scope();
-                    let mut selectors = vec![
-                        RevocationSelector::Principal(caller.principal().clone()),
-                        RevocationSelector::Space(scope.space_id.clone()),
-                        RevocationSelector::Membership {
-                            space: scope.space_id.clone(),
-                            principal: caller.principal().clone(),
-                        },
-                    ];
-                    let credential = caller.credential_reference();
-                    let (current, mut expires) = self
-                        .archive_credential(
-                            tx.inner_mut(),
-                            &current_user,
-                            &credential,
-                            &mut selectors,
-                        )
-                        .await?;
-                    let caller_auth = caller.limit(&current)?;
-                    let origin_auth = if origin == caller {
-                        None
-                    } else {
-                        let other = origin.credential_reference();
-                        if other == credential {
-                            Some(origin.limit(&current)?)
-                        } else {
-                            let (current, other_expires) = self
-                                .archive_credential(
-                                    tx.inner_mut(),
-                                    &current_user,
-                                    &other,
-                                    &mut selectors,
-                                )
-                                .await?;
-                            expires = expires.into_iter().chain(other_expires).min();
-                            Some(origin.limit(&current)?)
-                        }
-                    };
-                    let registry = self
-                        .revoker
-                        .register_content_job(
-                            MaintenanceContext {
-                                authority: ServiceAuthority::admit(ServicePurpose::Revocation),
-                                budget: operation.context(budget.request.clone()),
-                            },
-                            selectors,
-                            budget.cancellation.clone(),
-                        )
-                        .await?;
-                    let lease: Box<dyn RevocationLease> = match expires {
-                        Some(expires_at_ms) => Box::new(ExpiringArchiveLease {
-                            registry,
-                            clock: self.clock.clone(),
-                            expires_at_ms,
-                        }),
-                        None => registry,
-                    };
-                    lease.check()?;
-                    Ok((caller_auth, origin_auth, lease))
-                },
-                CommitEffect::NotCommitted,
-            )
-            .await?;
-        operation.run(tx.commit(), CommitEffect::Unknown).await?;
-        let budget = operation.context(budget.request);
-        let scope = caller.scope();
-        let origin_ctx = origin_auth
-            .map(|auth| SpaceContext::new(auth, scope.clone(), budget.clone()))
-            .transpose()?;
-        Ok((
-            SpaceContext::new(caller_auth, scope.clone(), budget)?,
-            origin_ctx,
-            lease,
-        ))
-    }
-
-    async fn archive_credential(
-        &self,
-        tx: &mut Transaction,
-        user: &UsersRow,
-        credential: &AuthenticatedCredential,
-        selectors: &mut Vec<RevocationSelector>,
-    ) -> Result<(EngineAuthContext, Option<i64>), PortError> {
-        let current = self
-            .credential_context(
-                tx,
-                user,
-                credential.clone(),
-                false,
-                false,
-                true,
-                None,
-                false,
-            )
-            .await?;
-        let mut credential_selectors = vec![RevocationSelector::Grant(current.grant().clone())];
-        let expires = credential_registration(tx, credential, &mut credential_selectors).await?;
-        for selector in credential_selectors {
-            if !selectors.contains(&selector) {
-                selectors.push(selector);
-            }
-        }
-        Ok((current, expires))
-    }
-
-    /// Refresh the delegation without acquiring a new registry lease. This is
-    /// also used to observe natural credential expiration while a job runs.
-    pub async fn refresh_archive_job(
-        &self,
-        budget: CallBudget,
-        delegation: &JobDelegation,
-    ) -> Result<SpaceContext, PortError> {
-        let operation = OperationBudget::new(budget.clone());
-        let mut tx = self.store.read(operation.clone()).await?;
-        let auth = operation
-            .run(
-                async {
-                    let current_user =
-                        user_read(tx.inner_mut(), delegation.principal().as_str()).await?;
-                    let current = self
-                        .credential_context(
-                            tx.inner_mut(),
-                            &current_user,
-                            delegation.credential_reference(),
-                            false,
-                            false,
-                            false,
-                            None,
-                            false,
-                        )
-                        .await?;
-                    delegation.limit(&current).map_err(Into::into)
-                },
-                CommitEffect::NotCommitted,
-            )
-            .await?;
-        tx.finish_with_budget(&operation).await?;
-        let budget = operation.context(budget.request);
-        SpaceContext::new(auth, delegation.scope().clone(), budget).map_err(Into::into)
-    }
-
     pub(super) async fn revalidate(
         &self,
         tx: &mut Transaction,
@@ -387,8 +234,10 @@ impl ControlService {
         request: &RequestId,
         auth: &EngineAuthContext,
     ) -> Result<(crate::store::ReadTransaction, EngineAuthContext), PortError> {
-        self.open_revalidated_read_inner(budget, request, auth, false)
-            .await
+        let (rtx, revalidated, _) = self
+            .open_revalidated_read_inner(budget, request, auth, false)
+            .await?;
+        Ok((rtx, revalidated))
     }
     pub(super) async fn open_revalidated_read_for_search_indexing(
         &self,
@@ -396,7 +245,26 @@ impl ControlService {
         request: &RequestId,
         auth: &EngineAuthContext,
     ) -> Result<(crate::store::ReadTransaction, EngineAuthContext), PortError> {
-        self.open_revalidated_read_inner(budget, request, auth, true)
+        let (rtx, revalidated, _) = self
+            .open_revalidated_read_inner(budget, request, auth, true)
+            .await?;
+        Ok((rtx, revalidated))
+    }
+    pub(super) async fn open_revalidated_read_for_provider(
+        &self,
+        budget: &OperationBudget,
+        request: &RequestId,
+        auth: &EngineAuthContext,
+        allow_search_indexing: bool,
+    ) -> Result<
+        (
+            crate::store::ReadTransaction,
+            EngineAuthContext,
+            Option<super::schedules::PrecheckedKeeper>,
+        ),
+        PortError,
+    > {
+        self.open_revalidated_read_inner(budget, request, auth, allow_search_indexing)
             .await
     }
     async fn open_revalidated_read_inner(
@@ -405,7 +273,14 @@ impl ControlService {
         request: &RequestId,
         auth: &EngineAuthContext,
         allow_search_indexing: bool,
-    ) -> Result<(crate::store::ReadTransaction, EngineAuthContext), PortError> {
+    ) -> Result<
+        (
+            crate::store::ReadTransaction,
+            EngineAuthContext,
+            Option<super::schedules::PrecheckedKeeper>,
+        ),
+        PortError,
+    > {
         if !allow_search_indexing {
             self.reject_search_indexing(auth)?;
         }
@@ -424,13 +299,60 @@ impl ControlService {
             )
             .await
         {
-            Ok(revalidated) => Ok((rtx, revalidated)),
+            Ok(revalidated) => Ok((rtx, revalidated, keeper)),
             Err(err) => {
                 let _ = rtx.finish().await;
                 Err(err)
             }
         }
     }
+
+    pub(super) async fn revalidate_proposal_human(
+        &self,
+        ctx: AccountContext,
+        access: ProposalHumanAccess,
+    ) -> Result<EngineAuthContext, PortError> {
+        let prior = ctx.auth();
+        prior.authorize_proposal_confirmation()?;
+        let credential = prior.credential().cloned().ok_or_else(denied)?;
+        let budget = OperationBudget::new(ctx.budget.clone());
+        let mut rtx = self.store.read(budget.clone()).await?;
+        let fresh = budget
+            .run(
+                async {
+                    let tx = rtx.inner_mut();
+                    let user = user_read(tx, prior.principal().as_str()).await?;
+                    let CredentialAuthority::Human {
+                        credential, source, ..
+                    } = self
+                        .credential_authority(tx, &user, credential, false)
+                        .await?
+                    else {
+                        return Err(denied());
+                    };
+                    let grants = self.active_space_grants(tx, &user, false).await?;
+                    let live = VerifiedHuman::attest(
+                        PrincipalId::parse(&user.user_id)?,
+                        source,
+                        grants.spaces,
+                        false,
+                    )
+                    .with_human_management(true)
+                    .with_credential(credential)
+                    .with_instance_space(grants.instance_space)
+                    .with_principal_version(user.auth_version as u64)
+                    .with_space_versions(grants.space_versions);
+                    Ok(EngineAuthContext::for_proposal_human(prior, live, access)?)
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await?;
+        budget
+            .run(rtx.rollback(), CommitEffect::NotCommitted)
+            .await?;
+        Ok(fresh)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn credential_context(
         &self,
@@ -443,55 +365,63 @@ impl ControlService {
         keeper: Option<&super::schedules::PrecheckedKeeper>,
         allow_search_indexing: bool,
     ) -> Result<EngineAuthContext, PortError> {
-        let now = self.clock.now_ms()?;
-        match &credential {
-            AuthenticatedCredential::SearchIndexing { space, provider } => {
-                if !allow_search_indexing {
-                    return Err(access_denied());
-                }
-                if current_user.disabled_at.is_some() {
-                    return Err(denied());
-                }
-                let member = if lock {
-                    rows!(
-                        tx,
-                        SpaceMembersRow,
-                        fetch_optional,
-                        "SELECT m.* FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'",
-                        "SELECT m.* FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active' FOR SHARE OF m,s";
-                        &current_user.user_id,
-                        space.as_str()
-                    )?
-                } else {
-                    rows!(
-                        tx,
-                        SpaceMembersRow,
-                        fetch_optional,
-                        "SELECT m.* FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'",
-                        "SELECT m.* FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'";
-                        &current_user.user_id,
-                        space.as_str()
-                    )?
-                }
-                .ok_or_else(denied)?;
-                if !matches!(member.role.as_str(), "owner" | "editor" | "viewer") {
-                    return Err(denied());
-                }
-                let source = grant("search-indexing", &current_user.user_id);
-                Ok(EngineAuthContext::for_search_indexing(
-                    PrincipalId::parse(&current_user.user_id)?,
-                    source,
-                    space.clone(),
-                    provider.clone(),
-                ))
+        if let AuthenticatedCredential::SearchIndexing { space, provider } = &credential {
+            if !allow_search_indexing {
+                return Err(access_denied());
             }
-            AuthenticatedCredential::ScheduledRun { .. } => {
-                self.scheduled_context(tx, current_user, credential, lock, keeper)
-                    .await
+            if current_user.disabled_at.is_some() {
+                return Err(denied());
             }
-            AuthenticatedCredential::Session(id) => {
-                live_session(&session(tx, id.as_str()).await?, current_user, now)?;
-                let source = grant("session", id.as_str());
+            let (role, admission_epoch, space_rev) = if lock {
+                rows!(
+                    tx,
+                    (String, i64, i64),
+                    fetch_optional,
+                    "SELECT m.role, s.admission_epoch, s.revision FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'",
+                    "SELECT m.role, s.admission_epoch, s.revision FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active' FOR SHARE OF m,s";
+                    &current_user.user_id,
+                    space.as_str()
+                )?
+            } else {
+                rows!(
+                    tx,
+                    (String, i64, i64),
+                    fetch_optional,
+                    "SELECT m.role, s.admission_epoch, s.revision FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'",
+                    "SELECT m.role, s.admission_epoch, s.revision FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'";
+                    &current_user.user_id,
+                    space.as_str()
+                )?
+            }
+            .ok_or_else(denied)?;
+            if !matches!(role.as_str(), "owner" | "editor" | "viewer") {
+                return Err(denied());
+            }
+            let source = grant("search-indexing", &current_user.user_id);
+            return Ok(EngineAuthContext::for_search_indexing(
+                PrincipalId::parse(&current_user.user_id)?,
+                source,
+                space.clone(),
+                provider.clone(),
+            )
+            .with_principal_version(current_user.auth_version as u64)
+            .with_space_versions(std::collections::BTreeMap::from([(
+                space.clone(),
+                (admission_epoch as u64, space_rev as u64),
+            )])));
+        }
+        if matches!(credential, AuthenticatedCredential::ScheduledRun { .. }) {
+            return self
+                .scheduled_context(tx, current_user, credential, lock, keeper)
+                .await;
+        }
+        match self
+            .credential_authority(tx, current_user, credential, lock)
+            .await?
+        {
+            CredentialAuthority::Human {
+                credential, source, ..
+            } => {
                 self.human_context(
                     tx,
                     current_user,
@@ -502,22 +432,92 @@ impl ControlService {
                     lock,
                 )
                 .await
+            }
+            CredentialAuthority::Bearer {
+                credential,
+                source,
+                scope,
+                ability_write,
+                selected_spaces,
+            } => {
+                let grants = self.active_space_grants(tx, current_user, lock).await?;
+                let mut spaces = grants.spaces;
+                let instance_space = grants.instance_space;
+                let narrowed = selected_spaces.is_some();
+                if let Some(selected) = selected_spaces {
+                    spaces.retain(|id, _| selected.contains(id));
+                    if !spaces.is_empty()
+                        && let Some(inst) = &instance_space
+                        && !spaces.contains_key(inst)
+                    {
+                        spaces.insert(
+                            inst.clone(),
+                            SpaceGrant {
+                                role: SpaceRole::Viewer,
+                                read_classes: BTreeSet::from([
+                                    notarium_core::classes::DocClass::Skill,
+                                ]),
+                                write_classes: BTreeSet::new(),
+                                project_root: None,
+                            },
+                        );
+                    }
+                }
+                let auth = EngineAuthContext::for_bearer(
+                    VerifiedBearer::attest(
+                        PrincipalId::parse(&current_user.user_id)?,
+                        source,
+                        credential,
+                        spaces,
+                        scope,
+                        ability_write,
+                    )
+                    .with_instance_space(instance_space)
+                    .with_principal_version(current_user.auth_version as u64)
+                    .with_space_versions(grants.space_versions),
+                );
+                Ok(if narrowed {
+                    auth.mark_spaces_narrowed()
+                } else {
+                    auth
+                })
+            }
+        }
+    }
+    pub(super) async fn credential_authority(
+        &self,
+        tx: &mut Transaction,
+        current_user: &UsersRow,
+        credential: AuthenticatedCredential,
+        lock: bool,
+    ) -> Result<CredentialAuthority, PortError> {
+        if current_user.disabled_at.is_some() {
+            return Err(denied());
+        }
+        let now = self.clock.now_ms()?;
+        match credential {
+            AuthenticatedCredential::ScheduledRun { .. }
+            | AuthenticatedCredential::SearchIndexing { .. } => Err(denied()),
+            AuthenticatedCredential::Session(id) => {
+                let current = session(tx, id.as_str()).await?;
+                live_session(&current, current_user, now)?;
+                let source = grant("session", id.as_str());
+                Ok(CredentialAuthority::Human {
+                    credential: AuthenticatedCredential::Session(id),
+                    source,
+                    expires_at_ms: Some(current.expires_at),
+                })
             }
             AuthenticatedCredential::TrustedNone => {
                 if !matches!(&self.config.authentication,AuthenticationMode::TrustedNone{owner} if owner.as_str()==current_user.user_id)
                 {
                     return Err(denied());
                 }
-                self.human_context(
-                    tx,
-                    current_user,
-                    credential,
-                    grant("none", &current_user.user_id),
-                    human_management,
-                    ability_write,
-                    lock,
-                )
-                .await
+                Ok(CredentialAuthority::Human {
+                    credential: AuthenticatedCredential::TrustedNone,
+                    source: grant("none", &current_user.user_id),
+                    expires_at_ms: None,
+                })
             }
             AuthenticatedCredential::Pat(id) => {
                 let current = pat(tx, id.as_str()).await?;
@@ -528,18 +528,16 @@ impl ControlService {
                     return Err(denied());
                 }
                 let source = grant("pat", id.as_str());
-                let human = self
-                    .human_context(tx, current_user, credential, source, false, false, lock)
-                    .await?;
-                let wanted = restrict(
-                    &human,
-                    &current.scope,
-                    selected(
+                Ok(CredentialAuthority::Bearer {
+                    credential: BearerCredential::Pat(id),
+                    source,
+                    scope: bearer_scope(&current.scope)?,
+                    ability_write: current.ability_write == 1,
+                    selected_spaces: selected(
                         current.selected_spaces.as_deref(),
                         self.config.max_auth_spaces,
                     )?,
-                )?;
-                human.for_pat(wanted).map_err(Into::into)
+                })
             }
             AuthenticatedCredential::OAuth {
                 token,
@@ -547,7 +545,7 @@ impl ControlService {
                 family,
             } => {
                 let current = access(tx, token.as_str()).await?;
-                let consent = oauth_grant(tx, &current.grant_id).await?;
+                let consent = oauth_grant(tx, grant_id.as_str()).await?;
                 if current.grant_id != grant_id.as_str()
                     || current.family_id.as_deref() != family.as_ref().map(|id| id.as_str())
                     || consent.user_id != current_user.user_id
@@ -559,7 +557,7 @@ impl ControlService {
                 {
                     return Err(denied());
                 }
-                if let Some(id) = family {
+                if let Some(id) = &family {
                     let family = if lock {
                         rows!(tx,OauthRefreshFamiliesRow,fetch_optional,"SELECT * FROM oauth_refresh_families WHERE family_id=$1","SELECT * FROM v1_control.oauth_refresh_families WHERE family_id=$1 FOR SHARE";id.as_str())?.ok_or_else(denied)?
                     } else {
@@ -569,40 +567,36 @@ impl ControlService {
                         return Err(denied());
                     }
                 }
-                let source = grant("oauth", &consent.grant_id);
-                let human = self
-                    .human_context(
-                        tx,
-                        current_user,
-                        credential,
-                        source.clone(),
-                        false,
-                        false,
-                        lock,
-                    )
-                    .await?;
-                let consent_context = human.for_oauth(
-                    source.clone(),
-                    restrict(
-                        &human,
-                        &consent.scope,
-                        selected(
-                            consent.selected_spaces.as_deref(),
-                            self.config.max_auth_spaces,
-                        )?,
-                    )?,
+                let scope = match (bearer_scope(&current.scope)?, bearer_scope(&consent.scope)?) {
+                    (BearerScope::Write, BearerScope::Write) => BearerScope::Write,
+                    _ => BearerScope::Read,
+                };
+                let token_spaces = selected(
+                    current.selected_spaces.as_deref(),
+                    self.config.max_auth_spaces,
                 )?;
-                let wanted = restrict(
-                    &consent_context,
-                    &current.scope,
-                    selected(
-                        current.selected_spaces.as_deref(),
-                        self.config.max_auth_spaces,
-                    )?,
+                let consent_spaces = selected(
+                    consent.selected_spaces.as_deref(),
+                    self.config.max_auth_spaces,
                 )?;
-                consent_context
-                    .for_oauth(source, wanted)
-                    .map_err(Into::into)
+                let selected_spaces = match (token_spaces, consent_spaces) {
+                    (Some(mut token), Some(consent)) => {
+                        token.retain(|id| consent.contains(id));
+                        Some(token)
+                    }
+                    (token, consent) => token.or(consent),
+                };
+                Ok(CredentialAuthority::Bearer {
+                    credential: BearerCredential::OAuth {
+                        token,
+                        grant: grant_id,
+                        family,
+                    },
+                    source: grant("oauth", &consent.grant_id),
+                    scope,
+                    ability_write: current.ability_write == 1 && consent.ability_write == 1,
+                    selected_spaces,
+                })
             }
         }
     }
@@ -628,6 +622,7 @@ impl ControlService {
                             "SELECT u.* FROM v1_control.users u JOIN v1_control.space_members m ON u.user_id=m.user_id WHERE u.personal_space_id=$1 AND m.space_id=$1 AND m.role='owner' AND m.admission='active'";
                             space.space.id.as_str()
                         )?.ok_or_else(denied)?,
+                        SpaceKind::Instance => return Err(access_denied()),
                     };
                     self.credential_context(
                         tx.inner_mut(),
@@ -700,7 +695,7 @@ impl ControlService {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        budget.run(tx.commit(), CommitEffect::Unknown).await?;
+        budget.commit_tx(tx).await?;
         Ok(auth)
     }
     async fn resolve_evidence_read(
@@ -919,13 +914,14 @@ impl ControlService {
             .run(
                 async {
                     let current = user_read(rtx.inner_mut(), owner.as_str()).await?;
-                    self.human_context(
+                    self.credential_context(
                         rtx.inner_mut(),
                         &current,
                         AuthenticatedCredential::TrustedNone,
-                        grant("none", owner.as_str()),
                         perimeter.human_management(),
                         perimeter.human_management() && perimeter.ability_write(),
+                        false,
+                        None,
                         false,
                     )
                     .await
@@ -951,7 +947,7 @@ impl ControlService {
             token::digest(format!("notarium:logout-event:v1:{}", observed.session_id).as_bytes());
         let event = RequestId::from_bytes(event_digest[..16].try_into().expect("digest prefix"));
         let mut tx = self.store.write(budget.clone()).await?;
-        budget.run(async {
+        let enqueued = budget.run(async {
             let current_user=user(tx.inner_mut(),&observed.user_id).await?;
             let current=session(tx.inner_mut(),&observed.session_id).await?;
             check_digest(&current.token_hash,&digest)?;
@@ -959,16 +955,19 @@ impl ControlService {
                 let now=self.clock.now_ms()?;
                 live_session(&current,&current_user,now)?;
                 execute!(tx.inner_mut(),"UPDATE sessions SET revoked_at=$1 WHERE session_id=$2","UPDATE v1_control.sessions SET revoked_at=$1 WHERE session_id=$2";now,&current.session_id)?;
-                super::outbox::enqueue_at(tx.inner_mut(),event.clone(),RevocationSelector::Session(AuthSessionId::parse(&current.session_id)?),RevocationReason::Logout,current.auth_version,now).await?;
+                super::outbox::enqueue_at(tx.inner_mut(),event.clone(),RevocationSelector::Session(AuthSessionId::parse(&current.session_id)?),RevocationReason::Logout,next(current.auth_version)?.max(1),now).await?;
+                Ok(vec![event.clone()])
             } else {
                 // A revoked credential can resume only its own exact logout.
                 rows!(tx.inner_mut(),RevocationEventsRow,fetch_optional,"SELECT * FROM revocation_events WHERE event_id=$1","SELECT * FROM v1_control.revocation_events WHERE event_id=$1";event.as_str())?.ok_or_else(denied)?;
+                Ok(Vec::new())
             }
-            Ok(())
         },CommitEffect::NotCommitted).await?;
-        self.commit_revocations(tx, &budget, std::slice::from_ref(&event))
-            .await?;
-        self.flush_event(&budget, &event).await
+        self.commit_revocations(tx, &budget, &enqueued).await?;
+        if enqueued.is_empty() {
+            let _ = self.flush_event(&budget, &event).await?;
+        }
+        Ok(())
     }
 }
 pub(super) async fn pat(tx: &mut Transaction, id: &str) -> Result<PatsRow, PortError> {

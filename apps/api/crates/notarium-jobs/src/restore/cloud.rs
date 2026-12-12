@@ -476,7 +476,7 @@ async fn restore_canonical_rows(
          DELETE FROM blob_parts;
          DELETE FROM blob_publications;
          DELETE FROM blob_catalog WHERE ref_count=0;
-         UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL,artifacts_json='[]',result_msgpack=NULL,
+         UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL, claim_space_epoch=NULL, artifacts_json='[]',result_msgpack=NULL,
            state=CASE WHEN state IN ('queued','running') THEN 'failed' ELSE state END;",
     ).execute(&mut *tx).await.map_err(pg_error)?;
     let (mut remaining, mut index) = read_source(cancellation, {
@@ -500,13 +500,6 @@ async fn restore_canonical_rows(
             restore_publication(&mut tx, gate, store, archive, record, cancellation).await?;
         }
     }
-    sqlx::raw_sql(
-        "UPDATE blob_catalog c SET ref_count=(SELECT count(*) FROM blob_references r
-             WHERE r.space_id=c.space_id AND r.content_blake3=c.content_blake3 AND r.owner_kind<>'staged_chat')
-           WHERE EXISTS(SELECT 1 FROM blob_references r
-             WHERE r.space_id=c.space_id AND r.content_blake3=c.content_blake3 AND r.owner_kind='staged_chat');
-         DELETE FROM blob_references WHERE owner_kind='staged_chat';",
-    ).execute(&mut *tx).await.map_err(pg_error)?;
     let missing: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM blob_references r
           LEFT JOIN blob_publications p ON p.space_id=r.space_id AND p.publication_id=r.publication_id
@@ -596,7 +589,7 @@ async fn restore_publication(
     .execute(&mut **tx)
     .await
     .map_err(pg_error)?;
-    sqlx::query("UPDATE blob_catalog SET current_publication_id=$1,compressed_size=$2,quarantined_at_ms=NULL,legacy_cleanup=0
+    sqlx::query("UPDATE blob_catalog SET current_publication_id=$1,compressed_size=$2,quarantined_at_ms=NULL
         WHERE space_id=$3 AND content_blake3=$4 AND ref_count>0")
         .bind(&publication).bind(compressed).bind(record.space.as_str()).bind(record.digest.as_bytes().as_slice())
         .execute(&mut **tx).await.map_err(pg_error)?;
@@ -759,15 +752,7 @@ async fn verify_restored(
         "SELECT EXISTS(SELECT 1 FROM v1_canonical.schema_meta c JOIN v1_control.v1_storage_epoch t
           ON t.installation_id=c.installation_id WHERE c.installation_id=$1 AND c.migration_state='ready' AND t.state='ready')",
     ).bind(gate.installation.as_str()).fetch_one(&mut *conn).await.map_err(pg_error)?;
-    let bad_cursors: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-           SELECT 1 FROM (
-              SELECT space_id,history_incarnation,acked_space_seq FROM v1_control.mcp_delta_owner_cursors
-              UNION ALL SELECT space_id,history_incarnation,acked_space_seq FROM v1_control.mcp_delta_session_cursors
-           ) c LEFT JOIN v1_canonical.spaces s ON s.space_id=c.space_id
-           WHERE s.space_id IS NULL OR s.history_incarnation<>c.history_incarnation OR c.acked_space_seq>s.last_seq)",
-    ).fetch_one(&mut *conn).await.map_err(pg_error)?;
-    if !matching || bad_cursors {
+    if !matching {
         return Err(invalid(ValidationReason::InvalidState));
     }
     Ok(())

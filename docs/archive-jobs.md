@@ -7,11 +7,14 @@ use job IDs and artifact IDs without exposing storage paths or object keys.
 
 ## Content jobs
 
-Use `ArchiveJobs::stage_import` to seal an upload, then `ArchiveJobs::enqueue`
+Only direct human sessions with Space-wide write access can admit archive jobs.
+Staging checks that authority before reading the first byte. Use
+`ArchiveJobs::stage_import` to seal an upload, then `ArchiveJobs::enqueue`
 to submit the returned artifact. Upload and enqueue each use one caller deadline
 across authority checks, storage and canonical admission. Each `ArchiveJobs`
-instance admits two concurrent source uploads before allocating scratch space.
-Further uploads receive `BudgetExceeded`. The same enqueue method accepts explicit note selection or a whole-Space export. A job's encoded input,
+instance admits two concurrent uploads. Further uploads receive
+`BudgetExceeded` before allocating scratch space. Enqueue accepts an explicit
+note selection or a whole-Space export. A job's encoded input,
 including its delegation, must fit within 4 MiB. Enqueue returns `BudgetExceeded`
 before creating a job when the input exceeds this limit. A worker marks an
 oversized export left by an earlier writer as failed and continues processing
@@ -29,11 +32,17 @@ its lease is current. The writer retains the registration until an admitted
 write commits or rolls back. In Cloud, the control and canonical schemas must
 share the same primary PostgreSQL database.
 Their transaction lock keeps revocation delivery ordered with archive writes
-even when a worker loses its commit response. Shut down the
+even when a worker loses its commit response. While holding the shared lock,
+the worker rechecks current Control authority so a delayed notification cannot
+keep an expired or revoked session alive. Shut down the
 runner by cancelling its token and awaiting it.
 
 Import validates ZIP layout, portable paths, size and compression limits, and
-carrier syntax before writing notes or folders. It seals the path and link plan
+carrier syntax before writing notes or folders. The importer accepts ordinary
+and encrypted notes. It rejects reserved folder pages (`index.md`), structural
+`.abilities/` directories and Skill carriers during preflight. A carrier can have
+up to 4,096 internal link candidates. Exceeding that limit fails the whole
+preflight. The importer seals the path and link plan
 and pins that plan to the job before its first content mutation. Successive
 leases use the plan's original IDs and committed ordinal. A concurrent write
 that claims a planned path can cause a conflict after a valid prefix has been
@@ -43,22 +52,25 @@ through `get_job`. Invalid names and archive-wide failures omit the path. Job
 lists and change notifications carry only the shared job summary.
 Accepted inputs expire after seven days. Admitting another import with the
 same input extends its retention. A queued or running job retains its input
-until it reaches a terminal state. Finishing the job releases its own source
-reference while keeping the upload available through its retention window.
-An unsealed source upload is eligible for cleanup at its request deadline
-or when its Space history changes. Cleanup scans bounded pages and
+until it reaches a terminal state. Finishing the job releases its source
+reference while leaving the upload available through its retention window.
+Unsealed uploads become eligible for cleanup at their request deadline
+or when their Space history changes. Cleanup scans bounded pages and
 rechecks eligible generations before taking ownership.
 
 Export cuts record one history, Space sequence and privacy generation. The
 compact cut has a 50 ms SQL transaction budget. It captures paths, the active
-field schema's immutable carrier revision, ability package resources and chat
-metadata before reading CAS. Explicit selections resolve paths from the
+field schema's immutable carrier revision, Skill notes under `.abilities/` and chat
+metadata before reading CAS. Each UTF-8 path must fit the ZIP name field.
+Export allows 64 MiB in total for paths and chat titles and a separate 64 MiB
+for normalized file and directory keys. JSONL chat entries preserve
+model text, tool calls, tool result IDs, interruptions and compaction boundaries
+when present. Explicit selections resolve paths from the
 selected heads and their authorized ancestors. A selection that exceeds the
-compact cut budget finishes with a budget error. The export caps both the raw
-path set and the normalized file and directory keys at 64 MiB.
+compact cut budget finishes with a budget error.
 Larger whole-Space exports register a cut and read keyset pages. Each page
-limits the live and pre-image keys before choosing the row at the cut. The
-writer preserves a row's first pre-image while the cut is active. Large chat threads
+limits live and historical keys before choosing the row at the cut. The writer
+preserves a row's first pre-image while the cut is active. Large chat threads
 can be read a page at a time while the archive is written. Trashing the current
 schema carrier preserves the installed schema. Purging the carrier clears its
 descriptor and invalidates exports that captured it.
@@ -70,9 +82,6 @@ storage generation is sealed and its canonical pointer commits. The artifact ID
 names that committed pointer. ETag is the BLAKE3 digest of the ZIP bytes.
 Local and Cloud exports also record a digest per 4 MiB segment. A range read
 checks its segment and can reuse it for subsequent chunks from the same reader.
-For earlier Local exports with only a whole-file digest, the first open rebuilds
-the segment index against that digest. The process caches the eight most
-recently used legacy indexes.
 The writer journals plan and export generations before storage writes. It
 retains the winning import plan across lease changes and retires abandoned
 generations in their own namespace.
@@ -114,8 +123,10 @@ Each store admits up to four physical sweep attempts at once. When all four
 slots are in use, mature entries stay eligible for the next sweep. A failed
 attempt releases its slot and records the next retry time in SQL. One dispatcher
 visits the pending retirements in bounded pages across Spaces. Startup and
-lease recovery resume sealed work and preserve immediate cleanup obligations
-from pre-quarantine catalogs.
+lease recovery resume sealed work. Local files belong to immutable publication
+IDs. Reusing the same content digest after retirement creates a new file.
+An outstanding installation backup can read a retiring publication until the
+hold is released.
 
 ## Backup, verification and restore
 
@@ -142,14 +153,7 @@ from pre-quarantine catalogs.
   against the note ID, carrier digest and uncompressed carrier size.
   Each retained revision must decode as its declared entity and owner within
   the Space's captured history and sequence ceiling. The verifier checks
-  revision pointers for folders, notes, threads, ability manifests, rank
-  overlays and agent runs. It verifies current folder and project links, the
-  root's initial revision at sequence zero and permanent fences for purged
-  notes. Historical moves retain the parent recorded at the time of the move.
-  Ability manifests must name the active Skill revision visible when the package
-  was published. Its carrier digest must match the manifest row and the
-  `SKILL.md` resource. Active packages must also resolve to their bound live
-  Skill note.
+  revision pointers for folders, notes and threads, including Skill notes.
   SQLite verification reads the stored database slices through a
   read-only range VFS in a separate process. The default worker caps SQLite's
   native heap at 80 MiB and reports the measured native high-water mark.
@@ -168,11 +172,9 @@ from pre-quarantine catalogs.
   generation ID. Keep this object with the restored CAS. A retry checks the
   same ID before resuming. Concurrent restores into different databases that
   select the same empty prefix can publish at most one installation. A ready
-  installation from an earlier experimental restore journal can still serve
-  its existing data. Cloud paired archives must carry the current canonical
-  schema witness. The standalone spool reader still decodes recognized
-  predecessor schemas. If the journal lacks a namespace owner, `run_restore`
-  returns `InvalidState`. Use a fresh database and prefix for another restore.
+  installation retains its namespace owner. A missing owner causes
+  `run_restore` to return `InvalidState`. Use a fresh database and prefix
+  for another restore.
 
 Paired backup and live verification use private temporary database spools. The
 coordinator releases them when their last reader finishes, including cancelled
@@ -186,11 +188,11 @@ time and storage budgets. Each SQLite image is limited to 10 GiB. Backup
 and verification stream inline collaboration snapshots through incremental
 SQLite BLOB reads in 64 KiB chunks. This supports values above the verifier’s
 32 MiB limit on materialized SQL values. The PostgreSQL
-canonical spool bounds the history witness separately from its row budget.
-Cloud backup and verification read Yrs checkpoints in 64 KiB slices, outside
-the 32 MiB budget for materialized row fields. Restore stages those slices
-inside the unpublished PostgreSQL transaction and assembles one `bytea` on
-the target server within PostgreSQL's value limit.
+canonical spool streams large Yrs checkpoints in 64 KiB slices and bounds the
+history witness separately from its row budget. The maximum buffered PostgreSQL
+row and SQLite materialized value are each 32 MiB. A larger ordinary value can
+prevent backup or verification even when canonical storage accepts it. Both
+profiles require the current schema witness.
 SQLite verifier reports and Local and Cloud restore journals allow up to
 32 MiB of JSON metadata.
 Paired backup reserves capacity before preparing the databases. The spool
@@ -204,8 +206,10 @@ within the backup deadline for active canonical writes. Both writers remain
 available during this wait. Sustained write traffic falls through to ordinary
 safe-point acquisition after the wait budget expires.
 
-Restore assigns a new incarnation to every Space and clamps control cursors to
-its recorded cutoff. Both stores must agree before the target is published.
+Restore assigns a new incarnation to every Space at its captured cutoff.
+Clients with a cursor from the old history must re-seed. Control validates
+the supplied cut without storing client cursor rows. Both stores must agree
+before the target is published.
 A restart with the same archive and target can recover the pending generation.
 Previously queued and running archive attempts require fresh admission against
 restored storage. Derived indexes rebuild from the new history.

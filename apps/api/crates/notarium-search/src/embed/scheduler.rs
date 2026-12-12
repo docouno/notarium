@@ -95,6 +95,7 @@ impl EmbeddingScheduler {
         (Self { shared }, worker)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn queue_depths(&self) -> [usize; 3] {
         let state = self
             .shared

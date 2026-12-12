@@ -267,7 +267,7 @@ impl ArchiveJobs {
             .read_space_with_budget(&verified.scope().space_id, &deadline.remaining()?)
             .await?;
         space.scope.check(verified.scope())?;
-        verified.auth().authorize_space_write(&space.space)?;
+        verified.auth().authorize_job_write(&space.space, None)?;
         verified.budget = deadline.remaining()?;
         Ok(verified)
     }

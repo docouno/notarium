@@ -30,25 +30,11 @@ impl SearchEngine {
         &self,
         ctx: &SpaceContext,
         causal: &CausalBasis,
+        required: SpaceSeq,
+        mut snapshot: Arc<dyn StructuralSnapshot>,
         handle: &SpaceHandle,
         clock: &Clock,
     ) -> Result<Aligned, PortError> {
-        let required = match causal {
-            CausalBasis::Await(watermarks) => watermarks.required(ctx.scope())?,
-            CausalBasis::Exact(receipts) => receipts
-                .for_scope(ctx.scope())?
-                .into_iter()
-                .map(|receipt| receipt.seq())
-                .max()
-                .unwrap_or_default(),
-        };
-        // Search owns its receipt overlay. The structural owner returns the
-        // projection base before any receipt-specific state is applied here.
-        let structural_causal = match causal {
-            CausalBasis::Await(_) => causal.clone(),
-            CausalBasis::Exact(_) => CausalBasis::Exact(Default::default()),
-        };
-        let mut snapshot = self.projection(ctx, structural_causal, clock).await?;
         let mut state = current(handle, ctx.scope());
         // Exact queries skip initial grace so receipt overlays run immediately
         // when the published index already matches the structural cut.

@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, fs, io::ErrorKind, path::PathBuf, sync::Arc, time::Duration};
+use std::{fs, io::ErrorKind, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -57,13 +57,6 @@ struct LocalArchiveStorage {
     work: Dir,
     work_path: PathBuf,
     objects: Dir,
-    legacy_exports: tokio::sync::Mutex<VecDeque<LegacySegmentIndex>>,
-}
-
-struct LegacySegmentIndex {
-    digest: ContentDigest,
-    bytes: u64,
-    segments: Arc<[ArchiveSegment]>,
 }
 
 pub(crate) struct ScratchDirectory {
@@ -74,7 +67,6 @@ pub(crate) struct ScratchDirectory {
 
 pub(crate) struct DownloadSource {
     local: Option<tokio::fs::File>,
-    legacy_segments: Option<Arc<[ArchiveSegment]>>,
     segment: Option<(usize, Bytes)>,
 }
 
@@ -142,9 +134,9 @@ impl ScratchDirectory {
                         && metadata.len() == marker.len() as u64
                         && std::io::Read::read_exact(&mut &lock, &mut marker).is_ok()
                         && marker == SCRATCH_MARKER;
-                    // Earlier content jobs used an empty owner file with an age grace.
-                    let legacy = !grace.is_zero() && metadata.is_file() && metadata.len() == 0;
-                    if (marked || legacy) && lock.try_lock().is_ok() {
+                    // The creator may have exited before it wrote the marker.
+                    let unmarked = !grace.is_zero() && metadata.is_file() && metadata.len() == 0;
+                    if (marked || unmarked) && lock.try_lock().is_ok() {
                         match dir.remove_open_dir_all() {
                             Ok(()) => removed += 1,
                             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -378,7 +370,7 @@ impl ArchiveStorage {
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
         Ok(UploadLayout {
-            id: codec::new_artifact_id()?,
+            id: ArtifactId::from_bytes(codec::csprng_16()?),
             bytes,
         })
     }
@@ -441,7 +433,6 @@ impl ArchiveStorage {
         if self.remote.is_some() {
             return Ok(DownloadSource {
                 local: None,
-                legacy_segments: None,
                 segment: None,
             });
         }
@@ -458,73 +449,14 @@ impl ArchiveStorage {
         })
         .await
         .map_err(|err| codec::internal_not_committed("open_archive_download", err.to_string()))??;
-        let mut file = tokio::fs::File::from_std(file);
+        let file = tokio::fs::File::from_std(file);
         if file.metadata().await.map_err(storage_io)?.len() != object.bytes {
             return Err(invalid(ValidationReason::InvalidDigest));
         }
-        // Earlier Local exports only recorded a whole-object digest.
-        let legacy_segments = if object.segments.is_empty() {
-            Some(
-                self.legacy_segments(object, &mut file, cancellation)
-                    .await?,
-            )
-        } else {
-            None
-        };
         Ok(DownloadSource {
             local: Some(file),
-            legacy_segments,
             segment: None,
         })
-    }
-
-    async fn legacy_segments(
-        &self,
-        object: &ArchiveObject,
-        file: &mut tokio::fs::File,
-        cancellation: &Cancellation,
-    ) -> Result<Arc<[ArchiveSegment]>, PortError> {
-        // Serialize reconstruction so concurrent opens can use the same index.
-        let mut cache = self.local.legacy_exports.lock().await;
-        if let Some(index) = cache
-            .iter()
-            .position(|entry| entry.digest == object.digest && entry.bytes == object.bytes)
-        {
-            let entry = cache.remove(index).expect("index from this cache");
-            let segments = entry.segments.clone();
-            cache.push_back(entry);
-            return Ok(segments);
-        }
-        let mut full = blake3::Hasher::new();
-        let mut buffer = vec![0; SEGMENT_BYTES];
-        let mut remaining = object.bytes;
-        let mut segments = Vec::new();
-        while remaining > 0 {
-            check_cancelled(cancellation)?;
-            let bytes = remaining.min(SEGMENT_BYTES as u64) as usize;
-            let data = &mut buffer[..bytes];
-            file.read_exact(data).await.map_err(storage_io)?;
-            full.update(data);
-            segments.push(ArchiveSegment {
-                digest: digest(data),
-                bytes: bytes as u32,
-                version: None,
-            });
-            remaining -= bytes as u64;
-        }
-        if full.finalize().as_bytes() != object.digest.as_bytes() {
-            return Err(invalid(ValidationReason::InvalidDigest));
-        }
-        let segments: Arc<[ArchiveSegment]> = segments.into();
-        if cache.len() == 8 {
-            cache.pop_front();
-        }
-        cache.push_back(LegacySegmentIndex {
-            digest: object.digest,
-            bytes: object.bytes,
-            segments: segments.clone(),
-        });
-        Ok(segments)
     }
 
     pub(crate) async fn download_chunk(
@@ -551,10 +483,10 @@ impl ArchiveStorage {
             .is_none_or(|(cached, _)| *cached != index)
         {
             source.segment = None;
-            let segment = &source
-                .legacy_segments
-                .as_deref()
-                .unwrap_or(&object.segments)[index];
+            let segment = object
+                .segments
+                .get(index)
+                .ok_or_else(|| invalid(ValidationReason::InvalidDigest))?;
             let data = if let Some(remote) = &self.remote {
                 verified_segment(remote, &base_key(object), index, segment, cancellation).await?
             } else {
@@ -681,7 +613,10 @@ impl ArchiveStorage {
         {
             return Err(invalid(ValidationReason::InvalidAuthority));
         }
-        if self.remote.is_some() || !object.segments.is_empty() {
+        if self.remote.is_some()
+            || object.kind == ArchiveObjectKind::Export
+            || !object.segments.is_empty()
+        {
             if (self.remote.is_none() && object.kind != ArchiveObjectKind::Export)
                 || object.segments.len() as u64 != object.bytes.div_ceil(SEGMENT_BYTES as u64)
             {
@@ -769,7 +704,6 @@ fn open_local(root: &DataRoot) -> Result<LocalArchiveStorage, PortError> {
     let work = child_dir(&archives, "work", true)?;
     let objects = child_dir(&archives, "objects", true)?;
     Ok(LocalArchiveStorage {
-        legacy_exports: Default::default(),
         work,
         objects,
         work_path: root.root().join("staging/archives/work"),
@@ -1128,9 +1062,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(object.segments.len(), 2);
-        let mut legacy = object.clone();
-        legacy.segments.clear();
-        drop(storage.open_download(&legacy, &cancel).await.unwrap());
+        let mut incomplete = object.clone();
+        incomplete.segments.clear();
+        assert!(storage.open_download(&incomplete, &cancel).await.is_err());
         // The fixture keeps a pre-seal writer solely to simulate disk corruption.
         writer
             .seek(std::io::SeekFrom::Start(SEGMENT_BYTES as u64))
@@ -1138,7 +1072,8 @@ mod tests {
         writer.write_all(&[0xff]).unwrap();
         writer.sync_all().unwrap();
         drop(writer);
-        for pointer in [&object, &legacy] {
+        {
+            let pointer = &object;
             let mut reader = storage.open_download(pointer, &cancel).await.unwrap();
             let first = storage
                 .download_chunk(pointer, &mut reader, 1, 1, &cancel)

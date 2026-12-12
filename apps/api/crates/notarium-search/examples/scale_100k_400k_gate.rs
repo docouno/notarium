@@ -214,11 +214,12 @@ fn build(
             },
             fixture.revisions[ordinal as usize].clone(),
             ResourceFacts {
+                project: None,
                 space: fixture.space.clone(),
                 class: DocClass::UserDoc,
                 ancestor_folders: vec![folder_id.clone(), fixture.root_folder.clone()],
                 folder_write_locked: false,
-                ability_package: None,
+                note: Some(note.clone()),
             },
             Lifecycle::Active,
             carrier,

@@ -11,7 +11,7 @@ use notarium_control::{
 };
 use notarium_core::{
     DomainError,
-    auth::SecretString,
+    auth::*,
     error::PortError,
     ids::*,
     ports::{control::*, *},
@@ -506,12 +506,84 @@ async fn administration(pg: bool) {
         .unwrap();
     assert!(
         provider
-            .list_credentials(ctx, ControlPageRequest::new(10, None).unwrap())
+            .list_credentials(ctx.clone(), ControlPageRequest::new(10, None).unwrap())
             .await
             .unwrap()
             .items
             .is_empty()
     );
+    // Restricted callers (tainted, ProposalRead, un-narrowed InAppProvider) must be rejected from `inspect_call`.
+    let tainted_auth = ctx.auth().with_staged_taint();
+    tainted_auth.taint().mark_external_read();
+    let tainted_ctx = AccountContext::new(tainted_auth, budget());
+    let mut verified_prop = VerifiedHuman::attest(
+        ctx.auth().principal().clone(),
+        ctx.auth().grant().clone(),
+        ctx.auth().spaces().clone(),
+        false,
+    )
+    .with_human_management(ctx.auth().human_management())
+    .with_instance_space(ctx.auth().instance_space().cloned());
+    if let Some(cred) = ctx.auth().credential().cloned() {
+        verified_prop = verified_prop.with_credential(cred);
+    }
+    let proposal_ro = AccountContext::new(
+        EngineAuthContext::for_proposal_human(
+            ctx.auth(),
+            verified_prop,
+            ProposalHumanAccess::ReadOnly,
+        )
+        .unwrap(),
+        budget(),
+    );
+    let mut all_consented = std::collections::BTreeMap::new();
+    for (sp, grant) in ctx.auth().spaces() {
+        if !ctx.auth().is_instance_space(sp) {
+            all_consented.insert(
+                sp.clone(),
+                ProviderSpaceGrant {
+                    read_classes: grant.read_classes.clone(),
+                    project_root: None,
+                },
+            );
+        }
+    }
+    let iap_ctx = AccountContext::new(
+        ctx.auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([0x65; 16]),
+                personal.clone(),
+                notarium_core::auth::ChatAudience::Personal,
+                ctx.auth().spaces().clone(),
+            )
+            .unwrap()
+            .for_in_app_provider(
+                InAppProviderScope {
+                    provider: ProviderResourceId::from_bytes([0x66; 16]),
+                    model: ModelProfileId::from_bytes([0x67; 16]),
+                    primary_space: personal,
+                    primary_project: None,
+                    primary_classes: std::collections::BTreeSet::from([
+                        notarium_core::classes::DocClass::UserDoc,
+                        notarium_core::classes::DocClass::Skill,
+                    ]),
+                },
+                all_consented,
+            )
+            .unwrap(),
+        budget(),
+    );
+    assert!(!iap_ctx.auth().is_space_narrowed());
+    for restricted in [&tainted_ctx, &proposal_ro, &iap_ctx] {
+        assert!(matches!(
+            provider
+                .inspect_call(restricted.clone(), RequestId::from_bytes([1; 16]))
+                .await,
+            Err(notarium_core::error::PortError::Domain(
+                notarium_core::DomainError::AccessDenied
+            ))
+        ));
+    }
     drop(provider);
     drop(control);
     drop(keys);

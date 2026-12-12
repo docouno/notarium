@@ -22,9 +22,6 @@ use notarium_core::{
 use serde::Deserialize;
 use sqlx::{Connection, PgConnection, SqliteConnection, sqlite::SqliteConnectOptions};
 
-pub const CANONICAL_V6_HASH: &str =
-    "f91526e264d8000bf5d72a4efcb4e9701b350636c37da24d2b34bb19f50a8772";
-
 #[derive(Clone, Debug, Deserialize)]
 struct RawFixtureManifest {
     run_id: String,
@@ -193,22 +190,23 @@ impl StorageTestFixtures {
         let _ = conn.close().await;
     }
 
-    pub fn pg_local_config(
+    pub async fn open_pg_s3_config(
         &self,
         installation_id: InstallationId,
         schema: &str,
-        blob_root: DataRoot,
     ) -> CanonicalConfig {
-        CanonicalConfig {
-            installation_id,
-            sql: SqlBackendConfig::postgres_default(self.pg_connect_config(), schema),
-            blobs: BlobBackendConfig::Local {
-                data_root: blob_root,
-            },
-            writer: WriterConfig::default(),
-            snapshot_retention: Duration::from_secs(300),
-            default_backup_budget: notarium_canonical::config::default_postgres_backup_budget(),
-        }
+        let mut s3_cfg =
+            self.s3_config("notarium-test-shared", S3BucketModePolicy::DetectFromBucket);
+        static SHARED_BUCKET_READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        SHARED_BUCKET_READY
+            .get_or_init(|| async {
+                notarium_canonical::blobs::s3::admin_ensure_bucket(&s3_cfg, Some("Enabled"))
+                    .await
+                    .expect("ensure shared MinIO test bucket");
+            })
+            .await;
+        s3_cfg.application_prefix = format!("{schema}/");
+        self.pg_s3_config(installation_id, schema, s3_cfg)
     }
 
     pub fn fresh_s3_bucket(&self, prefix: &str) -> String {
@@ -351,5 +349,87 @@ pub fn assert_validation_err<T: std::fmt::Debug>(
             notarium_core::DomainError::ValidationFailed { diagnostic },
         )) if diagnostic.reason == expected => {}
         other => panic!("expected ValidationFailed({expected:?}), got {other:?}"),
+    }
+}
+
+pub enum RawDbInspector<'a> {
+    Sqlite(&'a TempDataRoot),
+    Postgres {
+        fixtures: &'a StorageTestFixtures,
+        schema: &'a str,
+    },
+}
+
+impl RawDbInspector<'_> {
+    /// Asserts directly against SQL storage that `note_heads.title_fold` equals the new
+    /// folded title AND that `note_aliases` contains an explicit row for `expected_old_title_norm`,
+    /// ruling out false-positive `resolve_note_alias` matches against stale `note_heads.title_fold`.
+    pub async fn assert_title_fold_and_alias(
+        &self,
+        space: &SpaceId,
+        note: &NoteId,
+        expected_title_fold: &str,
+        expected_old_title_norm: &str,
+    ) {
+        match self {
+            RawDbInspector::Sqlite(root) => {
+                let mut conn = root.open_raw_sqlite().await;
+                let title_fold: String = sqlx::query_scalar(
+                    "SELECT title_fold FROM note_heads WHERE space_id = ? AND note_id = ?",
+                )
+                .bind(space.as_str())
+                .bind(note.as_str())
+                .fetch_one(&mut conn)
+                .await
+                .expect("read SQLite note_heads.title_fold");
+                assert_eq!(
+                    title_fold, expected_title_fold,
+                    "SQLite note_heads.title_fold must reflect the new title"
+                );
+                let alias_count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM note_aliases WHERE space_id = ? AND target_note_id = ? AND old_title_norm = ?",
+                )
+                .bind(space.as_str())
+                .bind(note.as_str())
+                .bind(expected_old_title_norm)
+                .fetch_one(&mut conn)
+                .await
+                .expect("read SQLite note_aliases");
+                assert_eq!(
+                    alias_count, 1,
+                    "SQLite note_aliases must contain exact row for '{expected_old_title_norm}'"
+                );
+                let _ = conn.close().await;
+            }
+            RawDbInspector::Postgres { fixtures, schema } => {
+                let mut conn = fixtures.open_raw_pg().await;
+                let title_fold: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT title_fold FROM \"{schema}\".note_heads WHERE space_id = $1 AND note_id = $2"
+                )))
+                .bind(space.as_str())
+                .bind(note.as_str())
+                .fetch_one(&mut conn)
+                .await
+                .expect("read PG16 note_heads.title_fold");
+                assert_eq!(
+                    title_fold, expected_title_fold,
+                    "PG16 note_heads.title_fold must reflect the new title"
+                );
+                let alias_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT count(*) FROM \"{schema}\".note_aliases WHERE space_id = $1 AND target_note_id = $2 AND old_title_norm = $3"
+                )))
+                .bind(space.as_str())
+                .bind(note.as_str())
+                .bind(expected_old_title_norm)
+                .fetch_one(&mut conn)
+                .await
+                .expect("read PG16 note_aliases");
+                assert_eq!(
+                    alias_count, 1,
+                    "PG16 note_aliases must contain exact row for '{expected_old_title_norm}'"
+                );
+                let _ = conn.close().await;
+            }
+        }
     }
 }

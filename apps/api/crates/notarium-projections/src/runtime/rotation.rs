@@ -1,18 +1,15 @@
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use notarium_canonical::{
-    LiveReadPermit,
-    codec::{
-        cancelled_not_committed, deadline_not_committed, encode_msgpack, unknown_commit_outcome,
-    },
+use notarium_canonical::codec::{
+    cancelled_not_committed, deadline_not_committed, encode_msgpack, unknown_commit_outcome,
 };
 use notarium_core::{
     DomainError,
     auth::Space,
-    error::{CommitEffect, PortError, ValidationReason},
+    error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::{ContentDigest, FolderId, ProjectionGeneration, SpaceSeq},
     model::HistoryScope,
     ports::{CallBudget, Cancellation},
@@ -63,11 +60,11 @@ impl ProjectorRuntime {
                 }
                 return previous;
             }
-            if self.engine.publication_closed.load(Ordering::Acquire) {
+            if !self.engine.is_publication_serving() {
                 return previous;
             }
         }
-        if self.engine.publication_closed.load(Ordering::Acquire) {
+        if !self.engine.is_publication_serving() {
             return Err(not_ready());
         }
         if candidate == self.descriptor.generation {
@@ -110,9 +107,7 @@ impl ProjectorRuntime {
         let completed = (&mut rotation.task).await;
         self.local_rotation = None;
         let outcome = completed.map_err(|_| {
-            self.engine
-                .publication_closed
-                .store(true, Ordering::Release);
+            self.engine.close_publication_permanently();
             unknown_switch()
         })?;
         let LocalOutcome {
@@ -277,18 +272,22 @@ async fn rotate_local(
         }
         Err(error) => {
             worker.stop().await;
-            engine
-                .known_generations
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&reservation.generation);
-            drop(candidate);
-            if let Err(error) = coordinator.cancel_candidate(&reservation).await {
-                // A failed cleanup is resumable at retry or at owner restart.
-                tracing::warn!(
-                    error = error.code(),
-                    "projection reservation cleanup deferred"
-                );
+            if !commit_unknown(&error) {
+                engine
+                    .known_generations
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&reservation.generation);
+                drop(candidate);
+                if let Err(error) =
+                    cancel_candidate_recovering(&engine.control, &coordinator, &reservation).await
+                {
+                    // A failed cleanup is resumable at retry or at owner restart.
+                    tracing::warn!(
+                        error = error.code(),
+                        "projection reservation cleanup deferred"
+                    );
+                }
             }
             engine
                 .activation
@@ -312,6 +311,7 @@ async fn prepare_local(
     owners: RuntimeOwners,
 ) -> Result<(Arc<Generation>, GenerationDescriptor, LocalWorker), PortError> {
     let started = Instant::now();
+    let discovery = engine.discovery.subscribe();
     let catalog = engine
         .canonical
         .subscribe_projection_catalog(&engine.projection_context)?;
@@ -336,13 +336,58 @@ async fn prepare_local(
         }
         Some(_) => return Err(not_ready()),
         None => {
-            match coordinator.reserve_candidate(Some(old), &planned).await {
+            if stop.is_cancelled() || budget.cancellation.is_cancelled() {
+                return Err(handoff_cancelled());
+            }
+            let reserve_left = budget.remaining.saturating_sub(started.elapsed());
+            if reserve_left.is_zero() {
+                return Err(handoff_deadline());
+            }
+            match coordinator
+                .reserve_candidate_bounded(
+                    Some(old),
+                    &planned,
+                    reserve_left,
+                    &stop,
+                    &budget.cancellation,
+                )
+                .await
+            {
                 Ok(true) => {}
                 Ok(false) => return Err(not_ready()),
                 Err(error) => {
                     if engine.control.is_postgres() {
-                        if engine.control.active().await?.as_ref() != Some(old)
-                            || engine.control.candidate().await?.as_ref() != Some(&planned)
+                        // Linearize directly on the coordinator session: if the
+                        // session disconnected, its advisory lock was released
+                        // and rotation must NOT continue unlocked.
+                        let left = budget
+                            .remaining
+                            .saturating_sub(started.elapsed())
+                            .min(Duration::from_secs(5));
+                        let observed = match coordinator.coordinator_state_for_update(left).await {
+                            Ok(state) => state,
+                            Err(_) => {
+                                // Coordinator session disconnected after a potentially
+                                // committed reservation; recover and cancel so `planned`
+                                // is not left stranded until process restart.
+                                if let Err(cancel_error) = cancel_candidate_recovering(
+                                    &engine.control,
+                                    coordinator,
+                                    &planned,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        error = ?cancel_error,
+                                        generation = planned.generation.get(),
+                                        "failed to recover disconnected candidate reservation"
+                                    );
+                                }
+                                return Err(error);
+                            }
+                        };
+                        if observed.active.as_ref() != Some(old)
+                            || observed.candidate.as_ref() != Some(&planned)
                         {
                             return Err(error);
                         }
@@ -374,7 +419,14 @@ async fn prepare_local(
     {
         Ok(store) => store,
         Err(error) => {
-            coordinator.cancel_candidate(&reservation).await?;
+            if let Err(cancel_err) =
+                cancel_candidate_recovering(&engine.control, coordinator, &reservation).await
+            {
+                tracing::warn!(
+                    error = cancel_err.code(),
+                    "projection reservation cleanup after open failure deferred"
+                );
+            }
             return Err(error);
         }
     };
@@ -394,6 +446,7 @@ async fn prepare_local(
             worker_candidate,
             spaces,
             catalog,
+            discovery,
             worker_stop,
         )
         .await
@@ -461,7 +514,7 @@ async fn wait_for_handoff(
             let exact = fingerprint(&catalog)?;
             if fingerprint(&current)? == exact
                 && let Some(cuts) = matching_cuts(&active, candidate, &current)
-                && let Some(permits) = cuts.iter().map(handoff_permit).collect::<Option<Vec<_>>>()
+                && cuts.iter().all(handoff_permit_matches)
             {
                 if stop.is_cancelled() || budget.cancellation.is_cancelled() {
                     return Err(handoff_cancelled());
@@ -482,7 +535,6 @@ async fn wait_for_handoff(
                     stop,
                 )
                 .await?;
-                drop(permits);
                 apply::activate_generation(engine, candidate);
                 drop(publication);
                 // `activation` wakes every open `EventStream` to rebind and emit
@@ -515,8 +567,11 @@ pub(super) async fn commit_rotation(
     remaining: Duration,
     stop: &Cancellation,
 ) -> Result<Result<(), PortError>, PortError> {
-    let deadline = Instant::now() + remaining;
-    let uncertain = match coordinator.compare_and_swap(Some(old), next).await {
+    let started = Instant::now();
+    let uncertain = match coordinator
+        .compare_and_swap_bounded(Some(old), next, remaining, stop, &budget.cancellation)
+        .await
+    {
         Ok(true) => return Ok(Ok(())),
         Ok(false) => not_ready(),
         Err(error) if commit_unknown(&error) => error,
@@ -524,11 +579,34 @@ pub(super) async fn commit_rotation(
     };
     loop {
         if engine.control.is_postgres() {
-            match engine.control.active().await {
-                Ok(active) if active.as_ref() == Some(next) => return Ok(Ok(())),
-                Ok(active) if active.as_ref() == Some(old) => return Err(uncertain),
+            let left = remaining.saturating_sub(started.elapsed());
+            if left.is_zero() || stop.is_cancelled() || budget.cancellation.is_cancelled() {
+                engine.close_publication_permanently();
+                return Err(unknown_switch());
+            }
+            let witness = tokio::select! {
+                biased;
+                _ = stop.cancelled() => {
+                    engine.close_publication_permanently();
+                    return Err(unknown_switch());
+                }
+                _ = budget.cancellation.cancelled() => {
+                    engine.close_publication_permanently();
+                    return Err(unknown_switch());
+                }
+                _ = tokio::time::sleep(left) => {
+                    engine.close_publication_permanently();
+                    return Err(unknown_switch());
+                }
+                result = engine.control.postgres_rotation_witness(left) => result,
+            };
+            match witness {
+                Ok(observed) if observed.active.as_ref() == Some(next) => return Ok(Ok(())),
+                Ok(observed) if observed.active.as_ref() == Some(old) => {
+                    return Err(resolve_not_committed(uncertain));
+                }
                 Ok(_) => {
-                    engine.publication_closed.store(true, Ordering::Release);
+                    engine.close_publication_permanently();
                     return Err(unknown_switch());
                 }
                 Err(_) => {}
@@ -544,26 +622,28 @@ pub(super) async fn commit_rotation(
                         Err(unknown_switch())
                     });
                 }
-                Ok(observed) if observed.active.as_ref() == Some(old) => return Err(uncertain),
+                Ok(observed) if observed.active.as_ref() == Some(old) => {
+                    return Err(resolve_not_committed(uncertain));
+                }
                 Ok(_) => {
-                    engine.publication_closed.store(true, Ordering::Release);
+                    engine.close_publication_permanently();
                     return Err(unknown_switch());
                 }
                 Err(_) => {}
             }
         }
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = remaining.saturating_sub(started.elapsed());
         if left.is_zero() || stop.is_cancelled() || budget.cancellation.is_cancelled() {
-            engine.publication_closed.store(true, Ordering::Release);
+            engine.close_publication_permanently();
             return Err(unknown_switch());
         }
         tokio::select! {
             _ = stop.cancelled() => {
-                engine.publication_closed.store(true, Ordering::Release);
+                engine.close_publication_permanently();
                 return Err(unknown_switch());
             }
             _ = budget.cancellation.cancelled() => {
-                engine.publication_closed.store(true, Ordering::Release);
+                engine.close_publication_permanently();
                 return Err(unknown_switch());
             }
             _ = tokio::time::sleep(left.min(Duration::from_millis(50))) => {}
@@ -571,9 +651,15 @@ pub(super) async fn commit_rotation(
     }
 }
 
-fn commit_unknown(error: &PortError) -> bool {
-    matches!(error, PortError::Unavailable(failure) | PortError::Internal(failure)
-        if failure.effect() == CommitEffect::Unknown)
+pub(super) fn commit_unknown(error: &PortError) -> bool {
+    matches!(
+        error,
+        PortError::Unavailable(failure)
+            | PortError::Internal(failure)
+            | PortError::Cancelled(failure)
+            | PortError::DeadlineExceeded(failure)
+            if failure.effect() == CommitEffect::Unknown
+    )
 }
 
 fn unknown_switch() -> PortError {
@@ -581,6 +667,28 @@ fn unknown_switch() -> PortError {
         "projection_handoff",
         "local generation activation was not confirmed",
     )
+}
+
+/// Downgrades an initially-uncertain (`CommitEffect::Unknown`) CAS error once a
+/// linearizing witness proves `active == Some(old)` so callers clean up the
+/// aborted candidate generation and reservation instead of leaking it.
+fn resolve_not_committed(error: PortError) -> PortError {
+    if !commit_unknown(&error) {
+        return error;
+    }
+    match error {
+        PortError::Cancelled(_) => handoff_cancelled(),
+        PortError::DeadlineExceeded(_) => handoff_deadline(),
+        _ => PortError::Internal(
+            OperationalFailure::new(
+                ContentDigest::from_bytes(*blake3::hash(b"projection_handoff:rollback").as_bytes()),
+                CommitEffect::NotCommitted,
+                RetryAdvice::Never,
+                false,
+            )
+            .expect("static failure classification"),
+        ),
+    }
 }
 
 fn handoff_cancelled() -> PortError {
@@ -629,9 +737,10 @@ fn matching_cuts(
     ready.then_some(cuts)
 }
 
-fn handoff_permit(cut: &Arc<PublishedCut>) -> Option<LiveReadPermit> {
-    let permit = cut.live.try_read().ok()?;
-    (permit.head() == cut.cut.projected_seq && permit.scope() == &cut.cut.scope).then_some(permit)
+fn handoff_permit_matches(cut: &Arc<PublishedCut>) -> bool {
+    cut.live.try_read().ok().is_some_and(|permit| {
+        permit.head() == cut.cut.projected_seq && permit.scope() == &cut.cut.scope
+    })
 }
 
 pub(super) fn fingerprint(catalog: &Catalog) -> Result<ContentDigest, PortError> {
@@ -639,6 +748,60 @@ pub(super) fn fingerprint(catalog: &Catalog) -> Result<ContentDigest, PortError>
     rows.sort_by(|left, right| left.1.cmp(&right.1));
     let bytes = encode_msgpack(&rows)?;
     Ok(ContentDigest::from_bytes(*blake3::hash(&bytes).as_bytes()))
+}
+
+pub(super) async fn cancel_candidate_recovering(
+    control: &GenerationControl,
+    coordinator: &GenerationControl,
+    reservation: &GenerationDescriptor,
+) -> Result<bool, PortError> {
+    let cancel_budget = Duration::from_secs(5);
+    let no_cancel = Cancellation::default();
+    match coordinator
+        .cancel_candidate_bounded(reservation, cancel_budget, &no_cancel, &no_cancel)
+        .await
+    {
+        Ok(cancelled) => Ok(cancelled),
+        Err(error) if control.is_postgres() => {
+            let deadline = Instant::now() + cancel_budget;
+            // Explicitly close the previous coordinator session within the
+            // remaining recovery budget so its advisory lock is released before
+            // attempting to acquire a fresh bounded coordinator session.
+            coordinator
+                .close_coordinator_bounded(tokio::time::Instant::now() + cancel_budget)
+                .await;
+            let mut backoff = Duration::from_millis(25);
+            let fresh = loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(error);
+                }
+                match tokio::time::timeout(left, control.acquire_coordinator()).await {
+                    Ok(Ok(fresh)) => break fresh,
+                    Ok(Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })))
+                        if diagnostic.reason == ValidationReason::NotReady =>
+                    {
+                        let step = backoff.min(deadline.saturating_duration_since(Instant::now()));
+                        if step.is_zero() {
+                            return Err(error);
+                        }
+                        tokio::time::sleep(step).await;
+                        backoff = (backoff * 2).min(Duration::from_millis(100));
+                    }
+                    Ok(Err(acquire_err)) => return Err(acquire_err),
+                    Err(_) => return Err(error),
+                }
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(error);
+            }
+            fresh
+                .cancel_candidate_bounded(reservation, left, &no_cancel, &no_cancel)
+                .await
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn not_ready() -> PortError {

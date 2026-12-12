@@ -48,43 +48,61 @@ pub(crate) async fn bind_paths(
     path: PathBuf,
     root: FolderId,
 ) -> Result<u64, PreflightError> {
-    let path = Arc::new(path);
-    let preflight = Arc::new(store.import_preflight(&job.authorize().await?).await?);
+    let mut ctx = job.authorize().await?;
+    let preflight = Arc::new(store.import_preflight(&ctx).await?);
+    let (mut db, entries) = job
+        .blocking({
+            let path = path.clone();
+            move |_| {
+                let db = open_plan(&path, true)?;
+                let count: i64 = db
+                    .query_row("SELECT count(*) FROM plan_order", [], |row| row.get(0))
+                    .map_err(plan_error)?;
+                Ok((db, count as u64))
+            }
+        })
+        .await?;
     let mut ordinal = 1;
-    loop {
-        let ctx = job.authorize().await?;
-        let page = job
+    let mut refresh_after = MAX_BATCH_NOTES;
+    while ordinal <= entries {
+        // Keep the authorization interval across shorter reads split by folders.
+        if refresh_after == 0 {
+            ctx = job.authorize().await?;
+            refresh_after = MAX_BATCH_NOTES;
+        }
+        let (connection, page) = job
             .blocking({
-                let path = path.clone();
-                move |_| {
-                    let db = open_plan(&path, false)?;
-                    let count: i64 = db
-                        .query_row("SELECT count(*) FROM plan_order", [], |row| row.get(0))
-                        .map_err(plan_error)?;
-                    Ok(count as u64)
-                }
-            })
-            .await?;
-        while ordinal <= page {
-            let (placement, checked) = job
-                .blocking({
-                    let path = path.clone();
-                    let root = root.clone();
-                    let preflight = preflight.clone();
-                    move |_| {
-                        let db = open_plan(&path, false)?;
-                        let placement = placement(&db, &root, ordinal)?
+                let root = root.clone();
+                let preflight = preflight.clone();
+                move |cancellation| {
+                    let mut page = Vec::new();
+                    let mut remaining = MAX_BATCH_BYTES;
+                    for current in ordinal..=entries.min(ordinal + refresh_after as u64 - 1) {
+                        super::check_cancelled(cancellation)?;
+                        let placement = placement(&db, &root, current)?
                             .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                        // Retain paths only. Validate and drop one carrier at a time.
                         let checked = if let Some(class) = placement.class {
                             let note = read_note(&db, &placement, class)?;
+                            remaining = remaining.saturating_sub(note.carrier.len());
                             preflight.validate_note(&note, &placement.parent)
                         } else {
                             Ok(())
                         };
-                        Ok((placement, checked))
+                        // Resolve a folder before reading its descendants and their parent IDs.
+                        let stop = placement.class.is_none() || checked.is_err() || remaining == 0;
+                        page.push((placement, checked));
+                        if stop {
+                            break;
+                        }
                     }
-                })
-                .await?;
+                    Ok((db, page))
+                }
+            })
+            .await?;
+        db = connection;
+        refresh_after -= page.len();
+        for (placement, checked) in page {
             checked.map_err(|err| PreflightError::at(err, &placement.entry_path))?;
             let space_grant = &ctx.auth().spaces()[&ctx.scope().space_id];
             let class = placement.class.unwrap_or(DocClass::UserDoc);
@@ -100,37 +118,28 @@ pub(crate) async fn bind_paths(
                     .await
                     .map_err(|err| PreflightError::at(err, &placement.entry_path))?;
                 if let Some(id) = existing {
-                    job.blocking({
-                        let path = path.clone();
-                        let key = placement.path_key;
-                        move |_| {
-                            let db = open_plan(&path, true)?;
+                    db = job
+                        .blocking(move |_| {
                             db.execute(
                                 "UPDATE entries SET resolved_folder=?1 WHERE key=?2",
-                                params![id.as_str(), key],
+                                params![id.as_str(), placement.path_key],
                             )
                             .map_err(plan_error)?;
-                            Ok(())
-                        }
-                    })
-                    .await?;
+                            Ok(db)
+                        })
+                        .await?;
                 }
             }
             ordinal += 1;
-            if ordinal % MAX_BATCH_NOTES as u64 == 0 {
-                tokio::task::yield_now().await;
-                break;
-            }
         }
-        if ordinal > page {
-            job.blocking({
-                let path = path.clone();
-                move |_| sync_plan(&path)
-            })
-            .await?;
-            return Ok(page);
-        }
+        tokio::task::yield_now().await;
     }
+    job.blocking(move |_| {
+        db.close().map_err(|(_, error)| plan_error(error))?;
+        sync_plan(&path)
+    })
+    .await?;
+    Ok(entries)
 }
 
 pub(crate) fn validate_plan(
@@ -220,11 +229,9 @@ fn read_note(
     class: DocClass,
 ) -> Result<CreateNote, PortError> {
     let (carrier, digest): (String, Vec<u8>) = db
-        .query_row(
-            "SELECT carrier, final_digest FROM entries WHERE key=?1",
-            [&placement.path_key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        .prepare_cached("SELECT carrier, final_digest FROM entries WHERE key=?1")
+        .map_err(plan_error)?
+        .query_row([&placement.path_key], |row| Ok((row.get(0)?, row.get(1)?)))
         .map_err(plan_error)?;
     if notarium_syntax::content_digest(&carrier)
         .as_bytes()
@@ -239,6 +246,7 @@ fn read_note(
         slug: placement.slug.clone(),
         class,
         carrier,
+        folder_page: false,
     })
 }
 
@@ -268,22 +276,22 @@ fn placement(
     ordinal: u64,
 ) -> Result<Option<Placement>, PortError> {
     let row = db
-        .query_row(
+        .prepare_cached(
             "SELECT e.key, e.parent, e.slug, e.id, e.resolved_folder, e.class, e.path
          FROM plan_order p JOIN entries e ON e.key=p.key WHERE p.ordinal=?1",
-            [ordinal as i64],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?,
-                ))
-            },
         )
+        .map_err(plan_error)?
+        .query_row([ordinal as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })
         .optional()
         .map_err(plan_error)?;
     let Some((path_key, mut parent, slug, id, existing, class, entry_path)) = row else {
@@ -292,7 +300,7 @@ fn placement(
     let mut ancestors = Vec::new();
     let mut new_ancestors = false;
     let mut query = db
-        .prepare(
+        .prepare_cached(
             "SELECT parent, slug, id, resolved_folder FROM entries WHERE key=?1 AND class IS NULL",
         )
         .map_err(plan_error)?;

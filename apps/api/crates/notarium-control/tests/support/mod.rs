@@ -6,7 +6,7 @@ use notarium_core::{
     DomainError,
     auth::*,
     epoch::*,
-    error::{CommitEffect, OperationalFailure, PortError, RetryAdvice},
+    error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::*,
     model::*,
     ports::{control::*, *},
@@ -72,14 +72,15 @@ pub fn command(
         expected,
     }
 }
-pub struct Clock(pub AtomicI64);
+pub struct Clock(pub AtomicI64, pub AtomicUsize);
 impl Default for Clock {
     fn default() -> Self {
-        Self(AtomicI64::new(1_700_000_000_000))
+        Self(AtomicI64::new(1_700_000_000_000), AtomicUsize::new(0))
     }
 }
 impl ControlClock for Clock {
     fn now_ms(&self) -> Result<i64, PortError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         Ok(self.0.load(Ordering::SeqCst))
     }
 }
@@ -103,19 +104,50 @@ pub struct Catalog {
     pub fail_after_lifecycle: AtomicBool,
     pub create_gate: CallbackGate,
     pub abilities_gate: CallbackGate,
+    pub ability_tip_gate: CallbackGate,
+    pub pin_schedule_gate: CallbackGate,
     pub abilities_calls: AtomicUsize,
+    pub project_calls: AtomicUsize,
     pub space_read_fault: AtomicU8,
     pub space_reads: AtomicUsize,
     lifecycle_receipts:
         Mutex<BTreeMap<CommandKey, (ContentDigest, HistoryScope, SpaceLifecycle, CatalogSpace)>>,
     pub entries: Mutex<BTreeMap<SpaceId, (PrincipalId, String, CatalogSpace)>>,
     pub project_entries: Mutex<BTreeMap<(SpaceId, FolderId), ProjectInfo>>,
-    pub ability_entries: Mutex<Vec<AbilityDescriptor>>,
+    pub ability_entries: Mutex<Vec<AbilitySummary>>,
     pub note_entries: Mutex<BTreeMap<(SpaceId, NoteId), CatalogNote>>,
     pub folder_entries: Mutex<BTreeMap<(SpaceId, FolderId), CatalogFolder>>,
+    pub pin_deadline: Mutex<Option<std::time::Instant>>,
     pub memory_calls: AtomicUsize,
 }
+struct TestSchedulePin {
+    history: HistoryScope,
+    summaries: Vec<AbilitySummary>,
+    deadline: Option<std::time::Instant>,
+}
+impl ScheduleAbilityLease for TestSchedulePin {
+    fn history(&self) -> &HistoryScope {
+        &self.history
+    }
+    fn abilities(&self) -> &[AbilitySummary] {
+        &self.summaries
+    }
+    fn pin_deadline(&self) -> Option<std::time::Instant> {
+        self.deadline
+    }
+    fn close(&mut self) -> PortFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 impl ControlCatalogPort for Catalog {
+    fn disclosure(
+        &self,
+        _: AccountContext,
+        _: CatalogDisclosure,
+    ) -> PortFuture<'_, notarium_core::classes::CanonicalMetadataContent> {
+        Box::pin(async { Err(DomainError::ResourceNotFound.into()) })
+    }
     fn space(&self, _: CallBudget, id: SpaceId) -> PortFuture<'_, CatalogSpace> {
         Box::pin(async move {
             self.space_reads.fetch_add(1, Ordering::SeqCst);
@@ -145,6 +177,9 @@ impl ControlCatalogPort for Catalog {
             Ok(result)
         })
     }
+    fn agent_run_has_head(&self, _: CallBudget, _: SpaceId, _: AgentRunId) -> PortFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
     fn ensure_space(
         &self,
         _: CallBudget,
@@ -152,6 +187,7 @@ impl ControlCatalogPort for Catalog {
     ) -> PortFuture<'_, CatalogSpace> {
         Box::pin(async move {
             let space = CatalogSpace {
+                slug: request.space.id.to_string(),
                 space: Space {
                     id: request.space.id.clone(),
                     kind: request.space.kind,
@@ -220,6 +256,7 @@ impl ControlCatalogPort for Catalog {
     }
     fn project(&self, ctx: SpaceContext, project: FolderRef) -> PortFuture<'_, ProjectInfo> {
         Box::pin(async move {
+            self.project_calls.fetch_add(1, Ordering::SeqCst);
             if project.space_id != ctx.scope().space_id {
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -234,9 +271,10 @@ impl ControlCatalogPort for Catalog {
             ctx.auth().can_view_resource(&ResourceFacts {
                 space: space.space,
                 class: notarium_core::classes::DocClass::UserDoc,
+                project: Some(project.folder_id.clone()),
                 ancestor_folders: vec![project.folder_id.clone()],
                 folder_write_locked: false,
-                ability_package: None,
+                note: None,
             })?;
             self.project_entries
                 .lock()
@@ -246,71 +284,173 @@ impl ControlCatalogPort for Catalog {
                 .ok_or(DomainError::ResourceNotFound.into())
         })
     }
-    fn abilities(
+    fn project_by_slug(&self, ctx: SpaceContext, slug: String) -> PortFuture<'_, ProjectInfo> {
+        Box::pin(async move {
+            let project = self
+                .project_entries
+                .lock()
+                .unwrap()
+                .values()
+                .find(|entry| {
+                    entry.folder.space_id == ctx.scope().space_id
+                        && entry.project_slug.eq_ignore_ascii_case(&slug)
+                })
+                .map(|entry| entry.folder.clone())
+                .ok_or(DomainError::ResourceNotFound)?;
+            self.project(ctx, project).await
+        })
+    }
+    fn list_space_abilities(
         &self,
-        _: AccountContext,
-        query: AbilityQuery,
-    ) -> PortFuture<'_, ControlPage<AbilityDescriptor>> {
+        ctx: SpaceContext,
+        project: Option<FolderId>,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
         Box::pin(async move {
             self.abilities_calls.fetch_add(1, Ordering::SeqCst);
             if self.abilities_gate.enabled.load(Ordering::SeqCst) {
                 self.abilities_gate.entered.add_permits(1);
                 let _ = self.abilities_gate.release.acquire().await.unwrap();
             }
-            let offset = query
-                .page
-                .continuation()
-                .map(|v| v.parse::<usize>().unwrap())
-                .unwrap_or(0);
-            let values: Vec<_> = self
-                .ability_entries
-                .lock()
-                .unwrap()
+            let space_id = ctx.scope().space_id.clone();
+            let entries = self.ability_entries.lock().unwrap();
+            let mut latest_indices = std::collections::BTreeMap::new();
+            for (idx, value) in entries.iter().enumerate() {
+                let key = serde_json::to_string(&value.reference.identity).unwrap();
+                latest_indices.insert(key, idx);
+            }
+            let tip_set: std::collections::BTreeSet<usize> = latest_indices.into_values().collect();
+            let out = entries
                 .iter()
-                .filter(|value| {
-                    query.kind.is_none_or(|kind| value.kind == kind)
-                        && query.name.as_ref().is_none_or(|name| value.name == *name)
+                .enumerate()
+                .filter(|(idx, value)| {
+                    if !tip_set.contains(idx) {
+                        return false;
+                    }
+                    match &value.reference.identity {
+                        AbilityIdentity::Note { note } if note.space_id == space_id => {
+                            match &value.reference.scope {
+                                AbilityScope::Instance | AbilityScope::Space(_) => true,
+                                AbilityScope::Project(folder) => {
+                                    project.as_ref() == Some(&folder.folder_id)
+                                }
+                                AbilityScope::System => false,
+                            }
+                        }
+                        _ => false,
+                    }
                 })
-                .cloned()
+                .map(|(_, value)| value.clone())
                 .collect();
-            let end = offset
-                .saturating_add(usize::from(query.page.limit()))
-                .min(values.len());
-            Ok(ControlPage {
-                items: values.get(offset..end).unwrap_or_default().to_vec(),
-                continuation: (end < values.len()).then(|| end.to_string()),
-            })
+            Ok(out)
         })
     }
-    fn ability(
-        &self,
-        _: AccountContext,
-        reference: AbilityRef,
-    ) -> PortFuture<'_, AbilityDescriptor> {
-        Box::pin(async move {
-            self.ability_entries
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|value| value.reference == reference)
-                .cloned()
-                .ok_or(DomainError::ResourceNotFound.into())
-        })
-    }
-    fn current_ability(
+    fn ability_summary(
         &self,
         _: AccountContext,
         identity: AbilityIdentity,
-    ) -> PortFuture<'_, AbilityDescriptor> {
+    ) -> PortFuture<'_, AbilitySummary> {
         Box::pin(async move {
+            if self.ability_tip_gate.enabled.swap(false, Ordering::SeqCst) {
+                self.ability_tip_gate.entered.add_permits(1);
+                self.ability_tip_gate
+                    .release
+                    .acquire()
+                    .await
+                    .unwrap()
+                    .forget();
+            }
             self.ability_entries
                 .lock()
                 .unwrap()
                 .iter()
                 .rev()
-                .find(|value| value.reference.identity() == identity)
+                .find(|value| value.reference.identity == identity)
                 .cloned()
                 .ok_or(DomainError::ResourceNotFound.into())
+        })
+    }
+    fn pin_schedule_abilities_checked(
+        &self,
+        ctx: AccountContext,
+        refs: Vec<AbilityRef>,
+        muted: std::collections::BTreeSet<AbilityIdentity>,
+    ) -> PortFuture<'_, notarium_core::ports::ScheduleAbilityPin> {
+        Box::pin(async move {
+            if self.pin_schedule_gate.enabled.swap(false, Ordering::SeqCst) {
+                self.pin_schedule_gate.entered.add_permits(1);
+                self.pin_schedule_gate
+                    .release
+                    .acquire()
+                    .await
+                    .unwrap()
+                    .forget();
+            }
+            let (space, grant) = ctx
+                .auth()
+                .spaces()
+                .iter()
+                .find(|(id, _)| !ctx.auth().is_instance_space(id))
+                .ok_or(DomainError::ResourceNotFound)?;
+            let facts = self.space(ctx.budget.clone(), space.clone()).await?;
+            let mut mismatched = refs
+                .iter()
+                .any(|reference| muted.contains(&reference.identity));
+            let mut project_unavailable = false;
+            if let Some(folder_id) = &grant.project_root {
+                match self
+                    .project(
+                        SpaceContext::new(
+                            ctx.auth().clone(),
+                            facts.history.clone(),
+                            ctx.budget.clone(),
+                        )?,
+                        FolderRef {
+                            space_id: space.clone(),
+                            folder_id: folder_id.clone(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                        project_unavailable = true;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            let entries = self.ability_entries.lock().unwrap();
+            let mut summaries = Vec::with_capacity(refs.len());
+            if !mismatched && !project_unavailable {
+                for reference in refs {
+                    let Some(summary) = entries
+                        .iter()
+                        .rev()
+                        .find(|entry| entry.reference.identity == reference.identity)
+                        .filter(|entry| entry.reference == reference)
+                    else {
+                        mismatched = true;
+                        break;
+                    };
+                    summaries.push(summary.clone());
+                }
+            }
+            let deadline = *self.pin_deadline.lock().unwrap();
+            let lease = Box::new(TestSchedulePin {
+                history: facts.history,
+                summaries: if mismatched || project_unavailable {
+                    Vec::new()
+                } else {
+                    summaries
+                },
+                deadline,
+            }) as Box<dyn ScheduleAbilityLease>;
+            if project_unavailable {
+                Ok(notarium_core::ports::ScheduleAbilityPin::ProjectUnavailable(lease))
+            } else if mismatched {
+                Ok(notarium_core::ports::ScheduleAbilityPin::Mismatched(lease))
+            } else {
+                Ok(notarium_core::ports::ScheduleAbilityPin::Ready(lease))
+            }
         })
     }
     fn note(&self, ctx: AccountContext, note: NoteRef) -> PortFuture<'_, CatalogNote> {
@@ -324,6 +464,42 @@ impl ControlCatalogPort for Catalog {
                 .ok_or(DomainError::ResourceNotFound)?;
             ctx.auth().can_view_resource(&value.facts)?;
             Ok(value)
+        })
+    }
+    fn visible_notes_batch(
+        &self,
+        ctx: AccountContext,
+        notes: Vec<NoteRef>,
+    ) -> PortFuture<'_, std::collections::BTreeSet<NoteRef>> {
+        Box::pin(async move {
+            // Mirror the production catalog's visibility request limit.
+            if notes.len() > MAX_CATALOG_VISIBILITY_BATCH {
+                return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+            }
+            let entries = self.note_entries.lock().unwrap();
+            let mut out = std::collections::BTreeSet::new();
+            for note in notes {
+                if let Some(value) = entries.get(&(note.space_id.clone(), note.note_id.clone()))
+                    && value.lifecycle == Lifecycle::Active
+                    && ctx.auth().can_view_resource(&value.facts).is_ok()
+                {
+                    out.insert(note);
+                }
+            }
+            Ok(out)
+        })
+    }
+    fn locate_note(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, CatalogNote> {
+        Box::pin(async move {
+            let entries = self.note_entries.lock().unwrap();
+            for space_id in ctx.auth().spaces().keys() {
+                if let Some(value) = entries.get(&(space_id.clone(), note.clone()))
+                    && ctx.auth().can_view_resource(&value.facts).is_ok()
+                {
+                    return Ok(value.clone());
+                }
+            }
+            Err(DomainError::ResourceNotFound.into())
         })
     }
     fn folder(&self, ctx: AccountContext, folder: FolderRef) -> PortFuture<'_, CatalogFolder> {
@@ -341,6 +517,83 @@ impl ControlCatalogPort for Catalog {
                 &value.ancestor_folders,
             )?;
             Ok(value)
+        })
+    }
+    fn visible_folders_batch(
+        &self,
+        ctx: AccountContext,
+        folders: Vec<FolderRef>,
+    ) -> PortFuture<'_, std::collections::BTreeSet<FolderRef>> {
+        Box::pin(async move {
+            let entries = self.folder_entries.lock().unwrap();
+            let mut out = std::collections::BTreeSet::new();
+            for folder in folders {
+                if let Some(value) =
+                    entries.get(&(folder.space_id.clone(), folder.folder_id.clone()))
+                    && value.lifecycle == Lifecycle::Active
+                    && ctx
+                        .auth()
+                        .can_view_folder(
+                            &value.space,
+                            &value.reference.folder_id,
+                            &value.ancestor_folders,
+                        )
+                        .is_ok()
+                {
+                    out.insert(folder);
+                }
+            }
+            Ok(out)
+        })
+    }
+    fn authorize_folder_subtree_write(
+        &self,
+        ctx: SpaceContext,
+        folder: FolderId,
+        _expected: RevisionId,
+    ) -> PortFuture<'_, ()> {
+        Box::pin(async move {
+            let reference = FolderRef {
+                space_id: ctx.scope().space_id.clone(),
+                folder_id: folder,
+            };
+            let value = self
+                .folder_entries
+                .lock()
+                .unwrap()
+                .get(&(reference.space_id.clone(), reference.folder_id.clone()))
+                .cloned()
+                .ok_or(DomainError::ResourceNotFound)?;
+            if value.lifecycle != Lifecycle::Active {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let grant = ctx
+                .auth()
+                .spaces()
+                .get(&ctx.scope().space_id)
+                .ok_or(DomainError::ResourceNotFound)?;
+            let class = grant
+                .write_classes
+                .iter()
+                .copied()
+                .find(|class| {
+                    !matches!(
+                        class,
+                        notarium_core::classes::DocClass::AgentMemory
+                            | notarium_core::classes::DocClass::Skill
+                    ) && grant.read_classes.contains(class)
+                })
+                .ok_or(DomainError::SpaceReadOnly)?;
+            let resource = ResourceFacts {
+                space: value.space,
+                class,
+                project: None,
+                ancestor_folders: value.ancestor_folders,
+                folder_write_locked: value.write_locked,
+                note: None,
+            };
+            ctx.auth().authorize_direct_write(&resource, &resource)?;
+            Ok(())
         })
     }
     fn change_lifecycle(
@@ -378,6 +631,14 @@ impl ControlCatalogPort for Catalog {
             }
             Ok(result)
         })
+    }
+    fn inspect_memory_target(
+        &self,
+        _: AccountContext,
+        _: MemoryTarget,
+        _: String,
+    ) -> PortFuture<'_, MemoryTargetSnapshot> {
+        Box::pin(async { Err(DomainError::ResourceNotFound.into()) })
     }
     fn resolve_or_ensure_memory_target(
         &self,
@@ -417,9 +678,10 @@ impl ControlCatalogPort for Catalog {
             let facts = ResourceFacts {
                 space: space.clone(),
                 class: notarium_core::classes::DocClass::AgentMemory,
+                project: None,
                 ancestor_folders: ancestors,
                 folder_write_locked: false,
-                ability_package: None,
+                note: None,
             };
             ctx.auth().authorize_direct_write(&facts, &facts)?;
             let digest = blake3::hash(format!("{target:?}:{category}").as_bytes());
@@ -444,7 +706,7 @@ impl ControlCatalogPort for Catalog {
     }
 }
 pub struct Revoker {
-    provider_registry: Arc<Mutex<ProviderRegistry>>,
+    registry: notarium_control::CancellationRegistry,
     pub fail: AtomicBool,
     pub gate: AtomicBool,
     pub entered: tokio::sync::Semaphore,
@@ -454,7 +716,7 @@ pub struct Revoker {
 impl Default for Revoker {
     fn default() -> Self {
         Self {
-            provider_registry: Arc::new(Mutex::new(ProviderRegistry::default())),
+            registry: notarium_control::CancellationRegistry::new(),
             fail: AtomicBool::new(false),
             gate: AtomicBool::new(false),
             entered: tokio::sync::Semaphore::new(0),
@@ -464,122 +726,27 @@ impl Default for Revoker {
     }
 }
 impl SessionRevocationPort for Revoker {
-    fn fence_inactive_provider(
+    fn register(
         &self,
         ctx: MaintenanceContext,
-        call: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        Box::pin(async move {
-            ctx.authority.require(ServicePurpose::Revocation)?;
-            let keys = selector_keys(vec![RevocationSelector::ProviderCall(call)]);
-            let mut registry = self.provider_registry.lock().unwrap();
-            if registry
-                .calls
-                .values()
-                .any(|(other, _)| overlaps(&keys, other))
-                || registry.fences.values().any(|other| overlaps(&keys, other))
-            {
-                return Ok(None);
-            }
-            let id = registry.next;
-            registry.next += 1;
-            registry.fences.insert(id, keys);
-            Ok(Some(Box::new(ProviderRegistryLease {
-                registry: self.provider_registry.clone(),
-                id,
-                fence: true,
-                cancellation: Cancellation::default(),
-            }) as Box<dyn RevocationLease>))
-        })
-    }
-    fn register_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
+        selectors: Vec<VersionedSelector>,
         cancellation: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        Box::pin(async move {
-            ctx.authority.require(ServicePurpose::Revocation)?;
-            let keys = selector_keys(selectors);
-            loop {
-                {
-                    let mut registry = self.provider_registry.lock().unwrap();
-                    if !registry.fences.values().any(|other| overlaps(&keys, other)) {
-                        let id = registry.next;
-                        registry.next += 1;
-                        registry.calls.insert(id, (keys, cancellation.clone()));
-                        return Ok(Box::new(ProviderRegistryLease {
-                            registry: self.provider_registry.clone(),
-                            id,
-                            fence: false,
-                            cancellation,
-                        }) as Box<dyn RevocationLease>);
-                    }
-                }
-                if ctx.budget.cancellation.is_cancelled() || cancellation.is_cancelled() {
-                    return Err(DomainError::AccessDenied.into());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-        })
+        self.registry.register(ctx, selectors, cancellation)
     }
-    fn fence_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        Box::pin(async move {
-            ctx.authority.require(ServicePurpose::Revocation)?;
-            let keys = selector_keys(selectors);
-            let lease = {
-                let mut registry = self.provider_registry.lock().unwrap();
-                let id = registry.next;
-                registry.next += 1;
-                registry.fences.insert(id, keys.clone());
-                for (other, cancellation) in registry.calls.values() {
-                    if overlaps(&keys, other) {
-                        cancellation.cancel();
-                    }
-                }
-                ProviderRegistryLease {
-                    registry: self.provider_registry.clone(),
-                    id,
-                    fence: true,
-                    cancellation: Cancellation::default(),
-                }
-            };
-            loop {
-                {
-                    let registry = self.provider_registry.lock().unwrap();
-                    let older = registry
-                        .fences
-                        .iter()
-                        .any(|(id, other)| *id < lease.id && overlaps(&keys, other));
-                    if !older
-                        && !registry
-                            .calls
-                            .values()
-                            .any(|(other, _)| overlaps(&keys, other))
-                    {
-                        return Ok(Box::new(lease) as Box<dyn RevocationLease>);
-                    }
-                }
-                if ctx.budget.cancellation.is_cancelled() {
-                    return Err(DomainError::AccessDenied.into());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-        })
+    fn is_active(&self, selector: &RevocationSelector) -> bool {
+        self.registry.is_active(selector)
     }
     fn revoke(
         &self,
         ctx: MaintenanceContext,
-        _: RevocationSelector,
-        _: RevocationReason,
+        selector: RevocationSelector,
+        authority_version: AuthorityVersion,
+        reason: RevocationReason,
     ) -> PortFuture<'_, ()> {
         Box::pin(async move {
             ctx.authority.require(ServicePurpose::Revocation)?;
-            self.calls.lock().unwrap().push(ctx.budget.request);
+            self.calls.lock().unwrap().push(ctx.budget.request.clone());
             self.entered.add_permits(1);
             if self.fail.load(Ordering::SeqCst) {
                 return Err(DomainError::AccessDenied.into());
@@ -587,48 +754,13 @@ impl SessionRevocationPort for Revoker {
             if self.gate.load(Ordering::SeqCst) {
                 self.release.acquire().await.unwrap().forget();
             }
-            Ok(())
+            self.registry
+                .revoke(ctx, selector, authority_version, reason)
+                .await
         })
     }
-}
-#[derive(Default)]
-struct ProviderRegistry {
-    next: u64,
-    calls: std::collections::BTreeMap<u64, (Vec<String>, Cancellation)>,
-    fences: std::collections::BTreeMap<u64, Vec<String>>,
-}
-fn selector_keys(selectors: Vec<RevocationSelector>) -> Vec<String> {
-    selectors
-        .into_iter()
-        .map(|selector| serde_json::to_string(&selector).unwrap())
-        .collect()
-}
-fn overlaps(left: &[String], right: &[String]) -> bool {
-    left.iter().any(|key| right.contains(key))
-}
-struct ProviderRegistryLease {
-    registry: Arc<Mutex<ProviderRegistry>>,
-    id: u64,
-    fence: bool,
-    cancellation: Cancellation,
-}
-impl RevocationLease for ProviderRegistryLease {
-    fn check(&self) -> Result<(), PortError> {
-        if self.cancellation.is_cancelled() {
-            Err(DomainError::AccessDenied.into())
-        } else {
-            Ok(())
-        }
-    }
-}
-impl Drop for ProviderRegistryLease {
-    fn drop(&mut self) {
-        let mut registry = self.registry.lock().unwrap();
-        if self.fence {
-            registry.fences.remove(&self.id);
-        } else {
-            registry.calls.remove(&self.id);
-        }
+    fn subscribe(&self, subscriber: Arc<dyn RevocationSubscriber>) {
+        self.registry.subscribe(subscriber);
     }
 }
 pub enum Observer {
@@ -656,6 +788,43 @@ impl Observer {
             }
         }
     }
+    #[allow(
+        dead_code,
+        reason = "Used by the integrated Canonical revocation fixture"
+    )]
+    pub async fn seed_session(
+        &mut self,
+        account: &PrincipalId,
+        id: &AuthSessionId,
+        token: &notarium_control::auth::token::MintedToken,
+        now: i64,
+    ) {
+        let sql = "INSERT INTO sessions(session_id,token_hash,user_id,created_at,expires_at,last_used_at,auth_version)
+            SELECT $1,$2,user_id,$3,$4,$3,auth_version FROM users WHERE user_id=$5";
+        let query = sqlx::query(sql)
+            .bind(id.as_str())
+            .bind(token.digest.as_slice())
+            .bind(now)
+            .bind(now + 3_600_000)
+            .bind(account.as_str());
+        match self {
+            Self::Sqlite(conn) => {
+                query.execute(conn).await.unwrap();
+            }
+            Self::Postgres(conn) => {
+                sqlx::query(sql)
+                    .bind(id.as_str())
+                    .bind(token.digest.as_slice())
+                    .bind(now)
+                    .bind(now + 3_600_000)
+                    .bind(account.as_str())
+                    .execute(conn)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
     pub async fn seed_oauth_access(
         &mut self,
         account: &PrincipalId,
@@ -823,6 +992,55 @@ impl Fixture {
             .await?,
         ))
     }
+    /// Leave the catalog committed and the admission awaiting its receipt.
+    #[allow(
+        dead_code,
+        reason = "only context and provider tests interrupt activation"
+    )]
+    pub async fn interrupt_personal_activation(
+        &mut self,
+        service: &ControlService,
+        account: &AccountContext,
+    ) -> (SpaceContext, SpaceLifecycleChange) {
+        let personal = service
+            .list_spaces(account.clone(), ControlPageRequest::new(10, None).unwrap())
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|item| item.space.kind == SpaceKind::Personal)
+            .unwrap();
+        let ctx = SpaceContext::new(account.auth().clone(), personal.history, budget()).unwrap();
+        let id = personal.space.id.as_str();
+        let sql = "SELECT revision FROM space_admission WHERE space_id=$1";
+        let revision: i64 = match &mut self.observer {
+            Observer::Sqlite(c) => sqlx::query_scalar(sql).bind(id).fetch_one(c).await.unwrap(),
+            Observer::Postgres(c) => sqlx::query_scalar(sql).bind(id).fetch_one(c).await.unwrap(),
+        };
+        let request = SpaceLifecycleChange {
+            command: CommandKey::from_bytes([254; 16]),
+            lifecycle: SpaceLifecycle::Active,
+            expected: ControlRevision::new(revision as u64).unwrap(),
+        };
+        self.catalog
+            .fail_after_lifecycle
+            .store(true, Ordering::SeqCst);
+        let result = service
+            .change_space_lifecycle(ctx.clone(), request.clone())
+            .await;
+        self.catalog
+            .fail_after_lifecycle
+            .store(false, Ordering::SeqCst);
+        assert!(result.is_err());
+        assert_eq!(
+            self.observer
+                .count("SELECT COUNT(*) FROM space_admission WHERE state='closing'")
+                .await,
+            1
+        );
+        (ctx, request)
+    }
+
     pub async fn close(mut self) {
         self.store.close().await;
         self.observer.close().await;

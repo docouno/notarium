@@ -146,14 +146,12 @@ export_recipe_shas
 
 docker image inspect "$PG_IMAGE" >/dev/null 2>&1 || \
   fail "missing fixture image '$PG_IMAGE'; run 'make setup app=api' first"
-if [ "$projection_benchmark" = 0 ]; then
-  # A forced rebuild can retag the same recipe while this run waits for the lock.
-  NOTARIUM_MINIO_FIXTURE_IMAGE=$(fixture_image_id "$MINIO_IMAGE" "$NOTARIUM_MINIO_RECIPE_SHA256") || \
-    fail "missing or stale fixture image '$MINIO_IMAGE'; run 'make setup app=api' first"
-  NOTARIUM_BRIDGE_FIXTURE_IMAGE=$(fixture_image_id "$BRIDGE_IMAGE" "$NOTARIUM_BRIDGE_RECIPE_SHA256") || \
-    fail "missing or stale fixture image '$BRIDGE_IMAGE'; run 'make setup app=api' first"
-  export NOTARIUM_MINIO_FIXTURE_IMAGE NOTARIUM_BRIDGE_FIXTURE_IMAGE
-fi
+# A forced rebuild can retag the same recipe while this run waits for the lock.
+NOTARIUM_MINIO_FIXTURE_IMAGE=$(fixture_image_id "$MINIO_IMAGE" "$NOTARIUM_MINIO_RECIPE_SHA256") || \
+  fail "missing or stale fixture image '$MINIO_IMAGE'; run 'make setup app=api' first"
+NOTARIUM_BRIDGE_FIXTURE_IMAGE=$(fixture_image_id "$BRIDGE_IMAGE" "$NOTARIUM_BRIDGE_RECIPE_SHA256") || \
+  fail "missing or stale fixture image '$BRIDGE_IMAGE'; run 'make setup app=api' first"
+export NOTARIUM_MINIO_FIXTURE_IMAGE NOTARIUM_BRIDGE_FIXTURE_IMAGE
 
 mkdir -p -- "$FIXTURES_BASE"
 # The manifest and stale-run sweep belong to one checkout. Keep ownership
@@ -242,11 +240,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [ "$projection_benchmark" = 1 ]; then
-  docker compose --progress plain -f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT" up -d --pull never --no-build postgres </dev/null
-else
-  docker compose --progress plain -f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT" up -d --pull never --no-build </dev/null
-fi
+docker compose --progress plain -f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT" up -d --pull never --no-build </dev/null
 
 # Wait for PostgreSQL 16 UDS readiness (bounded 30s).
 pg_ready=0
@@ -282,24 +276,22 @@ PG_FIXTURE
 fi
 
 # Wait for MinIO Community Edition + UDS bridge readiness (bounded 30s).
-if [ "$projection_benchmark" = 0 ]; then
-  s3_ready=0
-  attempt=0
-  while [ "$attempt" -lt 150 ]; do
-    if [ -S "$RUN_DIR/s3sock/s3.sock" ] && \
-       docker compose -f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT" exec -T s3-bridge \
-         /usr/local/bin/uds-tcp-bridge probe-http /s3sock/s3.sock /minio/health/live >/dev/null 2>&1; then
-      s3_ready=1
-      break
-    fi
-    attempt=$((attempt + 1))
-    sleep 0.2
-  done
-  [ "$s3_ready" = 1 ] || {
-    docker compose -f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT" logs >&2 || true
-    fail "MinIO CE UDS fixture failed readiness within 30s"
-  }
-fi
+s3_ready=0
+attempt=0
+while [ "$attempt" -lt 150 ]; do
+  if [ -S "$RUN_DIR/s3sock/s3.sock" ] && \
+     docker compose -f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT" exec -T s3-bridge \
+       /usr/local/bin/uds-tcp-bridge probe-http /s3sock/s3.sock /minio/health/live >/dev/null 2>&1; then
+    s3_ready=1
+    break
+  fi
+  attempt=$((attempt + 1))
+  sleep 0.2
+done
+[ "$s3_ready" = 1 ] || {
+  docker compose -f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT" logs >&2 || true
+  fail "MinIO CE UDS fixture failed readiness within 30s"
+}
 
 TMP_MANIFEST="$RUN_DIR/current.json.tmp"
 cat >"$TMP_MANIFEST" <<EOF

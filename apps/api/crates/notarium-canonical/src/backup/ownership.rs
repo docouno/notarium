@@ -9,7 +9,7 @@ use std::{
 use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
-    ids::{ArtifactId, BackupId, ContentDigest, RequestId},
+    ids::{ArtifactId, BackupId, ContentDigest},
     ports::{CallBudget, Cancellation},
 };
 use sqlx::{PgConnection, Row};
@@ -18,8 +18,8 @@ use super::{
     BACKUP_CLEANUP_GRACE, BackendConn, BackupArtifactEncoding, CanonicalInner, CanonicalStore,
     SqlDriverState, cancelled_not_committed, create_private_tmp_file, deadline_not_committed,
     fsync_parent_dir, internal_not_committed, mint_artifact_id, open_backup_connection,
-    register_cleanup_task, remove_tmp_artifacts, resolve_spool_dir, rollback_backup_connection,
-    unavailable_retryable,
+    remove_tmp_artifacts, resolve_spool_dir, rollback_backup_connection,
+    spawn_cleanup_task_unless_closed, unavailable_retryable,
 };
 
 const HOLD_LOCK_SQL: &str = "SELECT pg_try_advisory_lock(hashtextextended(current_schema() || ':' || $1, 7311230)), set_config('application_name', $2, false), pg_backend_pid(), set_config('statement_timeout', $3, false)";
@@ -168,7 +168,7 @@ impl HoldOwnership {
     where
         F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
     {
-        store.ensure_open()?;
+        store.ensure_not_terminating()?;
         let _gate = budget
             .admit(store.inner.writer()?.acquire_commit_read_guard())
             .await?;
@@ -177,15 +177,11 @@ impl HoldOwnership {
                 unreachable!("local hold on PostgreSQL")
             };
             let mut guard = budget.admit(writer.lock()).await?;
-            let pair = guard.as_mut().ok_or_else(hold_connection_closed)?;
-            store
-                .inner
-                .drain_pending_sqlite_commit_if_needed(pair)
-                .await?;
+            let conn = guard.as_mut().ok_or_else(hold_connection_closed)?;
             // Once SQLite admits BEGIN the writer owns the transaction through
             // rollback or COMMIT. Only the reversible waits above may be abandoned.
             return store
-                .write_sqlite_transaction(&mut pair.sqlx_conn, op, || budget.check())
+                .write_sqlite_transaction(conn, op, || budget.check())
                 .await;
         };
         let conn = connection.as_mut().ok_or_else(hold_connection_closed)?;
@@ -309,11 +305,11 @@ pub(super) async fn recover_holds(store: &CanonicalStore) -> Result<(), PortErro
 
 pub(super) async fn reap_abandoned_holds(
     store: &CanonicalStore,
-    budget: &notarium_core::ports::CallBudget,
+    budget: &CallBudget,
     after: String,
 ) -> Result<Option<String>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(budget, "reap_archive_holds");
-    store.with_auxiliary_command(Some((budget, deadline)), Ok, move |tx| {
+    store.with_cleanup_tx(budget, deadline, move |tx| {
         Box::pin(async move {
             let BackendConn::Postgres(conn) = tx else {
                 return Ok(None);
@@ -524,16 +520,13 @@ impl Drop for ArtifactLease {
             return;
         }
         if let Some(lock) = self.lock.take() {
-            let rt = &self.store.inner.backup_executor;
             let store = self.store.clone();
             let dir = self.directory.clone();
             let id = self.id.clone();
-            register_cleanup_task(
-                &self.store.inner,
-                rt.spawn(async move {
-                    let _ = reconcile(&store, &dir, &id, lock).await;
-                }),
-            );
+            // After shutdown the durable marker transfers cleanup to startup.
+            let _ = spawn_cleanup_task_unless_closed(&self.store.inner, async move {
+                let _ = reconcile(&store, &dir, &id, lock).await;
+            });
         }
     }
 }
@@ -545,16 +538,16 @@ async fn reconcile(
     _lock: File,
 ) -> Result<(), PortError> {
     let lookup = id.clone();
-    // Use a fresh PostgreSQL snapshot after the fence. An unresolved COMMIT
-    // can still publish the pointer after the publishing client disconnects.
-    let ready: Option<String> = store.with_read_tx_budget_pg_local_sql(
-        None,
-        Some("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"),
-        |tx| Box::pin(async move {
+    let ready: Option<String> = store.with_read_tx_during_shutdown(|tx| Box::pin(async move {
         match tx {
             BackendConn::Sqlite(conn) => sqlx::query_scalar("SELECT artifact_rel_path FROM backup_artifacts WHERE artifact_id = ? AND state = 'ready'")
                 .bind(lookup.as_str()).fetch_optional(&mut **conn).await.map_err(|e|internal_not_committed("recover_sqlite_artifact", e.to_string())),
             BackendConn::Postgres(conn) => {
+                // See a COMMIT that finished while the publisher lost its socket.
+                // The lookup must take a fresh snapshot after the advisory fence.
+                sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    .execute(&mut **conn).await
+                    .map_err(|e|crate::runtime::pg_read_error("recover_pg_isolation", e))?;
                 fence_artifact_publication(conn, &lookup).await?;
                 sqlx::query_scalar("SELECT artifact_rel_path FROM backup_artifacts WHERE artifact_id = $1 AND state = 'ready'")
                     .bind(lookup.as_str()).fetch_optional(&mut **conn).await.map_err(|e|crate::runtime::pg_read_error("recover_pg_artifact", e))
@@ -563,27 +556,30 @@ async fn reconcile(
     })).await?;
     let mut keep = false;
     if let Some(key) = ready {
-        let (volume, filename) = key
-            .split_once('/')
-            .map_or((None, key.as_str()), |(volume, name)| (Some(volume), name));
+        let (volume, filename) = split_artifact_key(&key)?;
         let matches_file = [
             BackupArtifactEncoding::SqliteSnapshotV1,
             BackupArtifactEncoding::PostgresSpoolV1,
         ]
         .into_iter()
         .any(|kind| filename == format!("{}.{}", id.as_str(), kind.extension()));
-        if matches_file {
-            if let Some(volume) = volume {
-                if volume == namespace(dir)?.as_str() {
-                    let offer = dir.join(format!("{}.unclaimed", id.as_str()));
-                    if offer.try_exists().map_err(fs_error)? {
-                        forget_unclaimed_artifact(store, id.clone(), key).await?;
-                    } else {
-                        keep = true;
-                    }
-                }
+        if matches_file && volume == namespace(dir)? {
+            let offer = dir.join(format!("{}.unclaimed", id.as_str()));
+            if offer.try_exists().map_err(fs_error)? {
+                // A late COMMIT is safe to reconcile on the next startup. Keep
+                // the pending marker and the file until deletion is confirmed.
+                tokio::time::timeout(
+                    BACKUP_CLEANUP_GRACE,
+                    forget_unclaimed_artifact(store, id.clone(), key),
+                )
+                .await
+                .map_err(|_| {
+                    crate::codec::unknown_commit_outcome(
+                        "forget_unclaimed_backup",
+                        "timed out deleting an unclaimed artifact",
+                    )
+                })??;
             } else {
-                // Legacy registry entries have no spool volume in the key.
                 keep = true;
             }
         }
@@ -596,14 +592,7 @@ async fn forget_unclaimed_artifact(
     id: ArtifactId,
     key: String,
 ) -> Result<(), PortError> {
-    let budget = CallBudget {
-        request: RequestId::from_bytes(crate::codec::ordered_id_16()?),
-        cancellation: Cancellation::default(),
-        remaining: BACKUP_CLEANUP_GRACE,
-    };
-    let deadline =
-        crate::domain::common::CommandDeadline::start(&budget, "forget_unclaimed_backup");
-    store.with_auxiliary_command(Some((&budget, deadline)), Ok, |tx| Box::pin(async move {
+    store.with_write_tx_for_space_during_shutdown(None, |tx| Box::pin(async move {
         let delete = "DELETE FROM backup_artifacts WHERE artifact_id = $1 AND artifact_rel_path = $2";
         let result = match tx {
             BackendConn::Sqlite(conn) => sqlx::query(delete)
@@ -670,6 +659,13 @@ pub(super) async fn recover_directory(store: &CanonicalStore, dir: &Path) -> Res
     Ok(())
 }
 
+fn split_artifact_key(key: &str) -> Result<(ArtifactId, &str), PortError> {
+    let (volume, filename) = key
+        .split_once('/')
+        .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?;
+    Ok((ArtifactId::parse_v1(volume)?, filename))
+}
+
 pub(super) fn locate(
     store: &CanonicalStore,
     id: &ArtifactId,
@@ -678,9 +674,7 @@ pub(super) fn locate(
     size: u64,
     digest: ContentDigest,
 ) -> Result<PathBuf, PortError> {
-    let (expected_namespace, filename) = key
-        .split_once('/')
-        .map_or((None, key), |(ns, name)| (Some(ns), name));
+    let (expected_namespace, filename) = split_artifact_key(key)?;
     if filename != format!("{}.{}", id.as_str(), encoding.extension()) {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
@@ -697,9 +691,7 @@ pub(super) fn locate(
         if !path.try_exists().map_err(fs_error)? {
             continue;
         }
-        if let Some(expected) = expected_namespace
-            && expected != namespace(&root)?.as_str()
-        {
+        if expected_namespace != namespace(&root)? {
             continue;
         }
         if !path.symlink_metadata().map_err(fs_error)?.is_file() {

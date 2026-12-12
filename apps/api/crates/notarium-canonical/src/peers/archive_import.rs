@@ -1,6 +1,6 @@
 //! Canonical import plan and writer fence. Operational storage owns the bytes.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use notarium_core::{
     DomainError,
@@ -18,15 +18,18 @@ use crate::{
     CanonicalStore, ClaimedContentJob,
     blobs::{BlobCodecTag, lock_and_check_space_tx},
     codec::{
-        MAX_MSGPACK_DECODE_BYTES, RevisionMetadataEnvelope, RevisionMetadataPayload,
-        decode_msgpack_bounded, encode_msgpack, internal_not_committed, normalize_slug_key,
+        MAX_MSGPACK_DECODE_BYTES, decode_msgpack_bounded, encode_msgpack_bounded,
+        internal_not_committed, normalize_slug_key,
     },
     domain::{
         common::{
             CommandDeadline, CurrentSpaceSchema, StoredCommittedNoteRevV1,
             active_note_sibling_exists_tx, build_resource_facts_tx, load_current_space_schema_tx,
         },
-        notes::{analyze_and_prepare_carrier, build_create_note_intent, created_note_metadata},
+        notes::{
+            analyze_and_prepare_carrier_async, build_create_note_intent, preflight_import_note,
+            validate_import_note,
+        },
     },
     runtime::load_space_record,
     sql_exec::BackendConn,
@@ -80,6 +83,16 @@ pub struct ImportProgress {
     pub applied: u64,
 }
 
+/// Use the same reserved paths when building a plan and when applying it.
+pub fn import_folder_key(slug: &str, root_child: bool) -> Result<String, PortError> {
+    let key = normalize_slug_key(slug)?;
+    if key == notarium_syntax::ability::ABILITIES_FOLDER_SLUG || (root_child && key == ".notarium")
+    {
+        return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
+    }
+    Ok(key)
+}
+
 /// An expected rooted path, including the immutable IDs of each ancestor.
 #[derive(Clone, Debug)]
 pub struct ImportParent {
@@ -109,26 +122,14 @@ pub struct ImportPreflight {
 
 impl ImportPreflight {
     pub fn validate_note(&self, note: &CreateNote, parent: &ImportParent) -> Result<(), PortError> {
-        let info = analyze_and_prepare_carrier(
-            &note.carrier,
-            note.class,
-            &note.note,
-            &note.slug,
-            self.codec,
-        )?;
-        if info.prepared_blob.compressed_size() > self.staged_byte_limit {
-            return Err(invalid(ValidationReason::BudgetExceeded));
-        }
-        let metadata = created_note_metadata(
+        preflight_import_note(
             note,
             parent.folder(),
             parent.ancestors.is_empty(),
-            normalize_slug_key(&note.slug)?,
-            info,
             self.schema.as_ref(),
-        );
-        RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(metadata)).encode()?;
-        Ok(())
+            self.codec,
+            self.staged_byte_limit,
+        )
     }
 }
 
@@ -141,18 +142,18 @@ pub struct PlannedImportFolder {
     pub reuse: bool,
 }
 
-/// A clone belongs to each admitted writer operation. Control's revocation
-/// barrier waits for the last clone, including work whose waiter left early.
+/// Keep the Control registration alive through writer settlement, including
+/// admitted work whose caller stopped waiting.
 #[derive(Clone)]
-pub struct ArchiveCommitAuthority(Arc<Mutex<Box<dyn RevocationLease>>>);
+pub struct ArchiveCommitAuthority(Arc<dyn RevocationLease>);
 
 impl ArchiveCommitAuthority {
     pub fn new(lease: Box<dyn RevocationLease>) -> Self {
-        Self(Arc::new(Mutex::new(lease)))
+        Self(Arc::from(lease))
     }
 
     pub fn check(&self) -> Result<(), PortError> {
-        self.0.lock().unwrap_or_else(|err| err.into_inner()).check()
+        self.0.check()
     }
 
     pub(crate) async fn check_before_commit(
@@ -204,6 +205,11 @@ impl ArchiveCommitGuard {
         };
         let deadline = crate::runtime::database_expiry_deadline(sampled_at, now, until);
         if let Some(authority) = &first.authority {
+            if tx.is_postgres() {
+                // Check the durable authority under the transaction fence even
+                // if the registration has not yet received its notification.
+                authority.0.revalidate_archive().await?;
+            }
             authority.check()?;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -244,6 +250,7 @@ impl ImportFolderCommit {
         space: &crate::SpaceRecord,
     ) -> Result<i64, PortError> {
         self.authority.check()?;
+        self.auth.authorize_job_write(&space.space, None)?;
         validate_import_parent_tx(tx, &self.fence.scope, &space.root_folder_id, &self.parent)
             .await?;
         let (facts, _) = build_resource_facts_tx(
@@ -261,7 +268,7 @@ impl ImportFolderCommit {
             &self.fence.scope,
             self.parent.folder(),
             &self.slug,
-            &normalize_slug_key(&self.slug)?,
+            &import_folder_key(&self.slug, self.parent.ancestors.is_empty())?,
             false,
         )
         .await?;
@@ -354,7 +361,7 @@ impl CanonicalStore {
                 Box::pin(async move {
                     let live = load_space_record(tx, &scope.space_id).await?;
                     live.scope.check(&scope)?;
-                    auth.authorize_space_write(&live.space)?;
+                    auth.authorize_job_write(&live.space, None)?;
                     load_current_space_schema_tx(tx, &scope.space_id).await
                 })
             })
@@ -381,13 +388,13 @@ impl CanonicalStore {
     ) -> Result<ArchiveObject, PortError> {
         let scope = ctx.scope().clone();
         let claim = claim.clone();
+        let auth = ctx.auth().clone();
         let installation = self.installation_id().clone();
         self.with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
-                load_space_record(tx, &scope.space_id)
-                    .await?
-                    .scope
-                    .check(&scope)?;
+                let live = load_space_record(tx, &scope.space_id).await?;
+                live.scope.check(&scope)?;
+                auth.authorize_job_write(&live.space, None)?;
                 let (job, _, erased, _) = require_active_job_lease_tx(
                     tx,
                     &scope,
@@ -423,12 +430,12 @@ impl CanonicalStore {
     ) -> Result<ImportProgress, PortError> {
         let scope = ctx.scope().clone();
         let claim = claim.clone();
+        let auth = ctx.auth().clone();
         self.with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
-                load_space_record(tx, &scope.space_id)
-                    .await?
-                    .scope
-                    .check(&scope)?;
+                let live = load_space_record(tx, &scope.space_id).await?;
+                live.scope.check(&scope)?;
+                auth.authorize_job_write(&live.space, None)?;
                 check_import_tx(
                     tx,
                     &scope,
@@ -469,7 +476,8 @@ impl CanonicalStore {
         let claimant = claim.clone();
         let auth = ctx.auth().clone();
         let retained = authority.clone();
-        self.with_auxiliary_command(
+        self.with_standalone_command(
+            scope.space_id.clone(),
             Some((&ctx.budget, deadline)),
             move |progress| {
                 drop(retained);
@@ -480,7 +488,7 @@ impl CanonicalStore {
                     authority.check()?;
                     lock_and_check_space_tx(tx, &scope, space.active_epoch).await?;
                     let live = load_space_record(tx, &scope.space_id).await?;
-                    auth.authorize_space_write(&live.space)?;
+                    auth.authorize_job_write(&live.space, None)?;
                     let (progress, expires) = check_import_tx(
                         tx,
                         &scope,
@@ -510,10 +518,10 @@ impl CanonicalStore {
                     .await?;
                     let mut wire = PLAN_TAG.to_vec();
                     wire.extend_from_slice(plan.object.digest.as_bytes());
-                    wire.extend(encode_msgpack(&plan)?);
-                    if wire.len() > MAX_MSGPACK_DECODE_BYTES {
-                        return Err(invalid(ValidationReason::BudgetExceeded));
-                    }
+                    const MAX_PLAN_BYTES: usize = MAX_MSGPACK_DECODE_BYTES - PLAN_TAG.len() - 32;
+                    let encoded = encode_msgpack_bounded::<MAX_PLAN_BYTES>(&plan, "import_plan")?
+                        .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
+                    wire.extend(encoded);
                     let sql =
                     "UPDATE content_jobs SET result_msgpack=$1, completed_units=0, total_units=$2
                 WHERE space_id=$3 AND job_id=$4";
@@ -538,6 +546,7 @@ impl CanonicalStore {
                     .map_err(|err| {
                         internal_not_committed("install_import_plan", err.to_string())
                     })?;
+                    super::bump_job_progress_tx(tx, &scope.space_id, 0).await?;
                     authority.check_before_commit(tx, expires).await?;
                     Ok(ImportProgress {
                         plan: Some(plan),
@@ -572,10 +581,11 @@ impl CanonicalStore {
         };
         if folder.reuse {
             let deadline = CommandDeadline::start(&ctx.budget, "reuse_import_folder");
-            let slug_fold = normalize_slug_key(&folder.slug)?;
+            let slug_fold = import_folder_key(&folder.slug, guard.parent.ancestors.is_empty())?;
             let retained = guard.authority.clone();
             return self
-                .with_auxiliary_command(
+                .with_standalone_command(
+                    scope.space_id.clone(),
                     Some((&ctx.budget, deadline)),
                     move |()| {
                         drop(retained);
@@ -595,6 +605,7 @@ impl CanonicalStore {
                                     &folder.slug,
                                 ));
                             }
+                            super::bump_job_progress_tx(tx, &scope.space_id, 0).await?;
                             guard.authority.check_before_commit(tx, expires).await?;
                             Ok(())
                         })
@@ -635,11 +646,15 @@ impl CanonicalStore {
         let auth = ctx.auth().clone();
         let parent = parent.clone();
         let slug = slug.to_owned();
-        let fold = normalize_slug_key(&slug)?;
+        let fold = match class {
+            Some(_) => normalize_slug_key(&slug)?,
+            None => import_folder_key(&slug, parent.ancestors.is_empty())?,
+        };
         self.with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let live = load_space_record(tx, &scope.space_id).await?;
                 live.scope.check(&scope)?;
+                auth.authorize_job_write(&live.space, None)?;
                 validate_import_parent_tx(tx, &scope, &live.root_folder_id, &parent).await?;
                 let (facts, _) = build_resource_facts_tx(
                     tx,
@@ -710,7 +725,7 @@ impl CanonicalStore {
             .read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
             .await?;
         space.scope.check(ctx.scope())?;
-        ctx.auth().authorize_space_write(&space.space)?;
+        ctx.auth().authorize_job_write(&space.space, None)?;
         let fence = Arc::new(ImportFence::new(ctx.scope(), claim, plan));
         let byte_limit = self.inner.config.writer.staged_byte_limit();
         let mut groups = Vec::new();
@@ -723,20 +738,20 @@ impl CanonicalStore {
         } in notes
         {
             deadline.remaining(&ctx.budget)?;
-            if note.class == DocClass::Skill || note.parent.as_ref() != Some(parent.folder()) {
+            if note.parent.as_ref() != Some(parent.folder()) {
                 return Err(invalid(ValidationReason::InvalidAuthority));
             }
-            let slug_fold = normalize_slug_key(&note.slug)?;
-            let info = tokio::task::spawn_blocking({
-                let carrier = note.carrier.clone();
-                let slug = note.slug.clone();
-                let id = note.note.clone();
-                let class = note.class;
-                let codec = self.blob_codec();
-                move || analyze_and_prepare_carrier(&carrier, class, &id, &slug, codec)
-            })
-            .await
-            .map_err(|err| internal_not_committed("prepare_import_note", err.to_string()))??;
+            let slug_fold = validate_import_note(&note)?;
+            let info = analyze_and_prepare_carrier_async(
+                deadline,
+                &ctx.budget,
+                &note.carrier,
+                note.class,
+                &note.slug,
+                self.blob_codec(),
+                None,
+            )
+            .await?;
             if info.prepared_blob.compressed_size() > byte_limit {
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
@@ -899,7 +914,7 @@ pub(crate) async fn validate_import_parent_tx(
     }
     let mut current = root;
     for (slug, expected) in &parent.ancestors {
-        let slug_fold = normalize_slug_key(slug)?;
+        let slug_fold = import_folder_key(slug, current == root)?;
         if folder_at_tx(tx, scope, current, &slug_fold).await?.as_ref() != Some(expected) {
             return Err(path_conflict(scope, current, slug));
         }

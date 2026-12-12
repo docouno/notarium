@@ -10,7 +10,7 @@ fn archive_workers_seek_their_class_in_queued_and_running_jobs() {
     db.execute_batch(
         "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<250)
          INSERT INTO spaces SELECT printf('s%03d',i),zeroblob(16),'root',printf('s%03d',i),
-             printf('s%03d',i),'personal','owner','active',1,0,'{}',0,0 FROM n;
+             printf('s%03d',i),'personal','owner','active',1,0,0,'{}',0,0 FROM n;
          WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<120)
          INSERT INTO content_jobs(space_id,job_id,job_kind,state,lease_epoch,lease_until_ms,
                                   claim_space_epoch,artifacts_json,created_seq,updated_seq)
@@ -67,8 +67,8 @@ fn ordinary_claim_finds_each_kind_without_scanning_other_spaces_or_terminal_hist
     db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
         .unwrap();
     db.execute_batch(
-        "INSERT INTO spaces VALUES('ours',zeroblob(16),'root','ours','ours','personal','owner','active',1,0,'{}',0,0);
-         INSERT INTO spaces VALUES('other',zeroblob(16),'root','other','other','personal','owner','active',1,0,'{}',0,0);
+        "INSERT INTO spaces VALUES('ours',zeroblob(16),'root','ours','ours','personal','owner','active',1,0,0,'{}',0,0);
+         INSERT INTO spaces VALUES('other',zeroblob(16),'root','other','other','personal','owner','active',1,0,0,'{}',0,0);
          WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5000)
          INSERT INTO content_jobs(space_id,job_id,job_kind,state,lease_epoch,artifacts_json,created_seq,updated_seq)
          SELECT space_id,printf('job%d',i),'import',CASE WHEN space_id='ours' THEN 'succeeded' ELSE 'queued' END,
@@ -115,7 +115,7 @@ fn large_queue_claims_fifo_without_reading_other_jobs_or_visiting_live_leases() 
     db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
         .unwrap();
     db.execute_batch(
-        "INSERT INTO spaces VALUES('s',zeroblob(16),'root','s','s','personal','owner','active',2,0,'{}',0,0);
+        "INSERT INTO spaces VALUES('s',zeroblob(16),'root','s','s','personal','owner','active',2,0,0,'{}',0,0);
          WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
          INSERT INTO content_jobs(space_id,job_id,job_kind,state,claim_space_epoch,lease_epoch,
                                   lease_until_ms,artifacts_json,created_seq,updated_seq)
@@ -129,6 +129,15 @@ fn large_queue_claims_fifo_without_reading_other_jobs_or_visiting_live_leases() 
             .unwrap();
         assert_eq!(found.is_some(), expected);
         assert!(poll.get_status(StatementStatus::VmStep) < 1500);
+    };
+    let stale = |expected: Option<&str>| {
+        let mut select = db.prepare(super::job_queue::stale_epoch_sql(true)).unwrap();
+        let job = select
+            .query_row(named_params! {"$1":"s", "$2":2}, |r| r.get::<_, String>(0))
+            .optional()
+            .unwrap();
+        assert_eq!(job.as_deref(), expected);
+        assert!(select.get_status(StatementStatus::VmStep) < 1500);
     };
     let claim = |expected: Option<&str>, after: (i64, &str)| {
         let args = named_params! {"$1":"s","$2":100,"$3":after.0,"$4":after.1,"$5":2};
@@ -159,6 +168,7 @@ fn large_queue_claims_fifo_without_reading_other_jobs_or_visiting_live_leases() 
         if analyze {
             db.execute_batch("ANALYZE").unwrap();
         }
+        stale(None);
         discover(false);
         claim(None, (0, ""));
         db.execute_batch(
@@ -180,6 +190,7 @@ fn large_queue_claims_fifo_without_reading_other_jobs_or_visiting_live_leases() 
              UPDATE content_jobs SET created_seq=4, claim_space_epoch=3 WHERE job_id='r40003';",
         )
         .unwrap();
+        stale(Some("r40001"));
         claim(Some("r40000"), (0, ""));
         claim(Some("r40001"), (4, "r40000"));
         claim(Some("r40002"), (4, "r40001"));

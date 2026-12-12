@@ -370,7 +370,18 @@ fn materialize_local(
     for _ in 0..records {
         check_cancelled(&budget.cancellation)?;
         let record = CasRecord::read(&mut index)?;
-        let blob = root.blob(&record.space, record.digest);
+        // The catalog owns publication identity. A digest may have multiple
+        // retired publications and must never be treated as a physical path.
+        let publication: String = tx
+            .query_row(
+                "SELECT current_publication_id FROM blob_catalog
+             WHERE space_id=?1 AND content_blake3=?2 AND ref_count>0 AND blob_state='active'",
+                rusqlite::params![record.space.as_str(), record.digest.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        crate::fsck::check_local_publication_id(&publication)?;
+        let blob = root.blob(&record.space, &publication);
         let parent = blob.parent().expect("generated CAS path has parent");
         fs::create_dir_all(parent).map_err(io_error)?;
         let mut file = create_file(&blob)?;
@@ -493,14 +504,11 @@ fn clear_operational_rows(stage: &DataRoot) -> Result<(), PortError> {
     db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
         .map_err(sql_error)?;
     let tx = db.transaction().map_err(sql_error)?;
-    if tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive_artifacts')", [], |row| row.get::<_, bool>(0)).map_err(sql_error)? {
-        tx.execute_batch("DELETE FROM archive_artifacts; DELETE FROM archive_uploads; DELETE FROM archive_import_sources;").map_err(sql_error)?;
-    }
-    if tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_catalog_receipts')", [], |row| row.get::<_, bool>(0)).map_err(sql_error)? {
-        tx.execute_batch("DELETE FROM account_catalog_receipts").map_err(sql_error)?;
-    }
     tx.execute_batch(
-        "
+        "DELETE FROM archive_artifacts;
+         DELETE FROM archive_uploads;
+         DELETE FROM archive_import_sources;
+         DELETE FROM account_catalog_receipts;
          DELETE FROM backup_holds;
          DELETE FROM backup_artifacts;
          DELETE FROM blob_retirement_targets;
@@ -513,13 +521,7 @@ fn clear_operational_rows(stage: &DataRoot) -> Result<(), PortError> {
              SELECT 1 FROM blob_references r WHERE r.space_id=p.space_id AND r.publication_id=p.publication_id
          );
          DELETE FROM blob_catalog WHERE ref_count=0;
-         UPDATE blob_catalog SET ref_count=(
-           SELECT count(*) FROM blob_references r WHERE r.space_id=blob_catalog.space_id
-             AND r.content_blake3=blob_catalog.content_blake3 AND r.owner_kind<>'staged_chat'
-         ) WHERE EXISTS(SELECT 1 FROM blob_references r WHERE r.space_id=blob_catalog.space_id
-               AND r.content_blake3=blob_catalog.content_blake3 AND r.owner_kind='staged_chat');
-         DELETE FROM blob_references WHERE owner_kind='staged_chat';
-         UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL, artifacts_json='[]',
+         UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL, claim_space_epoch=NULL, artifacts_json='[]',
              result_msgpack=NULL, state=CASE WHEN state IN ('queued','running') THEN 'failed' ELSE state END;",
     ).map_err(sql_error)?;
     tx.commit().map_err(sql_error)
@@ -755,11 +757,8 @@ fn verify_installed(
     }
     let canonical = Connection::open_with_flags(root.canonical(), OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(sql_error)?;
-    let mut control = Connection::open_with_flags(root.control(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+    let control = Connection::open_with_flags(root.control(), OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(sql_error)?;
-    // A running target may acknowledge a new change between reads. Pin all
-    // acknowledgements before reading their respective canonical ceilings.
-    let control = control.transaction().map_err(sql_error)?;
     let installation: String = control
         .query_row(
             "SELECT installation_id FROM v1_storage_epoch WHERE singleton=1 AND state='ready'",
@@ -784,25 +783,6 @@ fn verify_installed(
             || (require_cut && seq != cutoff)
         {
             return Err(invalid(ValidationReason::HistoryIncarnationMismatch));
-        }
-        for table in ["mcp_delta_owner_cursors", "mcp_delta_session_cursors"] {
-            let sql = format!(
-                "SELECT EXISTS(SELECT 1 FROM {table} WHERE space_id=?1 AND (history_incarnation<>?2 OR acked_space_seq>?3))"
-            );
-            let changed: bool = control
-                .query_row(
-                    &sql,
-                    rusqlite::params![
-                        cursor.scope.space_id.as_str(),
-                        cursor.scope.incarnation.as_bytes().as_slice(),
-                        seq
-                    ],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error)?;
-            if changed {
-                return Err(invalid(ValidationReason::HistoryIncarnationMismatch));
-            }
         }
     }
     Ok(())

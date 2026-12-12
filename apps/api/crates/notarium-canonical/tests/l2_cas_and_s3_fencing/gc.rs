@@ -54,60 +54,66 @@ async fn mature(store: &CanonicalStore) {
         .unwrap();
 }
 
-fn block_cleanup(
+async fn publication_path(
     root: &TempDataRoot,
+    store: &CanonicalStore,
     scope: &HistoryScope,
     digest: notarium_core::ids::ContentDigest,
 ) -> std::path::PathBuf {
-    let blocker = root
-        .data_root()
-        .root()
-        .join("blobs/.quarantine")
-        .join(format!(
-            "{}.{}.corrupt",
-            scope.space_id.as_str(),
-            digest.to_hex()
-        ));
-    std::fs::create_dir_all(&blocker).unwrap();
-    blocker
+    let publication = store
+        .active_blob_publication_id_for_test(&scope.space_id, digest)
+        .await
+        .unwrap()
+        .unwrap();
+    root.data_root().blob(&scope.space_id, &publication)
+}
+
+fn block_cleanup(path: std::path::PathBuf) -> std::path::PathBuf {
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    path
 }
 
 #[tokio::test]
-async fn replayed_lease_keeps_a_current_epoch_local_ticket_admissible() {
+async fn local_ticket_survives_retirement_of_the_preceding_publication() {
     let root = TempDataRoot::new("gc-replay-ticket");
     let config = CanonicalConfig::local_default(sample_installation_id(44), root.data_root());
     let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
     let (scope, epoch) = init_test_space(&store, 44).await;
     let prepared = orphan(&store, &scope, epoch, 40).await;
+    let path = publication_path(&root, &store, &scope, prepared.digest()).await;
     let ticket = store.stage_blob(&scope, epoch, &prepared).await.unwrap();
-    let abandoned = orphan(&store, &scope, epoch, 43).await;
-    let unused_ticket = store.stage_blob(&scope, epoch, &abandoned).await.unwrap();
-    for digest in [prepared.digest(), abandoned.digest()] {
-        store
-            .mark_legacy_blob_cleanup(&scope, epoch, digest)
-            .await
-            .unwrap();
-    }
-    let mut ctx = maintenance_ctx(ServicePurpose::Revocation);
-    ctx.budget.remaining = Duration::from_secs(1);
+    let next = root
+        .data_root()
+        .blob(&scope.space_id, ticket.publication_id());
+    assert_ne!(next, path);
     assert_eq!(
         store
-            .advance_space_lease(&ctx, &scope, epoch)
+            .advance_space_lease(&maintenance_ctx(ServicePurpose::Revocation), &scope, epoch)
             .await
             .unwrap(),
         epoch
     );
-    bind(&store, &scope, epoch, &NoteId::from_bytes([41; 16]), ticket).await;
-    let path = root.data_root().blob(&scope.space_id, abandoned.digest());
     assert!(path.exists());
-    drop(unused_ticket);
+    mature(&store).await;
+    let budget = maintenance_ctx(ServicePurpose::Backup).budget;
+    assert_eq!(
+        store
+            .sweep_blob_gc(&budget, &scope, epoch, None)
+            .await
+            .unwrap()
+            .retirements,
+        1
+    );
     tokio::time::timeout(Duration::from_secs(5), async {
-        while path.exists() {
+        while path.exists() || !store.storage_cleanup_idle_for_test() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("releasing the current-epoch ticket must resume legacy cleanup");
+    .expect("retirement removes only the preceding publication");
+    assert!(next.is_file());
+    bind(&store, &scope, epoch, &NoteId::from_bytes([41; 16]), ticket).await;
     assert_eq!(
         store
             .read_verified_blob(&scope, prepared.digest())
@@ -121,13 +127,25 @@ async fn replayed_lease_keeps_a_current_epoch_local_ticket_admissible() {
 #[tokio::test]
 async fn postgres_gc_owns_a_retirement_after_losing_the_commit_acknowledgement() {
     let fixtures = StorageTestFixtures::load_required();
-    let root = TempDataRoot::new("gc-commit-ack");
     let schema = fixtures.fresh_pg_schema();
-    let config = fixtures.pg_local_config(sample_installation_id(45), &schema, root.data_root());
-    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let s3 = fixtures.s3_config(
+        fixtures.fresh_s3_bucket("gc-commit-ack"),
+        S3BucketModePolicy::DetectFromBucket,
+    );
+    admin_ensure_bucket(&s3, Some("Enabled")).await.unwrap();
+    let audit = AuditingFaultS3Transport::new(ReqwestS3Transport::new(&s3).unwrap());
+    let config = fixtures.pg_s3_config(sample_installation_id(45), &schema, s3);
+    let (store, runtime) = CanonicalRuntime::open_with_s3_transport(config, Some(audit.clone()))
+        .await
+        .unwrap();
     let (scope, epoch) = init_test_space(&store, 45).await;
     let prepared = orphan(&store, &scope, epoch, 42).await;
-    let blocker = block_cleanup(&root, &scope, prepared.digest());
+    let publication = store
+        .active_blob_publication_id_for_test(&scope.space_id, prepared.digest())
+        .await
+        .unwrap()
+        .unwrap();
+    audit.block_markers.store(true, Ordering::SeqCst);
     mature(&store).await;
     store
         .writer_faults()
@@ -161,56 +179,27 @@ async fn postgres_gc_owns_a_retirement_after_losing_the_commit_acknowledgement()
     })
     .await
     .expect("lost acknowledgement must hand physical retry to the durable queue");
-    std::fs::remove_dir(blocker).unwrap();
+    audit.block_markers.store(false, Ordering::SeqCst);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while root
-            .data_root()
-            .blob(&scope.space_id, prepared.digest())
-            .exists()
-            || !store.storage_cleanup_idle_for_test()
-        {
+        while !store.storage_cleanup_idle_for_test() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("the committed retirement must finish without a restart or lease change");
+    assert!(
+        store
+            .blob_publication_physically_removed_for_test(
+                &scope.space_id,
+                &publication,
+                prepared.digest(),
+                prepared.raw_size()
+            )
+            .await
+            .unwrap()
+    );
     let ticket = store.stage_blob(&scope, epoch, &prepared).await.unwrap();
     bind(&store, &scope, epoch, &NoteId::from_bytes([43; 16]), ticket).await;
-
-    let legacy = orphan(&store, &scope, epoch, 44).await;
-    store
-        .mark_legacy_blob_cleanup(&scope, epoch, legacy.digest())
-        .await
-        .unwrap();
-    store
-        .writer_faults()
-        .unwrap()
-        .drop_auxiliary_commit_response_once
-        .store(true, Ordering::SeqCst);
-    let next = epoch.checked_next().unwrap();
-    store
-        .advance_space_lease(&maintenance_ctx(ServicePurpose::Revocation), &scope, next)
-        .await
-        .unwrap();
-    assert!(
-        !store
-            .writer_faults()
-            .unwrap()
-            .drop_auxiliary_commit_response_once
-            .load(Ordering::SeqCst)
-    );
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while root
-            .data_root()
-            .blob(&scope.space_id, legacy.digest())
-            .exists()
-            || !store.storage_cleanup_idle_for_test()
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("legacy page handoff must survive loss of the COMMIT acknowledgement");
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }
@@ -232,16 +221,19 @@ async fn failing_retirements_release_capacity_for_other_spaces_and_recover_after
         let digest = orphan(&store, &scope, epoch, u8::try_from(n).unwrap())
             .await
             .digest();
-        blockers.push(block_cleanup(&root, &scope, digest));
+        blockers.push(block_cleanup(
+            publication_path(&root, &store, &scope, digest).await,
+        ));
     }
     let intermittent = orphan(&store, &healthy, healthy_epoch, 99).await.digest();
-    let repaired_first = block_cleanup(&root, &healthy, intermittent);
-    let mut healthy_paths = vec![root.data_root().blob(&healthy.space_id, intermittent)];
+    let first = publication_path(&root, &store, &healthy, intermittent).await;
+    let repaired_first = block_cleanup(first.clone());
+    let mut healthy_paths = vec![first];
     for n in 0..(2 * MAX_GC_RETIREMENTS) {
         let digest = orphan(&store, &healthy, healthy_epoch, u8::try_from(n).unwrap())
             .await
             .digest();
-        healthy_paths.push(root.data_root().blob(&healthy.space_id, digest));
+        healthy_paths.push(publication_path(&root, &store, &healthy, digest).await);
     }
     mature(&store).await;
     let budget = maintenance_ctx(ServicePurpose::Backup).budget;
@@ -250,7 +242,7 @@ async fn failing_retirements_release_capacity_for_other_spaces_and_recover_after
         .await
         .unwrap();
     assert_eq!(store.active_retirement_workers_for_test(), 0);
-    assert!(healthy_paths.iter().all(|path| path.is_file()));
+    assert!(healthy_paths.iter().all(|path| path.exists()));
 
     const BACKOFF: &str = "SELECT COUNT(*) FROM blob_gc_retries WHERE backoff_ms>250";
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -320,77 +312,76 @@ async fn failing_retirements_release_capacity_for_other_spaces_and_recover_after
 }
 
 #[tokio::test]
-async fn legacy_pages_resume_after_a_live_hold_and_skip_earlier_ordinary_orphans() {
+async fn held_stream_stops_on_deadline_with_full_output_and_releases_shutdown() {
     use notarium_core::{ids::BackupId, ports::BackupParticipantPort};
-    let root = TempDataRoot::new("legacy-gc-pages");
+    let root = TempDataRoot::new("held-stream-deadline");
     let config = CanonicalConfig::local_default(sample_installation_id(49), root.data_root());
     let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
     let (scope, epoch) = init_test_space(&store, 49).await;
-    let owner = NoteId::from_bytes([49; 16]);
-    let mut ordinary = Vec::new();
-    let mut legacy = Vec::new();
-    for (kind, paths) in [(0, &mut ordinary), (1, &mut legacy)] {
-        for i in 0..129 {
-            let prepared = store.prepare_blob(&[kind, i]).unwrap();
-            let ticket = store.stage_blob(&scope, epoch, &prepared).await.unwrap();
-            bind(&store, &scope, epoch, &owner, ticket).await;
-            store
-                .release_blob_owner_references(
-                    &scope,
-                    epoch,
-                    BlobOwnerKind::NoteRevision,
-                    owner.as_str(),
-                )
-                .await
-                .unwrap();
-            if kind == 1 {
-                store
-                    .mark_legacy_blob_cleanup(&scope, epoch, prepared.digest())
-                    .await
-                    .unwrap();
-            }
-            paths.push(root.data_root().blob(&scope.space_id, prepared.digest()));
-        }
-    }
-    // Ordinary rows occupy the whole first sweep page; all legacy rows share a timestamp.
-    store
-        .execute_diagnostic_write_sql_for_test(
-            "UPDATE blob_catalog SET touched_at_ms=legacy_cleanup",
-        )
-        .await
-        .unwrap();
-    assert!(ordinary.iter().chain(&legacy).all(|path| path.is_file()));
-
+    let prepared = store.prepare_blob(&vec![42; 256 * 1024]).unwrap();
+    let ticket = store.stage_blob(&scope, epoch, &prepared).await.unwrap();
+    bind(&store, &scope, epoch, &NoteId::from_bytes([49; 16]), ticket).await;
+    let id = BackupId::from_bytes([49; 16]);
     let mut source = store
         .prepare(
             maintenance_ctx(ServicePurpose::Backup),
-            BackupId::from_bytes([49; 16]),
+            id.clone(),
             store.default_backup_budget(),
         )
         .await
         .unwrap();
     let hold = source.acquire_hold().await.unwrap();
-    let next = epoch.checked_next().unwrap();
-    tokio::time::timeout(
+    let (output, mut unread) = tokio::sync::mpsc::channel(1);
+    let mut budget = maintenance_ctx(ServicePurpose::Backup).budget;
+    budget.remaining = Duration::from_millis(500);
+    let result = tokio::time::timeout(
         Duration::from_secs(3),
-        store.advance_space_lease(&maintenance_ctx(ServicePurpose::Revocation), &scope, next),
+        store.stream_held_blob(&budget, &id, &scope, prepared.digest(), &output),
     )
     .await
-    .expect("a backup hold must not delay the lease grant")
     .unwrap();
-    assert!(legacy.iter().all(|path| path.is_file()));
+    assert!(matches!(result, Err(PortError::DeadlineExceeded(_))));
+    assert_eq!(unread.len(), 1);
     hold.release().await.unwrap();
     source.abort().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), runtime.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!((1..=64 * 1024).contains(&unread.try_recv().unwrap().len()));
+    assert!(unread.is_empty());
+}
 
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while legacy.iter().any(|path| path.exists()) || !store.storage_cleanup_idle_for_test() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("legacy cleanup must cross the page boundary after hold release without a sweep");
-    assert!(ordinary.iter().all(|path| path.is_file()));
-    let untouched = store.execute_diagnostic_read_sql_for_test(None, "SELECT count(*) FROM blob_catalog WHERE legacy_cleanup=0 AND blob_state='active' AND quarantined_at_ms IS NULL").await.unwrap();
-    assert_eq!(untouched, 129);
+#[tokio::test]
+async fn young_quarantine_skips_the_writer_but_advances_the_page() {
+    let root = TempDataRoot::new("gc-young-page");
+    let config = CanonicalConfig::local_default(sample_installation_id(51), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let (scope, epoch) = init_test_space(&store, 51).await;
+    orphan(&store, &scope, epoch, 51).await;
+    store
+        .execute_diagnostic_write_sql_for_test(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<128)
+             INSERT INTO blob_catalog (space_id, content_blake3, raw_size, compressed_size,
+                ref_count, current_publication_id, admission_state, blob_state, touched_at_ms, quarantined_at_ms)
+             SELECT space_id, randomblob(32), 1, 1, 0, printf('pub_%032x', n), 'open', 'active', 0,
+                CAST(unixepoch('subsec')*1000 AS INTEGER) FROM spaces CROSS JOIN seq",
+        )
+        .await
+        .unwrap();
+    let budget = maintenance_ctx(ServicePurpose::Backup).budget;
+    let first = store
+        .sweep_blob_gc(&budget, &scope, epoch, None)
+        .await
+        .unwrap();
+    assert_eq!(first.inspected, 0);
+    assert!(first.next.is_some());
+    let second = store
+        .sweep_blob_gc(&budget, &scope, epoch, first.next)
+        .await
+        .unwrap();
+    assert_eq!(second.inspected, 1);
+    assert_eq!(second.quarantined, 1);
+    assert!(second.next.is_none());
     runtime.shutdown().await.unwrap();
 }

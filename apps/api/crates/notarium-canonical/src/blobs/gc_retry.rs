@@ -153,7 +153,7 @@ impl crate::CanonicalStore {
     ) -> Result<(), PortError> {
         let scope = scope.clone();
         let id = id.to_owned();
-        self.with_write_tx(move |tx| {
+        self.with_write_tx_for_space(Some(scope.space_id.clone()), move |tx| {
             Box::pin(async move {
                 lock_and_check_space_tx(tx, &scope, epoch).await?;
                 let Some(delay) = delay else {
@@ -196,11 +196,10 @@ impl crate::CanonicalStore {
         }
         let store = self.clone();
         let shutdown = self.inner.backup_shutdown.clone();
-        let handle = self.inner.backup_executor.spawn(async move {
+        let _ = crate::backup::spawn_cleanup_task_if_open(&self.inner, async move {
             let retries = &store.inner.retirement_workers.retries;
             tokio::select! { biased; () = shutdown.cancelled() => {}, () = retries.run(|| store.gc_retry_pass()) => {} }
         });
-        crate::backup::register_cleanup_task(&self.inner, handle);
     }
 
     async fn gc_retry_pass(&self) -> Result<Option<Duration>, PortError> {

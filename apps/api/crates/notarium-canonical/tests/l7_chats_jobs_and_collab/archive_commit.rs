@@ -4,13 +4,13 @@ use notarium_canonical::{
     peers::archive_import::{ArchiveCommitAuthority, ArchiveObjectKind},
 };
 use notarium_core::ports::RevocationLease;
-use std::sync::{atomic::AtomicUsize, mpsc};
+use std::sync::{Mutex, atomic::AtomicUsize, mpsc};
 use tokio::sync::Notify;
 
 struct HoldFinalCheck {
     calls: AtomicUsize,
     entered: Arc<Notify>,
-    release: mpsc::Receiver<()>,
+    release: Mutex<mpsc::Receiver<()>>,
 }
 
 impl RevocationLease for HoldFinalCheck {
@@ -19,10 +19,28 @@ impl RevocationLease for HoldFinalCheck {
         // independent reader observes expiry on the backend's own clock.
         if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
             self.entered.notify_one();
-            tokio::task::block_in_place(|| self.release.recv_timeout(Duration::from_secs(10)))
-                .unwrap();
+            tokio::task::block_in_place(|| {
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+            })
+            .unwrap();
         }
         Ok(())
+    }
+}
+
+/// Simulates a remote logout whose notification has not reached this worker.
+struct PendingRevocation;
+
+impl RevocationLease for PendingRevocation {
+    fn check(&self) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    fn revalidate_archive(&self) -> PortFuture<'_, ()> {
+        Box::pin(async { Err(DomainError::AccessDenied.into()) })
     }
 }
 
@@ -38,11 +56,10 @@ impl RevocationLease for LiveRegistration {
 async fn archive_commit_rechecks_the_original_lease_at_admission() {
     let fixtures = StorageTestFixtures::load_required();
     let local = TempDataRoot::new("archive-commit-lease");
-    let pg_root = TempDataRoot::new("archive-commit-lease-pg");
     let schema = fixtures.fresh_pg_schema();
     let installation = sample_installation_id(239);
     let sqlite = CanonicalConfig::local_default(installation.clone(), local.data_root());
-    let pg = fixtures.pg_local_config(installation, &schema, pg_root.data_root());
+    let pg = fixtures.open_pg_s3_config(installation, &schema).await;
     for (config, mut pg_clock) in [(sqlite, None), (pg, Some(fixtures.open_raw_pg().await))] {
         let backend = if pg_clock.is_some() {
             "PostgreSQL"
@@ -201,7 +218,7 @@ async fn archive_commit_rechecks_the_original_lease_at_admission() {
             let authority = ArchiveCommitAuthority::new(Box::new(HoldFinalCheck {
                 calls: AtomicUsize::new(0),
                 entered: entered.clone(),
-                release: wait,
+                release: Mutex::new(wait),
             }));
             let effect = async {
                 if heartbeat {
@@ -315,6 +332,34 @@ async fn archive_commit_rechecks_the_original_lease_at_admission() {
         let healthy = enqueue().await;
         let taken = claim(Duration::from_secs(30)).await;
         assert_eq!(taken.job.id, healthy.id);
+        if pg_clock.is_some() {
+            let cut = store.read_space(&scope.space_id).await.unwrap().last_seq;
+            let denied = store
+                .complete_archive_job(
+                    &make_budget(),
+                    &scope,
+                    &taken,
+                    succeeded(),
+                    ArchiveCommitAuthority::new(Box::new(PendingRevocation)),
+                )
+                .await;
+            assert!(matches!(
+                denied,
+                Err(PortError::Domain(DomainError::AccessDenied))
+            ));
+            assert_eq!(
+                store.read_space(&scope.space_id).await.unwrap().last_seq,
+                cut
+            );
+            assert_eq!(
+                store
+                    .get_job(ctx(), healthy.id.clone())
+                    .await
+                    .unwrap()
+                    .state,
+                JobState::Running
+            );
+        }
         let completed = store
             .complete_archive_job(
                 &make_budget(),

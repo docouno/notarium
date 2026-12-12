@@ -278,6 +278,7 @@ async fn capture_with_a_live_write(
                     },
                     preconditions: Preconditions::default(),
                     input: CreateNote {
+                        folder_page: false,
                         note: note.clone(),
                         parent: None,
                         slug: "saved-during-backup".into(),
@@ -294,14 +295,13 @@ async fn capture_with_a_live_write(
             .unwrap()
             .last_seq
     };
-    let backup = run_backup(
+    let mut backup = Box::pin(run_backup(
         authority(ServicePurpose::Backup),
         canonical,
         control,
         path,
         options,
-    );
-    tokio::pin!(backup);
+    ));
     let after = tokio::select! {
         biased;
         result = &mut backup => panic!("backup finished before the live write completed: {result:?}"),
@@ -437,23 +437,6 @@ fn stale_carrier(note: &mut codec::NoteRevisionMetadata) {
     bytes.rotate_left(1);
     assert_ne!(bytes, *digest.as_bytes());
     note.content_digest = Some(ContentDigest::from_bytes(bytes));
-}
-
-fn v7_privacy_fixture() -> (String, String) {
-    use notarium_canonical::schema::sqlite_v7_privacy_definitions;
-
-    let triggers: BTreeMap<_, _> = sqlite_v7_privacy_definitions().collect();
-    let sql: Vec<_> = triggers.values().map(String::as_str).collect();
-    // Fingerprint the six sqlite_schema.sql values from the original supported v7.
-    assert_eq!(
-        blake3::hash(sql.join("\n").as_bytes()).to_hex().as_str(),
-        "005c85d18644b31b10444c13b88185aa9def835401f26ab2894adc9f18aac09e"
-    );
-    let statements: Vec<_> = triggers
-        .into_iter()
-        .map(|(name, sql)| format!("DROP TRIGGER {name}; {sql};"))
-        .collect();
-    (statements.join("\n"), statements[0].clone())
 }
 
 async fn check_restored_note(
@@ -617,6 +600,7 @@ async fn paired_archive_completes_with_a_single_caller_blocking_thread() {
                     },
                     preconditions: Preconditions::default(),
                     input: CreateNote {
+                        folder_page: false,
                         note: NoteId::from_bytes(key),
                         parent: None,
                         slug: format!("distinct-{ordinal}"),
@@ -742,6 +726,7 @@ async fn sqlite_archive_verification_restore_and_rejection() {
                 },
                 preconditions: Preconditions::default(),
                 input: CreateNote {
+                    folder_page: false,
                     note: NoteId::from_bytes([9; 16]),
                     parent: None,
                     slug: "restored".into(),
@@ -764,6 +749,7 @@ async fn sqlite_archive_verification_restore_and_rejection() {
                 },
                 preconditions: Preconditions::default(),
                 input: CreateNote {
+                    folder_page: false,
                     note: NoteId::from_bytes([12; 16]),
                     parent: None,
                     slug: "shared-carrier".into(),
@@ -774,6 +760,23 @@ async fn sqlite_archive_verification_restore_and_rejection() {
         )
         .await
         .unwrap();
+    let chat = Box::pin(paired_load::sample_chat(
+        &canonical,
+        &scope,
+        &owner,
+        NoteId::from_bytes([9; 16]),
+    ))
+    .await;
+    // Keep the forged archives small. The independent checkpoint round trip
+    // exercises the exact same lineage with a snapshot above the row budget.
+    Box::pin(open_checkpoint_with_update(
+        &canonical,
+        &scope,
+        &owner,
+        &NoteId::from_bytes([12; 16]),
+        vec![0, 0],
+    ))
+    .await;
     backup_completes_with_caller_blocking_pool_occupied(&canonical, &binding, &root, &scratch.0)
         .await;
     let export = held_export(&canonical, &scope, &owner).await;
@@ -804,7 +807,7 @@ async fn sqlite_archive_verification_restore_and_rejection() {
     assert!(paired_load::artifact_files(&root.staging().join("control")).is_empty());
     assert!(paired_load::artifact_files(&root.staging().join("backups")).is_empty());
     let destination = scratch.0.join("backup.zip");
-    let (backup, concurrent_write) = capture_with_a_live_write(
+    let (backup, concurrent_write) = Box::pin(capture_with_a_live_write(
         &canonical,
         &binding,
         &scope,
@@ -812,13 +815,216 @@ async fn sqlite_archive_verification_restore_and_rejection() {
         &destination,
         body,
         sqlite_backup_options(),
-    )
+    ))
     .await;
     export.release().await.unwrap();
     assert!(paired_load::artifact_files(&root.staging().join("control")).is_empty());
+    Box::pin(check_sqlite_archive(
+        &scratch,
+        &root,
+        &destination,
+        &backup,
+        body,
+    ))
+    .await;
+    Box::pin(reject_corrupt_sqlite_archives(
+        &scratch,
+        &root,
+        &destination,
+    ))
+    .await;
+    let check_restore = async |target: &str, existing: bool| {
+        let restored = DataRoot::new(scratch.0.join(target));
+        if existing {
+            fs::create_dir(restored.root()).unwrap();
+        }
+        #[cfg(unix)]
+        let initial = if existing {
+            use std::os::unix::fs::MetadataExt;
+            Some(fs::metadata(restored.root()).unwrap().ino())
+        } else {
+            None
+        };
+        let keyring = if existing {
+            RestoreKeyring::ProvisionDefault {
+                separately_saved: root.keyring(),
+            }
+        } else {
+            RestoreKeyring::External(root.keyring())
+        };
+        let archive = open(&destination);
+        let result = run_restore(
+            authority(ServicePurpose::Restore),
+            archive,
+            RestoreTarget::Local {
+                root: restored.clone(),
+                keyring,
+            },
+            sqlite_backup_options(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(result.histories[0].scope.incarnation, scope.incarnation);
+        assert_eq!(result.histories[0].scope.space_id, scope.space_id);
+        assert!(!restored.restore_guard().exists());
+        assert!(!fs::read_dir(&scratch.0).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".notarium-restore-generation-")
+        }));
+        #[cfg(unix)]
+        if let Some(initial) = initial {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(restored.root()).unwrap().ino(), initial);
+        }
+        // A ready restore must carry the SQLite/CAS pairing before the first
+        // external open. The catalog determines each physical publication path.
+        let db = rusqlite::Connection::open(restored.canonical()).unwrap();
+        let pairing: serde_json::Value =
+            serde_json::from_slice(&fs::read(restored.root().join("blobs/.pairing.json")).unwrap())
+                .unwrap();
+        let (initialized_sec, initialized_nsec): (i64, i64) = db
+            .query_row(
+                "SELECT initialized_at_sec, initialized_at_nsec FROM schema_meta",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pairing["installation_id"], installation.as_str());
+        assert_eq!(pairing["initialized_at_sec"], initialized_sec);
+        assert_eq!(pairing["initialized_at_nsec"], initialized_nsec);
+        let publication: String = db
+            .query_row(
+                "SELECT current_publication_id FROM blob_catalog WHERE space_id=?1 AND ref_count>0",
+                [scope.space_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(restored.blob(&scope.space_id, &publication).is_file());
+        drop(db);
+        let (restored_canonical, restored_runtime) = CanonicalRuntime::open(
+            CanonicalConfig::local_default(installation.clone(), restored.clone()),
+        )
+        .await
+        .unwrap();
+        let db = rusqlite::Connection::open(restored.canonical()).unwrap();
+        let keys: String = db
+            .query_row(
+                "SELECT group_concat(name, ',' ORDER BY seqno) FROM pragma_index_info('idx_content_jobs_claim')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(keys, "job_kind,space_id,created_seq,job_id");
+        let clearing_triggers: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name GLOB 'archive_privacy_*'
+             AND instr(sql, 'DELETE FROM archive_export_cuts WHERE space_id=NEW.space_id') > 0",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(clearing_triggers, 5);
+        drop(db);
+        concurrent_write
+            .check_restored(&restored_canonical, &owner, &result.histories[0])
+            .await;
+        paired_load::check_restored_chat(
+            &restored_canonical,
+            &result.histories[0].scope,
+            &owner,
+            &chat,
+            NoteId::from_bytes([9; 16]),
+        )
+        .await;
+        check_restored_note(
+            &restored_canonical,
+            &result.histories[0].scope,
+            &owner,
+            NoteId::from_bytes([9; 16]),
+            body,
+        )
+        .await;
+        let bytes = restored_canonical
+            .read_verified_blob(
+                &result.histories[0].scope,
+                notarium_syntax::content_digest(body),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes, body.as_bytes());
+        let restored_control = ControlStore::sqlite(&restored).await.unwrap();
+        #[cfg(unix)]
+        if existing {
+            replay_published_local(&restored, &root, &destination, &result).await;
+        }
+        let location = if existing {
+            KeyringLocation::LocalDefault(restored.clone())
+        } else {
+            KeyringLocation::External(root.keyring())
+        };
+        let keys = Keyring::open(restored_control.clone(), location, budget())
+            .await
+            .unwrap();
+        assert_eq!(keys.inspect(budget()).await.unwrap().len(), 1);
+        if existing {
+            let adapter = ControlBackup::new(
+                restored_control.clone(),
+                keys,
+                restored,
+                BackupConfig::default(),
+            )
+            .unwrap();
+            Box::pin(ability_history::round_trip(
+                &restored_canonical,
+                &adapter,
+                &result.histories[0].scope,
+                &owner,
+                &scratch.0,
+                RestoreTarget::Local {
+                    root: DataRoot::new(scratch.0.join("ability-target")),
+                    keyring: RestoreKeyring::External(root.keyring()),
+                },
+            ))
+            .await;
+        }
+        restored_control.close().await;
+        restored_runtime.shutdown().await.unwrap();
+    };
+    for (target, existing) in [("absent", false), ("existing", true)] {
+        Box::pin(check_restore(target, existing)).await;
+    }
+    Box::pin(paired_load::capture_under_load(
+        &canonical, &binding, &root, &scope, &owner, "sqlite",
+    ))
+    .await;
+    Box::pin(large_checkpoint_round_trip(
+        &canonical,
+        &binding,
+        &scope,
+        &owner,
+        NoteId::from_bytes([9; 16]),
+        &scratch.0,
+        RestoreTarget::Local {
+            root: DataRoot::new(scratch.0.join("with-large-checkpoint")),
+            keyring: RestoreKeyring::External(root.keyring()),
+        },
+    ))
+    .await;
+    drop(binding);
+    control.close().await;
+    runtime.shutdown().await.unwrap();
+}
+
+async fn check_sqlite_archive(
+    scratch: &Scratch,
+    root: &DataRoot,
+    destination: &Path,
+    backup: &BackupArchive,
+    body: &str,
+) {
     let report = run_fsck(
         authority(ServicePurpose::Fsck),
-        FsckInput::Archive(open(&destination)),
+        FsckInput::Archive(open(destination)),
         &root.keyring(),
         sqlite_backup_options(),
     )
@@ -838,14 +1044,14 @@ async fn sqlite_archive_verification_restore_and_rejection() {
     let mut constrained = sqlite_backup_options();
     constrained.sqlite_verifier.heap_bytes = 64 * 1024;
     assert!(matches!(
-        run_fsck(authority(ServicePurpose::Fsck), FsckInput::Archive(open(&destination)), &root.keyring(), constrained).await,
+        run_fsck(authority(ServicePurpose::Fsck), FsckInput::Archive(open(destination)), &root.keyring(), constrained).await,
         Err(notarium_core::error::PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == notarium_core::error::ValidationReason::BudgetExceeded
     ));
     if std::env::var_os("NOTARIUM_SQLITE_FSCK_LARGE").is_some() {
         for page_size in [512, 65_536] {
             let image = repackage_sqlite(
-                &destination,
+                destination,
                 &scratch.0,
                 "canonical",
                 &format!(
@@ -873,8 +1079,10 @@ async fn sqlite_archive_verification_restore_and_rejection() {
             );
         }
     }
+}
 
-    let mut zip = zip::ZipArchive::new(File::open(&destination).unwrap()).unwrap();
+async fn reject_corrupt_sqlite_archives(scratch: &Scratch, root: &DataRoot, destination: &Path) {
+    let mut zip = zip::ZipArchive::new(File::open(destination).unwrap()).unwrap();
     assert_eq!(
         zip.file_names()
             .map(|name| name.unwrap().into_owned())
@@ -889,8 +1097,18 @@ async fn sqlite_archive_verification_restore_and_rejection() {
     );
     let cas_offset = zip.by_name("cas/data").unwrap().data_start().unwrap() as usize;
     drop(zip);
-    let mut broken = fs::read(&destination).unwrap();
+    let mut broken = fs::read(destination).unwrap();
     broken[cas_offset] ^= 0x10;
+    assert!(
+        run_fsck(
+            authority(ServicePurpose::Fsck),
+            FsckInput::Archive(ArchiveInput::new(Cursor::new(broken.clone())).unwrap()),
+            &root.keyring(),
+            sqlite_backup_options(),
+        )
+        .await
+        .is_err()
+    );
     let reject = DataRoot::new(scratch.0.join("reject"));
     let failed = run_restore(
         authority(ServicePurpose::Restore),
@@ -907,7 +1125,6 @@ async fn sqlite_archive_verification_restore_and_rejection() {
 
     let reject_parent = scratch.0.join("reject-before-install");
     fs::create_dir(&reject_parent).unwrap();
-    let (v7_privacy, mixed_privacy) = v7_privacy_fixture();
     let note_id = NoteId::from_bytes([9; 16]);
     let source_db = rusqlite::Connection::open(root.canonical()).unwrap();
     let metadata: Vec<u8> = source_db.query_row(
@@ -944,6 +1161,10 @@ async fn sqlite_archive_verification_restore_and_rejection() {
         .unwrap();
     let foreign_folder =
         format!("UPDATE revisions SET metadata_msgpack={wrong_owner} WHERE entity_type='folder'");
+    let foreign_chat = format!(
+        "UPDATE chat_threads SET owner_id='{}'",
+        PrincipalId::from_bytes([93; 16]),
+    );
     drop(source_db);
     let missing_owner = format!(
         "DELETE FROM blob_references WHERE owner_kind='note_revision' AND owner_id='{}';
@@ -951,7 +1172,29 @@ async fn sqlite_archive_verification_restore_and_rejection() {
         NoteId::from_bytes([9; 16])
     );
     for (database, corruption) in [
-        ("canonical", mixed_privacy.as_str()),
+        ("canonical", "UPDATE schema_meta SET schema_version=2"),
+        ("canonical", "UPDATE schema_meta SET manifest_checksum=zeroblob(32)"),
+        ("canonical", "DROP TRIGGER archive_privacy_spaces"),
+        ("canonical", "UPDATE note_heads SET doc_class='skill' WHERE doc_class='user-doc'"),
+        ("canonical", "UPDATE note_heads SET slug='forged',slug_fold='forged' WHERE slug='restored'"),
+        ("canonical", foreign_chat.as_str()),
+        ("canonical", "UPDATE chat_threads SET head_leaf_seq=0"),
+        ("canonical", "UPDATE collab_update_log SET lease_epoch=lease_epoch+1"),
+        ("canonical", "UPDATE collab_checkpoints SET snapshot_lease_epoch=9223372036854775807"),
+        ("canonical", "UPDATE collab_sessions SET updated_seq=(SELECT last_seq+1 FROM spaces)"),
+        ("canonical", "UPDATE collab_sessions SET yrs_snapshot_blake3=zeroblob(32)"),
+        ("canonical", "DELETE FROM chat_entry_note_refs"),
+        ("canonical", "UPDATE chat_entry_note_refs SET created_space_seq=created_space_seq+1"),
+        ("canonical", "UPDATE chat_entries SET referenced_notes_json='[]'"),
+        // Preserve the internal joins. An otherwise consistent archive must
+        // reject a publication identifier before it can become a local path.
+        (
+            "canonical",
+            "UPDATE blob_catalog SET current_publication_id='../'||current_publication_id WHERE ref_count>0;
+             UPDATE blob_references SET publication_id='../'||publication_id;
+             UPDATE blob_parts SET publication_id='../'||publication_id;
+             UPDATE blob_publications SET publication_id='../'||publication_id;",
+        ),
         (
             "canonical",
             "DROP TRIGGER archive_privacy_spaces;
@@ -997,7 +1240,7 @@ async fn sqlite_archive_verification_restore_and_rejection() {
             "UPDATE _sqlx_migrations SET success=0 WHERE version=1",
         ),
     ] {
-        let forged = repackage_sqlite(&destination, &scratch.0, database, corruption);
+        let forged = repackage_sqlite(destination, &scratch.0, database, corruption);
         let checked = run_fsck(
             authority(ServicePurpose::Fsck),
             FsckInput::Archive(ArchiveInput::new(forged.clone()).unwrap()),
@@ -1031,193 +1274,67 @@ async fn sqlite_archive_verification_restore_and_rejection() {
             "{corruption}"
         );
     }
+}
 
-    const V8: &str = "DROP TRIGGER archive_privacy_note_heads;
-        DROP TRIGGER archive_privacy_folder_heads;
-        DROP TRIGGER archive_privacy_chat_entries;
-        DROP TRIGGER archive_privacy_chat_threads;
-        DROP TRIGGER archive_privacy_ability_packages;
-        DROP TRIGGER archive_privacy_spaces;
-        DROP TRIGGER archive_cut_update_folder_heads;
-        DROP TRIGGER archive_cut_delete_folder_heads;
-        DROP TRIGGER archive_cut_update_note_heads;
-        DROP TRIGGER archive_cut_delete_note_heads;
-        DROP TRIGGER archive_cut_update_space_field_schemas;
-        DROP TRIGGER archive_cut_delete_space_field_schemas;
-        DROP TRIGGER archive_cut_update_ability_packages;
-        DROP TRIGGER archive_cut_delete_ability_packages;
-        DROP TRIGGER archive_cut_update_chat_threads;
-        DROP TRIGGER archive_cut_delete_chat_threads;
-        DROP TABLE blob_gc_retries;
-        DROP TABLE archive_export_shadows;";
-    const V8_SCHEMA: &str = "DROP TABLE archive_export_cuts;
-        DROP TABLE archive_artifacts;
-        DROP TABLE archive_import_sources;
-        DROP TABLE archive_uploads;
-        DROP TABLE archive_privacy;
-        DROP INDEX idx_blob_catalog_gc;
-        DROP INDEX idx_blob_catalog_legacy;
-        DROP INDEX idx_note_heads_export_access;
-        DROP INDEX idx_folder_heads_export_access;
-        DROP INDEX idx_content_jobs_export_access;
-        DROP INDEX idx_content_jobs_reclaim;
-        DROP INDEX idx_content_jobs_claim;
-        CREATE INDEX idx_content_jobs_claim ON content_jobs (space_id,state,lease_until_ms,job_id);
-        ALTER TABLE blob_catalog DROP COLUMN quarantined_at_ms;
-        ALTER TABLE blob_catalog DROP COLUMN legacy_cleanup;
-        ALTER TABLE backup_holds DROP COLUMN scoped_export;
-        ALTER TABLE content_jobs DROP COLUMN claim_space_epoch;
-        UPDATE schema_meta SET schema_version=8,
-         manifest_checksum=X'085e724d4cf969a85265d36b616fe04bc78a51c3beadf86dee7f1664bee2dcd7';";
-    let v8 = format!("{V8} {V8_SCHEMA}");
-    for (target, predecessor) in [
-        ("v8", Some(v8.as_str())),
-        ("v10-inherited", Some(v7_privacy.as_str())),
-        ("existing", None),
-    ] {
-        let existing = predecessor.is_none();
-        let restored = DataRoot::new(scratch.0.join(target));
-        if existing {
-            fs::create_dir(restored.root()).unwrap();
-        }
-        #[cfg(unix)]
-        let initial = if existing {
-            use std::os::unix::fs::MetadataExt;
-            Some(fs::metadata(restored.root()).unwrap().ino())
-        } else {
-            None
-        };
-        let keyring = if existing {
-            RestoreKeyring::ProvisionDefault {
-                separately_saved: root.keyring(),
-            }
-        } else {
-            RestoreKeyring::External(root.keyring())
-        };
-        let archive = if let Some(predecessor) = predecessor {
-            let legacy = repackage_sqlite(&destination, &scratch.0, "canonical", predecessor);
-            let report = run_fsck(
-                authority(ServicePurpose::Fsck),
-                FsckInput::Archive(ArchiveInput::new(legacy.clone()).unwrap()),
-                &root.keyring(),
-                sqlite_backup_options(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(report.spaces, 1);
-            ArchiveInput::new(legacy).unwrap()
-        } else {
-            open(&destination)
-        };
-        let result = run_restore(
-            authority(ServicePurpose::Restore),
-            archive,
-            RestoreTarget::Local {
-                root: restored.clone(),
-                keyring,
-            },
-            sqlite_backup_options(),
-        )
-        .await
-        .unwrap();
-        assert_ne!(result.histories[0].scope.incarnation, scope.incarnation);
-        assert_eq!(result.histories[0].scope.space_id, scope.space_id);
-        assert!(!restored.restore_guard().exists());
-        assert!(!fs::read_dir(&scratch.0).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".notarium-restore-generation-")
-        }));
-        #[cfg(unix)]
-        if let Some(initial) = initial {
-            use std::os::unix::fs::MetadataExt;
-            assert_eq!(fs::metadata(restored.root()).unwrap().ino(), initial);
-        }
-        let (restored_canonical, restored_runtime) = CanonicalRuntime::open(
-            CanonicalConfig::local_default(installation.clone(), restored.clone()),
-        )
-        .await
-        .unwrap();
-        let db = rusqlite::Connection::open(restored.canonical()).unwrap();
-        let keys: String = db
-            .query_row(
-                "SELECT group_concat(name, ',' ORDER BY seqno) FROM pragma_index_info('idx_content_jobs_claim')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(keys, "job_kind,space_id,created_seq,job_id");
-        let clearing_triggers: i64 = db.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name GLOB 'archive_privacy_*'
-             AND instr(sql, 'DELETE FROM archive_export_cuts WHERE space_id=NEW.space_id') > 0",
-            [], |row| row.get(0),
-        ).unwrap();
-        assert_eq!(clearing_triggers, 6);
-        drop(db);
-        concurrent_write
-            .check_restored(&restored_canonical, &owner, &result.histories[0])
-            .await;
-        check_restored_note(
-            &restored_canonical,
-            &result.histories[0].scope,
-            &owner,
-            NoteId::from_bytes([9; 16]),
-            body,
-        )
-        .await;
-        let bytes = restored_canonical
-            .read_verified_blob(
-                &result.histories[0].scope,
-                notarium_syntax::content_digest(body),
-            )
-            .await
-            .unwrap();
-        assert_eq!(bytes, body.as_bytes());
-        let restored_control = ControlStore::sqlite(&restored).await.unwrap();
-        #[cfg(unix)]
-        if existing {
-            replay_published_local(&restored, &root, &destination, &result).await;
-        }
-        let location = if existing {
-            KeyringLocation::LocalDefault(restored.clone())
-        } else {
-            KeyringLocation::External(root.keyring())
-        };
-        let keys = Keyring::open(restored_control.clone(), location, budget())
-            .await
-            .unwrap();
-        assert_eq!(keys.inspect(budget()).await.unwrap().len(), 1);
-        if existing {
-            let adapter = ControlBackup::new(
-                restored_control.clone(),
-                keys,
-                restored,
-                BackupConfig::default(),
-            )
-            .unwrap();
-            ability_history::round_trip(
-                &restored_canonical,
-                &adapter,
-                &result.histories[0].scope,
-                &owner,
-                &scratch.0,
-                RestoreTarget::Local {
-                    root: DataRoot::new(scratch.0.join("ability-target")),
-                    keyring: RestoreKeyring::External(root.keyring()),
-                },
-            )
-            .await;
-        }
-        restored_control.close().await;
-        restored_runtime.shutdown().await.unwrap();
+fn backup_parameters(target: &RestoreTarget) -> (BackupOptions, &Path) {
+    match target {
+        RestoreTarget::Local {
+            keyring: RestoreKeyring::External(path),
+            ..
+        } => (sqlite_backup_options(), path),
+        RestoreTarget::Cloud(cloud) => (BackupOptions::default(), &cloud.external_keyring),
+        _ => unreachable!("this fixture supplies the separately saved keyring"),
     }
-    paired_load::capture_under_load(&canonical, &binding, &root, &scope, &owner, "sqlite").await;
-    let note = NoteId::from_bytes([9; 16]);
+}
+
+fn restored_config(installation: InstallationId, target: RestoreTarget) -> CanonicalConfig {
+    match target {
+        RestoreTarget::Local { root, .. } => CanonicalConfig::local_default(installation, root),
+        RestoreTarget::Cloud(cloud) => {
+            cloud_config(installation, cloud.database, cloud.object_store)
+        }
+    }
+}
+
+async fn capture_verified_archive(
+    canonical: &CanonicalStore,
+    control: &ControlBackup,
+    archive: &Path,
+    target: &RestoreTarget,
+) -> notarium_jobs::FsckReport {
+    let (options, keyring) = backup_parameters(target);
+    let backup = run_backup(
+        authority(ServicePurpose::Backup),
+        canonical,
+        control,
+        archive,
+        options.clone(),
+    )
+    .await
+    .unwrap();
+    let verified = run_fsck(
+        authority(ServicePurpose::Fsck),
+        FsckInput::Archive(open(archive)),
+        keyring,
+        options.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(verified.archive_digest, Some(backup.digest));
+    verified
+}
+
+async fn open_checkpoint_with_update(
+    canonical: &CanonicalStore,
+    scope: &HistoryScope,
+    owner: &PrincipalId,
+    note: &NoteId,
+    snapshot: Vec<u8>,
+) -> ContentDigest {
+    let digest = ContentDigest::from_bytes(*blake3::hash(&snapshot).as_bytes());
     let current = canonical
         .get_note(
-            auth(&scope, &owner),
+            auth(scope, owner),
             GetNote {
                 note: note.clone(),
                 revision: None,
@@ -1226,59 +1343,92 @@ async fn sqlite_archive_verification_restore_and_rejection() {
         )
         .await
         .unwrap();
-    canonical
+    let room = canonical
         .open_collab_session(
             &budget(),
             notarium_canonical::OpenCollabSession {
                 scope: scope.clone(),
-                note,
-                owner_id: "large-snapshot".into(),
+                note: note.clone(),
+                owner_id: "checkpoint-owner".into(),
                 expected_carrier_rev: current.document.revision().clone(),
                 expected_lease: None,
                 expected_lineage: None,
-                initial_yrs_snapshot: Some(vec![0; 33 * 1024 * 1024]),
+                initial_yrs_snapshot: Some(snapshot),
                 allow_fenced_recovery: false,
             },
         )
         .await
         .unwrap();
-    let checkpoint_archive = scratch.0.join("large-checkpoint.zip");
-    run_backup(
-        authority(ServicePurpose::Backup),
-        &canonical,
-        &binding,
-        &checkpoint_archive,
-        sqlite_backup_options(),
-    )
-    .await
-    .unwrap();
-    let verified = run_fsck(
-        authority(ServicePurpose::Fsck),
-        FsckInput::Archive(open(&checkpoint_archive)),
-        &root.keyring(),
-        sqlite_backup_options(),
-    )
-    .await
-    .unwrap();
-    assert!(verified.sqlite_native_peak_bytes.unwrap() < 80 * 1024 * 1024);
-    let restored = DataRoot::new(scratch.0.join("with-large-checkpoint"));
-    run_restore(
+    canonical
+        .append_collab_update(
+            &budget(),
+            notarium_canonical::AppendCollabUpdate {
+                scope: scope.clone(),
+                note: note.clone(),
+                owner_id: "checkpoint-owner".into(),
+                expected_lease: room.lease_epoch,
+                expected_lineage: room.lineage_epoch,
+                update_seq: 1,
+                update_bytes: vec![1, 2, 3],
+            },
+        )
+        .await
+        .unwrap();
+    digest
+}
+
+async fn large_checkpoint_round_trip(
+    canonical: &CanonicalStore,
+    control: &ControlBackup,
+    scope: &HistoryScope,
+    owner: &PrincipalId,
+    note: NoteId,
+    scratch: &Path,
+    target: RestoreTarget,
+) {
+    // Cross the ordinary PostgreSQL row budget and end in a partial slice.
+    let mut snapshot = vec![0; 33 * 1024 * 1024 + 17];
+    assert!(snapshot.len() as u64 > BackupOptions::default().max_pg_row_bytes);
+    for (index, slice) in snapshot.chunks_mut(64 * 1024).enumerate() {
+        slice[..8].copy_from_slice(&(index as u64).to_le_bytes());
+    }
+    let digest = open_checkpoint_with_update(canonical, scope, owner, &note, snapshot).await;
+    let archive = scratch.join("large-checkpoint.zip");
+    let verified = Box::pin(capture_verified_archive(
+        canonical, control, &archive, &target,
+    ))
+    .await;
+    let (options, _) = backup_parameters(&target);
+    if matches!(target, RestoreTarget::Local { .. }) {
+        assert!(verified.sqlite_native_peak_bytes.unwrap() < 80 * 1024 * 1024);
+    }
+    let restored = run_restore(
         authority(ServicePurpose::Restore),
-        open(&checkpoint_archive),
-        RestoreTarget::Local {
-            root: restored.clone(),
-            keyring: RestoreKeyring::External(root.keyring()),
-        },
-        sqlite_backup_options(),
+        open(&archive),
+        target.clone(),
+        options,
     )
     .await
     .unwrap();
-    let size: i64 = rusqlite::Connection::open(restored.canonical()).unwrap()
-        .query_row("SELECT length(yrs_snapshot_blob) FROM collab_sessions WHERE space_id=?1 AND note_id=?2",
-            [scope.space_id.as_str(), NoteId::from_bytes([9; 16]).as_str()], |row| row.get(0)).unwrap();
-    assert_eq!(size, 33 * 1024 * 1024);
-    drop(binding);
-    control.close().await;
+    let config = restored_config(restored.installation, target);
+    let (cold, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let observed = cold
+        .read_collab_session(Some(&budget()), &restored.histories[0].scope, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        observed.session.room_state,
+        notarium_canonical::CollabRoomState::Fenced
+    );
+    assert!(observed.session.carrier_dirty);
+    assert_eq!(observed.session.yrs_snapshot_digest, Some(digest));
+    let bytes = observed.session.yrs_snapshot_blob.unwrap();
+    assert_eq!(bytes.len(), 33 * 1024 * 1024 + 17);
+    assert_eq!(blake3::hash(&bytes).as_bytes(), digest.as_bytes());
+    assert_eq!(observed.updates.len(), 1);
+    assert_eq!(observed.updates[0].update_seq, 1);
+    assert_eq!(observed.updates[0].update_bytes, [1, 2, 3]);
     runtime.shutdown().await.unwrap();
 }
 
@@ -1484,16 +1634,16 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     source.database = codec::new_prefixed_hex_id("jobs_src_").unwrap();
     target.database = codec::new_prefixed_hex_id("jobs_dst_").unwrap();
     competing.database = codec::new_prefixed_hex_id("jobs_compete_").unwrap();
-    let mut ability_target = target.clone();
-    ability_target.database = codec::new_prefixed_hex_id("jobs_ability_").unwrap();
     let mut checkpoint_target = target.clone();
     checkpoint_target.database = codec::new_prefixed_hex_id("jobs_checkpoint_").unwrap();
+    let mut ability_target = target.clone();
+    ability_target.database = codec::new_prefixed_hex_id("jobs_ability_").unwrap();
     for database in [
         &source.database,
+        &checkpoint_target.database,
         &target.database,
         &competing.database,
         &ability_target.database,
-        &checkpoint_target.database,
     ] {
         QueryBuilder::<Postgres>::new("CREATE DATABASE ")
             .push(database)
@@ -1584,6 +1734,7 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
                 },
                 preconditions: Preconditions::default(),
                 input: CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     parent: None,
                     slug: "cloud".into(),
@@ -1594,7 +1745,13 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         )
         .await
         .unwrap();
-    let wrong_count = scratch.0.join("wrong-ref-count.zip");
+    let chat = Box::pin(paired_load::sample_chat(
+        &store,
+        &scope,
+        &owner,
+        note.clone(),
+    ))
+    .await;
     let original_metadata: Vec<u8> = sqlx::query_scalar(
         "SELECT metadata_msgpack FROM v1_canonical.revisions WHERE space_id=$1 AND rev_id=$2",
     )
@@ -1603,67 +1760,15 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     .fetch_one(&mut src_sql)
     .await
     .unwrap();
-    let failed_spools = scratch.0.join("failed-capture-spools");
-    store.set_backup_spool_dir(failed_spools.clone());
-    sqlx::query("UPDATE v1_canonical.blob_catalog SET ref_count=2 WHERE space_id=$1")
-        .bind(scope.space_id.as_str())
-        .execute(&mut src_sql)
-        .await
-        .unwrap();
-    assert!(
-        run_fsck(
-            authority(ServicePurpose::Fsck),
-            FsckInput::Live {
-                canonical: &store,
-                control: &adapter
-            },
-            &root.keyring(),
-            BackupOptions::default(),
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        run_backup(
-            authority(ServicePurpose::Backup),
-            &store,
-            &adapter,
-            &wrong_count,
-            BackupOptions::default(),
-        )
-        .await
-        .is_err()
-    );
-    assert!(!wrong_count.exists());
-    assert!(paired_load::artifact_files(&failed_spools).is_empty());
-    assert!(paired_load::artifact_files(&root.staging().join("control")).is_empty());
-    for (admission, state) in [("retiring", "active"), ("open", "corrupt")] {
-        sqlx::query("UPDATE v1_canonical.blob_catalog SET ref_count=1,admission_state=$2,blob_state=$3 WHERE space_id=$1")
-            .bind(scope.space_id.as_str())
-            .bind(admission)
-            .bind(state)
-            .execute(&mut src_sql)
-            .await
-            .unwrap();
-        assert!(
-            run_fsck(
-                authority(ServicePurpose::Fsck),
-                FsckInput::Live {
-                    canonical: &store,
-                    control: &adapter
-                },
-                &root.keyring(),
-                BackupOptions::default(),
-            )
-            .await
-            .is_err()
-        );
-    }
-    sqlx::query("UPDATE v1_canonical.blob_catalog SET admission_state='open',blob_state='active' WHERE space_id=$1")
-        .bind(scope.space_id.as_str())
-        .execute(&mut src_sql)
-        .await
-        .unwrap();
+    Box::pin(reject_invalid_cloud_catalog(
+        &store,
+        &adapter,
+        &root,
+        &scope,
+        &scratch.0,
+        &mut src_sql,
+    ))
+    .await;
     store
         .rename_note(
             auth(&scope, &owner),
@@ -1682,6 +1787,7 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
                     note: note.clone(),
                     slug: "long-title-with-alias".into(),
                     title: None,
+                    plan: None,
                 },
             },
         )
@@ -1699,7 +1805,7 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         .bind(export.hold_id.as_str()).bind(scope.space_id.as_str()).bind(export.seq.get() as i64)
         .execute(&mut src_sql).await.unwrap();
     let path = scratch.0.join("cloud.zip");
-    let (backup, concurrent_write) = capture_with_a_live_write(
+    let (backup, concurrent_write) = Box::pin(capture_with_a_live_write(
         &store,
         &adapter,
         &scope,
@@ -1707,13 +1813,282 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         &path,
         &carrier,
         BackupOptions::default(),
-    )
+    ))
     .await;
     export.release().await.unwrap();
     assert!(paired_load::artifact_files(&root.staging().join("control")).is_empty());
+    Box::pin(check_cloud_archive(&store, &adapter, &root, &path, &backup)).await;
+    eprintln!("Verified live and archived cloud data");
+    let cloud_target = CloudRestoreTarget {
+        database: target.clone(),
+        object_store: target_s3.clone(),
+        scratch: root.clone(),
+        external_keyring: root.keyring(),
+    };
+    Box::pin(reject_corrupt_cloud_archives(
+        &path,
+        &cloud_target,
+        &original_metadata,
+    ))
+    .await;
+    eprintln!("Rejected corrupted cloud archives");
+    Box::pin(competing_cloud_restore(&path, &cloud_target, &competing)).await;
+    eprintln!("Completed competing cloud restore");
+    // Keep the restore and replay futures independent of the source-side
+    // capture stack, including in unoptimized test builds.
+    let verify_restored_namespace = async {
+        let target_spec = RestoreTarget::Cloud(Box::new(cloud_target));
+        let restored = run_restore(
+            authority(ServicePurpose::Restore),
+            open(&path),
+            target_spec.clone(),
+            BackupOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(restored.histories[0].scope, scope);
+        assert!(
+            CanonicalRuntime::open(cloud_config(
+                installation.clone(),
+                target.clone(),
+                source_s3
+            ))
+            .await
+            .is_err()
+        );
+        let (restored_store, restored_runtime) = CanonicalRuntime::open(cloud_config(
+            installation.clone(),
+            target.clone(),
+            target_s3.clone(),
+        ))
+        .await
+        .unwrap();
+        concurrent_write
+            .check_restored(&restored_store, &owner, &restored.histories[0])
+            .await;
+        check_restored_note(
+            &restored_store,
+            &restored.histories[0].scope,
+            &owner,
+            note,
+            &carrier,
+        )
+        .await;
+        let content = notarium_syntax::content_digest(&carrier);
+        assert_eq!(
+            restored_store
+                .read_verified_blob(&restored.histories[0].scope, content)
+                .await
+                .unwrap(),
+            carrier.as_bytes()
+        );
+        assert_eq!(
+            store.read_verified_blob(&scope, content).await.unwrap(),
+            carrier.as_bytes()
+        );
+        let live_scope = &restored.histories[0].scope;
+        paired_load::check_restored_chat(
+            &restored_store,
+            live_scope,
+            &owner,
+            &chat,
+            NoteId::from_bytes([26; 16]),
+        )
+        .await;
+        let restored_epoch = restored_store
+            .read_space(&live_scope.space_id)
+            .await
+            .unwrap()
+            .active_epoch;
+        restored_store
+            .advance_space_lease(
+                &authority(ServicePurpose::Revocation),
+                live_scope,
+                LeaseEpoch::new(restored_epoch.get() + 1).unwrap(),
+            )
+            .await
+            .unwrap();
+        restored_store
+            .create_note(
+                auth(live_scope, &owner),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: live_scope.clone(),
+                        actor: owner.clone(),
+                        key: CommandKey::from_bytes([29; 16]),
+                        hash: ContentDigest::from_bytes([30; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        folder_page: false,
+                        note: NoteId::from_bytes([31; 16]),
+                        parent: None,
+                        slug: "written-after-ready".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Written after ready\n".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let replay = run_restore(
+            authority(ServicePurpose::Restore),
+            open(&path),
+            target_spec.clone(),
+            BackupOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.histories, replay.histories);
+        assert!(
+            restored_store
+                .read_space(&scope.space_id)
+                .await
+                .unwrap()
+                .last_seq
+                > restored.histories[0].after
+        );
+        let restored_control = ControlStore::postgres(PostgresConfig::from_connect_options(
+            build_pg_connect_options(&target),
+        ))
+        .await
+        .unwrap();
+        let new_keys = Keyring::open(
+            restored_control.clone(),
+            KeyringLocation::External(root.keyring()),
+            budget(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(new_keys.inspect(budget()).await.unwrap().len(), 1);
+        let target_backup = ControlBackup::new(
+            restored_control.clone(),
+            new_keys,
+            root.clone(),
+            BackupConfig::default(),
+        )
+        .unwrap();
+        Box::pin(ability_history::round_trip(
+            &restored_store,
+            &target_backup,
+            live_scope,
+            &owner,
+            &scratch.0,
+            RestoreTarget::Cloud(Box::new(CloudRestoreTarget {
+                database: ability_target.clone(),
+                object_store: fixture.s3("ability-target", bucket.clone()),
+                scratch: root.clone(),
+                external_keyring: root.keyring(),
+            })),
+        ))
+        .await;
+        drop(target_backup);
+        restored_control.close().await;
+        restored_runtime.shutdown().await.unwrap();
+        let mut damaged = PgConnection::connect_with(&build_pg_connect_options(&target))
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE notarium_restore.readiness DROP COLUMN namespace_owner")
+            .execute(&mut damaged)
+            .await
+            .unwrap();
+        damaged.close().await.unwrap();
+        let damaged_retry = run_restore(
+            authority(ServicePurpose::Restore),
+            open(&path),
+            target_spec,
+            BackupOptions::default(),
+        )
+        .await;
+        assert!(matches!(damaged_retry,
+            Err(notarium_core::error::PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidState));
+        let (damaged_store, damaged_runtime) = CanonicalRuntime::open(cloud_config(
+            installation.clone(),
+            target.clone(),
+            target_s3,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            damaged_store
+                .read_verified_blob(live_scope, content)
+                .await
+                .unwrap(),
+            carrier.as_bytes()
+        );
+        damaged_runtime.shutdown().await.unwrap();
+    };
+    Box::pin(verify_restored_namespace).await;
+    eprintln!("Verified restored cloud namespace");
+    Box::pin(paired_load::capture_under_load(
+        &store, &adapter, &root, &scope, &owner, "postgres",
+    ))
+    .await;
+    Box::pin(large_checkpoint_round_trip(
+        &store,
+        &adapter,
+        &scope,
+        &owner,
+        NoteId::from_bytes([26; 16]),
+        &scratch.0,
+        RestoreTarget::Cloud(Box::new(CloudRestoreTarget {
+            database: checkpoint_target.clone(),
+            object_store: fixture.s3("checkpoint-content", bucket.clone()),
+            scratch: root.clone(),
+            external_keyring: root.keyring(),
+        })),
+    ))
+    .await;
+    let compressed: bool = sqlx::query_scalar(
+        "SELECT pg_column_compression(yrs_snapshot_blob) IS NOT NULL
+         FROM v1_canonical.collab_sessions WHERE space_id=$1 AND note_id=$2",
+    )
+    .bind(scope.space_id.as_str())
+    .bind(NoteId::from_bytes([26; 16]).as_str())
+    .fetch_one(&mut src_sql)
+    .await
+    .unwrap();
+    assert!(!compressed);
+    Box::pin(cloud_takeover::exercise(
+        &store,
+        control.clone(),
+        &source,
+        &installation,
+        &bucket,
+        &scratch.0,
+    ))
+    .await;
+    drop(adapter);
+    control.close().await;
+    runtime.shutdown().await.unwrap();
+    src_sql.close().await.unwrap();
+    for database in [
+        &source.database,
+        &checkpoint_target.database,
+        &target.database,
+        &competing.database,
+        &ability_target.database,
+    ] {
+        QueryBuilder::<Postgres>::new("DROP DATABASE ")
+            .push(database)
+            .build()
+            .execute(&mut admin)
+            .await
+            .unwrap();
+    }
+}
+
+async fn check_cloud_archive(
+    store: &CanonicalStore,
+    control: &ControlBackup,
+    root: &DataRoot,
+    path: &Path,
+    backup: &BackupArchive,
+) {
     let validated = run_fsck(
         authority(ServicePurpose::Fsck),
-        FsckInput::Archive(open(&path)),
+        FsckInput::Archive(open(path)),
         &root.keyring(),
         BackupOptions::default(),
     )
@@ -1727,8 +2102,8 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     let live = run_fsck(
         authority(ServicePurpose::Fsck),
         FsckInput::Live {
-            canonical: &store,
-            control: &adapter,
+            canonical: store,
+            control,
         },
         &root.keyring(),
         BackupOptions::default(),
@@ -1749,13 +2124,88 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
             validated.readable_keys
         )
     );
-    let cloud_target = CloudRestoreTarget {
-        database: target.clone(),
-        object_store: target_s3.clone(),
-        scratch: root.clone(),
-        external_keyring: root.keyring(),
-    };
+}
+
+async fn reject_invalid_cloud_catalog(
+    store: &CanonicalStore,
+    control: &ControlBackup,
+    root: &DataRoot,
+    scope: &HistoryScope,
+    scratch: &Path,
+    db: &mut sqlx::PgConnection,
+) {
+    let wrong_count = scratch.join("wrong-ref-count.zip");
+    let failed_spools = scratch.join("failed-capture-spools");
+    store.set_backup_spool_dir(failed_spools.clone());
+    sqlx::query("UPDATE v1_canonical.blob_catalog SET ref_count=2 WHERE space_id=$1")
+        .bind(scope.space_id.as_str())
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    assert!(
+        run_fsck(
+            authority(ServicePurpose::Fsck),
+            FsckInput::Live {
+                canonical: store,
+                control
+            },
+            &root.keyring(),
+            BackupOptions::default(),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        run_backup(
+            authority(ServicePurpose::Backup),
+            store,
+            control,
+            &wrong_count,
+            BackupOptions::default(),
+        )
+        .await
+        .is_err()
+    );
+    assert!(!wrong_count.exists());
+    assert!(paired_load::artifact_files(&failed_spools).is_empty());
+    assert!(paired_load::artifact_files(&root.staging().join("control")).is_empty());
+    for (admission, state) in [("retiring", "active"), ("open", "corrupt")] {
+        sqlx::query("UPDATE v1_canonical.blob_catalog SET ref_count=1,admission_state=$2,blob_state=$3 WHERE space_id=$1")
+            .bind(scope.space_id.as_str())
+            .bind(admission)
+            .bind(state)
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        assert!(
+            run_fsck(
+                authority(ServicePurpose::Fsck),
+                FsckInput::Live {
+                    canonical: store,
+                    control
+                },
+                &root.keyring(),
+                BackupOptions::default(),
+            )
+            .await
+            .is_err()
+        );
+    }
+    sqlx::query("UPDATE v1_canonical.blob_catalog SET admission_state='open',blob_state='active' WHERE space_id=$1")
+        .bind(scope.space_id.as_str())
+        .execute(&mut *db)
+        .await
+        .unwrap();
+}
+
+async fn reject_corrupt_cloud_archives(
+    path: &Path,
+    cloud_target: &notarium_jobs::CloudRestoreTarget,
+    original_metadata: &[u8],
+) {
+    use notarium_canonical::build_pg_connect_options;
     use revision_integrity::RevisionFault;
+    use sqlx::{Connection, PgConnection};
     for fault in [
         RevisionFault::NoteCarrier,
         RevisionFault::MissingRoot,
@@ -1763,11 +2213,11 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         RevisionFault::ForeignFolderOwner,
         RevisionFault::FutureVisibility,
     ] {
-        let forged = fault.postgres_archive(&path, &original_metadata);
+        let forged = fault.postgres_archive(path, original_metadata);
         let fsck = run_fsck(
             authority(ServicePurpose::Fsck),
             FsckInput::Archive(ArchiveInput::new(forged.clone()).unwrap()),
-            &root.keyring(),
+            &cloud_target.external_keyring,
             BackupOptions::default(),
         )
         .await;
@@ -1785,7 +2235,7 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
             );
         }
     }
-    let mut fresh = PgConnection::connect_with(&build_pg_connect_options(&target))
+    let mut fresh = PgConnection::connect_with(&build_pg_connect_options(&cloud_target.database))
         .await
         .unwrap();
     let untouched: bool = sqlx::query_scalar(
@@ -1793,339 +2243,6 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     ).fetch_one(&mut fresh).await.unwrap();
     assert!(untouched);
     fresh.close().await.unwrap();
-    competing_cloud_restore(&path, &cloud_target, &competing).await;
-    let target_spec = RestoreTarget::Cloud(Box::new(cloud_target));
-    let restored = run_restore(
-        authority(ServicePurpose::Restore),
-        open(&path),
-        target_spec.clone(),
-        BackupOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert_ne!(restored.histories[0].scope, scope);
-    assert!(
-        CanonicalRuntime::open(cloud_config(
-            installation.clone(),
-            target.clone(),
-            source_s3
-        ))
-        .await
-        .is_err()
-    );
-    let (restored_store, restored_runtime) = CanonicalRuntime::open(cloud_config(
-        installation.clone(),
-        target.clone(),
-        target_s3.clone(),
-    ))
-    .await
-    .unwrap();
-    concurrent_write
-        .check_restored(&restored_store, &owner, &restored.histories[0])
-        .await;
-    check_restored_note(
-        &restored_store,
-        &restored.histories[0].scope,
-        &owner,
-        note,
-        &carrier,
-    )
-    .await;
-    let content = notarium_syntax::content_digest(&carrier);
-    assert_eq!(
-        restored_store
-            .read_verified_blob(&restored.histories[0].scope, content)
-            .await
-            .unwrap(),
-        carrier.as_bytes()
-    );
-    assert_eq!(
-        store.read_verified_blob(&scope, content).await.unwrap(),
-        carrier.as_bytes()
-    );
-    let live_scope = &restored.histories[0].scope;
-    let restored_epoch = restored_store
-        .read_space(&live_scope.space_id)
-        .await
-        .unwrap()
-        .active_epoch;
-    restored_store
-        .advance_space_lease(
-            &authority(ServicePurpose::Revocation),
-            live_scope,
-            LeaseEpoch::new(restored_epoch.get() + 1).unwrap(),
-        )
-        .await
-        .unwrap();
-    restored_store
-        .create_note(
-            auth(live_scope, &owner),
-            Mutation {
-                identity: CommandIdentity {
-                    scope: live_scope.clone(),
-                    actor: owner.clone(),
-                    key: CommandKey::from_bytes([29; 16]),
-                    hash: ContentDigest::from_bytes([30; 32]),
-                },
-                preconditions: Preconditions::default(),
-                input: CreateNote {
-                    note: NoteId::from_bytes([31; 16]),
-                    parent: None,
-                    slug: "written-after-ready".into(),
-                    class: DocClass::UserDoc,
-                    carrier: "# Written after ready\n".into(),
-                },
-            },
-        )
-        .await
-        .unwrap();
-    let replay = run_restore(
-        authority(ServicePurpose::Restore),
-        open(&path),
-        target_spec.clone(),
-        BackupOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(restored.histories, replay.histories);
-    assert!(
-        restored_store
-            .read_space(&scope.space_id)
-            .await
-            .unwrap()
-            .last_seq
-            > restored.histories[0].after
-    );
-    let restored_control = ControlStore::postgres(PostgresConfig::from_connect_options(
-        build_pg_connect_options(&target),
-    ))
-    .await
-    .unwrap();
-    let new_keys = Keyring::open(
-        restored_control.clone(),
-        KeyringLocation::External(root.keyring()),
-        budget(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(new_keys.inspect(budget()).await.unwrap().len(), 1);
-    let target_backup = ControlBackup::new(
-        restored_control.clone(),
-        new_keys,
-        root.clone(),
-        BackupConfig::default(),
-    )
-    .unwrap();
-    ability_history::round_trip(
-        &restored_store,
-        &target_backup,
-        live_scope,
-        &owner,
-        &scratch.0,
-        RestoreTarget::Cloud(Box::new(CloudRestoreTarget {
-            database: ability_target.clone(),
-            object_store: fixture.s3("ability-target", bucket.clone()),
-            scratch: root.clone(),
-            external_keyring: root.keyring(),
-        })),
-    )
-    .await;
-    drop(target_backup);
-    restored_control.close().await;
-    restored_runtime.shutdown().await.unwrap();
-    let mut legacy = PgConnection::connect_with(&build_pg_connect_options(&target))
-        .await
-        .unwrap();
-    sqlx::query("ALTER TABLE notarium_restore.readiness DROP COLUMN namespace_owner")
-        .execute(&mut legacy)
-        .await
-        .unwrap();
-    legacy.close().await.unwrap();
-    let legacy_retry = run_restore(
-        authority(ServicePurpose::Restore),
-        open(&path),
-        target_spec,
-        BackupOptions::default(),
-    )
-    .await;
-    assert!(matches!(legacy_retry,
-        Err(notarium_core::error::PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic }))
-            if diagnostic.reason == notarium_core::error::ValidationReason::InvalidState));
-    let (legacy_store, legacy_runtime) = CanonicalRuntime::open(cloud_config(
-        installation.clone(),
-        target.clone(),
-        target_s3,
-    ))
-    .await
-    .unwrap();
-    assert_eq!(
-        legacy_store
-            .read_verified_blob(live_scope, content)
-            .await
-            .unwrap(),
-        carrier.as_bytes()
-    );
-    legacy_runtime.shutdown().await.unwrap();
-    paired_load::capture_under_load(&store, &adapter, &root, &scope, &owner, "postgres").await;
-    cloud_takeover::exercise(
-        &store,
-        control.clone(),
-        &source,
-        &installation,
-        &bucket,
-        &scratch.0,
-    )
-    .await;
-    // The PostgreSQL row decoder must stay bounded while an oversized room
-    // snapshot is streamed, verified, and restored with its remaining WAL.
-    let note = NoteId::from_bytes([26; 16]);
-    let current = store
-        .get_note(
-            auth(&scope, &owner),
-            GetNote {
-                note: note.clone(),
-                revision: None,
-                causal: CausalBasis::Exact(ReceiptSet::default()),
-            },
-        )
-        .await
-        .unwrap();
-    let bytes = vec![42; 33 * 1024 * 1024];
-    let digest = ContentDigest::from_bytes(*blake3::hash(&bytes).as_bytes());
-    let room = store
-        .open_collab_session(
-            &budget(),
-            notarium_canonical::OpenCollabSession {
-                scope: scope.clone(),
-                note: note.clone(),
-                owner_id: "checkpoint-owner".into(),
-                expected_carrier_rev: current.document.revision().clone(),
-                expected_lease: None,
-                expected_lineage: None,
-                initial_yrs_snapshot: Some(bytes),
-                allow_fenced_recovery: false,
-            },
-        )
-        .await
-        .unwrap();
-    store
-        .append_collab_update(
-            &budget(),
-            notarium_canonical::AppendCollabUpdate {
-                scope: scope.clone(),
-                note: note.clone(),
-                owner_id: "checkpoint-owner".into(),
-                expected_lease: room.lease_epoch,
-                expected_lineage: room.lineage_epoch,
-                update_seq: 1,
-                update_bytes: vec![1, 2, 3],
-            },
-        )
-        .await
-        .unwrap();
-    // Recreate an already-compressed PostgreSQL checkpoint from before B09.
-    sqlx::raw_sql(
-        "ALTER TABLE v1_canonical.collab_sessions ALTER COLUMN yrs_snapshot_blob SET STORAGE EXTENDED;
-         UPDATE v1_canonical.collab_sessions SET yrs_snapshot_blob = yrs_snapshot_blob || ''::bytea
-         WHERE yrs_snapshot_blob IS NOT NULL;",
-    )
-    .execute(&mut src_sql)
-    .await
-    .unwrap();
-    let compressed = || {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT pg_column_compression(yrs_snapshot_blob) IS NOT NULL
-             FROM v1_canonical.collab_sessions WHERE space_id=$1 AND note_id=$2",
-        )
-        .bind(scope.space_id.as_str())
-        .bind(note.as_str())
-    };
-    assert!(compressed().fetch_one(&mut src_sql).await.unwrap());
-    notarium_canonical::schema::bootstrap_postgres_schema(
-        &mut src_sql,
-        "v1_canonical",
-        &installation,
-    )
-    .await
-    .unwrap();
-    assert!(!compressed().fetch_one(&mut src_sql).await.unwrap());
-    let checkpoint = scratch.0.join("cloud-checkpoint.zip");
-    run_backup(
-        authority(ServicePurpose::Backup),
-        &store,
-        &adapter,
-        &checkpoint,
-        BackupOptions::default(),
-    )
-    .await
-    .unwrap();
-    run_fsck(
-        authority(ServicePurpose::Fsck),
-        FsckInput::Archive(open(&checkpoint)),
-        &root.keyring(),
-        BackupOptions::default(),
-    )
-    .await
-    .unwrap();
-    let checkpoint_s3 = fixture.s3("checkpoint-content", bucket.clone());
-    let restored_checkpoint = run_restore(
-        authority(ServicePurpose::Restore),
-        open(&checkpoint),
-        RestoreTarget::Cloud(Box::new(CloudRestoreTarget {
-            database: checkpoint_target.clone(),
-            object_store: checkpoint_s3.clone(),
-            scratch: root.clone(),
-            external_keyring: root.keyring(),
-        })),
-        BackupOptions::default(),
-    )
-    .await
-    .unwrap();
-    let (checkpoint_store, checkpoint_runtime) = CanonicalRuntime::open(cloud_config(
-        installation.clone(),
-        checkpoint_target.clone(),
-        checkpoint_s3,
-    ))
-    .await
-    .unwrap();
-    let observed = checkpoint_store
-        .read_collab_session(
-            Some(&budget()),
-            &restored_checkpoint.histories[0].scope,
-            &note,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        observed.session.room_state,
-        notarium_canonical::CollabRoomState::Fenced
-    );
-    assert_eq!(observed.session.yrs_snapshot_digest, Some(digest));
-    let bytes = observed.session.yrs_snapshot_blob.unwrap();
-    assert_eq!(bytes.len(), 33 * 1024 * 1024);
-    assert_eq!(blake3::hash(&bytes).as_bytes(), digest.as_bytes());
-    assert_eq!(observed.updates.len(), 1);
-    assert_eq!(observed.updates[0].update_bytes, [1, 2, 3]);
-    checkpoint_runtime.shutdown().await.unwrap();
-    drop(adapter);
-    control.close().await;
-    runtime.shutdown().await.unwrap();
-    src_sql.close().await.unwrap();
-    for database in [
-        &source.database,
-        &target.database,
-        &competing.database,
-        &ability_target.database,
-        &checkpoint_target.database,
-    ] {
-        QueryBuilder::<Postgres>::new("DROP DATABASE ")
-            .push(database)
-            .build()
-            .execute(&mut admin)
-            .await
-            .unwrap();
-    }
 }
 
 async fn competing_cloud_restore(

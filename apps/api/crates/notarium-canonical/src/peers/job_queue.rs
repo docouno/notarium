@@ -4,6 +4,10 @@ use super::ArchiveJobClass;
 
 pub(super) const RUNNABLE_ARCHIVE_SCOPES: &str = include_str!("job_scopes.sql");
 
+const ALL_KINDS: &[&str] = &[
+    "import", "export", "backup", "restore", "reindex", "reembed",
+];
+
 pub(super) fn candidate_sql(
     class: Option<ArchiveJobClass>,
     sqlite: bool,
@@ -34,9 +38,7 @@ pub(super) fn candidate_sql(
 
 fn build_candidate_sql(class: Option<ArchiveJobClass>, sqlite: bool, lock: bool) -> String {
     let kinds: &[&str] = match class {
-        None => &[
-            "import", "export", "backup", "restore", "reindex", "reembed",
-        ],
+        None => ALL_KINDS,
         Some(ArchiveJobClass::Import) => &["import"],
         Some(ArchiveJobClass::Export) => &["export"],
     };
@@ -45,11 +47,7 @@ fn build_candidate_sql(class: Option<ArchiveJobClass>, sqlite: bool, lock: bool)
     } else {
         ""
     };
-    let lease_index = if sqlite {
-        " INDEXED BY idx_content_jobs_reclaim"
-    } else {
-        ""
-    };
+    let lease_index = reclaim_index(sqlite);
     // Lock at most one head from each range. Skipping a locked lease in its
     // own order keeps a different creation order from hiding viable jobs.
     let lock_head = if lock && class.is_some() {
@@ -67,11 +65,7 @@ fn build_candidate_sql(class: Option<ArchiveJobClass>, sqlite: bool, lock: bool)
              ORDER BY created_seq,job_id LIMIT 1{lock_head}) AS queued"
         ));
     }
-    let kinds = kinds
-        .iter()
-        .map(|kind| format!("'{kind}'"))
-        .collect::<Vec<_>>()
-        .join(",");
+    let kinds = sql_kinds(kinds);
     let reclaim_order = if class.is_some() {
         "claim_space_epoch,lease_until_ms,created_seq,job_id"
     } else {
@@ -95,4 +89,44 @@ fn build_candidate_sql(class: Option<ArchiveJobClass>, sqlite: bool, lock: bool)
         "{} ORDER BY created_seq,job_id LIMIT 1",
         heads.join(" UNION ALL ")
     )
+}
+
+fn reclaim_index(sqlite: bool) -> &'static str {
+    if sqlite {
+        " INDEXED BY idx_content_jobs_reclaim"
+    } else {
+        ""
+    }
+}
+
+fn sql_kinds(kinds: &[&str]) -> String {
+    kinds
+        .iter()
+        .map(|kind| format!("'{kind}'"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+// The generic deadline probe cannot see leases from another Space epoch
+// until they expire. Keep this probe on epoch ranges alone: an additional
+// deadline predicate can make SQLite skip-scan all healthy leases after ANALYZE.
+pub(super) fn stale_epoch_sql(sqlite: bool) -> &'static str {
+    static QUERIES: LazyLock<[String; 2]> = LazyLock::new(|| {
+        [false, true].map(|sqlite| {
+            let index = reclaim_index(sqlite);
+            let kinds = sql_kinds(ALL_KINDS);
+            let ranges = ["IS NULL", "<$2", ">$2"].map(|predicate| {
+                format!(
+                    "SELECT job_id, created_seq FROM content_jobs{index}
+                 WHERE state='running' AND job_kind IN ({kinds})
+                   AND space_id=$1 AND claim_space_epoch {predicate}"
+                )
+            });
+            format!(
+                "{} ORDER BY created_seq, job_id LIMIT 1",
+                ranges.join(" UNION ALL ")
+            )
+        })
+    });
+    &QUERIES[usize::from(sqlite)]
 }

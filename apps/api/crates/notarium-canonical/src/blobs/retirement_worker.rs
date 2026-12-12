@@ -10,7 +10,6 @@ pub(crate) type HandoffSender = oneshot::Sender<Vec<Attempt>>;
 pub(crate) struct RetirementWorkers {
     running: std::sync::Mutex<HashMap<Key, Attempt>>,
     pub(super) retries: super::gc_retry::Dispatcher,
-    pub(super) legacy: super::gc_retry::Dispatcher,
 }
 
 pub(super) struct Work {
@@ -101,10 +100,14 @@ impl crate::CanonicalStore {
         }
         if !pending.is_empty() {
             let shutdown = self.inner.backup_shutdown.clone();
-            let handle = self.inner.backup_executor.spawn(async move {
+            let is_s3 = matches!(self.inner.blobs, BlobBackendDriver::S3(_));
+            let _ = crate::backup::spawn_cleanup_task_if_open(&self.inner, async move {
                 let run = async {
                     if let Some(slot) = sweep_slot {
                         for work in pending {
+                            if shutdown.is_cancelled() {
+                                return;
+                            }
                             let store = work.store.clone();
                             if work.sweep_attempt().await {
                                 store.wake_gc_retries();
@@ -112,12 +115,20 @@ impl crate::CanonicalStore {
                         }
                         drop(slot);
                     } else {
-                        run(pending).await;
+                        run(pending, shutdown.clone()).await;
                     }
                 };
-                tokio::select! { biased; () = shutdown.cancelled() => {}, () = run => {} }
+                if is_s3 {
+                    let s = shutdown.clone();
+                    tokio::select! {
+                        biased;
+                        () = s.cancelled() => {},
+                        () = run => {},
+                    }
+                } else {
+                    run.await;
+                }
             });
-            crate::backup::register_cleanup_task(&self.inner, handle);
         }
         attempts
     }
@@ -172,11 +183,11 @@ impl crate::CanonicalStore {
 }
 
 impl Work {
-    async fn attempt(&self, defer_local_readers: bool) -> Result<(), PortError> {
+    async fn attempt(&self) -> Result<(), PortError> {
         let (scope, epoch, id) = &self.key;
         match self
             .store
-            .drive_retirement(scope, *epoch, id, defer_local_readers)
+            .drive_retirement_to_completion(scope, *epoch, id)
             .await
         {
             Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(()),
@@ -208,7 +219,7 @@ impl Work {
     }
 
     pub(super) async fn sweep_attempt(self) -> bool {
-        let result = self.attempt(true).await;
+        let result = self.attempt().await;
         let (scope, epoch, id) = &self.key;
         let mut retry = false;
         if let Err(error) = &result {
@@ -229,14 +240,20 @@ impl Work {
     }
 }
 
-async fn run(mut pending: Vec<Work>) {
+async fn run(mut pending: Vec<Work>, shutdown: notarium_core::ports::Cancellation) {
     let mut backoff = Duration::from_millis(25);
-    while !pending.is_empty() {
+    while !pending.is_empty() && !shutdown.is_cancelled() {
         let mut retry = Vec::new();
         let mut delay = backoff;
         for work in pending {
+            if shutdown.is_cancelled() {
+                return;
+            }
             let (scope, _, id) = &work.key;
-            let result = work.attempt(false).await;
+            let result = work.attempt().await;
+            if shutdown.is_cancelled() {
+                return;
+            }
             if let Some(minimum) = result.as_ref().err().and_then(retry_after) {
                 delay = delay.max(minimum);
                 work.outcome.send_replace(Some(result));
@@ -253,7 +270,11 @@ async fn run(mut pending: Vec<Work>) {
         }
         pending = retry;
         if !pending.is_empty() {
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(delay) => {}
+            }
             backoff = (backoff * 2).min(Duration::from_secs(5));
         }
     }

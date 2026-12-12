@@ -17,9 +17,11 @@ use notarium_control::{
 };
 use notarium_core::{
     DomainError,
-    auth::SecretString,
+    auth::{Cap, ResourceFacts, SecretString, Space},
+    classes::{AbilityKind, DocClass},
     error::{CommitEffect, PortError},
     ids::*,
+    model::{Lifecycle, NoteRef},
     ports::{control::*, *},
 };
 use provider::keyring;
@@ -48,6 +50,11 @@ async fn context(control: &ControlService, session: &str) -> AccountContext {
             .unwrap(),
         budget(),
     )
+}
+async fn authoring_context(control: &ControlService, session: &str) -> AccountContext {
+    let mut ev = evidence(AuthEvidenceKind::Session, session);
+    ev.evidence = ev.evidence.with_ability_write();
+    AccountContext::new(control.resolve(ev).await.unwrap(), budget())
 }
 async fn service(f: &mut Fixture) -> (Arc<ControlService>, Arc<OAuthService>, IssuedSession) {
     let v: serde_json::Value =
@@ -186,6 +193,274 @@ async fn issue(
         .await
         .unwrap()
 }
+
+async fn issue_authoring(
+    oauth: &OAuthService,
+    actor: AccountContext,
+    client: &str,
+    space: SpaceId,
+) -> IssuedOAuthTokens {
+    let mut request = authorization(client, true);
+    request.scope = "write offline_access mcp:ability-write".into();
+    request.selected_spaces = Some(vec![space]);
+    let prepared = oauth
+        .prepare_authorization(actor.clone(), request)
+        .await
+        .unwrap();
+    assert!(prepared.scope.ability_write);
+    let code = oauth
+        .approve_authorization(
+            actor,
+            OAuthConsent::attest_checked(prepared.intent, secret(BROWSER)),
+        )
+        .await
+        .unwrap();
+    oauth
+        .exchange_code(budget(), exchange(client, code.code.expose()))
+        .await
+        .unwrap()
+}
+
+async fn oauth_authoring(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let mut fixture = Fixture::new(pg, "oauth_authoring").await;
+    let (control, oauth, session) = service(&mut fixture).await;
+    let actor_no_aw = context(&control, session.token.expose()).await;
+    let actor = authoring_context(&control, session.token.expose()).await;
+    let client = oauth
+        .register_client(
+            budget(),
+            RegisterOAuthClient {
+                client_name: "Authoring client".into(),
+                redirect_uris: vec!["http://127.0.0.1:1234/callback".into()],
+            },
+        )
+        .await
+        .unwrap();
+    let id = &client.client_id;
+    let personal_space = session.account.personal_space.clone().unwrap();
+    // Without Cap::AbilityWrite on the authorizing context, requesting mcp:ability-write fails closed.
+    let mut denied_request = authorization(id, true);
+    denied_request.scope = "write offline_access mcp:ability-write".into();
+    denied_request.selected_spaces = Some(vec![personal_space.clone()]);
+    oauth_error(
+        oauth
+            .prepare_authorization(actor_no_aw, denied_request)
+            .await,
+        OAuthErrorCode::AccessDenied,
+    );
+    let tokens = issue_authoring(&oauth, actor, id, personal_space).await;
+    let rotated = oauth
+        .refresh(
+            budget(),
+            refresh(id, tokens.refresh_token.as_ref().unwrap().expose()),
+        )
+        .await
+        .unwrap();
+    for issued in [&tokens, &rotated] {
+        assert!(issued.scope.ability_write);
+        let auth = control
+            .resolve(evidence(
+                AuthEvidenceKind::OAuth,
+                issued.access_token.expose(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(auth.bearer_scope(), Some(BearerScope::Write));
+        assert!(auth.has_cap(Cap::AbilityWrite));
+        assert!(!auth.human_management());
+    }
+    fixture
+        .observer
+        .execute("UPDATE oauth_grants SET ability_write=0")
+        .await;
+    let auth = control
+        .resolve(evidence(
+            AuthEvidenceKind::OAuth,
+            rotated.access_token.expose(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(auth.bearer_scope(), Some(BearerScope::Write));
+    assert!(
+        !auth.has_cap(Cap::AbilityWrite),
+        "access token cannot outlive consent to author"
+    );
+    fixture
+        .observer
+        .execute("UPDATE oauth_refresh_families SET revoked_at=1")
+        .await;
+    assert!(matches!(
+        control
+            .resolve(evidence(
+                AuthEvidenceKind::OAuth,
+                rotated.access_token.expose()
+            ))
+            .await,
+        Err(PortError::Domain(DomainError::AuthenticationFailed))
+    ));
+    drop(oauth);
+    drop(control);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_oauth_opt_in_survives_refresh_and_respects_live_grant() {
+    oauth_authoring(false).await;
+}
+
+#[tokio::test]
+async fn postgres_oauth_opt_in_survives_refresh_and_respects_live_grant() {
+    oauth_authoring(true).await;
+}
+
+fn personal_ability(fixture: &Fixture, space: &Space, tag: u8) -> AbilityRef {
+    let note = NoteRef {
+        space_id: space.id.clone(),
+        note_id: NoteId::from_bytes([tag; 16]),
+    };
+    let reference = AbilityRef {
+        identity: AbilityIdentity::Note { note: note.clone() },
+        scope: AbilityScope::Space(space.id.clone()),
+        revision: RevisionId::from_bytes([tag; 16]),
+    };
+    fixture
+        .catalog
+        .ability_entries
+        .lock()
+        .unwrap()
+        .push(AbilitySummary {
+            reference: reference.clone(),
+            name: format!("guide-{tag}"),
+            description: None,
+            kind: AbilityKind::Role,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: vec![],
+            metadata: None,
+        });
+    fixture.catalog.note_entries.lock().unwrap().insert(
+        (space.id.clone(), note.note_id.clone()),
+        CatalogNote {
+            reference: note.clone(),
+            lifecycle: Lifecycle::Active,
+            facts: ResourceFacts {
+                space: space.clone(),
+                class: DocClass::Skill,
+                project: None,
+                ancestor_folders: vec![],
+                folder_write_locked: false,
+                note: Some(note.note_id),
+            },
+        },
+    );
+    reference
+}
+
+async fn authoring_rows(observer: &mut Observer) -> [i64; 3] {
+    [
+        observer.count("SELECT COUNT(*) FROM ability_mutes").await,
+        observer
+            .count("SELECT COUNT(*) FROM control_commands")
+            .await,
+        observer.count("SELECT MAX(revision) FROM users").await,
+    ]
+}
+
+async fn oauth_authoring_concurrent_family_revocation(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let mut fixture = Fixture::new(pg, "oauth_authoring_revocation").await;
+    let (control, oauth, session) = service(&mut fixture).await;
+    let actor = authoring_context(&control, session.token.expose()).await;
+    let owner = &session.account.id;
+    let space_id = session.account.personal_space.clone().unwrap();
+    let space = fixture.catalog.entries.lock().unwrap()[&space_id]
+        .2
+        .space
+        .clone();
+    let ability = personal_ability(&fixture, &space, 70);
+    let client = oauth
+        .register_client(
+            budget(),
+            RegisterOAuthClient {
+                client_name: "Authoring client".into(),
+                redirect_uris: vec!["http://127.0.0.1:54321/callback".into()],
+            },
+        )
+        .await
+        .unwrap();
+    let id = &client.client_id;
+    for (key, replay) in [(73, false), (74, true)] {
+        let initial = issue_authoring(&oauth, actor.clone(), id, space_id.clone()).await;
+        let rotated = oauth
+            .refresh(
+                budget(),
+                refresh(id, initial.refresh_token.as_ref().unwrap().expose()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rotated.family, initial.family);
+        let auth = control
+            .resolve(evidence(
+                AuthEvidenceKind::OAuth,
+                rotated.access_token.expose(),
+            ))
+            .await
+            .unwrap();
+        assert!(auth.has_cap(Cap::AbilityWrite));
+        let account = AccountContext::new(auth, budget());
+        let revision = control
+            .whoami(actor.clone())
+            .await
+            .unwrap()
+            .account_revision;
+        let request = AccountMutation {
+            identity: command(owner, owner, key, revision),
+            input: SetAbilityMute {
+                ability: ability.identity.clone(),
+                muted: true,
+                expected_revision: None,
+            },
+        };
+        if replay {
+            let saved = control
+                .set_ability_mute(account.clone(), request.clone())
+                .await
+                .unwrap();
+            assert!(saved.value.muted);
+        }
+        let before = authoring_rows(&mut fixture.observer).await;
+        oauth
+            .revoke(
+                budget(),
+                RevokeOAuthToken {
+                    client_id: id.to_owned(),
+                    token: secret(rotated.refresh_token.as_ref().unwrap().expose()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            control.set_ability_mute(account, request).await,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ));
+        assert_eq!(authoring_rows(&mut fixture.observer).await, before);
+    }
+    drop(oauth);
+    drop(control);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_revoked_oauth_family_cannot_bind_or_publish_a_trail() {
+    oauth_authoring_concurrent_family_revocation(false).await;
+}
+
+#[tokio::test]
+async fn postgres_revoked_oauth_family_cannot_bind_or_publish_a_trail() {
+    oauth_authoring_concurrent_family_revocation(true).await;
+}
+
 async fn lifecycle(pg: bool) {
     let _serial = AUTH_TEST_LOCK.lock().await;
     let mut f = Fixture::new(pg, "oauth_lifecycle").await;
@@ -624,6 +899,7 @@ async fn both_databases_imported_native_tokens_keep_their_verifiers_and_expiry()
                 last_seen_at: Some(now),
             },
             TargetRecord::OauthGrants {
+                ability_write: 0,
                 grant_id: grant.clone(),
                 user_id: owner.account.id.to_string(),
                 client_id: "imported-client".into(),
@@ -653,6 +929,7 @@ async fn both_databases_imported_native_tokens_keep_their_verifiers_and_expiry()
                 rotated_to: None,
             },
             TargetRecord::OauthAccessTokens {
+                ability_write: 0,
                 token_id: id("access"),
                 token_hash: digest("access"),
                 grant_id: grant,
@@ -1038,4 +1315,237 @@ async fn sqlite_oidc_prevalidation_and_link_freshness() {
 #[tokio::test]
 async fn postgres_oidc_prevalidation_and_link_freshness() {
     oidc_prevalidation_and_link_freshness(true).await;
+}
+
+async fn oauth_narrowing_guards(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let mut f = Fixture::new(pg, "oauth_narrowing").await;
+    let (control, oauth, session) = service(&mut f).await;
+    let ctx = context(&control, session.token.expose()).await;
+    let personal = session.account.personal_space.clone().unwrap();
+    let owner_rev = control
+        .account(ctx.clone(), ctx.auth().principal().clone())
+        .await
+        .unwrap()
+        .revision;
+    let shared_id = SpaceId::from_bytes([0x64; 16]);
+    control
+        .create_space(
+            ctx.clone(),
+            AccountMutation {
+                identity: command(
+                    ctx.auth().principal(),
+                    ctx.auth().principal(),
+                    66,
+                    owner_rev,
+                ),
+                input: CreateSpace {
+                    id: shared_id.clone(),
+                    name: "Narrowing Shared".into(),
+                    kind: notarium_core::auth::SpaceKind::Shared,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let ctx = context(&control, session.token.expose()).await;
+    assert!(ctx.auth().spaces().contains_key(&personal));
+    assert!(ctx.auth().spaces().contains_key(&shared_id));
+
+    let client = oauth
+        .register_client(
+            budget(),
+            RegisterOAuthClient {
+                client_name: "Narrowing client".into(),
+                redirect_uris: vec!["http://127.0.0.1:54321/callback".into()],
+            },
+        )
+        .await
+        .unwrap();
+    let id = client.client_id.as_str();
+
+    // Class-narrowed DirectHuman must be denied prepare_authorization for both
+    // Some([personal]) and None selected_spaces.
+    let class_narrow_ctx = AccountContext::new(
+        ctx.auth()
+            .restrict_read_classes(
+                &personal,
+                &std::collections::BTreeSet::from([DocClass::UserDoc]),
+            )
+            .unwrap(),
+        budget(),
+    );
+    for selected_spaces in [Some(vec![personal.clone()]), None] {
+        let mut req = authorization(id, false);
+        req.selected_spaces = selected_spaces;
+        oauth_error(
+            oauth
+                .prepare_authorization(class_narrow_ctx.clone(), req)
+                .await,
+            OAuthErrorCode::AccessDenied,
+        );
+    }
+
+    // Class-narrowed DirectHuman must also be denied approve_authorization on an
+    // intent prepared with full authority (`selected_spaces: None`).
+    let unrestricted = || {
+        let mut req = authorization(id, false);
+        req.selected_spaces = None;
+        req
+    };
+    let full_prepared = oauth
+        .prepare_authorization(ctx.clone(), unrestricted())
+        .await
+        .unwrap();
+    oauth_error(
+        oauth
+            .approve_authorization(
+                class_narrow_ctx,
+                OAuthConsent::attest_checked(copy_intent(&full_prepared.intent), secret(BROWSER)),
+            )
+            .await,
+        OAuthErrorCode::AccessDenied,
+    );
+
+    // Space-narrowed DirectHuman (only personal) cannot prepare/approve
+    // selected_spaces: None or excluded shared_id, nor call list_grants/revoke_grant,
+    // while explicit selected_spaces: Some([personal]) remains allowed.
+    let space_narrow_ctx =
+        AccountContext::new(ctx.auth().restrict_to_space(&personal).unwrap(), budget());
+    oauth_error(
+        oauth
+            .prepare_authorization(space_narrow_ctx.clone(), unrestricted())
+            .await,
+        OAuthErrorCode::AccessDenied,
+    );
+    let mut excluded_req = authorization(id, false);
+    excluded_req.selected_spaces = Some(vec![shared_id]);
+    oauth_error(
+        oauth
+            .prepare_authorization(space_narrow_ctx.clone(), excluded_req)
+            .await,
+        OAuthErrorCode::AccessDenied,
+    );
+    oauth_error(
+        oauth
+            .approve_authorization(
+                space_narrow_ctx.clone(),
+                OAuthConsent::attest_checked(full_prepared.intent, secret(BROWSER)),
+            )
+            .await,
+        OAuthErrorCode::AccessDenied,
+    );
+    let mut allowed_req = authorization(id, false);
+    allowed_req.selected_spaces = Some(vec![personal.clone()]);
+    let narrowed_prepared = oauth
+        .prepare_authorization(space_narrow_ctx.clone(), allowed_req)
+        .await
+        .unwrap();
+    let approved = oauth
+        .approve_authorization(
+            space_narrow_ctx.clone(),
+            OAuthConsent::attest_checked(narrowed_prepared.intent, secret(BROWSER)),
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        oauth
+            .list_grants(
+                space_narrow_ctx.clone(),
+                ControlPageRequest::new(10, None).unwrap(),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+    let rev = control
+        .account(ctx.clone(), ctx.auth().principal().clone())
+        .await
+        .unwrap()
+        .revision;
+    assert!(matches!(
+        oauth
+            .revoke_grant(
+                space_narrow_ctx,
+                AccountMutation {
+                    identity: command(ctx.auth().principal(), ctx.auth().principal(), 71, rev,),
+                    input: approved.grant,
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+
+    // Caller without `Cap::AbilityWrite` cannot prepare OR approve `ability_write` OAuth grants,
+    // and caller without `Instance` `Skill` read cannot launder Instance visibility via OAuth.
+    let make_aw_req = || {
+        let mut req = authorization(id, true);
+        req.scope = "write mcp:ability-write".into();
+        req.selected_spaces = Some(vec![personal.clone()]);
+        req
+    };
+    assert!(!ctx.auth().has_cap(Cap::AbilityWrite));
+    oauth_error(
+        oauth
+            .prepare_authorization(ctx.clone(), make_aw_req())
+            .await,
+        OAuthErrorCode::AccessDenied,
+    );
+    let mut aw_ev = evidence(AuthEvidenceKind::Session, session.token.expose());
+    aw_ev.evidence = aw_ev.evidence.with_ability_write();
+    let aw_ctx = AccountContext::new(control.resolve(aw_ev).await.unwrap(), budget());
+    let aw_prepared = oauth
+        .prepare_authorization(aw_ctx, make_aw_req())
+        .await
+        .unwrap();
+    oauth_error(
+        oauth
+            .approve_authorization(
+                ctx.clone(),
+                OAuthConsent::attest_checked(aw_prepared.intent, secret(BROWSER)),
+            )
+            .await,
+        OAuthErrorCode::AccessDenied,
+    );
+    let inst_id = ctx.auth().instance_space().expect("instance space").clone();
+    let no_inst_ctx = AccountContext::new(
+        ctx.auth()
+            .restrict_read_classes(&inst_id, &std::collections::BTreeSet::new())
+            .unwrap(),
+        budget(),
+    );
+    for selected_spaces in [None, Some(vec![personal.clone()])] {
+        let mut req = authorization(id, false);
+        req.selected_spaces = selected_spaces;
+        oauth_error(
+            oauth.prepare_authorization(no_inst_ctx.clone(), req).await,
+            OAuthErrorCode::AccessDenied,
+        );
+    }
+    let full_for_inst = oauth
+        .prepare_authorization(ctx.clone(), unrestricted())
+        .await
+        .unwrap();
+    oauth_error(
+        oauth
+            .approve_authorization(
+                no_inst_ctx,
+                OAuthConsent::attest_checked(full_for_inst.intent, secret(BROWSER)),
+            )
+            .await,
+        OAuthErrorCode::AccessDenied,
+    );
+
+    drop(oauth);
+    drop(control);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_oauth_narrowing_guards() {
+    oauth_narrowing_guards(false).await;
+}
+#[tokio::test]
+async fn postgres_oauth_narrowing_guards() {
+    oauth_narrowing_guards(true).await;
 }

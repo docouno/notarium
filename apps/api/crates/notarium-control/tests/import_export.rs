@@ -59,21 +59,14 @@ fn client(name: String, metadata: Option<String>) -> TargetRecord {
         last_seen_at: None,
     }
 }
-fn episode(n: u8, parent: Option<u8>) -> TargetRecord {
-    TargetRecord::AgentEpisodes {
-        episode_id: EpisodeId::from_bytes([n; 16]).to_string(),
+fn episode(n: u8) -> TargetRecord {
+    TargetRecord::AgentSessions {
+        session_id: EpisodeId::from_bytes([n; 16]).to_string(),
         owner_id: PrincipalId::from_bytes([1; 16]).to_string(),
         name: None,
-        parent_id: parent.map(|p| EpisodeId::from_bytes([p; 16]).to_string()),
-        active_role: None,
-        project_space: None,
-        project_folder: None,
-        lifecycle: "active".into(),
-        revision: 0,
-        created_at: 0,
-        last_seen_at: 0,
-        closed_at: None,
-        calls: 0,
+        project_id: None,
+        active_role_id: None,
+        updated_at: 0,
     }
 }
 fn refresh(n: u8, next: Option<u8>) -> TargetRecord {
@@ -173,22 +166,38 @@ impl Observer {
         }
     }
     async fn snapshot_released(&mut self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         match self {
-            Self::Sqlite(conn) => {
+            Self::Sqlite(conn) => loop {
                 let checkpoint: (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
-                    .fetch_one(conn)
+                    .fetch_one(&mut *conn)
                     .await
                     .unwrap();
-                assert_eq!(
-                    checkpoint,
-                    (0, 0, 0),
-                    "idle export must release the WAL reader"
+                if checkpoint == (0, 0, 0) {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "idle export must release the WAL reader, last checkpoint={checkpoint:?}"
                 );
-            }
-            Self::Postgres(conn) => {
-                let count:i64=sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND state='idle in transaction'").fetch_one(conn).await.unwrap();
-                assert_eq!(count, 0, "idle export must release its snapshot");
-            }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            },
+            Self::Postgres(conn) => loop {
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND state='idle in transaction'",
+                )
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+                if count == 0 {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "idle export must release its snapshot, remaining={count}"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            },
         }
     }
 }
@@ -210,6 +219,66 @@ async fn export(
         .await
         .unwrap()
 }
+async fn verify_telemetry_owners(store: &ControlStore) {
+    let call_id = RequestId::from_bytes([91; 16]).to_string();
+    let episode = EpisodeId::from_bytes([1; 16]).to_string();
+    // Both referenced keys exist. Only the last chain belongs to one owner.
+    for (owner, link_episode) in [(2, true), (2, false), (1, true)] {
+        let principal = PrincipalId::from_bytes([owner; 16]).to_string();
+        let call = TargetRecord::AgentCalls {
+            call_id: call_id.clone(),
+            owner_id: principal.clone(),
+            principal,
+            agent: None,
+            transport: "internal".into(),
+            request_id: RequestId::from_bytes([92; 16]).to_string(),
+            episode_id: link_episode.then(|| episode.clone()),
+            tool: "search".into(),
+            effect: "read".into(),
+            domain: "control".into(),
+            started_at: 0,
+            finished_at: None,
+            duration_ms: None,
+            outcome: None,
+            reason: None,
+            input_bytes: 0,
+            output_bytes: None,
+            summaries: "null".into(),
+            fingerprint: vec![0; 32],
+            projection_version: 1,
+            redacted: 1,
+            truncated: 0,
+            detail_capture_failed: 0,
+        };
+        let mut import = store
+            .begin_target_import(ctx(ServicePurpose::Restore))
+            .await
+            .unwrap();
+        if owner == 2 {
+            import.append(&[user(2)]).await.unwrap();
+        }
+        import.append(&[call]).await.unwrap();
+        if !link_episode || owner == 1 {
+            let mut item = retrieval(5000, None);
+            let TargetRecord::AgentRetrievals {
+                call_id: parent, ..
+            } = &mut item
+            else {
+                unreachable!()
+            };
+            *parent = Some(call_id.clone());
+            import.append(&[item]).await.unwrap();
+        }
+        if owner == 2 {
+            assert!(matches!(import.finish().await,
+                Err(notarium_core::error::PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::ScopeMismatch));
+        } else {
+            import.finish().await.unwrap();
+        }
+    }
+}
+
 async fn verify(store: ControlStore, mut observer: Observer) {
     let mut expired = ctx(ServicePurpose::Restore);
     expired.budget.remaining = Duration::ZERO;
@@ -419,6 +488,7 @@ async fn verify(store: ControlStore, mut observer: Observer) {
         .await;
 
     let grant = TargetRecord::OauthGrants {
+        ability_write: 0,
         grant_id: OAuthGrantId::from_bytes([1; 16]).to_string(),
         user_id: PrincipalId::from_bytes([1; 16]).to_string(),
         client_id: "client".into(),
@@ -442,8 +512,8 @@ async fn verify(store: ControlStore, mut observer: Observer) {
             &[
                 grant,
                 family,
-                episode(2, None),
-                episode(1, Some(2)),
+                episode(2),
+                episode(1),
                 refresh(2, None),
                 refresh(1, Some(2)),
             ],
@@ -461,7 +531,7 @@ async fn verify(store: ControlStore, mut observer: Observer) {
     )
     .await;
     let mut pages = Vec::new();
-    for table in [TargetTable::AgentEpisodes, TargetTable::OauthRefreshTokens] {
+    for table in [TargetTable::AgentSessions, TargetTable::OauthRefreshTokens] {
         let first = cut.page(table, None, 1).await.unwrap();
         assert!(first.continuation.is_some());
         let second = cut.page(table, first.continuation, 1).await.unwrap();
@@ -470,7 +540,7 @@ async fn verify(store: ControlStore, mut observer: Observer) {
         pages.push(second.records);
     }
     cut.close().await.unwrap();
-    observer.execute("DELETE FROM agent_episodes").await;
+    observer.execute("DELETE FROM agent_sessions").await;
     observer.execute("DELETE FROM oauth_refresh_tokens").await;
     observer
         .execute("UPDATE v1_storage_epoch SET state='migrating'")
@@ -479,13 +549,14 @@ async fn verify(store: ControlStore, mut observer: Observer) {
         .begin_target_import(ctx(ServicePurpose::Restore))
         .await
         .unwrap();
-    // PK ordering emits both children before their parents, across page boundaries.
+    // PK ordering emits refresh token children before their parents across page boundaries.
     for page in &pages {
         import.append(page).await.unwrap();
     }
     import.finish().await.unwrap();
+    verify_telemetry_owners(&store).await;
     assert_eq!(
-        observer.count("SELECT count(*) FROM agent_episodes").await,
+        observer.count("SELECT count(*) FROM agent_sessions").await,
         2
     );
     assert_eq!(
@@ -499,7 +570,7 @@ async fn verify(store: ControlStore, mut observer: Observer) {
         .await
         .unwrap();
     import
-        .append(&[user(3), episode(3, Some(4))])
+        .append(&[user(3), refresh(3, Some(4))])
         .await
         .unwrap();
     assert!(
@@ -508,7 +579,7 @@ async fn verify(store: ControlStore, mut observer: Observer) {
     );
     assert_eq!(observer.count("SELECT count(*) FROM users").await, 1);
     assert_eq!(
-        observer.count("SELECT count(*) FROM agent_episodes").await,
+        observer.count("SELECT count(*) FROM agent_sessions").await,
         2
     );
 
@@ -534,34 +605,57 @@ async fn verify(store: ControlStore, mut observer: Observer) {
     assert_eq!(worker.await.unwrap().unwrap_err().code(), "cancelled");
     assert_eq!(observer.count("SELECT count(*) FROM users").await, 1);
 
-    // An abandoned import also releases its transaction without finish/append.
+    // A cancelled import rejects subsequent operations and dropping it rolls back its transaction.
     let context = ctx(ServicePurpose::Restore);
     let cancellation = context.budget.cancellation.clone();
     let mut import = store.begin_target_import(context).await.unwrap();
     import.append(&[user(5)]).await.unwrap();
     cancellation.cancel();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        import.append(&[user(6)]).await.unwrap_err().code(),
+        "cancelled"
+    );
+    drop(import);
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(observer.count("SELECT count(*) FROM users").await, 1);
     observer.snapshot_released().await;
-    drop(import);
 
     // Drop only an in-flight page future, keeping the import handle alive. A
     // later finish must never commit the prefix of the requested page.
-    let mut import = store
-        .begin_target_import(ctx(ServicePurpose::Restore))
-        .await
-        .unwrap();
-    let records: Vec<_> = (10..210).map(user).collect();
-    {
-        let mut append = Box::pin(import.append(&records));
-        std::future::poll_fn(|cx| {
-            assert!(append.as_mut().poll(cx).is_pending());
-            std::task::Poll::Ready(())
+    let records: Vec<_> = (10..210)
+        .map(|n| {
+            let mut rec = user(n);
+            if let TargetRecord::Users { display_name, .. } = &mut rec {
+                *display_name = "d".repeat(4096);
+            }
+            rec
         })
-        .await;
+        .collect();
+    let mut observed_pending = false;
+    for _ in 0..8 {
+        let mut import = store
+            .begin_target_import(ctx(ServicePurpose::Restore))
+            .await
+            .unwrap();
+        let was_pending = {
+            let mut append = Box::pin(import.append(&records));
+            std::future::poll_fn(|cx| std::task::Poll::Ready(append.as_mut().poll(cx).is_pending()))
+                .await
+        };
+        if !was_pending {
+            drop(import);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        }
+        observed_pending = true;
+        assert!(import.finish().await.is_err());
+        assert_eq!(observer.count("SELECT count(*) FROM users").await, 1);
+        break;
     }
-    assert!(import.finish().await.is_err());
-    assert_eq!(observer.count("SELECT count(*) FROM users").await, 1);
+    assert!(
+        observed_pending,
+        "expected at least one in-flight append future to yield Pending before drop"
+    );
 
     if matches!(observer, Observer::Postgres(_)) {
         // The first row finishes, the second blocks on an uncommitted unique
@@ -599,22 +693,39 @@ async fn verify(store: ControlStore, mut observer: Observer) {
     observer
         .execute("UPDATE users SET revision=revision+1")
         .await;
-    {
+    let mut dropped_pending = false;
+    for _ in 0..64 {
         let mut page = Box::pin(cut.page(TargetTable::Users, None, 200));
-        std::future::poll_fn(|cx| {
-            assert!(page.as_mut().poll(cx).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
+        let was_pending =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(page.as_mut().poll(cx).is_pending()))
+                .await;
+        if was_pending {
+            dropped_pending = true;
+            break;
+        }
     }
+    assert!(
+        dropped_pending,
+        "expected cut.page() to suspend at least once so dropping an in-flight page future is exercised"
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
     observer.snapshot_released().await;
+    // Dropping an in-flight page future must also release the single export slot
+    // immediately even while `cut` is still retained.
+    let immediate_replacement = export(
+        &store,
+        &observer,
+        ctx(ServicePurpose::Backup),
+        Duration::from_secs(1),
+    )
+    .await;
+    immediate_replacement.close().await.unwrap();
     assert!(cut.page(TargetTable::Users, None, 1).await.is_err());
     cut.close().await.unwrap();
     for cancel in [true, false] {
         let context = ctx(ServicePurpose::Backup);
         let cancellation = context.budget.cancellation.clone();
-        let cut = export(
+        let mut cut = export(
             &store,
             &observer,
             context,
@@ -630,9 +741,12 @@ async fn verify(store: ControlStore, mut observer: Observer) {
             .await;
         if cancel {
             cancellation.cancel();
+        } else {
+            tokio::time::sleep(Duration::from_millis(60)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        // Deliberately retain the handle and never call page or close first.
+        // Background watchdog: idle cancelled/expired export handle must
+        // release its snapshot and export slot WITHOUT any caller poll on `cut`.
+        tokio::time::sleep(Duration::from_millis(60)).await;
         observer.snapshot_released().await;
         let replacement = export(
             &store,
@@ -641,8 +755,40 @@ async fn verify(store: ControlStore, mut observer: Observer) {
             Duration::from_secs(1),
         )
         .await;
-        replacement.close().await.unwrap();
+        drop(replacement);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        observer.snapshot_released().await;
+        assert!(cut.page(TargetTable::Users, None, 1).await.is_err());
         cut.close().await.unwrap();
+    }
+    // Background watchdog: idle cancelled/expired TargetImport handle must
+    // release its write transaction WITHOUT any caller poll on `import`.
+    observer
+        .execute("UPDATE v1_storage_epoch SET state='migrating'")
+        .await;
+    for cancel in [true, false] {
+        let mut context = ctx(ServicePurpose::Restore);
+        if !cancel {
+            context.budget.remaining = Duration::from_millis(30);
+        }
+        let cancellation = context.budget.cancellation.clone();
+        let mut import = store.begin_target_import(context).await.unwrap();
+        if cancel {
+            cancellation.cancel();
+        } else {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // A fresh import handle must open cleanly even while `import` is still
+        // alive and unpolled.
+        let replacement = store
+            .begin_target_import(ctx(ServicePurpose::Restore))
+            .await
+            .expect("watchdog must release idle TargetImport write lock without caller poll");
+        drop(replacement);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(import.append(&[user(99)]).await.is_err());
+        drop(import);
     }
     drop(observer);
     store.close().await;

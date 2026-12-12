@@ -245,7 +245,6 @@ text_id!(
     FolderId,
     ViewKey,
     RevisionId,
-    AbilityId,
     ClusterId,
     ChatThreadId,
     PrincipalId
@@ -589,6 +588,10 @@ impl Database {
         }
     }
 
+    pub(super) fn is_postgres(&self) -> bool {
+        matches!(&self.0, Backend::Postgres { .. })
+    }
+
     pub(super) fn postgres_config(&self) -> Option<(PgPool, &str)> {
         match &self.0 {
             Backend::Postgres { pool, schema } => Some((pool.clone(), schema)),
@@ -641,20 +644,21 @@ impl Database {
     }
 
     pub(super) async fn open_sqlite(path: PathBuf) -> Result<Self, PortError> {
-        Self::open_sqlite_file(path, true).await
+        Self::sqlite_connections(path, true).await
     }
 
-    pub(super) async fn open_existing_sqlite(path: PathBuf) -> Result<Self, PortError> {
-        Self::open_sqlite_file(path, false).await
+    pub(super) async fn existing_sqlite_writer(path: PathBuf) -> Result<Self, PortError> {
+        Self::sqlite_connections(path, false).await
     }
 
-    async fn open_sqlite_file(path: PathBuf, create: bool) -> Result<Self, PortError> {
+    async fn sqlite_connections(path: PathBuf, initialize: bool) -> Result<Self, PortError> {
         tokio::task::spawn_blocking(move || {
-            if !sqlite_main_present(&path)? && !create {
-                return Err(super::not_ready());
-            }
             let directory = path.parent().ok_or_else(invalid_row)?;
-            if create {
+            let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+            if initialize {
+                flags |= OpenFlags::SQLITE_OPEN_CREATE;
                 std::fs::create_dir_all(directory)
                     .map_err(|_| internal("projection_sqlite_directory"))?;
                 #[cfg(unix)]
@@ -665,16 +669,12 @@ impl Database {
                 }
                 #[cfg(target_os = "linux")]
                 suppress_access_times(directory);
-            }
-            let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-            if create {
-                flags |= OpenFlags::SQLITE_OPEN_CREATE;
+            } else if !sqlite_main_present(&path)? {
+                return Err(super::not_ready());
             }
             let writer = Connection::open_with_flags(&path, flags).map_err(sqlite_error)?;
             #[cfg(unix)]
-            {
+            if initialize {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
                     .map_err(|_| internal("projection_sqlite_permissions"))?;
@@ -703,9 +703,9 @@ impl Database {
             if mode != "wal" || secure_delete != 1 {
                 return Err(internal("projection_sqlite_pragmas"));
             }
-            let reader_count = if create { READERS } else { 0 };
-            let mut readers = Vec::with_capacity(reader_count);
-            for _ in 0..reader_count {
+            let count = if initialize { READERS } else { 0 };
+            let mut readers = Vec::with_capacity(count);
+            for _ in 0..count {
                 readers.push(open_reader(&path)?);
             }
             let wal = sqlite_sidecar(&path, "-wal");
@@ -726,13 +726,18 @@ impl Database {
                 path,
                 writer: Mutex::new(writer),
                 readers: Mutex::new(readers),
-                permits: Arc::new(Semaphore::new(READERS)),
+                permits: Arc::new(Semaphore::new(count)),
                 checkpoint: Arc::new(CheckpointGate::default()),
                 wal,
             }))))
         })
         .await
         .map_err(join_error)?
+    }
+
+    pub(super) fn existing_postgres(pool: PgPool, schema: &str) -> Result<Self, PortError> {
+        let schema = validate_identifier(schema)?.to_owned();
+        Ok(Self(Backend::Postgres { pool, schema }))
     }
 
     pub(super) async fn open_postgres(pool: PgPool, schema: &str) -> Result<Self, PortError> {
@@ -750,51 +755,6 @@ impl Database {
             .map_err(postgres_error)?;
         tx.commit().await.map_err(commit_error)?;
         Ok(Self(Backend::Postgres { pool, schema }))
-    }
-
-    /// Serializes erasure with schema reclamation without opening or creating
-    /// a generation. Initialization and compatibility checks belong to the caller.
-    pub(super) async fn write_existing_postgres<T, F>(
-        pool: &PgPool,
-        schema: &str,
-        operation: F,
-    ) -> Result<Option<T>, PortError>
-    where
-        F: for<'a> FnOnce(SqlTransaction<'a>) -> SqlFuture<'a, T> + Send + 'static,
-        T: Send + 'static,
-    {
-        let schema = validate_identifier(schema)?;
-        let mut tx = pool.begin().await.map_err(postgres_error)?;
-        configure_postgres(&mut tx, schema, false).await?;
-        sqlx::query("SET LOCAL lock_timeout = '225ms'")
-            .execute(&mut *tx)
-            .await
-            .map_err(postgres_error)?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 251850))")
-            .bind(schema)
-            .execute(&mut *tx)
-            .await
-            .map_err(postgres_error)?;
-        // Once the generation lifecycle lock is held, reset lock_timeout so
-        // physical erasure rows do not fail prematurely under concurrent writes.
-        sqlx::query("SET LOCAL lock_timeout = DEFAULT")
-            .execute(&mut *tx)
-            .await
-            .map_err(postgres_error)?;
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
-        )
-        .bind(schema)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(postgres_error)?;
-        if !exists {
-            tx.rollback().await.map_err(postgres_error)?;
-            return Ok(None);
-        }
-        let result = operation(SqlTransaction::Postgres(&mut tx)).await?;
-        tx.commit().await.map_err(commit_error)?;
-        Ok(Some(result))
     }
 
     pub(super) async fn write<T, F>(
@@ -823,8 +783,26 @@ impl Database {
     {
         match &self.0 {
             Backend::Postgres { pool, schema } => {
-                let mut connection = pool.acquire().await.map_err(postgres_error)?;
-                let (result, _) = write_postgres_on(&mut connection, schema, operation).await?;
+                struct CloseOnDirtyPg(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>);
+                impl Drop for CloseOnDirtyPg {
+                    fn drop(&mut self) {
+                        if let Some(mut conn) = self.0.take() {
+                            conn.close_on_drop();
+                        }
+                    }
+                }
+                let mut guarded =
+                    CloseOnDirtyPg(Some(pool.acquire().await.map_err(postgres_error)?));
+                let (res, clean) = write_postgres_on(
+                    guarded.0.as_mut().expect("active pg connection"),
+                    schema,
+                    operation,
+                )
+                .await;
+                if clean {
+                    drop(guarded.0.take());
+                }
+                let (result, _) = res?;
                 Ok(result)
             }
             Backend::Sqlite(_) => {
@@ -1156,12 +1134,68 @@ pub(super) async fn write_postgres_on<T>(
     connection: &mut PgConnection,
     schema: &str,
     operation: impl for<'a> FnOnce(SqlTransaction<'a>) -> SqlFuture<'a, T>,
-) -> Result<T, PortError> {
-    let mut tx = connection.begin().await.map_err(postgres_error)?;
-    configure_postgres(&mut tx, schema, false).await?;
-    let result = operation(SqlTransaction::Postgres(&mut tx)).await?;
-    tx.commit().await.map_err(commit_error)?;
-    Ok(result)
+) -> (Result<T, PortError>, bool) {
+    let mut tx = match connection.begin().await {
+        Ok(tx) => tx,
+        Err(error) => return (Err(postgres_error(error)), false),
+    };
+    if let Err(error) = configure_postgres(&mut tx, schema, false).await {
+        let clean = tx.rollback().await.is_ok();
+        return (Err(error), clean);
+    }
+    let result = match operation(SqlTransaction::Postgres(&mut tx)).await {
+        Ok(value) => value,
+        Err(error) => {
+            let clean = tx.rollback().await.is_ok();
+            return (Err(error), clean);
+        }
+    };
+    match tx.commit().await {
+        Ok(()) => (Ok(result), true),
+        Err(error) => (Err(commit_error(error)), false),
+    }
+}
+
+pub(super) async fn write_postgres_on_bounded<T>(
+    connection: &mut PgConnection,
+    schema: &str,
+    timeout: Duration,
+    commit_started: &std::sync::atomic::AtomicBool,
+    operation: impl for<'a> FnOnce(SqlTransaction<'a>) -> SqlFuture<'a, T>,
+) -> (Result<T, PortError>, bool) {
+    let timeout_ms = timeout.as_millis().clamp(10, 30_000) as u64;
+    let mut tx = match connection.begin().await {
+        Ok(tx) => tx,
+        Err(error) => return (Err(postgres_error(error)), false),
+    };
+    let sql = format!(
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; \
+         SET LOCAL synchronous_commit = on; \
+         SET LOCAL lock_timeout = '{timeout_ms}ms'; \
+         SET LOCAL statement_timeout = '{timeout_ms}ms'; \
+         SET LOCAL idle_in_transaction_session_timeout = '{timeout_ms}ms'; \
+         SET LOCAL client_connection_check_interval = '10ms'; \
+         SET LOCAL search_path TO \"{schema}\", pg_catalog;"
+    );
+    if let Err(error) = sqlx::raw_sql(AssertSqlSafe(sql.as_str()))
+        .execute(&mut *tx)
+        .await
+    {
+        let clean = tx.rollback().await.is_ok();
+        return (Err(postgres_error(error)), clean);
+    }
+    let result = match operation(SqlTransaction::Postgres(&mut tx)).await {
+        Ok(value) => value,
+        Err(error) => {
+            let clean = tx.rollback().await.is_ok();
+            return (Err(error), clean);
+        }
+    };
+    commit_started.store(true, std::sync::atomic::Ordering::Release);
+    match tx.commit().await {
+        Ok(()) => (Ok(result), true),
+        Err(error) => (Err(commit_error(error)), false),
+    }
 }
 
 async fn configure_postgres(

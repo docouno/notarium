@@ -6,7 +6,7 @@ use std::{
 
 use notarium_core::{
     DomainError,
-    auth::{EngineAuthContext, JobDelegation},
+    auth::{EngineAuthContext, JobDelegation, SpaceKind},
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{
@@ -18,7 +18,6 @@ use notarium_core::{
 };
 use notarium_syntax::unicode::{PortableFilename, lookup_key};
 use serde::Serialize;
-use sqlx::Row;
 
 use crate::{
     CanonicalStore, ClaimedContentJob,
@@ -38,12 +37,32 @@ use super::{
     require_active_job_lease_tx, visit_authorized_export_notes_tx,
 };
 
+// The compact and paged cuts read the same fields. The change identifies
+// the thread revision for the append, not the current thread head.
+macro_rules! chat_rows {
+    ($bounds:literal) => {
+        concat!(
+            "SELECT e.thread_id AS thread,e.entry_seq AS seq,e.parent_seq AS parent,e.kind,
+                    e.author_id AS author,e.inline_text,e.payload_blake3,
+                    r.created_at_sec AS seconds,r.created_at_nsec AS nanos,
+                    e.checkpoint_stale AS stale,e.body_format,e.tool_call_id,e.compacts_through,
+                    e.ext_space_tainted
+               FROM chat_entries e
+               LEFT JOIN change_log l ON l.space_id=e.space_id AND l.space_seq=e.created_space_seq
+                  AND l.entity_type='thread' AND l.entity_id=e.thread_id
+               LEFT JOIN revisions r ON r.space_id=e.space_id AND r.rev_id=l.rev_id
+              WHERE e.space_id=$1 ",
+            $bounds
+        )
+    };
+}
+
 mod versioned;
 pub use versioned::VersionedChatEntries;
 
 const CUT_LIMIT: Duration = Duration::from_millis(50);
 const MAX_EXPORT_ITEMS: i64 = 200_000;
-const MAX_EXPORT_PATH_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EXPORT_METADATA_BYTES: usize = 64 * 1024 * 1024;
 // Bound the compact recursive SQL worktable even when every folder has maximum depth.
 const MAX_COMPACT_FOLDERS: i64 = 1024;
 const COUNT_COMPACT_FOLDERS: &str = "SELECT COUNT(*) FROM (
@@ -103,6 +122,16 @@ pub struct ExportChatEntry {
     pub seconds: i64,
     pub nanos: u32,
     pub body: ExportChatBody,
+    pub tool_call_id: Option<String>,
+    pub compacts_through: Option<u64>,
+    body_format: i32,
+}
+
+impl ExportChatEntry {
+    /// Decode one verified payload with the same format as a live transcript.
+    pub fn decode_body(&self, body: String) -> Result<crate::chats::ModelTurn, PortError> {
+        crate::chats::decode_turn(self.body_format, &self.kind, body)
+    }
 }
 
 pub enum ExportChatBody {
@@ -255,7 +284,7 @@ impl CanonicalStore {
         let id = object.id.clone();
         let exact = encode_msgpack(object)?;
         let deadline = CommandDeadline::start(budget, "forget_expired_export");
-        self.with_auxiliary_command(Some((budget, deadline)), Ok, move |tx| {
+        self.with_standalone_command(space.clone(), Some((budget, deadline)), Ok, move |tx| {
             Box::pin(async move {
                 let now = job_clock_ms(tx).await?;
                 let sql = "DELETE FROM archive_artifacts WHERE space_id=$1 AND artifact_id=$2
@@ -292,7 +321,7 @@ impl CanonicalStore {
         let hold_id = BackupId::from_bytes(ordered_id_16()?);
         let scope = ctx.scope().clone();
         let hold = self
-            .export_cas_hold(scope.clone(), &ctx.budget, hold_id.clone())
+            .export_cas_hold(scope, &ctx.budget, hold_id.clone())
             .await?;
         let (seq, generation, entries, elapsed) = match self.capture_compact(ctx, claim).await {
             Ok(result) => result,
@@ -342,7 +371,7 @@ impl CanonicalStore {
         let hold_id = BackupId::from_bytes(ordered_id_16()?);
         let scope = ctx.scope().clone();
         let hold = self
-            .export_cas_hold(scope.clone(), &ctx.budget, hold_id.clone())
+            .export_cas_hold(scope, &ctx.budget, hold_id.clone())
             .await?;
         let (seq, generation, entries, elapsed) = versioned::capture(
             self,
@@ -414,13 +443,9 @@ impl CanonicalStore {
                 let claimant = claimant.clone();
                 Some(
                     fast_read_pool
-                        .with_read_conn_and_post(
-                            wal,
-                            Some(&budget),
-                            true,
-                            move |tx| capture_full_sqlite(tx, &scoped, &auth, &claimant, encrypted),
-                            Ok,
-                        )
+                        .with_read_conn(wal, Some(&budget), move |tx| {
+                            capture_full_sqlite(tx, &scoped, &auth, &claimant, encrypted)
+                        })
                         .await?,
                 )
             }
@@ -453,9 +478,10 @@ impl CanonicalStore {
                         }
                         ContentJobKind::ExportSpace { encrypted } => {
                             authorize_full_space_export(&auth, &space.space)?;
-                            let mut files = note_entries(tx, &scoped, encrypted).await?;
-                            add_package_entries(tx, &scoped, &mut files).await?;
-                            add_chat_entries(tx, &space, &auth, &mut files).await?;
+                            let mut remaining = MAX_EXPORT_METADATA_BYTES;
+                            let mut files =
+                                note_entries(tx, &scoped, encrypted, &mut remaining).await?;
+                            add_chat_entries(tx, &space, &auth, &mut files, &mut remaining).await?;
                             files
                         }
                         _ => return Err(invalid(ValidationReason::InvalidAuthority)),
@@ -516,58 +542,70 @@ impl CanonicalStore {
         let delivery = ChunkDelivery(Arc::new(Mutex::new(ChunkState::Pending)));
         let state = delivery.0.clone();
         let result = self
-            .with_auxiliary_command(Some((budget, deadline)), Ok, move |tx| {
-                Box::pin(async move {
-                    // SQLite BEGIN IMMEDIATE owns the database writer. PostgreSQL
-                    // privacy triggers take the exclusive half of this Space lock.
-                    if let BackendConn::Postgres(conn) = tx {
-                        let admitted: bool = sqlx::query_scalar(
-                            "SELECT pg_try_advisory_xact_lock_shared(
-                             hashtextextended(current_schema() || ':' || $1, 7311231))",
-                        )
-                        .bind(scope.space_id.as_str())
-                        .fetch_one(&mut **conn)
-                        .await
-                        .map_err(sql_error)?;
-                        if !admitted {
+            .with_standalone_command(
+                scope.space_id.clone(),
+                Some((budget, deadline)),
+                Ok,
+                move |tx| {
+                    Box::pin(async move {
+                        // SQLite BEGIN IMMEDIATE owns the database writer. PostgreSQL
+                        // privacy triggers take the exclusive half of this Space lock.
+                        if let BackendConn::Postgres(conn) = tx {
+                            let admitted: bool = sqlx::query_scalar(
+                                "SELECT pg_try_advisory_xact_lock_shared(
+                             hashtextextended(current_schema() || ':' || $1, 7311231))
+                             AND pg_try_advisory_xact_lock_shared($2)",
+                            )
+                            .bind(scope.space_id.as_str())
+                            .bind(notarium_core::ports::ARCHIVE_REVOCATION_FENCE)
+                            .fetch_one(&mut **conn)
+                            .await
+                            .map_err(sql_error)?;
+                            if !admitted {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                        }
+                        let live = load_space_record(tx, &scope.space_id).await?;
+                        live.scope.check(&scope)?;
+                        if live.last_seq != access.seq {
+                            store
+                                .authorize_export_selection_tx(
+                                    tx,
+                                    &live,
+                                    &binding.job,
+                                    &access.selection,
+                                    &access.caller,
+                                    access.origin.as_ref(),
+                                )
+                                .await?;
+                        }
+                        let expires = check_publication_tx(tx, &scope.space_id, &binding).await?;
+                        if tx.is_postgres() {
+                            // Cross-node revocation notifications may still be in flight.
+                            // Re-read authority while its settlement fence is held.
+                            registration.revalidate_archive().await?;
+                        }
+                        // Serialize the synchronous enqueue with revocation of the
+                        // caller's wait. An accepted transfer has its own receipt.
+                        let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+                        if matches!(*state, ChunkState::Closed) {
+                            return Err(cancelled_not_committed(
+                                "handoff_archive_chunk",
+                                "download closed before handoff",
+                            ));
+                        }
+                        deadline.remaining(&check)?;
+                        registration.check()?;
+                        deadline.remaining(&check)?;
+                        if tokio::time::Instant::now() >= expires {
                             return Err(DomainError::ResourceNotFound.into());
                         }
-                    }
-                    let live = load_space_record(tx, &scope.space_id).await?;
-                    live.scope.check(&scope)?;
-                    if live.last_seq != access.seq {
-                        store
-                            .authorize_export_selection_tx(
-                                tx,
-                                &live,
-                                &binding.job,
-                                &access.selection,
-                                &access.caller,
-                                access.origin.as_ref(),
-                            )
-                            .await?;
-                    }
-                    let expires = check_publication_tx(tx, &scope.space_id, &binding).await?;
-                    // Serialize the synchronous enqueue with revocation of the
-                    // caller's wait. An accepted transfer has its own receipt.
-                    let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
-                    if matches!(*state, ChunkState::Closed) {
-                        return Err(cancelled_not_committed(
-                            "handoff_archive_chunk",
-                            "download closed before handoff",
-                        ));
-                    }
-                    deadline.remaining(&check)?;
-                    registration.check()?;
-                    deadline.remaining(&check)?;
-                    if tokio::time::Instant::now() >= expires {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    handoff()?;
-                    *state = ChunkState::Delivered;
-                    Ok(())
-                })
-            })
+                        handoff()?;
+                        *state = ChunkState::Delivered;
+                        Ok(())
+                    })
+                },
+            )
             .await;
         if delivery.settle() { Ok(()) } else { result }
     }
@@ -959,7 +997,7 @@ fn authorize_job_write_for_export(
     auth: &notarium_core::auth::EngineAuthContext,
     space: &crate::SpaceRecord,
 ) -> Result<(), PortError> {
-    super::authorize_job_write_on_space(auth, &space.space)?;
+    super::authorize_job_write_on_space(auth, &space.space, None)?;
     Ok(())
 }
 
@@ -977,15 +1015,18 @@ fn capture_full_sqlite(
     authorize_job_write_for_export(auth, &space)?;
     authorize_full_space_export(auth, &space.space)?;
     let sid = scope.space_id.as_str();
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM content_jobs WHERE space_id=?1 AND job_id=?2 AND job_kind='export'
+    let payload: Option<Vec<u8>> = tx.query_row(
+        "SELECT payload_msgpack FROM content_jobs WHERE space_id=?1 AND job_id=?2 AND job_kind='export'
          AND state='running' AND lease_owner=?3 AND lease_epoch=?4 AND lease_until_ms>?5
-         AND claim_space_epoch=?6 AND payload_erased_by_purge=0)",
+         AND claim_space_epoch=?6 AND payload_erased_by_purge=0 AND length(payload_msgpack)<=?7",
         params![sid, claim.job.id.as_str(), &claim.lease_owner, claim.job.lease.get() as i64,
-            super::now_unix_ms()?, space.active_epoch.get() as i64],
+            super::now_unix_ms()?, space.active_epoch.get() as i64, super::MAX_JOB_WIRE_BYTES as i64],
         |row| row.get(0),
-    ).map_err(native_error)?;
-    if !exists {
+    ).optional().map_err(native_error)?;
+    let payload = payload.ok_or_else(|| invalid(ValidationReason::InvalidAuthority))?;
+    if !matches!(decode_job_payload(&payload)?.0,
+        StoredJobPayloadV1::ExportSpace { encrypted: allowed } if allowed == encrypted)
+    {
         return Err(invalid(ValidationReason::InvalidAuthority));
     }
     let generation = tx
@@ -1007,32 +1048,27 @@ fn capture_full_sqlite(
     if folders > MAX_COMPACT_FOLDERS {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
-    let mut notes = tx.prepare_cached(SPACE_NOTES).map_err(native_error)?;
-    let mut notes = notes
-        .query(params![sid, MAX_EXPORT_ITEMS + 1])
+    let mut notes = tx
+        .prepare_cached(SQLITE_SPACE_NOTES)
         .map_err(native_error)?;
-    let mut files = Vec::new();
-    let mut path_bytes = MAX_EXPORT_PATH_BYTES;
-    while let Some(row) = notes.next().map_err(native_error)? {
-        let entry = (|| -> rusqlite::Result<NoteExportRow> {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })()
-        .map_err(native_error)?;
-        push_note_entry(&mut files, &mut path_bytes, entry, encrypted)?;
-    }
-    let limit = MAX_EXPORT_ITEMS - files.len() as i64;
-    let mut packages = tx.prepare_cached(PACKAGES).map_err(native_error)?;
-    let packages = packages
-        .query_map(params![sid, limit + 1], |r| {
+    let rows = notes
+        .query_map(params![sid, MAX_EXPORT_ITEMS + 1], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
-        .map_err(native_error)?
-        .collect::<Result<Vec<PackageExportRow>, _>>()
         .map_err(native_error)?;
-    insert_package_entries(&mut files, limit, packages)?;
+    let mut files = Vec::new();
+    let mut remaining = MAX_EXPORT_METADATA_BYTES;
+    for row in rows {
+        push_note_entry(
+            &mut files,
+            &mut remaining,
+            row.map_err(native_error)?,
+            encrypted,
+        )?;
+    }
     let limit = MAX_EXPORT_ITEMS - files.len() as i64;
     let mut heads = tx.prepare_cached(CHAT_HEADS).map_err(native_error)?;
-    let heads = heads
+    let rows = heads
         .query_map(
             params![sid, scope.incarnation.as_bytes().as_slice(), limit + 1],
             |r| {
@@ -1047,10 +1083,18 @@ fn capture_full_sqlite(
                 ))
             },
         )
-        .map_err(native_error)?
-        .collect::<Result<Vec<ChatExportHead>, _>>()
         .map_err(native_error)?;
-    let mut chats = index_chat_headers(&space, auth, limit, heads)?;
+    let mut chats = BTreeMap::new();
+    for row in rows {
+        insert_chat_header(
+            &space,
+            auth,
+            limit,
+            &mut remaining,
+            &mut chats,
+            row.map_err(native_error)?,
+        )?;
+    }
     let mut read = tx.prepare_cached(CHAT_ROWS).map_err(native_error)?;
     let mut rows = read
         .query(params![sid, MAX_EXPORT_ITEMS + 1])
@@ -1064,15 +1108,19 @@ fn capture_full_sqlite(
                 parent: row.get(2)?,
                 kind: row.get(3)?,
                 author: row.get(4)?,
-                inline: row.get(5)?,
-                reference: row.get(6)?,
+                inline_text: row.get(5)?,
+                payload_blake3: row.get(6)?,
                 seconds: row.get(7)?,
                 nanos: row.get(8)?,
                 stale: row.get(9)?,
+                body_format: row.get(10)?,
+                tool_call_id: row.get(11)?,
+                compacts_through: row.get(12)?,
+                ext_space_tainted: row.get(13)?,
             })
         })()
         .map_err(native_error)?;
-        insert_chat_row(&mut chats, &mut counts, row)?;
+        insert_chat_row(&mut chats, &mut counts, row, space.space.kind)?;
     }
     append_chats(&mut files, chats);
     Ok((space.last_seq, unsigned(generation)?, files))
@@ -1226,7 +1274,7 @@ async fn selected_note_entries(
     encrypted: bool,
 ) -> Result<Vec<ExportEntry>, PortError> {
     let mut files = Vec::new();
-    let mut path_bytes = MAX_EXPORT_PATH_BYTES;
+    let mut remaining = MAX_EXPORT_METADATA_BYTES;
     visit_authorized_export_notes_tx(tx, space, auth, notes, |head, folder| {
         if files.len() >= MAX_EXPORT_ITEMS as usize {
             return Err(invalid(ValidationReason::BudgetExceeded));
@@ -1240,7 +1288,7 @@ async fn selected_note_entries(
         }
         path.push_str(&head.slug);
         path.push_str(".md");
-        charge_export_path(&mut path_bytes, &path)?;
+        charge_path(&mut remaining, &path)?;
         files.push(ExportEntry {
             path,
             data: ExportData::Blob(
@@ -1258,12 +1306,12 @@ async fn note_entries(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     encrypted: bool,
+    remaining: &mut usize,
 ) -> Result<Vec<ExportEntry>, PortError> {
     use futures_util::TryStreamExt;
     let mut files = Vec::new();
-    let mut path_bytes = MAX_EXPORT_PATH_BYTES;
     macro_rules! read {
-        ($conn:expr) => {{
+        ($conn:expr, $query:expr) => {{
             let folders: i64 = sqlx::query_scalar(COUNT_COMPACT_FOLDERS)
                 .bind(scope.space_id.as_str())
                 .bind(MAX_COMPACT_FOLDERS + 1)
@@ -1273,58 +1321,70 @@ async fn note_entries(
             if folders > MAX_COMPACT_FOLDERS {
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
-            let mut rows = sqlx::query_as(SPACE_NOTES)
+            let mut rows = sqlx::query_as::<_, NoteExportRow>($query)
                 .bind(scope.space_id.as_str())
                 .bind(MAX_EXPORT_ITEMS + 1)
                 .fetch(&mut **$conn);
             while let Some(row) = rows.try_next().await.map_err(sql_error)? {
-                push_note_entry(&mut files, &mut path_bytes, row, encrypted)?;
+                push_note_entry(&mut files, remaining, row, encrypted)?;
             }
         }};
     }
     match tx {
-        BackendConn::Sqlite(conn) => read!(conn),
-        BackendConn::Postgres(conn) => read!(conn),
+        BackendConn::Sqlite(conn) => read!(conn, SQLITE_SPACE_NOTES),
+        BackendConn::Postgres(conn) => read!(conn, PG_SPACE_NOTES),
     }
     Ok(files)
 }
 
-const SPACE_NOTES: &str = "WITH RECURSIVE paths(folder_id, name, depth) AS (
+// Drive SQLite's recursive step from each known parent. Reversing this
+// join can scan every sibling once for every folder, even after ANALYZE.
+macro_rules! space_notes {
+    ($folder_index:literal, $note_index:literal) => {
+        concat!("WITH RECURSIVE paths(folder_id, name, depth) AS (
       SELECT folder_id, CAST('' AS TEXT), 0 FROM folder_heads
         WHERE space_id=$1 AND is_root=1 AND lifecycle_state='active'
       UNION ALL
       SELECT h.folder_id, p.name || h.slug || '/', p.depth+1
-        FROM folder_heads h JOIN paths p ON h.parent_folder_id=p.folder_id
-        WHERE h.space_id=$1 AND h.lifecycle_state='active' AND p.depth<256
+        FROM paths p CROSS JOIN folder_heads h ", $folder_index, "
+        WHERE h.space_id=$1 AND h.parent_folder_id=p.folder_id AND h.lifecycle_state='active' AND p.depth<256
      ), schema_note AS (
        SELECT schema_note_id,created_seq FROM space_field_schemas
        WHERE space_id=$1 AND is_current=1
      )
-     SELECT n.note_id, p.name || n.slug || '.md', n.doc_class, n.content_blake3
-     FROM note_heads n JOIN paths p ON n.parent_folder_id=p.folder_id
-     WHERE n.space_id=$1 AND n.lifecycle_state='active' AND n.ability_id IS NULL
+     SELECT p.name || n.slug || '.md', n.doc_class, n.content_blake3
+     FROM paths p CROSS JOIN note_heads n ", $note_index, "
+     WHERE n.space_id=$1 AND n.parent_folder_id=p.folder_id AND n.lifecycle_state='active'
        AND NOT EXISTS(SELECT 1 FROM schema_note s WHERE s.schema_note_id=n.note_id)
      UNION ALL
-     SELECT s.schema_note_id, '.notarium/fields/schema.yaml', 'user-doc', r.content_blake3
+     SELECT '.notarium/fields/schema.yaml', 'user-doc', r.content_blake3
        FROM schema_note s LEFT JOIN revisions r ON r.space_id=$1 AND r.entity_type='note'
         AND r.entity_key=s.schema_note_id AND r.space_seq=s.created_seq
-     LIMIT $2";
+     LIMIT $2")
+    };
+}
 
-type NoteExportRow = (String, String, String, Option<Vec<u8>>);
+const SQLITE_SPACE_NOTES: &str = space_notes!(
+    "INDEXED BY idx_folder_heads_parent_lifecycle",
+    "INDEXED BY idx_note_heads_parent_lifecycle"
+);
+const PG_SPACE_NOTES: &str = space_notes!("", "");
+
+type NoteExportRow = (String, String, Option<Vec<u8>>);
 
 fn push_note_entry(
     files: &mut Vec<ExportEntry>,
-    path_bytes: &mut usize,
-    (_, path, class, bytes): NoteExportRow,
+    remaining: &mut usize,
+    (path, class, bytes): NoteExportRow,
     encrypted: bool,
 ) -> Result<(), PortError> {
     if files.len() >= MAX_EXPORT_ITEMS as usize {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
-    charge_export_path(path_bytes, &path)?;
     if doc_class_from_db(&class)? == DocClass::EncryptedNote && !encrypted {
         return Err(invalid(ValidationReason::ClassEgressForbidden));
     }
+    charge_path(remaining, &path)?;
     files.push(ExportEntry {
         path,
         data: ExportData::Blob(digest(
@@ -1334,104 +1394,32 @@ fn push_note_entry(
     Ok(())
 }
 
-fn charge_export_path(remaining: &mut usize, path: &str) -> Result<(), PortError> {
-    if path.len() > u16::MAX as usize {
-        return Err(invalid(ValidationReason::BudgetExceeded));
-    }
-    *remaining = remaining
-        .checked_sub(path.len())
-        .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
-    Ok(())
-}
-
-fn remaining_path_bytes(entries: &[ExportEntry]) -> Result<usize, PortError> {
-    let mut remaining = MAX_EXPORT_PATH_BYTES;
-    for entry in entries {
-        charge_export_path(&mut remaining, &entry.path)?;
-    }
-    Ok(remaining)
-}
-
-async fn add_package_entries(
-    tx: &mut BackendConn<'_>,
-    scope: &HistoryScope,
-    entries: &mut Vec<ExportEntry>,
-) -> Result<(), PortError> {
-    let limit = MAX_EXPORT_ITEMS - entries.len() as i64;
-    let files: Vec<PackageExportRow> = match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query_as(PACKAGES)
-                .bind(scope.space_id.as_str())
-                .bind(limit + 1)
-                .fetch_all(&mut **conn)
-                .await
-        }
-        BackendConn::Postgres(conn) => {
-            sqlx::query_as(PACKAGES)
-                .bind(scope.space_id.as_str())
-                .bind(limit + 1)
-                .fetch_all(&mut **conn)
-                .await
-        }
-    }
-    .map_err(sql_error)?;
-    insert_package_entries(entries, limit, files)
-}
-
-const PACKAGES: &str = "SELECT a.slug_fold, r.resource_key, r.content_blake3
-    FROM ability_packages a JOIN blob_references r ON r.space_id=a.space_id
-      AND r.owner_kind='ability_resource' AND r.owner_id=a.ability_id AND r.owner_rev_id=a.manifest_rev_id
-    WHERE a.space_id=$1 AND a.lifecycle_state='active' LIMIT $2";
-
-type PackageExportRow = (String, String, Vec<u8>);
-
-fn insert_package_entries(
-    entries: &mut Vec<ExportEntry>,
-    limit: i64,
-    files: Vec<PackageExportRow>,
-) -> Result<(), PortError> {
-    if files.len() > limit as usize {
-        return Err(invalid(ValidationReason::BudgetExceeded));
-    }
-    let mut path_bytes = remaining_path_bytes(entries)?;
-    for (slug, path, bytes) in files {
-        let path = format!(".notarium/abilities/{slug}/{path}");
-        charge_export_path(&mut path_bytes, &path)?;
-        entries.push(ExportEntry {
-            path,
-            data: ExportData::Blob(digest(bytes)?),
-        });
-    }
-    Ok(())
-}
-
 async fn add_chat_entries(
     tx: &mut BackendConn<'_>,
     space: &crate::SpaceRecord,
     auth: &notarium_core::auth::EngineAuthContext,
     entries: &mut Vec<ExportEntry>,
+    remaining: &mut usize,
 ) -> Result<(), PortError> {
+    use futures_util::TryStreamExt;
     let limit = MAX_EXPORT_ITEMS - entries.len() as i64;
-    let heads: Vec<ChatExportHead> = match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query_as(CHAT_HEADS)
+    let mut chats = BTreeMap::new();
+    macro_rules! read {
+        ($conn:expr) => {{
+            let mut rows = sqlx::query_as::<_, ChatExportHead>(CHAT_HEADS)
                 .bind(space.scope.space_id.as_str())
                 .bind(space.scope.incarnation.as_bytes().as_slice())
                 .bind(limit + 1)
-                .fetch_all(&mut **conn)
-                .await
-        }
-        BackendConn::Postgres(conn) => {
-            sqlx::query_as(CHAT_HEADS)
-                .bind(space.scope.space_id.as_str())
-                .bind(space.scope.incarnation.as_bytes().as_slice())
-                .bind(limit + 1)
-                .fetch_all(&mut **conn)
-                .await
-        }
+                .fetch(&mut **$conn);
+            while let Some(row) = rows.try_next().await.map_err(sql_error)? {
+                insert_chat_header(space, auth, limit, remaining, &mut chats, row)?;
+            }
+        }};
     }
-    .map_err(sql_error)?;
-    let mut chats = index_chat_headers(space, auth, limit, heads)?;
+    match tx {
+        BackendConn::Sqlite(conn) => read!(conn),
+        BackendConn::Postgres(conn) => read!(conn),
+    }
     load_chat_entries(tx, space, &mut chats).await?;
     append_chats(entries, chats);
     Ok(())
@@ -1440,48 +1428,47 @@ async fn add_chat_entries(
 const CHAT_HEADS: &str = "SELECT thread_id, owner_id, kind,title,project_folder_id,
     CAST(ext_space_tainted_mask AS BIGINT),head_leaf_seq FROM chat_threads
     WHERE space_id=$1 AND history_incarnation=$2 ORDER BY thread_id LIMIT $3";
-const CHAT_ROWS: &str = "SELECT e.thread_id,e.entry_seq,e.parent_seq,e.kind,e.author_id,e.inline_text,
-    e.payload_blake3,r.created_at_sec,CAST(COALESCE(r.created_at_nsec,-1) AS BIGINT),CAST(e.checkpoint_stale AS BIGINT)
-    FROM chat_entries e LEFT JOIN change_log l ON l.space_id=e.space_id AND l.space_seq=e.created_space_seq
-        AND l.entity_type='thread' AND l.entity_id=e.thread_id
-    LEFT JOIN revisions r ON r.space_id=e.space_id AND r.rev_id=l.rev_id
-    WHERE e.space_id=$1 ORDER BY e.thread_id,e.entry_seq LIMIT $2";
+const CHAT_ROWS: &str = chat_rows!("ORDER BY e.thread_id,e.entry_seq LIMIT $2");
 type ChatExportHead = (String, String, String, String, Option<String>, i64, i64);
 
-fn index_chat_headers(
+fn insert_chat_header(
     space: &crate::SpaceRecord,
     auth: &notarium_core::auth::EngineAuthContext,
     limit: i64,
-    heads: Vec<ChatExportHead>,
-) -> Result<BTreeMap<String, ExportChat>, PortError> {
-    if heads.len() > limit as usize {
+    remaining: &mut usize,
+    chats: &mut BTreeMap<String, ExportChat>,
+    (thread, owner, kind, title, project, tainted, head): ChatExportHead,
+) -> Result<(), PortError> {
+    if chats.len() as i64 >= limit {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
-    let mut chats = BTreeMap::new();
-    for (thread, owner, kind, title, project, tainted, head) in heads {
-        let project = project.as_deref().map(FolderId::parse).transpose()?;
-        auth.authorize_chat_read(&space.space, project.as_ref(), tainted != 0)?;
-        let owner = PrincipalId::parse(&owner)?;
-        if kind != "space_group" && &owner != auth.principal() {
-            return Err(DomainError::AccessDenied.into());
-        }
-        let id = ChatThreadId::parse(&thread)?;
-        chats.insert(
-            thread,
-            ExportChat {
-                header: ExportChatHeader {
-                    thread: id,
-                    owner,
-                    kind,
-                    title,
-                    project,
-                    head: unsigned(head)?,
-                },
-                entries: Vec::new(),
+    charge_metadata(remaining, title.len())?;
+    let project = project.as_deref().map(FolderId::parse).transpose()?;
+    let owner = PrincipalId::parse(&owner)?;
+    let id = ChatThreadId::parse(&thread)?;
+    auth.can_view_chat_thread(
+        &space.space,
+        &id,
+        crate::codec::chat_thread_kind_from_db(&kind)?,
+        &owner,
+        project.as_ref(),
+        tainted != 0,
+    )?;
+    chats.insert(
+        thread,
+        ExportChat {
+            header: ExportChatHeader {
+                thread: id,
+                owner,
+                kind,
+                title,
+                project,
+                head: unsigned(head)?,
             },
-        );
-    }
-    Ok(chats)
+            entries: Vec::new(),
+        },
+    );
+    Ok(())
 }
 
 fn append_chats(entries: &mut Vec<ExportEntry>, chats: BTreeMap<String, ExportChat>) {
@@ -1499,98 +1486,69 @@ async fn load_chat_entries(
     use futures_util::TryStreamExt;
     let mut cargo = (0, 0);
     macro_rules! read_rows {
-        ($conn:expr, $add:ident) => {{
-            let mut rows = sqlx::query(CHAT_ROWS)
+        ($conn:expr) => {{
+            let mut rows = sqlx::query_as::<_, ChatRow>(CHAT_ROWS)
                 .bind(space.scope.space_id.as_str())
                 .bind(MAX_EXPORT_ITEMS + 1)
                 .fetch(&mut **$conn);
             while let Some(row) = rows.try_next().await.map_err(sql_error)? {
-                $add(chats, row, &mut cargo)?;
+                insert_chat_row(chats, &mut cargo, row, space.space.kind)?;
             }
         }};
     }
     match tx {
-        BackendConn::Sqlite(conn) => read_rows!(conn, add_sqlite_chat_row),
-        BackendConn::Postgres(conn) => read_rows!(conn, add_pg_chat_row),
+        BackendConn::Sqlite(conn) => read_rows!(conn),
+        BackendConn::Postgres(conn) => read_rows!(conn),
     }
     Ok(())
 }
 
-macro_rules! chat_row {
-    ($name:ident, $row:ty) => {
-        fn $name(
-            chats: &mut BTreeMap<String, ExportChat>,
-            row: $row,
-            cargo: &mut (i64, u64),
-        ) -> Result<(), PortError> {
-            let (thread, seq, parent, kind, author, inline, reference, seconds, nanos, stale) = (
-                row.try_get::<String, _>(0).map_err(sql_error)?,
-                row.try_get::<i64, _>(1).map_err(sql_error)?,
-                row.try_get::<Option<i64>, _>(2).map_err(sql_error)?,
-                row.try_get::<String, _>(3).map_err(sql_error)?,
-                row.try_get::<String, _>(4).map_err(sql_error)?,
-                row.try_get::<Option<String>, _>(5).map_err(sql_error)?,
-                row.try_get::<Option<Vec<u8>>, _>(6).map_err(sql_error)?,
-                row.try_get::<i64, _>(7).map_err(sql_error)?,
-                row.try_get::<i64, _>(8).map_err(sql_error)?,
-                row.try_get::<i64, _>(9).map_err(sql_error)?,
-            );
-            insert_chat_row(
-                chats,
-                cargo,
-                ChatRow {
-                    thread,
-                    seq,
-                    parent,
-                    kind,
-                    author,
-                    inline,
-                    reference,
-                    seconds,
-                    nanos,
-                    stale,
-                },
-            )
-        }
-    };
-}
-
+#[derive(sqlx::FromRow)]
 struct ChatRow {
     thread: String,
     seq: i64,
     parent: Option<i64>,
     kind: String,
     author: String,
-    inline: Option<String>,
-    reference: Option<Vec<u8>>,
+    inline_text: Option<String>,
+    payload_blake3: Option<Vec<u8>>,
     seconds: i64,
-    nanos: i64,
-    stale: i64,
+    nanos: i32,
+    stale: i32,
+    body_format: i32,
+    tool_call_id: Option<String>,
+    compacts_through: Option<i64>,
+    ext_space_tainted: i32,
 }
-
-chat_row!(add_sqlite_chat_row, sqlx::sqlite::SqliteRow);
-chat_row!(add_pg_chat_row, sqlx::postgres::PgRow);
 
 fn insert_chat_row(
     chats: &mut BTreeMap<String, ExportChat>,
     counts: &mut (i64, u64),
     row: ChatRow,
+    space_kind: SpaceKind,
 ) -> Result<(), PortError> {
     counts.0 += 1;
-    counts.1 += row.inline.as_ref().map_or(0, |inline| inline.len() as u64);
+    counts.1 += row
+        .inline_text
+        .as_ref()
+        .map_or(0, |inline| inline.len() as u64);
     if counts.0 > MAX_EXPORT_ITEMS || counts.1 > MAX_INLINE_BYTES {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
     let Some(chat) = chats.get_mut(&row.thread) else {
         return Err(invalid(ValidationReason::InvalidState));
     };
-    chat.entries.push(chat_entry(row)?);
+    chat.entries.push(chat_entry(row, space_kind)?);
     Ok(())
 }
 
-fn chat_entry(row: ChatRow) -> Result<ExportChatEntry, PortError> {
-    let body = match (row.inline, row.reference) {
-        _ if row.kind == "redacted" || row.stale != 0 => ExportChatBody::Redacted,
+fn chat_entry(row: ChatRow, space_kind: SpaceKind) -> Result<ExportChatEntry, PortError> {
+    if row.ext_space_tainted != 0 && space_kind == SpaceKind::Shared {
+        return Err(DomainError::CrossSpaceTainted.into());
+    }
+    let redacted = row.kind == "redacted" || row.stale != 0;
+    let body = match (row.inline_text, row.payload_blake3) {
+        _ if redacted => ExportChatBody::Redacted,
         (Some(text), None) => ExportChatBody::Inline(text),
         (None, Some(bytes)) => ExportChatBody::Blob(digest(bytes)?),
         _ => return Err(invalid(ValidationReason::InvalidState)),
@@ -1598,7 +1556,18 @@ fn chat_entry(row: ChatRow) -> Result<ExportChatEntry, PortError> {
     Ok(ExportChatEntry {
         seq: unsigned(row.seq)?,
         parent: row.parent.map(unsigned).transpose()?,
-        kind: row.kind,
+        kind: if redacted {
+            "redacted".into()
+        } else {
+            row.kind
+        },
+        tool_call_id: if redacted { None } else { row.tool_call_id },
+        compacts_through: if redacted {
+            None
+        } else {
+            row.compacts_through.map(unsigned).transpose()?
+        },
+        body_format: row.body_format,
         author: PrincipalId::parse(&row.author)?,
         seconds: row.seconds,
         nanos: u32::try_from(row.nanos).map_err(|_| invalid(ValidationReason::InvalidTimestamp))?,
@@ -1606,53 +1575,81 @@ fn chat_entry(row: ChatRow) -> Result<ExportChatEntry, PortError> {
     })
 }
 
+// Charge rendered paths as rows arrive. Even ZIP64 stores the path's byte
+// length in a 16-bit field, and a deep prefix repeats for every sibling.
+fn charge_path(remaining: &mut usize, path: &str) -> Result<(), PortError> {
+    if path.len() > usize::from(u16::MAX) {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
+    charge_metadata(remaining, path.len())
+}
+
+fn charge_metadata(remaining: &mut usize, bytes: usize) -> Result<(), PortError> {
+    *remaining = remaining
+        .checked_sub(bytes)
+        .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
+    Ok(())
+}
+
 async fn validated_export_order(
     entries: &[ExportEntry],
     cancellation: &notarium_core::ports::Cancellation,
 ) -> Result<Vec<usize>, PortError> {
-    remaining_path_bytes(entries)?;
-    let mut normalized_bytes = MAX_EXPORT_PATH_BYTES;
+    if entries.len() > MAX_EXPORT_ITEMS as usize {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
+    // Include synthetic chat and schema paths in the final accounting.
+    let mut remaining = MAX_EXPORT_METADATA_BYTES;
+    let mut normalized = MAX_EXPORT_METADATA_BYTES;
     let mut files = BTreeMap::new();
     let mut directories = BTreeMap::new();
-    let mut checked_paths = BTreeSet::new();
     for (index, entry) in entries.iter().enumerate() {
         if index % 64 == 0 {
             tokio::task::yield_now().await;
             if cancellation.is_cancelled() {
-                return Err(crate::codec::cancelled_not_committed(
+                return Err(cancelled_not_committed(
                     "archive_export_paths",
                     "path validation cancelled",
                 ));
+            }
+        }
+        charge_path(&mut remaining, &entry.path)?;
+        match &entry.data {
+            ExportData::Blob(_) => {}
+            ExportData::Chat(chat) => charge_metadata(&mut remaining, chat.header.title.len())?,
+            ExportData::PagedChat(header, _) => {
+                charge_metadata(&mut remaining, header.title.len())?
             }
         }
         for component in entry.path.split('/') {
             PortableFilename::parse(component)?;
         }
         let key = lookup_key(&entry.path);
-        charge_export_path(&mut normalized_bytes, &key)?;
-        if directories.contains_key(&key) || files.insert(key, index).is_some() {
+        charge_path(&mut normalized, &key)?;
+        if directories.contains_key(&key) {
             return Err(invalid(ValidationReason::ArchivePathConflict));
         }
-        for (index, _) in entry.path.rmatch_indices('/') {
-            let path = &entry.path[..index];
-            // A validated directory also has validated ancestors.
-            if !checked_paths.insert(path) {
-                break;
-            }
-            let key = lookup_key(path);
-            if files.contains_key(&key) {
-                return Err(invalid(ValidationReason::ArchivePathConflict));
-            }
-            match directories.entry(key) {
-                std::collections::btree_map::Entry::Occupied(entry) if *entry.get() != path => {
+        // Folding preserves separators but may change byte offsets. Walk the
+        // paired prefixes once, stopping at an already validated ancestor.
+        for ((raw_end, _), (key_end, _)) in
+            entry.path.rmatch_indices('/').zip(key.rmatch_indices('/'))
+        {
+            let path = &entry.path[..raw_end];
+            let prefix = &key[..key_end];
+            if let Some(previous) = directories.get(prefix) {
+                if *previous != path {
                     return Err(invalid(ValidationReason::ArchivePathConflict));
                 }
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    charge_export_path(&mut normalized_bytes, entry.key())?;
-                    entry.insert(path);
-                }
-                _ => {}
+                break;
             }
+            if files.contains_key(prefix) {
+                return Err(invalid(ValidationReason::ArchivePathConflict));
+            }
+            charge_path(&mut normalized, prefix)?;
+            directories.insert(prefix.to_owned(), path);
+        }
+        if files.insert(key, index).is_some() {
+            return Err(invalid(ValidationReason::ArchivePathConflict));
         }
     }
     Ok(files.into_values().collect())
@@ -1680,7 +1677,10 @@ fn invalid(reason: ValidationReason) -> PortError {
 
 #[cfg(test)]
 mod tests {
-    use super::{SQLITE_CHECK_PUBLICATION, SQLITE_SELECTED_CLASSES};
+    use super::{
+        ChatRow, ExportChatBody, PrincipalId, SQLITE_CHECK_PUBLICATION, SQLITE_SELECTED_CLASSES,
+        SQLITE_SPACE_NOTES, SpaceKind, chat_entry,
+    };
     use rusqlite::{
         Connection,
         hooks::{AuthAction, AuthContext, Authorization},
@@ -1688,12 +1688,110 @@ mod tests {
     };
 
     #[test]
-    fn selected_range_reads_one_class_through_its_own_active_ancestry() {
+    fn zip_paths_and_chat_titles_share_the_raw_metadata_budget() {
+        let mut remaining = 5 + super::MAX_MSGPACK_DECODE_BYTES;
+        super::charge_metadata(&mut remaining, super::MAX_MSGPACK_DECODE_BYTES).unwrap();
+        super::charge_path(&mut remaining, "é.md").unwrap();
+        assert!(super::charge_path(&mut remaining, "a").is_err());
+        let mut remaining = super::MAX_EXPORT_METADATA_BYTES;
+        assert!(super::charge_path(&mut remaining, &"a".repeat(65_536)).is_err());
+    }
+
+    #[tokio::test]
+    async fn export_path_order_reuses_ancestors_and_preserves_collisions() {
+        use super::{
+            ContentDigest, DomainError, ExportData, ExportEntry, PortError, ValidationReason,
+            validated_export_order,
+        };
+
+        let entry = |path: &str| ExportEntry {
+            path: path.into(),
+            data: ExportData::Blob(ContentDigest::from_bytes([0; 32])),
+        };
+        let mut paths = vec![
+            entry("Common/Shared/z.md"),
+            entry("Common/Shared/A.md"),
+            entry("Common/Sibling.md"),
+            entry("Common/Shared-b.md"),
+        ];
+        let cancellation = notarium_core::ports::Cancellation::default();
+        assert_eq!(
+            validated_export_order(&paths, &cancellation).await.unwrap(),
+            [3, 1, 0, 2]
+        );
+        for conflicting in [
+            "common/Shared/third.md",
+            "Common/Shared",
+            "Common/Shared/a.md",
+        ] {
+            paths.push(entry(conflicting));
+            assert!(matches!(
+                validated_export_order(&paths, &cancellation).await,
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == ValidationReason::ArchivePathConflict
+            ));
+            paths.pop();
+        }
+        let paths = [entry("Å.md"), entry("å.md-b.md"), entry("A\u{30a}.md/x.md")];
+        assert!(validated_export_order(&paths, &cancellation).await.is_err());
+        cancellation.cancel();
+        assert!(
+            validated_export_order(&paths[..1], &cancellation)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn archive_chat_uses_transcript_format_and_hides_invalidated_payloads() {
+        let row = || ChatRow {
+            thread: String::new(),
+            seq: 4,
+            parent: Some(3),
+            kind: "model".into(),
+            author: PrincipalId::from_bytes([1; 16]).as_str().to_owned(),
+            inline_text: Some(
+                r#"{"text":"answer","tool_calls":[{"id":"a","name":"read","arguments":{}}]}"#
+                    .into(),
+            ),
+            payload_blake3: None,
+            seconds: 123,
+            nanos: 0,
+            stale: 0,
+            body_format: 1,
+            tool_call_id: None,
+            compacts_through: None,
+            ext_space_tainted: 0,
+        };
+        let entry = chat_entry(row(), SpaceKind::Personal).unwrap();
+        let ExportChatBody::Inline(raw) = &entry.body else {
+            panic!("missing inline model message");
+        };
+        let turn = entry.decode_body(raw.clone()).unwrap();
+        assert_eq!(turn.text, "answer");
+        assert_eq!(turn.tool_calls[0].id.as_str(), "a");
+
+        let mut stale = row();
+        stale.kind = "compaction".into();
+        stale.body_format = 0;
+        stale.compacts_through = Some(2);
+        stale.stale = 1;
+        let hidden = chat_entry(stale, SpaceKind::Personal).unwrap();
+        assert!(matches!(hidden.body, ExportChatBody::Redacted));
+        assert_eq!(hidden.kind, "redacted");
+        assert_eq!(hidden.compacts_through, None);
+
+        let mut foreign = row();
+        foreign.ext_space_tainted = 1;
+        assert!(chat_entry(foreign, SpaceKind::Shared).is_err());
+    }
+
+    fn space_with_many_sibling_folders() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
             .unwrap();
         db.execute_batch(
-            "INSERT INTO spaces VALUES('space',zeroblob(16),'root','space','space','personal','owner','active',1,0,'{}',0,0);
+            "INSERT INTO spaces VALUES('space',zeroblob(16),'root','space','space','personal','owner','active',1,0,0,'{}',0,0);
              INSERT INTO folder_heads(space_id,folder_id,is_root,slug,slug_fold,display_name,is_project,lifecycle_state,
                  rev_seq,head_rev_id,created_seq,updated_seq,updated_at_sec,updated_at_nsec)
              VALUES('space','root',1,'','','',0,'active',0,'rev',0,0,0,0);
@@ -1707,6 +1805,40 @@ mod tests {
              FROM folder_heads WHERE is_root=0;
              INSERT INTO payload_owners(space_id,note_id,payload_kind,payload_id) VALUES('space','f1','content_job','job');"
         ).unwrap();
+        db
+    }
+
+    #[test]
+    fn compact_cut_does_not_rescan_siblings_per_folder() {
+        let db = space_with_many_sibling_folders();
+        let limit = super::MAX_COMPACT_FOLDERS + 1;
+        let folders: i64 = db
+            .query_row(
+                super::COUNT_COMPACT_FOLDERS,
+                params!["space", limit],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(folders, limit);
+        for analyzed in [false, true] {
+            if analyzed {
+                db.execute_batch("ANALYZE").unwrap();
+            }
+            let mut query = db.prepare(SQLITE_SPACE_NOTES).unwrap();
+            let count = query
+                .query_map(params!["space", 10_001], |_| Ok(()))
+                .unwrap()
+                .try_fold(0, |n, row| row.map(|()| n + 1))
+                .unwrap();
+            assert_eq!(count, 10_000);
+            let steps = query.get_status(rusqlite::StatementStatus::VmStep);
+            assert!(steps < 2_000_000, "{steps} steps with analyzed={analyzed}");
+        }
+    }
+
+    #[test]
+    fn selected_range_reads_one_class_through_its_own_active_ancestry() {
+        let db = space_with_many_sibling_folders();
         let title = format!("b{}aa", "漢".repeat(1_397_971));
         db.execute(
             "UPDATE note_heads SET title=?1,title_fold=?1 WHERE note_id='f1'",
@@ -1777,7 +1909,7 @@ mod tests {
         db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
             .unwrap();
         db.execute_batch(
-            "INSERT INTO spaces VALUES('space',zeroblob(16),'root','space','space','personal','owner','active',1,0,'{}',0,0);
+            "INSERT INTO spaces VALUES('space',zeroblob(16),'root','space','space','personal','owner','active',1,0,0,'{}',0,0);
              INSERT INTO content_jobs(space_id,job_id,job_kind,payload_msgpack,state,lease_epoch,artifacts_json,created_seq,updated_seq)
                VALUES('space','job','export',zeroblob(4000000),'succeeded',1,'[]',1,2);
              INSERT INTO archive_artifacts(space_id,artifact_id,job_id,privacy_generation,expires_at_ms,object_msgpack,object_namespace)
@@ -1808,41 +1940,5 @@ mod tests {
         db.execute("UPDATE content_jobs SET payload_erased_by_purge=1", [])
             .unwrap();
         assert!(!active(999));
-    }
-
-    #[tokio::test]
-    async fn export_path_order_reuses_ancestors_and_preserves_collisions() {
-        use super::{
-            ContentDigest, DomainError, ExportData, ExportEntry, PortError, ValidationReason,
-            validated_export_order,
-        };
-
-        let entry = |path: &str| ExportEntry {
-            path: path.into(),
-            data: ExportData::Blob(ContentDigest::from_bytes([0; 32])),
-        };
-        let mut paths = vec![
-            entry("Common/Shared/z.md"),
-            entry("Common/Shared/A.md"),
-            entry("Common/Sibling.md"),
-        ];
-        let cancellation = notarium_core::ports::Cancellation::default();
-        assert_eq!(
-            validated_export_order(&paths, &cancellation).await.unwrap(),
-            [1, 0, 2]
-        );
-        paths.push(entry("common/Shared/third.md"));
-        assert!(matches!(
-            validated_export_order(&paths, &cancellation).await,
-            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                if diagnostic.reason == ValidationReason::ArchivePathConflict
-        ));
-        paths.pop();
-        paths.push(entry("Common/Shared"));
-        assert!(matches!(
-            validated_export_order(&paths, &cancellation).await,
-            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                if diagnostic.reason == ValidationReason::ArchivePathConflict
-        ));
     }
 }

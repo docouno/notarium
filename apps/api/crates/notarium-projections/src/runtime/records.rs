@@ -16,7 +16,7 @@ use notarium_core::{
 };
 use notarium_syntax::{
     extract::{ExtractedDocDelta, extract},
-    frontmatter,
+    markdown::card_preview,
     unicode::lookup_key,
 };
 
@@ -196,11 +196,7 @@ pub(super) fn project_note(
         else {
             return Err(DomainError::validation(ValidationReason::ClassMismatch).into());
         };
-        let body = frontmatter::analyze(source, m.doc_class)?
-            .carrier
-            .body
-            .slice(source)?;
-        let preview = body.trim().chars().take(320).collect();
+        let preview = card_preview(source)?;
         (
             extracted.views,
             extracted
@@ -237,7 +233,6 @@ pub(super) fn project_note(
             .dense
             .first()
             .ok_or(DomainError::ResourceNotFound)?,
-        ability_id: m.ability_id,
         slug: m.slug,
         slug_fold: m.slug_fold,
         title_fold: if plain {
@@ -308,6 +303,7 @@ pub(super) fn persisted_schema(
     snapshot: &ProjectedSchemaSnapshot,
 ) -> Result<ProjectionSchema, PortError> {
     Ok(ProjectionSchema {
+        note_id: snapshot.schema_note_id.clone(),
         revision: snapshot.schema_rev_id.clone(),
         fingerprint: snapshot.descriptor_fingerprint,
         fields_msgpack: encode_msgpack(&snapshot.fields)?,
@@ -458,7 +454,6 @@ pub(super) fn index_note_with_parts(
         trashed_ancestor: location.trashed,
         fields,
         tags,
-        ability: row.ability_id.as_ref(),
     })
     .map_err(checkpoint_error)
 }

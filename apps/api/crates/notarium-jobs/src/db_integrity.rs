@@ -1,29 +1,28 @@
 //! Check the schema and references using trusted storage definitions. Logical
 //! spools cannot prove a foreign key by presenting only a self-authored header.
 
-mod ability;
 mod revisions;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use notarium_canonical::{
-    backup::{PostgresSpoolValue, spool_tables},
+    backup::{PostgresSpoolValue, chat_reference_occurrences},
     codec::{RevisionMetadataEnvelope, RevisionMetadataPayload},
     schema::{
-        POSTGRES_BASELINE_DDL, SQLITE_BASELINE_DDL,
-        manifest::{CANONICAL_SCHEMA_VERSION, LogicalColKind, TableSpec},
-        sqlite_archive_privacy_ddl, sqlite_archive_versions_ddl, sqlite_v7_privacy_definitions,
+        POSTGRES_BASELINE_DDL, SQLITE_BASELINE_DDL, manifest::TableSpec,
+        sqlite_archive_privacy_ddl, sqlite_archive_versions_ddl,
     },
 };
 use notarium_control::store::{
-    TargetRecord, TargetValue, sqlite_snapshot_schema_version, sqlite_target_ddl,
+    TargetRecord, TargetValue, sqlite_migrations_applied, sqlite_target_ddl,
 };
 use notarium_core::{
     error::{PortError, ValidationReason},
-    ports::Cancellation,
+    model::NoteRef,
+    ports::{AppendChat, Cancellation},
 };
 use rusqlite::{
-    Connection, OptionalExtension, params, params_from_iter,
+    Connection, params, params_from_iter,
     types::{ToSqlOutput, ValueRef},
 };
 
@@ -66,18 +65,14 @@ fn foreign_keys(db: &Connection, table: &str) -> Result<Vec<ForeignKey>, PortErr
     Ok(result)
 }
 
-fn trusted(ddl: &str) -> Result<Connection, PortError> {
+fn trusted(canonical: bool) -> Result<Connection, PortError> {
     let db = Connection::open_in_memory().map_err(sql_error)?;
-    db.execute_batch(ddl).map_err(sql_error)?;
-    Ok(db)
-}
-
-fn trusted_control(version: Option<i64>) -> Result<Connection, PortError> {
-    let db = Connection::open_in_memory().map_err(sql_error)?;
-    for (_, ddl) in sqlite_target_ddl()
-        .take_while(|(migration, _)| version.is_none_or(|version| *migration <= version))
-    {
-        db.execute_batch(ddl).map_err(sql_error)?;
+    if canonical {
+        db.execute_batch(SQLITE_BASELINE_DDL).map_err(sql_error)?;
+    } else {
+        for ddl in sqlite_target_ddl() {
+            db.execute_batch(ddl).map_err(sql_error)?;
+        }
     }
     Ok(db)
 }
@@ -111,228 +106,49 @@ fn definitions(db: &Connection, kind: &str) -> Result<BTreeMap<String, String>, 
         if bytes > 512 * 1024 || result.len() >= 1024 {
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
-        result.insert(name, ddl.to_owned());
+        if result.insert(name, ddl.to_owned()).is_some() {
+            return Err(invalid(ValidationReason::InvalidArchive));
+        }
     }
     Ok(result)
 }
 
 pub(crate) fn check_sqlite_control(db: &Connection) -> Result<(), PortError> {
-    let version = sqlite_snapshot_schema_version(db)
-        .map_err(sql_error)?
-        .ok_or_else(|| invalid(ValidationReason::InvalidArchive))?;
-    let expected = trusted_control(Some(version))?;
+    let expected = trusted(false)?;
+    if !sqlite_migrations_applied(db).map_err(sql_error)? {
+        return Err(invalid(ValidationReason::InvalidArchive));
+    }
+    check_catalog(db, &expected, true)
+}
+
+pub(crate) fn check_sqlite_canonical(db: &Connection) -> Result<(), PortError> {
+    let expected = trusted(true)?;
+    for sql in sqlite_archive_privacy_ddl().chain(sqlite_archive_versions_ddl()) {
+        expected.execute_batch(&sql).map_err(sql_error)?;
+    }
+    check_catalog(db, &expected, false)
+}
+
+// Both stores use a single clean baseline. Compare the SQLite-normalized
+// definitions byte-for-byte, including CHECK constraints and partial indexes.
+// In particular, never execute a trigger supplied by the archive.
+fn check_catalog(db: &Connection, expected: &Connection, control: bool) -> Result<(), PortError> {
     for kind in ["table", "index", "trigger", "view"] {
         let mut actual = definitions(db, kind)?;
         if kind == "table" {
-            actual.remove("_sqlx_migrations");
+            // ANALYZE may have populated the engine's own statistics.
+            actual.remove("sqlite_stat1");
+            actual.remove("sqlite_stat4");
+            if control {
+                // Already checked against the pinned SQLx migrations above.
+                actual.remove("_sqlx_migrations");
+            }
         }
-        if actual != definitions(&expected, kind)? {
+        if actual != definitions(expected, kind)? {
             return Err(invalid(ValidationReason::InvalidArchive));
         }
     }
     Ok(())
-}
-
-pub(crate) fn check_sqlite_canonical(db: &Connection, version: u32) -> Result<(), PortError> {
-    let expected = trusted(SQLITE_BASELINE_DDL)?;
-    let specs = spool_tables(version);
-    let actual_tables = tables(db)?;
-    if actual_tables
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        != specs
-            .clone()
-            .map(|table| table.name)
-            .collect::<BTreeSet<_>>()
-        || !definitions(db, "view")?.is_empty()
-    {
-        return Err(invalid(ValidationReason::InvalidArchive));
-    }
-    if version == CANONICAL_SCHEMA_VERSION {
-        for sql in sqlite_archive_privacy_ddl().chain(sqlite_archive_versions_ddl()) {
-            expected.execute_batch(&sql).map_err(sql_error)?;
-        }
-    }
-    let triggers = definitions(db, "trigger")?;
-    let mut trusted_triggers = definitions(&expected, "trigger")?;
-    if version == CANONICAL_SCHEMA_VERSION && triggers != trusted_triggers {
-        // IF NOT EXISTS preserved all six original v7 privacy triggers through later upgrades.
-        trusted_triggers.extend(sqlite_v7_privacy_definitions());
-    }
-    if triggers != trusted_triggers {
-        return Err(invalid(ValidationReason::InvalidArchive));
-    }
-    let actual_indexes = definitions(db, "index")?;
-    let trusted_indexes = definitions(&expected, "index")?;
-    if actual_indexes
-        .keys()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        != specs
-            .clone()
-            .flat_map(|table| table.indexes.iter().copied())
-            .collect::<BTreeSet<_>>()
-    {
-        return Err(invalid(ValidationReason::InvalidArchive));
-    }
-    const LEGACY_CLAIM_INDEX: &str =
-        "CREATE INDEX idx_content_jobs_claim ON content_jobs(space_id,state,lease_until_ms,job_id)";
-    for (name, sql) in &actual_indexes {
-        let actual = normalize_ddl(sql);
-        let trusted = match (version, name.as_str()) {
-            (1..=8, "idx_content_jobs_claim") => Some(LEGACY_CLAIM_INDEX),
-            (7, "idx_chat_entry_note_refs_target") => Some(
-                "CREATE INDEX idx_chat_entry_note_refs_target ON chat_entry_note_refs
-                 (space_id, target_space_id, target_note_id, thread_id, entry_seq, ref_ordinal)",
-            ),
-            (1..=3, "idx_blob_references_non_note_owner") => Some(
-                "CREATE INDEX idx_blob_references_non_note_owner ON blob_references
-                 (space_id, owner_kind, owner_id) WHERE owner_kind <> 'note_revision'",
-            ),
-            (1..=5, "idx_blob_retirements_status") => Some(
-                "CREATE INDEX idx_blob_retirements_status ON blob_retirements(space_id, status)",
-            ),
-            _ => trusted_indexes.get(name).map(String::as_str),
-        };
-        if trusted.is_none_or(|trusted| actual != normalize_ddl(trusted)) {
-            return Err(invalid(ValidationReason::InvalidArchive));
-        }
-    }
-    let actual_ddl = definitions(db, "table")?;
-    let trusted_ddl = definitions(&expected, "table")?;
-    let mut column_query = db.prepare("SELECT name,type,\"notnull\",pk,hidden FROM pragma_table_xinfo(?1) ORDER BY cid LIMIT 257")
-        .map_err(sql_error)?;
-    for spec in specs {
-        let sql = actual_ddl
-            .get(spec.name)
-            .ok_or_else(|| invalid(ValidationReason::InvalidArchive))?;
-        let trusted = trusted_ddl
-            .get(spec.name)
-            .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-        if table_clauses(sql)? != expected_table_clauses(trusted, spec, version)? {
-            return Err(invalid(ValidationReason::InvalidArchive));
-        }
-        if foreign_keys(db, spec.name)? != foreign_keys(&expected, spec.name)? {
-            return Err(invalid(ValidationReason::InvalidArchive));
-        }
-        let mut actual = column_query.query([spec.name]).map_err(sql_error)?;
-        for column in spec.columns {
-            let row = actual
-                .next()
-                .map_err(sql_error)?
-                .ok_or_else(|| invalid(ValidationReason::InvalidArchive))?;
-            let name = row.get::<_, String>(0).map_err(sql_error)?;
-            let declared_type = row.get::<_, String>(1).map_err(sql_error)?;
-            let pk = row.get::<_, i64>(3).map_err(sql_error)?;
-            let nullable = row.get::<_, i64>(2).map_err(sql_error)? == 0 && pk == 0;
-            let hidden = row.get::<_, i64>(4).map_err(sql_error)?;
-            let expected_type = match column.kind {
-                LogicalColKind::Int => "INTEGER",
-                LogicalColKind::Text => "TEXT",
-                LogicalColKind::Bytes => "BLOB",
-            };
-            let expected_pk = spec
-                .primary_key
-                .iter()
-                .position(|key| *key == column.name)
-                .map_or(0, |i| i as i64 + 1);
-            if name != column.name
-                || declared_type != expected_type
-                || pk != expected_pk
-                || nullable != column.nullable
-                || hidden != 0
-            {
-                return Err(invalid(ValidationReason::InvalidArchive));
-            }
-        }
-        if actual.next().map_err(sql_error)?.is_some() {
-            return Err(invalid(ValidationReason::InvalidArchive));
-        }
-    }
-    Ok(())
-}
-
-fn normalize_ddl(sql: &str) -> String {
-    let mut quote = None;
-    sql.chars()
-        .filter_map(|ch| match quote {
-            Some(end) => {
-                if ch == end {
-                    quote = None;
-                }
-                Some(ch)
-            }
-            None if matches!(ch, '\'' | '"' | '`' | '[') => {
-                quote = Some(if ch == '[' { ']' } else { ch });
-                Some(ch)
-            }
-            None if ch.is_ascii_whitespace() => None,
-            None => Some(ch.to_ascii_lowercase()),
-        })
-        .collect()
-}
-
-fn expected_table_clauses(
-    sql: &str,
-    spec: TableSpec,
-    version: u32,
-) -> Result<(Vec<String>, String), PortError> {
-    let (mut clauses, mut suffix) = table_clauses(sql)?;
-    let current = spool_tables(CANONICAL_SCHEMA_VERSION)
-        .find(|table| table.name == spec.name)
-        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-    for column in current.columns {
-        if spec.columns.iter().any(|found| found.name == column.name) {
-            continue;
-        }
-        let kind = match column.kind {
-            LogicalColKind::Int => "integer",
-            LogicalColKind::Text => "text",
-            LogicalColKind::Bytes => "blob",
-        };
-        let declaration = format!("{}{kind}", column.name);
-        clauses.retain(|clause| !clause.starts_with(&declaration));
-    }
-    if current.primary_key != spec.primary_key {
-        let present = format!("primarykey({})", current.primary_key.join(","));
-        clauses.retain(|clause| clause != &present);
-        clauses.push(format!("primarykey({})", spec.primary_key.join(",")));
-        clauses.sort_unstable();
-    }
-    if (spec.name == "blob_catalog" && version < 4)
-        || (spec.name == "payload_owners" && version < 5)
-    {
-        suffix.clear();
-    }
-    Ok((clauses, suffix))
-}
-
-fn table_clauses(sql: &str) -> Result<(Vec<String>, String), PortError> {
-    let start = sql
-        .find('(')
-        .ok_or_else(|| invalid(ValidationReason::InvalidArchive))?;
-    let tail = matching_paren(&sql[start..])? + start;
-    let body = &sql[start + 1..tail];
-    let mut clauses = Vec::new();
-    let mut from = 0;
-    let mut depth = 0;
-    let mut quoted = false;
-    for (index, ch) in body.char_indices() {
-        match ch {
-            '\'' => quoted = !quoted,
-            '(' if !quoted => depth += 1,
-            ')' if !quoted => depth -= 1,
-            ',' if !quoted && depth == 0 => {
-                clauses.push(normalize_ddl(&body[from..index]));
-                from = index + 1;
-            }
-            _ => {}
-        }
-    }
-    clauses.push(normalize_ddl(&body[from..]));
-    clauses.sort_unstable();
-    Ok((clauses, normalize_ddl(&sql[tail + 1..])))
 }
 
 fn matching_paren(sql: &str) -> Result<usize, PortError> {
@@ -382,11 +198,7 @@ const MAX_CONTROL_INDEX_KEY_BYTES: usize = 2048;
 
 impl PgRowChecks {
     pub(crate) fn new(canonical: bool) -> Result<Self, PortError> {
-        let db = if canonical {
-            trusted(SQLITE_BASELINE_DDL)?
-        } else {
-            trusted_control(None)?
-        };
+        let db = trusted(canonical)?;
         let sqlite = definitions(&db, "table")?;
         Ok(Self {
             db,
@@ -412,7 +224,7 @@ impl PgRowChecks {
                 .split_once(&pg_start)
                 .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             let (body, _) = rest
-                .split_once("\n);")
+                .split_once("\n)")
                 .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             let integers = body
                 .lines()
@@ -422,7 +234,7 @@ impl PgRowChecks {
                     (words.next()?.trim_end_matches(',') == "INTEGER").then_some(name)
                 })
                 .collect::<BTreeSet<_>>();
-            let rule = self.rule(table.name, columns, &integers)?;
+            let rule = self.rule(table.name, columns, &integers, false)?;
             self.rules.insert(table.name, rule);
         }
         let values = row
@@ -432,7 +244,9 @@ impl PgRowChecks {
                 PostgresSpoolValue::Int(value) => ValueRef::Integer(*value),
                 PostgresSpoolValue::Text(value) => ValueRef::Text(value.as_bytes()),
                 PostgresSpoolValue::Bytes(value) => ValueRef::Blob(value),
-                PostgresSpoolValue::StreamedSnapshot(_) => ValueRef::Blob(&[]),
+                // The scanner already verified the streamed Yrs bytes. The
+                // column has no contents-based rules or key participation.
+                PostgresSpoolValue::StreamedSnapshot(digest) => ValueRef::Blob(digest.as_bytes()),
             })
             .collect::<Vec<_>>();
         self.evaluate(&self.rules[table.name], &values, partition, false)
@@ -453,7 +267,7 @@ impl PgRowChecks {
                 .map_err(sql_error)?
                 .collect::<Result<Vec<String>, _>>()
                 .map_err(sql_error)?;
-            let rule = self.rule(table, columns, &BTreeSet::new())?;
+            let rule = self.rule(table, columns, &BTreeSet::new(), true)?;
             self.rules.insert(table, rule);
         }
         let rule = &self.rules[table];
@@ -470,6 +284,7 @@ impl PgRowChecks {
         table: &str,
         columns: Vec<String>,
         integers: &BTreeSet<&str>,
+        control: bool,
     ) -> Result<RowRule, PortError> {
         let mut input = self
             .sqlite
@@ -488,30 +303,12 @@ impl PgRowChecks {
             .enumerate()
             .filter_map(|(index, column)| integers.contains(column.as_str()).then_some(index))
             .collect();
-        let mut parameters = columns
+        let parameters = columns
             .iter()
             .enumerate()
             .map(|(index, name)| format!("?{} AS \"{name}\"", index + 1))
             .collect::<Vec<_>>();
-        let mut defaults = self
-            .db
-            .prepare("SELECT name,dflt_value FROM pragma_table_info(?1)")
-            .map_err(sql_error)?;
-        for column in defaults
-            .query_map([table], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-            })
-            .map_err(sql_error)?
-        {
-            let (name, default) = column.map_err(sql_error)?;
-            if !columns.contains(&name) {
-                parameters.push(format!(
-                    "{} AS \"{name}\"",
-                    default.as_deref().unwrap_or("NULL")
-                ));
-            }
-        }
-        let indexes = self.indexes(table, &columns)?;
+        let indexes = self.indexes(table, &columns, control)?;
         let mut selected = vec![checks.join(" AND ")];
         for index in &indexes {
             selected.push(format!("COALESCE(({}),0)", index.predicate));
@@ -528,7 +325,12 @@ impl PgRowChecks {
         })
     }
 
-    fn indexes(&self, table: &str, columns: &[String]) -> Result<Vec<IndexRule>, PortError> {
+    fn indexes(
+        &self,
+        table: &str,
+        columns: &[String],
+        control: bool,
+    ) -> Result<Vec<IndexRule>, PortError> {
         let mut indexes = self
             .db
             .prepare(
@@ -545,6 +347,11 @@ impl PgRowChecks {
         while let Some(index) = entries.next().map_err(sql_error)? {
             let name: String = index.get(0).map_err(sql_error)?;
             let unique: bool = index.get(1).map_err(sql_error)?;
+            // Canonical projection indexes can contain expressions. They do
+            // not enforce uniqueness or the Control index byte limit.
+            if !control && !unique {
+                continue;
+            }
             let partial: bool = index.get(2).map_err(sql_error)?;
             let definition: Option<String> = index.get(3).map_err(sql_error)?;
             let predicate = if partial {
@@ -556,30 +363,21 @@ impl PgRowChecks {
                 "1"
             };
             let indexed = keys
-                .query_map([&name], |row| row.get::<_, Option<String>>(0))
+                .query_map([&name], |row| row.get::<_, String>(0))
                 .map_err(sql_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(sql_error)?;
-            if indexed.iter().any(Option::is_none) {
-                if unique {
-                    return Err(invalid(ValidationReason::InvalidState));
-                }
-                // Canonical expression indexes accelerate reads and impose no row constraint.
-                continue;
-            }
-            let positions = indexed
+            let columns = indexed
                 .iter()
-                .flatten()
                 .map(|name| columns.iter().position(|column| column == name))
-                .collect::<Option<Vec<_>>>();
-            if let Some(columns) = positions {
-                rules.push(IndexRule {
-                    name,
-                    columns,
-                    unique,
-                    predicate: predicate.to_owned(),
-                });
-            }
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            rules.push(IndexRule {
+                name,
+                columns,
+                unique,
+                predicate: predicate.to_owned(),
+            });
         }
         Ok(rules)
     }
@@ -651,47 +449,39 @@ fn target_value(value: TargetValue<'_>) -> ValueRef<'_> {
     }
 }
 
-fn check_sqlite_projections(
-    db: &Connection,
-    version: u32,
-    cancellation: &Cancellation,
-) -> Result<(), PortError> {
-    let broken: bool = db
-        .query_row(
-            "SELECT EXISTS (
-           SELECT 1 FROM projection_rank_anchors a JOIN spaces s ON s.space_id=a.space_id
-           WHERE a.history_incarnation<>s.history_incarnation OR a.anchor_seq>s.last_seq
-         ) OR EXISTS (
-           SELECT 1 FROM projection_rank_anchor_rows r
-           JOIN projection_rank_anchors a ON a.space_id=r.space_id WHERE r.updated_seq>a.anchor_seq
-         )",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_error)?;
-    if broken {
+fn parse_chat_note_refs(stored: &str, hidden: bool) -> Result<Vec<NoteRef>, PortError> {
+    // Each persisted reference contains only the two bounded ASCII IDs and
+    // JSON field names. Cap the input before deserializing an untrusted array.
+    const MAX_JSON_BYTES: usize = 128 * AppendChat::MAX_REFERENCED_NOTES;
+    if stored.len() > MAX_JSON_BYTES {
         return Err(invalid(ValidationReason::InvalidArchive));
     }
+    let refs: Vec<NoteRef> =
+        serde_json::from_str(stored).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+    if refs.len() > AppendChat::MAX_REFERENCED_NOTES || (hidden && !refs.is_empty()) {
+        return Err(invalid(ValidationReason::InvalidArchive));
+    }
+    Ok(refs)
+}
 
-    let mut entries = db.prepare(
-        "SELECT e.space_id,e.thread_id,e.entry_seq,e.created_space_seq,
-            CASE WHEN e.kind='redacted' OR e.checkpoint_stale<>0 THEN '[]' ELSE e.referenced_notes_json END
+fn check_sqlite_chat_refs(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
+    let mut entries = db
+        .prepare(
+            "SELECT e.space_id,e.thread_id,e.entry_seq,e.created_space_seq,
+            e.referenced_notes_json,e.kind='redacted' OR e.checkpoint_stale<>0
          FROM chat_entries e
          WHERE e.referenced_notes_json<>'[]' OR EXISTS (
              SELECT 1 FROM chat_entry_note_refs r WHERE r.space_id=e.space_id
                    AND r.thread_id=e.thread_id AND r.entry_seq=e.entry_seq
          )",
-    ).map_err(sql_error)?;
-    let seq = if version == 7 {
-        "NULL"
-    } else {
-        "created_space_seq"
-    };
+        )
+        .map_err(sql_error)?;
     let mut occurrences = db
-        .prepare(&format!(
-            "SELECT ref_ordinal,target_space_id,target_note_id,{seq} FROM chat_entry_note_refs
-         WHERE space_id=?1 AND thread_id=?2 AND entry_seq=?3 ORDER BY ref_ordinal",
-        ))
+        .prepare(
+            "SELECT ref_ordinal,target_space_id,target_note_id,created_space_seq
+             FROM chat_entry_note_refs WHERE space_id=?1 AND thread_id=?2 AND entry_seq=?3
+             ORDER BY ref_ordinal",
+        )
         .map_err(sql_error)?;
     let mut entries = entries.query([]).map_err(sql_error)?;
     while let Some(entry) = entries.next().map_err(sql_error)? {
@@ -699,21 +489,17 @@ fn check_sqlite_projections(
         let space: String = entry.get(0).map_err(sql_error)?;
         let thread: String = entry.get(1).map_err(sql_error)?;
         let entry_seq: i64 = entry.get(2).map_err(sql_error)?;
-        let created = if version == 7 {
-            None
-        } else {
-            Some(entry.get::<_, i64>(3).map_err(sql_error)?)
-        };
+        let created: i64 = entry.get(3).map_err(sql_error)?;
         let stored = entry
             .get_ref(4)
             .map_err(sql_error)?
             .as_str()
             .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
-        let refs = parse_chat_note_refs(stored)?;
+        let refs = parse_chat_note_refs(stored, entry.get(5).map_err(sql_error)?)?;
         let mut rows = occurrences
             .query(params![space, thread, entry_seq])
             .map_err(sql_error)?;
-        for (ordinal, note) in notarium_canonical::backup::chat_reference_occurrences(&refs) {
+        for (ordinal, note) in chat_reference_occurrences(&refs) {
             let row = rows
                 .next()
                 .map_err(sql_error)?
@@ -721,7 +507,7 @@ fn check_sqlite_projections(
             if row.get::<_, i64>(0).map_err(sql_error)? != ordinal as i64
                 || row.get::<_, String>(1).map_err(sql_error)? != note.space_id.as_str()
                 || row.get::<_, String>(2).map_err(sql_error)? != note.note_id.as_str()
-                || row.get::<_, Option<i64>>(3).map_err(sql_error)? != created
+                || row.get::<_, i64>(3).map_err(sql_error)? != created
             {
                 return Err(invalid(ValidationReason::InvalidArchive));
             }
@@ -733,33 +519,22 @@ fn check_sqlite_projections(
     Ok(())
 }
 
-fn parse_chat_note_refs(stored: &str) -> Result<Vec<notarium_core::model::NoteRef>, PortError> {
-    serde_json::from_str(stored).map_err(|_| invalid(ValidationReason::InvalidArchive))
-}
-
-fn check_sqlite_collab_lineage(db: &Connection, version: u32) -> Result<(), PortError> {
+fn check_sqlite_collab_lineage(db: &Connection) -> Result<(), PortError> {
     let bad: bool = db
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM collab_sessions c JOIN spaces s ON s.space_id=c.space_id
-          WHERE c.updated_seq>s.last_seq)
-         OR EXISTS (SELECT 1 FROM collab_update_log w JOIN collab_sessions c
-           ON c.space_id=w.space_id AND c.note_id=w.note_id WHERE w.lease_epoch>c.lease_epoch)",
+               WHERE c.updated_seq>s.last_seq)
+             OR EXISTS (SELECT 1 FROM collab_update_log w JOIN collab_sessions c
+               ON c.space_id=w.space_id AND c.note_id=w.note_id WHERE w.lease_epoch>c.lease_epoch)
+             OR EXISTS (SELECT 1 FROM collab_checkpoints p JOIN collab_sessions c
+               ON c.space_id=p.space_id AND c.note_id=p.note_id
+               WHERE p.snapshot_lease_epoch>c.lease_epoch
+                  OR (p.snapshot_update_seq<>0 AND c.yrs_snapshot_blake3 IS NULL))",
             [],
             |row| row.get(0),
         )
         .map_err(sql_error)?;
-    let bad_checkpoint = version >= 3
-        && db
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM collab_checkpoints p JOIN collab_sessions c
-           ON c.space_id=p.space_id AND c.note_id=p.note_id
-           WHERE p.snapshot_lease_epoch>c.lease_epoch
-              OR (p.snapshot_update_seq<>0 AND c.yrs_snapshot_blake3 IS NULL))",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(sql_error)?;
-    if bad || bad_checkpoint {
+    if bad {
         return Err(invalid(ValidationReason::InvalidArchive));
     }
     Ok(())
@@ -767,7 +542,6 @@ fn check_sqlite_collab_lineage(db: &Connection, version: u32) -> Result<(), Port
 
 pub(crate) fn check_sqlite_blob_owners(
     db: &Connection,
-    version: u32,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
     const OWNERS: &str = "
@@ -823,10 +597,18 @@ pub(crate) fn check_sqlite_blob_owners(
         return Err(invalid(ValidationReason::InvalidDigest));
     }
     revisions::sqlite(db, cancellation)?;
-    if version >= 7 {
-        check_sqlite_projections(db, version, cancellation)?;
+    check_sqlite_chat_refs(db, cancellation)?;
+    check_sqlite_collab_lineage(db)?;
+    let mut proposals = db
+        .prepare("SELECT envelope_json, envelope_blake3 FROM chat_proposals")
+        .map_err(sql_error)?;
+    let mut rows = proposals.query([]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        check_cancelled(cancellation)?;
+        let envelope: String = row.get(0).map_err(sql_error)?;
+        let hash: Vec<u8> = row.get(1).map_err(sql_error)?;
+        check_proposal(&envelope, &hash)?;
     }
-    check_sqlite_collab_lineage(db, version)?;
     // typeof reads the record header. Selecting the value itself would exceed
     // SQLite's per-value limit for otherwise valid large room checkpoints.
     let mut snapshots = db
@@ -897,12 +679,11 @@ fn note_size(
     }
 }
 
-fn check_inline_snapshot(digest: Option<&[u8]>, snapshot: Option<&[u8]>) -> Result<(), PortError> {
-    match (digest, snapshot) {
-        (None, None) => Ok(()),
-        (Some(digest), Some(bytes)) if blake3::hash(bytes).as_bytes() == digest => Ok(()),
-        _ => Err(invalid(ValidationReason::InvalidDigest)),
+fn check_proposal(envelope: &str, digest: &[u8]) -> Result<(), PortError> {
+    if blake3::hash(envelope.as_bytes()).as_bytes() != digest {
+        return Err(invalid(ValidationReason::InvalidDigest));
     }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -915,11 +696,7 @@ pub(crate) struct Relations(BTreeMap<String, ProjectionSet>);
 
 impl Relations {
     pub(crate) fn new(canonical: bool) -> Result<Self, PortError> {
-        let db = if canonical {
-            trusted(SQLITE_BASELINE_DDL)?
-        } else {
-            trusted_control(None)?
-        };
+        let db = trusted(canonical)?;
         let mut targets = BTreeMap::new();
         let mut projections: BTreeMap<String, ProjectionSet> = BTreeMap::new();
         let mut add = |table: &String, key: ForeignKey| {
@@ -989,8 +766,6 @@ impl Relations {
                 keys: BTreeMap::new(),
                 references: BTreeMap::new(),
                 history: revisions::Histories::default(),
-                canonical_version: 0,
-                replay_publications: false,
                 full: false,
                 parts: None,
             };
@@ -1011,11 +786,6 @@ impl Relations {
             }
             if !partition.full {
                 partition.check_histories()?;
-                if partition.history.publications.len() > 0 {
-                    partition.replay_publications = true;
-                    scan(&mut partition)?;
-                    partition.history.publications.verify(cancellation)?;
-                }
             }
         }
         Ok(())
@@ -1029,8 +799,6 @@ pub(crate) struct Partition<'a> {
     keys: BTreeMap<[u8; 32], u8>,
     references: BTreeMap<[u8; 32], BlobReferences>,
     history: revisions::Histories,
-    canonical_version: u32,
-    replay_publications: bool,
     full: bool,
     parts: Option<PublicationParts>,
 }
@@ -1065,15 +833,6 @@ struct PublicationParts {
 }
 
 impl Partition<'_> {
-    pub(crate) fn publication_pass(
-        &mut self,
-        table: TableSpec,
-        row: &[PostgresSpoolValue],
-    ) -> Option<Result<(), PortError>> {
-        self.replay_publications
-            .then(|| self.history.publications.observe(table.name, row))
-    }
-
     fn note_unique(&mut self, index: &IndexRule, values: &[ValueRef<'_>]) {
         if self.full {
             return;
@@ -1100,10 +859,6 @@ impl Partition<'_> {
         table: TableSpec,
         row: &[PostgresSpoolValue],
     ) -> Result<(), PortError> {
-        if let ("schema_meta", [_, PostgresSpoolValue::Int(version), ..]) = (table.name, row) {
-            self.canonical_version =
-                u32::try_from(*version).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
-        }
         let metadata = self.history_row(table.name, row)?;
         self.full |=
             self.keys.len() + self.references.len() + self.history.len() > MAX_KEYS_PER_PARTITION;
@@ -1121,23 +876,14 @@ impl Partition<'_> {
         self.record_blob_owners(table.name, row, metadata)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn note_chat_occurrence(
         &mut self,
-        space: &str,
-        thread: &str,
-        entry: i64,
+        (space, thread, entry): (&str, &str, i64),
         ordinal: i64,
-        target_space: &str,
-        target_note: &str,
+        (target_space, target_note): (&str, &str),
         sequence: i64,
         flags: u8,
     ) {
-        let sequence = if self.canonical_version == 7 {
-            0
-        } else {
-            sequence
-        };
         self.domain_key(
             "chat_occurrence",
             &[
@@ -1197,72 +943,14 @@ impl Partition<'_> {
                     _ => return Err(invalid(ValidationReason::InvalidDigest)),
                 }
             }
-            ("revisions", [Text(space), _, Text(rev), Text(kind), Text(owner), ..])
-                if kind == "ability" =>
-            {
-                let Bytes(metadata) = &row[11] else {
-                    return Err(invalid(ValidationReason::InvalidArchive));
-                };
-                if self.includes(&revisions::key(&[space, "ability_resources", rev])) {
-                    let value = match decoded {
-                        Some(value) => value,
-                        None => revisions::metadata("ability", owner, metadata)?,
-                    };
-                    let RevisionMetadataPayload::Ability(ability) = value else {
-                        return Err(invalid(ValidationReason::InvalidArchive));
-                    };
-                    let sql_digest = match &row[10] {
-                        Bytes(hash) => Some(hash.as_slice()),
-                        _ => None,
-                    };
-                    let Int(cutoff) = row[6] else {
-                        return Err(invalid(ValidationReason::InvalidArchive));
-                    };
-                    self.history
-                        .publications
-                        .require(space, cutoff, &ability, sql_digest)?;
-                    for (path, hash) in ability.resources {
-                        self.ability_key(
-                            space,
-                            owner,
-                            rev,
-                            &path,
-                            hash.as_bytes(),
-                            REQUIRED | EXACT,
-                        );
-                    }
-                }
-            }
             ("revision_purge_fences", [Text(space), _, Text(note), ..]) => {
                 self.domain_key("note_purge", &[space, note], &[], PRESENT | EXACT);
             }
-            (
-                "ability_packages",
-                [
-                    Text(space),
-                    Text(ability),
-                    _,
-                    _,
-                    Text(note),
-                    _,
-                    _,
-                    Text(state),
-                    ..,
-                ],
-            ) if state == "active" => {
-                self.domain_key("active_entrypoint", &[space, note, ability], &[], REQUIRED);
-            }
             ("note_heads", [Text(space), Text(note), ..]) => {
-                if let (Text(class), Text(ability), Text(state)) = (&row[7], &row[8], &row[12])
-                    && class == "skill"
-                    && state == "active"
-                {
-                    self.domain_key("active_entrypoint", &[space, note, ability], &[], PRESENT);
-                }
-                if matches!(&row[12], Text(state) if state == "purged") {
+                if matches!(&row[11], Text(state) if state == "purged") {
                     self.domain_key("note_purge", &[space, note], &[], REQUIRED);
                 }
-                if let (Text(rev), Bytes(hash)) = (&row[9], &row[10]) {
+                if let (Text(rev), Bytes(hash)) = (&row[8], &row[9]) {
                     self.domain_key("head_revision", &[space, note, rev], hash, 1);
                 }
             }
@@ -1271,25 +959,17 @@ impl Partition<'_> {
                     let owner = format!("{thread}:{entry_seq}");
                     self.domain_key("chat_entry", &[space, &owner, rev, "body"], hash, 5);
                 }
-                if self.canonical_version >= 7
-                    && matches!(&row[5], Text(kind) if kind != "redacted")
-                    && matches!(&row[19], Int(0))
-                    && let Text(refs) = &row[11]
+                if let Text(refs) = &row[11]
                     && refs != "[]"
-                    && let Int(seq) = row[17]
+                    && let (Text(kind), Int(sequence), Int(stale)) = (&row[5], &row[17], &row[19])
                 {
-                    let refs = parse_chat_note_refs(refs)?;
-                    for (ordinal, target) in
-                        notarium_canonical::backup::chat_reference_occurrences(&refs)
-                    {
+                    let refs = parse_chat_note_refs(refs, kind == "redacted" || *stale != 0)?;
+                    for (ordinal, target) in chat_reference_occurrences(&refs) {
                         self.note_chat_occurrence(
-                            space,
-                            thread,
-                            *entry_seq,
+                            (space, thread, *entry_seq),
                             ordinal as i64,
-                            target.space_id.as_str(),
-                            target.note_id.as_str(),
-                            seq,
+                            (target.space_id.as_str(), target.note_id.as_str()),
+                            *sequence,
                             REQUIRED,
                         );
                     }
@@ -1304,22 +984,14 @@ impl Partition<'_> {
                     Int(ordinal),
                     Text(target_space),
                     Text(target_note),
-                    rest @ ..,
+                    Int(sequence),
                 ],
             ) => {
-                let sequence = match rest {
-                    [Int(seq)] => *seq,
-                    [] => 0,
-                    _ => return Err(invalid(ValidationReason::InvalidArchive)),
-                };
                 self.note_chat_occurrence(
-                    space,
-                    thread,
-                    *entry,
+                    (space, thread, *entry),
                     *ordinal,
-                    target_space,
-                    target_note,
-                    sequence,
+                    (target_space, target_note),
+                    *sequence,
                     PRESENT | EXACT,
                 );
             }
@@ -1336,15 +1008,9 @@ impl Partition<'_> {
                     );
                 }
             }
-            ("collab_sessions", [Text(_), Text(_), ..]) => match (&row[5], &row[9]) {
-                (Null, Null) => {}
-                (Bytes(hash), Bytes(snapshot)) => {
-                    check_inline_snapshot(Some(hash), Some(snapshot))?
-                }
-                (Bytes(hash), PostgresSpoolValue::StreamedSnapshot(snapshot))
-                    if hash.as_slice() == snapshot.as_bytes() => {}
-                _ => return Err(invalid(ValidationReason::InvalidDigest)),
-            },
+            ("chat_proposals", [_, _, _, _, _, _, Text(envelope), Bytes(hash), ..]) => {
+                check_proposal(envelope, hash)?;
+            }
             (
                 "blob_references",
                 [
@@ -1365,19 +1031,13 @@ impl Partition<'_> {
                         .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
                 }
                 match kind.as_str() {
-                    "ability_resource" => {
-                        if self.includes(&revisions::key(&[space, "ability_resources", rev])) {
-                            self.ability_key(space, owner, rev, resource, hash, PRESENT | EXACT);
-                        }
-                    }
                     "note_revision" | "chat_entry" => {
                         self.domain_key(kind, &[space, owner, rev, resource], hash, 6);
                     }
                     "chat_pending_input" => {
                         self.domain_key(kind, &[space, owner, &seq.to_string(), resource], hash, 6);
                     }
-                    // Staged chat rows are themselves the transient owner.
-                    "staged_chat" | "collab_snapshot" => {}
+                    "collab_snapshot" => {}
                     _ => return Err(invalid(ValidationReason::InvalidArchive)),
                 }
                 self.domain_key("active_publication", &[space, publication], hash, 1);
@@ -1406,7 +1066,8 @@ impl Partition<'_> {
                     hash,
                     2,
                 );
-                if storage != "s3_chunked_v1"
+                if !notarium_canonical::blobs::valid_publication(publication)
+                    || storage != "s3_chunked_v1"
                     || u64::try_from(*raw).ok().map(|raw| {
                         raw.div_ceil(notarium_canonical::blobs::S3_MAX_RAW_CHUNK_BYTES as u64)
                             .max(1)
@@ -1470,7 +1131,7 @@ impl Partition<'_> {
                     ..,
                 ],
             ) if *count > 0 => {
-                if admission != "open" || state != "active" {
+                if admission != "open" || state != "active" || !matches!(row[9], Null) {
                     return Err(invalid(ValidationReason::InvalidState));
                 }
                 if let Some(blob) = self.blob_references(space, hash) {
@@ -1594,39 +1255,6 @@ impl Partition<'_> {
     }
 
     fn domain_key(&mut self, relation: &str, values: &[&str], hash: &[u8], flag: u8) {
-        self.record_domain_key(relation, values, hash, flag, self.bits, self.prefix);
-    }
-
-    fn ability_key(
-        &mut self,
-        space: &str,
-        owner: &str,
-        rev: &str,
-        path: &str,
-        hash: &[u8],
-        flag: u8,
-    ) {
-        // Both sides route all resources of one immutable version to the same
-        // shard before decoding its manifest, independent of the resource path.
-        self.record_domain_key(
-            "ability_resource",
-            &[space, owner, rev, path],
-            hash,
-            flag,
-            0,
-            0,
-        );
-    }
-
-    fn record_domain_key(
-        &mut self,
-        relation: &str,
-        values: &[&str],
-        hash: &[u8],
-        flag: u8,
-        bits: u8,
-        prefix: u16,
-    ) {
         if self.full {
             return;
         }
@@ -1638,8 +1266,8 @@ impl Partition<'_> {
         scalar(&mut hasher, b'b', hash);
         self.full = Self::record_key(
             &mut self.keys,
-            bits,
-            prefix,
+            self.bits,
+            self.prefix,
             *hasher.finalize().as_bytes(),
             flag,
         ) || self.keys.len() + self.references.len() + self.history.len()
@@ -1734,7 +1362,7 @@ fn canonical_scalar(value: &PostgresSpoolValue, digest: &mut blake3::Hasher) -> 
         PostgresSpoolValue::Null => false,
         PostgresSpoolValue::Text(value) => scalar(digest, b't', value.as_bytes()),
         PostgresSpoolValue::Bytes(value) => scalar(digest, b'b', value),
-        PostgresSpoolValue::StreamedSnapshot(value) => scalar(digest, b'b', value.as_bytes()),
+        PostgresSpoolValue::StreamedSnapshot(hash) => scalar(digest, b'b', hash.as_bytes()),
         PostgresSpoolValue::Int(value) => scalar(digest, b'i', &value.to_be_bytes()),
     }
 }
@@ -1744,7 +1372,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn note_carriers_accept_legacy_lifecycle_names_and_contentless_purged_revisions() {
+    fn note_carriers_require_content_unless_purged() {
         use notarium_canonical::codec::encode_msgpack;
         let owner = "legacyNote01";
         let digest = notarium_core::ids::ContentDigest::from_bytes([42; 32]);
@@ -1752,7 +1380,7 @@ mod tests {
             "version": 1, "payload": { "kind": "note", "data": {
                 "note_id": owner, "parent_folder_id": "legacyRoot01", "is_root_child": true,
                 "slug": "history", "slug_fold": "history", "title": "History",
-                "doc_class": "user-doc", "ability_id": null, "lifecycle": "Trashed",
+                "doc_class": "user-doc", "lifecycle": "Trashed",
                 "visibility_mask": 0, "byte_size": 23, "content_digest": digest,
                 "schema_revision": null, "raw_fields": null, "evaluated_fields": {}, "diagnostics": []
             }}
@@ -1785,45 +1413,145 @@ mod tests {
     }
 
     #[test]
-    fn historical_sqlite_ddl_preserves_constraints() {
-        let db = trusted(SQLITE_BASELINE_DDL).unwrap();
-        db.execute_batch(
-            "DROP TABLE blob_gc_retries;
-             DROP INDEX idx_blob_catalog_legacy;
-             DROP INDEX idx_note_heads_export_access;
-             DROP INDEX idx_folder_heads_export_access;
-             DROP INDEX idx_content_jobs_export_access;
-             DROP INDEX idx_content_jobs_reclaim;
-             DROP TABLE archive_export_shadows;
-             DROP TABLE archive_export_cuts;
-             DROP TABLE archive_artifacts;
-             DROP TABLE archive_uploads;
-             DROP TABLE archive_import_sources;
-             DROP TABLE archive_privacy;
-             DROP INDEX idx_blob_catalog_gc;
-             DROP INDEX idx_content_jobs_claim;
-             CREATE INDEX idx_content_jobs_claim ON content_jobs (space_id, state, lease_until_ms, job_id);
-             ALTER TABLE blob_catalog DROP COLUMN quarantined_at_ms;
-             ALTER TABLE blob_catalog DROP COLUMN legacy_cleanup;
-             ALTER TABLE backup_holds DROP COLUMN scoped_export;
-             ALTER TABLE content_jobs DROP COLUMN claim_space_epoch;",
-        )
-        .unwrap();
-        check_sqlite_canonical(&db, 8).unwrap();
+    fn canonical_catalog_requires_the_exact_unique_index_and_triggers() {
+        let db = trusted(true).unwrap();
+        assert!(check_sqlite_canonical(&db).is_err());
+        for sql in sqlite_archive_privacy_ddl().chain(sqlite_archive_versions_ddl()) {
+            db.execute_batch(&sql).unwrap();
+        }
+        db.execute_batch("ANALYZE").unwrap();
+        check_sqlite_canonical(&db).unwrap();
         db.execute_batch(
             "DROP INDEX uq_spaces_slug_fold;
              CREATE INDEX uq_spaces_slug_fold ON spaces (slug_fold);",
         )
         .unwrap();
-        assert!(check_sqlite_canonical(&db, 8).is_err());
+        assert!(check_sqlite_canonical(&db).is_err());
     }
 
     #[test]
-    fn quoted_identifier_keeps_its_significant_whitespace() {
-        assert_ne!(
-            normalize_ddl(r#"CREATE UNIQUE INDEX slug ON spaces("slug_fold ")"#),
-            normalize_ddl("CREATE UNIQUE INDEX slug ON spaces(slug_fold)"),
-        );
+    fn canonical_row_checks_accept_projection_expression_indexes() {
+        use notarium_canonical::schema::manifest::CANONICAL_TABLES;
+        let checks = PgRowChecks::new(true).unwrap();
+        // Exercise all schema-derived rules, even if an integration fixture
+        // does not contain any rows of a particular type.
+        for table in CANONICAL_TABLES {
+            let columns = table
+                .columns
+                .iter()
+                .map(|column| column.name.to_owned())
+                .collect();
+            let rule = checks
+                .rule(table.name, columns, &BTreeSet::new(), false)
+                .unwrap();
+            checks.db.prepare(&rule.statement).unwrap();
+        }
+    }
+
+    #[test]
+    fn chat_occurrences_preserve_original_ordinals_and_creation_sequence() {
+        use notarium_core::ids::{NoteId, SpaceId};
+
+        let db = trusted(true).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        let target = |id| NoteRef {
+            space_id: SpaceId::from_bytes([1; 16]),
+            note_id: NoteId::from_bytes([id; 16]),
+        };
+        let refs = [target(2), target(2), target(3)];
+        db.execute(
+            "INSERT INTO chat_entries
+                (space_id,thread_id,entry_seq,revision_id,kind,author_id,inline_text,
+                 referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,created_space_seq)
+             VALUES ('s','t',1,'r','human','a','text',?1,0,1,0,4)",
+            [serde_json::to_string(&refs).unwrap()],
+        ).unwrap();
+        let check = || check_sqlite_chat_refs(&db, &Cancellation::default());
+        assert!(check().is_err());
+        for ordinal in [0, 2] {
+            db.execute(
+                "INSERT INTO chat_entry_note_refs VALUES ('s','t',1,?1,?2,?3,4)",
+                params![
+                    ordinal as i64,
+                    refs[ordinal].space_id.as_str(),
+                    refs[ordinal].note_id.as_str()
+                ],
+            )
+            .unwrap();
+        }
+        check().unwrap();
+        db.execute_batch("UPDATE chat_entry_note_refs SET ref_ordinal=1 WHERE ref_ordinal=2")
+            .unwrap();
+        assert!(check().is_err());
+        db.execute_batch(
+            "UPDATE chat_entry_note_refs SET ref_ordinal=2,created_space_seq=3 WHERE ref_ordinal=1",
+        )
+        .unwrap();
+        assert!(check().is_err());
+    }
+
+    #[test]
+    fn spool_room_rejects_future_sequences_leases_and_missing_checkpoints() {
+        use PostgresSpoolValue::{Bytes, Int, Null, Text};
+
+        let check = |updated, wal_lease, snapshot_lease, digest: PostgresSpoolValue| {
+            let space = Text("space".to_owned());
+            let note = Text("note".to_owned());
+            Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {
+                keys.history_row(
+                    "spaces",
+                    &[
+                        space.clone(),
+                        Bytes(vec![1; 16]),
+                        Null,
+                        Null,
+                        Null,
+                        Null,
+                        Null,
+                        Null,
+                        Null,
+                        Int(7),
+                    ],
+                )?;
+                keys.history_row(
+                    "collab_sessions",
+                    &[
+                        space.clone(),
+                        note.clone(),
+                        Int(3),
+                        Int(2),
+                        Null,
+                        digest.clone(),
+                        Null,
+                        Null,
+                        Int(updated),
+                    ],
+                )?;
+                keys.history_row(
+                    "collab_update_log",
+                    &[space.clone(), note.clone(), Int(wal_lease)],
+                )?;
+                keys.history_row(
+                    "collab_checkpoints",
+                    &[space.clone(), note.clone(), Int(snapshot_lease), Int(1)],
+                )?;
+                Ok(())
+            })
+        };
+        let digest = Bytes(vec![0; 32]);
+        check(7, 3, 2, digest.clone()).unwrap();
+        assert!(check(8, 3, 2, digest.clone()).is_err());
+        assert!(check(7, 4, 2, digest.clone()).is_err());
+        assert!(check(7, 3, 4, digest).is_err());
+        assert!(check(7, 3, 2, Null).is_err());
+    }
+
+    #[test]
+    fn proposal_payload_is_bound_to_its_digest() {
+        let envelope = r#"{"note":"original"}"#;
+        let hash = blake3::hash(envelope.as_bytes());
+        check_proposal(envelope, hash.as_bytes()).unwrap();
+        assert!(check_proposal(r#"{"note":"changed"}"#, hash.as_bytes()).is_err());
     }
 
     #[test]

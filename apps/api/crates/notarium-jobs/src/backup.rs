@@ -643,12 +643,7 @@ fn snapshot_references(
             bytes,
             cancellation,
             |db| {
-                let verified = crate::fsck::verify_sqlite_references(
-                    db,
-                    notarium_canonical::CANONICAL_SCHEMA_VERSION,
-                    None,
-                    cancellation,
-                );
+                let verified = crate::fsck::verify_sqlite_references(db, None, cancellation);
                 check_cancelled(cancellation)?;
                 verified?;
                 let mut query = db
@@ -676,9 +671,6 @@ fn snapshot_references(
                     options.max_pg_row_bytes,
                     |table, row| {
                         check_cancelled(cancellation)?;
-                        if let Some(result) = keys.publication_pass(table, row) {
-                            return result;
-                        }
                         checks.check(table, row, Some(keys))?;
                         keys.canonical(table, row)
                     },

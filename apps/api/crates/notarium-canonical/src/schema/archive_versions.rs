@@ -28,7 +28,6 @@ pub(crate) const VERSIONED: &[Versioned] = &[
             "parent_folder_id",
             "slug",
             "doc_class",
-            "ability_id",
             "content_blake3",
             "lifecycle_state",
         ],
@@ -38,12 +37,6 @@ pub(crate) const VERSIONED: &[Versioned] = &[
         kind: "schema",
         key: "schema_rev_id",
         values: &["schema_note_id", "is_current", "created_seq"],
-    },
-    Versioned {
-        table: "ability_packages",
-        kind: "package",
-        key: "ability_id",
-        values: &["slug_fold", "manifest_rev_id", "lifecycle_state"],
     },
     Versioned {
         table: "chat_threads",

@@ -151,6 +151,8 @@ impl LiveCollabInterceptor for CollabHub {
                         }
                     }
                 }
+                request.context.budget.remaining =
+                    deadline.saturating_duration_since(Instant::now());
                 self.0
                     .recover(&request.context.budget, &scope, &note)
                     .await?;
@@ -185,13 +187,18 @@ impl LiveCollabInterceptor for CollabHub {
         identity: CommandIdentity,
     ) -> PortFuture<'_, RollbackReservation> {
         Box::pin(async move {
+            let deadline = Instant::now()
+                .checked_add(ctx.budget.remaining)
+                .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
             let slot = self.0.slot(ctx.scope(), &note);
             let held = lock_slot(&slot, &ctx.budget).await?;
             if !held
                 .as_ref()
                 .is_some_and(|room| room.scope() == ctx.scope() && !room.stopped().is_cancelled())
             {
-                self.0.recover(&ctx.budget, ctx.scope(), &note).await?;
+                let mut step_budget = ctx.budget.clone();
+                step_budget.remaining = deadline.saturating_duration_since(Instant::now());
+                self.0.recover(&step_budget, ctx.scope(), &note).await?;
             }
             self.0
                 .store
@@ -203,6 +210,9 @@ impl LiveCollabInterceptor for CollabHub {
 
     fn filename_pin(&self, ctx: SpaceContext, note: NoteId) -> PortFuture<'_, FilenamePin> {
         Box::pin(async move {
+            let deadline = Instant::now()
+                .checked_add(ctx.budget.remaining)
+                .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
             let slot = self.0.slot(ctx.scope(), &note);
             let held = lock_slot(&slot, &ctx.budget).await?;
             if let Some(room) = held
@@ -237,11 +247,14 @@ impl LiveCollabInterceptor for CollabHub {
             // Recover any fenced/unhosted lease owned by this process, then
             // check durable storage so rooms active on another node still pin
             // their filename.
-            self.0.recover(&ctx.budget, ctx.scope(), &note).await?;
+            let mut step_budget = ctx.budget.clone();
+            step_budget.remaining = deadline.saturating_duration_since(Instant::now());
+            self.0.recover(&step_budget, ctx.scope(), &note).await?;
+            step_budget.remaining = deadline.saturating_duration_since(Instant::now());
             if let Some((filename, lease)) = self
                 .0
                 .store
-                .read_active_room_pin_info(Some(&ctx.budget), ctx.scope(), &note)
+                .read_active_room_pin_info(Some(&step_budget), ctx.scope(), &note)
                 .await?
             {
                 return Ok(FilenamePin::Pinned {

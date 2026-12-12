@@ -12,7 +12,7 @@ use super::archive_import::{ArchiveObject, ArchiveObjectKind};
 use super::{ArchiveCleanupCursor, job_clock_ms, lock_peer_space, require_active_job_lease_tx};
 use crate::{
     CanonicalStore, ClaimedContentJob,
-    codec::{MAX_MSGPACK_DECODE_BYTES, encode_msgpack, internal_not_committed},
+    codec::{MAX_MSGPACK_DECODE_BYTES, encode_msgpack_bounded, internal_not_committed},
     domain::common::CommandDeadline,
     sql_exec::BackendConn,
 };
@@ -63,10 +63,10 @@ impl CanonicalStore {
         let auth = ctx.auth().clone();
         let inner = self.inner.clone();
         let deadline = CommandDeadline::start(&ctx.budget, "reserve_archive_source");
-        self.with_auxiliary_command(Some((&ctx.budget, deadline)), Ok, move |tx| {
+        self.with_standalone_command(scope.space_id.clone(), Some((&ctx.budget, deadline)), Ok, move |tx| {
             Box::pin(async move {
                 let space = lock_peer_space(tx, &inner, &scope).await?;
-                super::authorize_job_write_on_space(&auth, &space.space)?;
+                super::authorize_job_write_on_space(&auth, &space.space, None)?;
                 let now = job_clock_ms(tx).await?;
                 let expires = now.checked_add(remaining).ok_or_else(|| invalid(ValidationReason::InvalidTimestamp))?;
                 const INSERT: &str = "INSERT INTO archive_uploads(space_id,artifact_id,history_incarnation,object_kind,object_bytes,state,created_at_ms,source_deadline_ms,object_namespace,source_owner)
@@ -95,17 +95,16 @@ impl CanonicalStore {
         {
             return Err(invalid(ValidationReason::InvalidAuthority));
         }
-        let encoded = encode_msgpack(&object)?;
-        if encoded.len() > MAX_MSGPACK_DECODE_BYTES {
-            return Err(invalid(ValidationReason::BudgetExceeded));
-        }
+        let encoded =
+            encode_msgpack_bounded::<MAX_MSGPACK_DECODE_BYTES>(&object, "archive_source")?
+                .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
         let auth = ctx.auth().clone();
         let inner = self.inner.clone();
         let deadline = CommandDeadline::start(&ctx.budget, "finish_archive_source");
-        self.with_auxiliary_command(Some((&ctx.budget, deadline)), Ok, move |tx| {
+        self.with_standalone_command(scope.space_id.clone(), Some((&ctx.budget, deadline)), Ok, move |tx| {
             Box::pin(async move {
                 let space = lock_peer_space(tx, &inner, &scope).await?;
-                super::authorize_job_write_on_space(&auth, &space.space)?;
+                super::authorize_job_write_on_space(&auth, &space.space, None)?;
                 let now = job_clock_ms(tx).await?;
                 const READY: &str = "UPDATE archive_uploads SET state='pinned', source_deadline_ms=$5, source_object=$6
                     WHERE space_id=$1 AND artifact_id=$2 AND history_incarnation=$3 AND object_kind='input'
@@ -143,11 +142,11 @@ impl CanonicalStore {
         let inner = self.inner.clone();
         let claim = claim.clone();
         let deadline = CommandDeadline::start(&ctx.budget, "reserve_archive_upload");
-        self.with_auxiliary_command(Some((&ctx.budget, deadline)), Ok, move |tx| {
+        self.with_standalone_command(scope.space_id.clone(), Some((&ctx.budget, deadline)), Ok, move |tx| {
             Box::pin(async move {
                 let space = lock_peer_space(tx, &inner, &scope).await?;
-                super::authorize_job_write_on_space(&auth, &space.space)?;
                 let (job, now, erased, _) = require_active_job_lease_tx(tx, &scope, &claim.job.id, &claim.lease_owner, claim.job.lease).await?;
+                super::authorize_job_write_on_space(&auth, &space.space, Some(&job.kind))?;
                 let compatible = matches!((&job.kind, kind), (ContentJobKind::Import { .. }, "plan")
                     | (ContentJobKind::Export { .. } | ContentJobKind::ExportSpace { .. }, "export"));
                 if erased || !compatible { return Err(invalid(ValidationReason::InvalidAuthority)); }
@@ -210,7 +209,7 @@ impl CanonicalStore {
                 next,
             });
         }
-        let uploads = self.with_auxiliary_command(Some((budget, deadline)), Ok, move |tx| {
+        let uploads = self.with_cleanup_tx(budget, deadline, move |tx| {
             Box::pin(async move {
                 let now = job_clock_ms(tx).await?;
                 let take = format!(
@@ -259,15 +258,34 @@ impl CanonicalStore {
         upload: AbandonedArchiveUpload,
     ) -> Result<(), PortError> {
         let deadline = CommandDeadline::start(budget, "finish_archive_storage_cleanup");
-        self.with_auxiliary_command(Some((budget, deadline)), Ok, move |tx| {
+        self.with_standalone_command(upload.scope.space_id.clone(), Some((budget, deadline)), Ok, move |tx| {
             Box::pin(async move {
-                const DELETE: &str = "DELETE FROM archive_uploads WHERE space_id=$1 AND artifact_id=$2 AND history_incarnation=$3 AND state='retiring'";
+                let kind = match &upload.kind {
+                    ArchiveObjectKind::Source => "input",
+                    other => kind_name(other)?,
+                };
+                const DELETE: &str = "DELETE FROM archive_uploads
+                    WHERE space_id=$1 AND artifact_id=$2 AND history_incarnation=$3
+                    AND object_namespace=$4 AND object_kind=$5 AND object_bytes=$6 AND state='retiring'";
                 macro_rules! delete {
-                    ($conn:expr) => { sqlx::query(DELETE).bind(upload.scope.space_id.as_str()).bind(upload.id.as_str())
-                        .bind(upload.scope.incarnation.as_bytes().as_slice()).execute(&mut **$conn).await.map(|_| ()) };
+                    ($conn:expr) => {
+                        sqlx::query(DELETE)
+                            .bind(upload.scope.space_id.as_str())
+                            .bind(upload.id.as_str())
+                            .bind(upload.scope.incarnation.as_bytes().as_slice())
+                            .bind(upload.namespace.as_bytes().as_slice())
+                            .bind(kind)
+                            .bind(upload.bytes as i64)
+                            .execute(&mut **$conn)
+                            .await
+                            .map(|result| result.rows_affected())
+                    };
                 }
-                match tx { BackendConn::Sqlite(conn) => delete!(conn), BackendConn::Postgres(conn) => delete!(conn) }.map_err(sql_error)?;
-                if upload.kind == ArchiveObjectKind::Source {
+                let removed = match tx {
+                    BackendConn::Sqlite(conn) => delete!(conn),
+                    BackendConn::Postgres(conn) => delete!(conn),
+                }.map_err(sql_error)?;
+                if removed == 1 && upload.kind == ArchiveObjectKind::Source {
                     const DROP_LOCATORS: &str = "DELETE FROM archive_import_sources WHERE space_id=$1 AND artifact_id=$2";
                     macro_rules! clear {
                         ($conn:expr) => { sqlx::query(DROP_LOCATORS).bind(upload.scope.space_id.as_str())

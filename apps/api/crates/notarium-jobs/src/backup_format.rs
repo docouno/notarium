@@ -27,7 +27,7 @@ pub(crate) const CAS_INDEX: &str = "cas/index";
 pub(crate) const CAS_DATA: &str = "cas/data";
 pub(crate) const ZIP_NAMES: [&str; 5] = [MANIFEST, CONTROL, CANONICAL, CAS_INDEX, CAS_DATA];
 // Includes 65,536 JSON histories (35-byte IDs, 16 incarnation bytes and
-// 64-bit sequences), their control cursor IDs, and the bounded keyring report.
+// 64-bit sequences), and the bounded keyring report.
 // Restore journals use the same encoding for the rotated histories.
 pub(crate) const MAX_BACKUP_METADATA_JSON_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MANIFEST_LIMIT: usize = 64 * 1024;

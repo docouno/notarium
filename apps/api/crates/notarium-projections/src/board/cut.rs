@@ -18,7 +18,7 @@ use notarium_core::{
     auth::{ResourceFacts, Space, SpaceLifecycle},
     classes::DocClass,
     error::{Diagnostic, PortError, ValidationReason},
-    ids::{AbilityId, ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
+    ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
     model::{HistoryScope, Lifecycle},
     ports::{Cancellation, PageLimit, SpaceContext, ViewRef},
     query::{FieldObservation, FieldSchema, FieldValue},
@@ -57,7 +57,6 @@ pub(super) struct BoardNote {
     pub(super) revision: RevisionId,
     pub(super) parent_folder: FolderId,
     pub(super) class: DocClass,
-    ability: Option<AbilityId>,
     pub(super) lifecycle: Lifecycle,
     pub(super) updated_at: Timestamp,
     digest: Option<ContentDigest>,
@@ -105,7 +104,7 @@ impl BoardCut {
         additional_notes: impl IntoIterator<Item = &'a NoteId>,
         deadline: &PlannerDeadline,
     ) -> Result<Self, PortError> {
-        let _ = engine.current_admission(engine.active_generation())?;
+        let _ = engine.admit_delivery(crate::runtime::DeliveryAdmission::Current)?;
         let views: BTreeSet<_> = views.into_iter().cloned().collect();
         let canonical = engine.canonical();
         let mut projection = engine.projection_context_for(ctx);
@@ -142,7 +141,11 @@ impl BoardCut {
         };
         let view_notes: BTreeSet<_> = views.iter().map(|view| &view.note).collect();
         let additional: BTreeSet<_> = additional_notes.into_iter().cloned().collect();
+        let required_erasure = canonical
+            .live_visibility_fence()
+            .required_erasure_seq(&cut.scope);
         if published.cut.projected_seq <= cut.cutoff
+            && published.cut.projected_seq >= required_erasure
             && cut.cutoff.get() - published.cut.projected_seq.get() <= MAX_REPLAY_EVENTS
         {
             match cut
@@ -499,11 +502,6 @@ impl BoardCut {
                     ProjectionDelta::Note(note) => {
                         changed.insert(note.metadata.note_id.clone(), note);
                     }
-                    ProjectionDelta::Ability(ability) => {
-                        if let Some(note) = ability.note {
-                            changed.insert(note.metadata.note_id.clone(), note);
-                        }
-                    }
                     ProjectionDelta::Rank { rank, .. } => self.apply_rank(views, rank)?,
                     ProjectionDelta::Schema(_) => replayed.schema_changed = true,
                     ProjectionDelta::Purge(note) => {
@@ -722,16 +720,16 @@ impl BoardCut {
         if !ancestry.active {
             return Err(DomainError::ResourceNotFound.into());
         }
-        Ok(ctx
-            .auth()
-            .authorize_folder_read(&self.space, entry, &ancestry.ids)?)
+        ctx.auth()
+            .check_folder_read(&self.space, entry, &ancestry.ids)?
+            .commit(ctx.auth());
+        Ok(())
     }
 
-    pub(super) fn authorize_board_source(
+    pub(super) fn authorize_board_source_static(
         &self,
         ctx: &SpaceContext,
         source: &ViewSource,
-        source_folder: Option<&FolderId>,
     ) -> Result<(), PortError> {
         let grant = ctx
             .auth()
@@ -742,9 +740,34 @@ impl BoardCut {
             .classes
             .iter()
             .all(|class| grant.read_classes.contains(class))
+            || (matches!(
+                ctx.auth().kind(),
+                notarium_core::auth::PrincipalKind::Keeper(_)
+            ) && source.classes.contains(&DocClass::Skill))
         {
             return Err(DomainError::ResourceNotFound.into());
         }
+        if grant.project_root.is_some()
+            && source.scope == SourceScope::Space
+            && source.folder.is_none()
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn authorize_board_source(
+        &self,
+        ctx: &SpaceContext,
+        source: &ViewSource,
+        source_folder: Option<&FolderId>,
+    ) -> Result<(), PortError> {
+        self.authorize_board_source_static(ctx, source)?;
+        let grant = ctx
+            .auth()
+            .spaces()
+            .get(&self.scope.space_id)
+            .ok_or(DomainError::ResourceNotFound)?;
         if let Some(project_root) = grant.project_root.as_ref() {
             let Some(folder) = source_folder else {
                 return Err(DomainError::ResourceNotFound.into());
@@ -762,29 +785,42 @@ impl BoardCut {
         ctx: &SpaceContext,
         parent: &FolderId,
         class: DocClass,
-        ability: Option<AbilityId>,
+        note: Option<NoteId>,
     ) -> Result<(), PortError> {
         let ancestry = self.ancestry(parent)?;
         if !ancestry.active {
             return Err(DomainError::ResourceNotFound.into());
         }
-        ctx.auth()
-            .authorize_read(&ResourceFacts {
+        let read_taint = ctx
+            .auth()
+            .check_read(&ResourceFacts {
                 space: self.space.clone(),
                 class,
+                project: ancestry
+                    .ids
+                    .iter()
+                    .find(|id| {
+                        self.folders
+                            .get(*id)
+                            .is_some_and(|folder| folder.is_project)
+                    })
+                    .cloned(),
                 ancestor_folders: ancestry.ids,
                 folder_write_locked: ancestry.locked,
-                ability_package: ability,
+                note,
             })
-            .map_err(|_| DomainError::ResourceNotFound.into())
+            .map_err(|_| PortError::from(DomainError::ResourceNotFound))?;
+        read_taint.commit(ctx.auth());
+        Ok(())
     }
 
     pub(super) fn authorize_note(
         &self,
         ctx: &SpaceContext,
+        id: &NoteId,
         note: &BoardNote,
     ) -> Result<(), PortError> {
-        self.authorize_placement(ctx, &note.parent_folder, note.class, note.ability.clone())
+        self.authorize_placement(ctx, &note.parent_folder, note.class, Some(id.clone()))
     }
 
     pub(super) fn active_note(
@@ -799,12 +835,12 @@ impl BoardCut {
                 note.lifecycle == Lifecycle::Active && note.class != DocClass::EncryptedNote
             })
             .ok_or(DomainError::ResourceNotFound)?;
-        self.authorize_note(ctx, note)?;
+        self.authorize_note(ctx, id, note)?;
         Ok(note)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn check_live<'a>(
+    pub(super) async fn check_live<'a>(
         &self,
         engine: &ProjectionEngine,
         ctx: &SpaceContext,
@@ -812,12 +848,20 @@ impl BoardCut {
         views: impl IntoIterator<Item = (&'a ViewRef, &'a [notarium_core::ports::EvaluatedBoardGroup])>,
         additional: impl IntoIterator<Item = &'a NoteId>,
         auth_folders: impl IntoIterator<Item = &'a FolderId>,
-        restorations: impl IntoIterator<Item = &'a notarium_core::ports::PlannedNoteRestoration>,
         deadline: &PlannerDeadline,
     ) -> Result<LiveReadPermit, PortError> {
-        deadline.check()?;
-        let _admission = engine.current_admission(engine.active_generation())?;
-        let permit = engine.live_handle(&self.scope)?.try_read()?;
+        let mut budget = ctx.budget.clone();
+        budget.remaining = deadline.remaining()?;
+        let live = engine.live_handle_async(&self.scope, &budget).await?;
+        budget.remaining = deadline.remaining()?;
+        let (permit, _admission) = engine
+            .finalize_delivery(
+                &live,
+                &budget,
+                crate::runtime::DeliveryAdmission::Current,
+                None,
+            )
+            .await?;
         if permit.space().lifecycle != SpaceLifecycle::Active {
             return Err(DomainError::ResourceNotFound.into());
         }
@@ -832,51 +876,44 @@ impl BoardCut {
         }
 
         // Explicit exact past cuts may use historical facts, but never past access.
-        let check_note = |id: &NoteId| -> Result<(), PortError> {
+        let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
+        let check_note = |id: &NoteId,
+                          taint: &mut notarium_core::auth::TaintScope<'_>|
+         -> Result<(), PortError> {
             deadline.check()?;
             let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, id, true)? else {
                 return Err(DomainError::ResourceNotFound.into());
             };
-            Ok(ctx.auth().authorize_read(&facts)?)
+            taint.stage(ctx.auth().check_read(&facts)?);
+            Ok(())
         };
-        let check_folder = |folder: &FolderId| -> Result<(), PortError> {
+        let check_folder = |folder: &FolderId,
+                            taint: &mut notarium_core::auth::TaintScope<'_>|
+         -> Result<(), PortError> {
             deadline.check()?;
             let facts = permit
                 .active_folder_facts(folder, true)
                 .ok_or(DomainError::ResourceNotFound)?;
-            Ok(ctx
-                .auth()
-                .authorize_folder_read(&facts.space, folder, &facts.ancestor_folders)?)
+            taint.stage(ctx.auth().check_folder_read(
+                &facts.space,
+                folder,
+                &facts.ancestor_folders,
+            )?);
+            Ok(())
         };
         for folder in auth_folders {
-            check_folder(folder)?;
+            check_folder(folder, &mut taint)?;
         }
         for (view, groups) in views {
-            check_note(&view.note)?;
+            check_note(&view.note, &mut taint)?;
             for row in groups.iter().flat_map(|group| &group.rows) {
-                check_note(&row.note)?;
+                check_note(&row.note, &mut taint)?;
             }
         }
         for id in additional {
-            check_note(id)?;
+            check_note(id, &mut taint)?;
         }
-        for restoration in restorations {
-            deadline.check()?;
-            if restoration.planned_lifecycle == Lifecycle::Active {
-                check_folder(&restoration.planned_parent_folder)?;
-            }
-            match permit.classify(ctx, &restoration.note, false)? {
-                LiveNoteStatus::ActiveVisible(facts)
-                | LiveNoteStatus::TrashedVisible(facts)
-                | LiveNoteStatus::EncryptedVisible { facts, .. } => {
-                    ctx.auth().authorize_read(&facts)?;
-                }
-                LiveNoteStatus::HiddenByAuth { .. } | LiveNoteStatus::PurgedOrAbsent => {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-            }
-        }
-        Ok(permit)
+        taint.finish(Ok(permit))
     }
 }
 
@@ -910,7 +947,6 @@ impl BoardNote {
             revision: row.rev_id,
             parent_folder: row.parent_folder_id,
             class: row.doc_class,
-            ability: row.ability_id,
             lifecycle: row.lifecycle,
             updated_at,
             digest: row.content_digest,
@@ -947,7 +983,6 @@ impl BoardNote {
             revision: note.revision_id,
             parent_folder: meta.parent_folder_id,
             class: meta.doc_class,
-            ability: meta.ability_id,
             lifecycle: meta.lifecycle,
             updated_at: note.updated_at,
             digest: meta.content_digest,
@@ -1063,13 +1098,13 @@ impl PlannerDeadline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::{evaluate_move, evaluate_rollback};
+    use crate::board::evaluate_move;
     use notarium_core::{
         auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
         ids::{GrantId, HistoryIncarnation, PrincipalId, RequestId, SpaceId, ViewKey},
         ports::{
-            BoardGroupFieldKind, CallBudget, GroupKey, MoveBoardCard, PlannedNoteRestoration,
-            RankExpectation, RollbackBoardFactsRequest, SemanticPlacement,
+            BoardGroupFieldKind, CallBudget, GroupKey, MoveBoardCard, RankExpectation,
+            SemanticPlacement,
         },
         value::ScalarValue,
     };
@@ -1103,7 +1138,6 @@ mod tests {
                 revision: RevisionId::from_bytes([8; 16]),
                 parent_folder: parent.clone(),
                 class,
-                ability: None,
                 lifecycle: Lifecycle::Active,
                 updated_at: Timestamp::from_unix_parts(1, 0).unwrap(),
                 digest: None,
@@ -1310,74 +1344,6 @@ mod tests {
     }
 
     #[test]
-    fn rollback_uses_the_restored_parent_and_respects_trashed_ancestors() {
-        let (mut cut, ctx, view) = fixture("source: {scope: folder, folder: recovered}\n");
-        let restored_parent = FolderId::from_bytes([9; 16]);
-        cut.folders.insert(
-            restored_parent.clone(),
-            BoardFolder {
-                parent: Some(cut.root.clone()),
-                slug_fold: "recovered".to_owned(),
-                lifecycle: Lifecycle::Active,
-                locked: false,
-                is_project: false,
-            },
-        );
-        let (target, note) = note(10, &cut.root, DocClass::UserDoc, Some("done"), "");
-        let request = RollbackBoardFactsRequest {
-            cutoff: None,
-            views: vec![view.clone()],
-            eligible_notes: vec![PlannedNoteRestoration {
-                note: target.clone(),
-                current_revision: note.revision.clone(),
-                restored_from_revision: Some(RevisionId::from_bytes([4; 16])),
-                planned_lifecycle: Lifecycle::Active,
-                planned_parent_folder: restored_parent.clone(),
-                planned_class: DocClass::UserDoc,
-                planned_ability: None,
-                planned_header_diagnostic: None,
-                planned_carrier: None,
-                planned_fields: BTreeMap::from([(
-                    "status".to_owned(),
-                    Some(YamlValue::String("todo".to_owned())),
-                )]),
-            }],
-        };
-        cut.notes.insert(target.clone(), note);
-        let deadline = PlannerDeadline::start(&ctx);
-        let (facts, _) = evaluate_rollback(&cut, &ctx, &request, &deadline).unwrap();
-        assert_eq!(
-            facts[&view].post_restore_membership[&target],
-            Some(group("todo"))
-        );
-        assert!(
-            facts[&view]
-                .groups
-                .iter()
-                .all(|column| column.rows.is_empty())
-        );
-
-        // The board's folder itself must stay active. Trash a descendant that
-        // was the earlier placement of the restored card.
-        let child = FolderId::from_bytes([11; 16]);
-        cut.folders.insert(
-            child.clone(),
-            BoardFolder {
-                parent: Some(restored_parent.clone()),
-                slug_fold: "child".to_owned(),
-                lifecycle: Lifecycle::Trashed,
-                locked: false,
-                is_project: false,
-            },
-        );
-        let mut request = request;
-        request.eligible_notes[0].planned_parent_folder = child;
-        let (facts, auth_folders) = evaluate_rollback(&cut, &ctx, &request, &deadline).unwrap();
-        assert_eq!(facts[&view].post_restore_membership[&target], None);
-        assert!(auth_folders.contains(&restored_parent));
-    }
-
-    #[test]
     fn static_source_auth_rejects_oracle_even_when_filter_matches_no_notes() {
         // Class oracle: source includes profile, caller only has UserDoc, and
         // filter matches ZERO notes — must still reject statically before filter evaluation.
@@ -1439,6 +1405,96 @@ mod tests {
             ),
             Err(PortError::Domain(DomainError::ResourceNotFound)),
         ));
+
+        // Mixed `InAppProviderScope` ceiling oracle: `space_wide: {UserDoc}` +
+        // `projects: {P1: {Profile}}` gives union `grant.read_classes = {UserDoc, Profile}`
+        // and `grant.project_root = None`. Both a `scope: space` board and a `folder: /p2`
+        // board declaring `[user-doc, profile]` must fail statically even with a zero-match filter.
+        use notarium_core::{
+            auth::{ChatAudience, InAppProviderScope, ProviderSpaceGrant},
+            ids::{AgentRunId, ModelProfileId, ProviderResourceId},
+        };
+        let p1 = FolderId::from_bytes([23; 16]);
+        let p2 = FolderId::from_bytes([24; 16]);
+        for (source_spec, label) in [
+            (
+                "source: {scope: space, classes: [user-doc, profile]}\nfilter: {eq: {key: secret, value: miss}}\n",
+                "scope:space",
+            ),
+            (
+                "source: {scope: folder, folder: \"/p2\", classes: [user-doc, profile]}\nfilter: {eq: {key: secret, value: miss}}\n",
+                "folder:/p2",
+            ),
+        ] {
+            let (mut cut, base_ctx, view) = fixture(source_spec);
+            for (id, slug) in [(p1.clone(), "p1"), (p2.clone(), "p2")] {
+                cut.folders.insert(
+                    id,
+                    BoardFolder {
+                        parent: Some(cut.root.clone()),
+                        slug_fold: slug.to_owned(),
+                        lifecycle: Lifecycle::Active,
+                        locked: false,
+                        is_project: true,
+                    },
+                );
+            }
+            cut.notes.get_mut(&view.note).unwrap().parent_folder = p1.clone();
+            let (target, card) = note(25, &p1, DocClass::UserDoc, Some("todo"), "");
+            cut.notes.insert(target.clone(), card);
+            let owner_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+                PrincipalId::from_bytes([4; 16]),
+                GrantId::from_bytes([5; 16]),
+                BTreeMap::from([(
+                    cut.scope.space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Owner,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root: None,
+                    },
+                )]),
+                true,
+            ));
+            let narrow_auth = owner_auth
+                .for_agent_run(
+                    AgentRunId::from_bytes([25; 16]),
+                    cut.scope.space_id.clone(),
+                    ChatAudience::Personal,
+                    owner_auth.spaces().clone(),
+                )
+                .unwrap()
+                .for_in_app_provider(
+                    InAppProviderScope {
+                        provider: ProviderResourceId::from_bytes([25; 16]),
+                        model: ModelProfileId::from_bytes([25; 16]),
+                        primary_space: cut.scope.space_id.clone(),
+                        primary_project: None,
+                        primary_classes: BTreeSet::from([DocClass::UserDoc]),
+                    },
+                    BTreeMap::from([(
+                        cut.scope.space_id.clone(),
+                        ProviderSpaceGrant {
+                            read_classes: BTreeSet::from([DocClass::UserDoc]),
+                            project_root: None,
+                        },
+                    )]),
+                )
+                .unwrap();
+            let narrow_ctx =
+                SpaceContext::new(narrow_auth, cut.scope.clone(), base_ctx.budget).unwrap();
+            let res = evaluate_move(
+                &cut,
+                &narrow_ctx,
+                &intent(view, target),
+                &PlannerDeadline::start(&narrow_ctx),
+            );
+            assert!(
+                matches!(res, Err(PortError::Domain(DomainError::ResourceNotFound))),
+                "class-narrowed InAppProviderScope must fail static source auth on {label} zero-match board, got {:?}",
+                res.err()
+            );
+        }
     }
 
     #[tokio::test]
@@ -1579,6 +1635,7 @@ mod tests {
                     identity: make_cmd(20),
                     preconditions: Preconditions::default(),
                     input: CreateNote {
+                        folder_page: false,
                         note: board_id.clone(),
                         parent: Some(project_a.clone()),
                         slug: "board".into(),
@@ -1591,13 +1648,14 @@ mod tests {
             )
             .await
             .unwrap();
-        let moved_created = store
+        let _moved_created = store
             .create_note(
                 owner.clone(),
                 Mutation {
                     identity: make_cmd(21),
                     preconditions: Preconditions::default(),
                     input: CreateNote {
+                        folder_page: false,
                         note: moved_id.clone(),
                         parent: Some(project_a.clone()),
                         slug: "moved".into(),
@@ -1615,6 +1673,7 @@ mod tests {
                     identity: make_cmd(22),
                     preconditions: Preconditions::default(),
                     input: CreateNote {
+                        folder_page: false,
                         note: purged_id.clone(),
                         parent: Some(project_a.clone()),
                         slug: "purged".into(),
@@ -1668,34 +1727,22 @@ mod tests {
         )
         .await
         .unwrap();
-        let hidden_restoration = PlannedNoteRestoration {
-            note: moved_id,
-            current_revision: moved_created.value.revision,
-            restored_from_revision: None,
-            planned_lifecycle: Lifecycle::Active,
-            planned_parent_folder: project_a.clone(),
-            planned_class: DocClass::UserDoc,
-            planned_ability: None,
-            planned_fields: BTreeMap::new(),
-            planned_header_diagnostic: None,
-            planned_carrier: None,
-        };
         assert!(matches!(
             cut.check_live(
                 &engine,
                 &scoped,
                 Some(past_cutoff),
                 std::iter::empty(),
+                std::iter::once(&moved_id),
                 std::iter::empty(),
-                std::iter::empty(),
-                std::iter::once(&hidden_restoration),
                 &deadline,
-            ),
+            )
+            .await,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ));
 
         // 2. Now purge purged_id concurrently after BoardCut::load and prove check_live
-        //    rejects the PurgedOrAbsent restoration instead of silently skipping it.
+        //    rejects the PurgedOrAbsent note instead of silently skipping it.
         let purged_receipt = store
             .delete_note(
                 owner.clone(),
@@ -1714,29 +1761,17 @@ mod tests {
             .wait_for_projected(&scope, purged_receipt.receipt.seq(), &budget)
             .await
             .unwrap();
-        let purged_restoration = PlannedNoteRestoration {
-            note: purged_id,
-            current_revision: purged_created.value.revision,
-            restored_from_revision: None,
-            planned_lifecycle: Lifecycle::Active,
-            planned_parent_folder: project_a,
-            planned_class: DocClass::UserDoc,
-            planned_ability: None,
-            planned_fields: BTreeMap::new(),
-            planned_header_diagnostic: None,
-            planned_carrier: None,
-        };
         assert!(matches!(
             cut.check_live(
                 &engine,
                 &scoped,
                 Some(past_cutoff),
                 std::iter::empty(),
+                std::iter::once(&purged_id),
                 std::iter::empty(),
-                std::iter::empty(),
-                std::iter::once(&purged_restoration),
                 &deadline,
-            ),
+            )
+            .await,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ));
 
@@ -1751,9 +1786,9 @@ mod tests {
                 std::iter::empty(),
                 std::iter::empty(),
                 std::iter::empty(),
-                std::iter::empty(),
                 &deadline,
-            ),
+            )
+            .await,
             Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                 if diagnostic.reason == ValidationReason::NotReady
         ));

@@ -24,32 +24,25 @@ impl RevocationLease for Lease {
 }
 
 impl SessionRevocationPort for Registry {
-    fn register_provider(
+    fn register(
         &self,
         _: MaintenanceContext,
-        _: Vec<RevocationSelector>,
+        _: Vec<VersionedSelector>,
         _: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>> {
         Box::pin(async { Ok(Box::new(Lease) as Box<dyn RevocationLease>) })
     }
-    fn fence_provider(
-        &self,
-        _: MaintenanceContext,
-        _: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        Box::pin(async { Ok(Box::new(Lease) as Box<dyn RevocationLease>) })
+    fn is_active(&self, _: &RevocationSelector) -> bool {
+        false
     }
-    fn fence_inactive_provider(
-        &self,
-        _: MaintenanceContext,
-        _: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        Box::pin(async { Ok(Some(Box::new(Lease) as Box<dyn RevocationLease>)) })
-    }
+
+    fn subscribe(&self, _: Arc<dyn RevocationSubscriber>) {}
+
     fn revoke(
         &self,
         _: MaintenanceContext,
         _: RevocationSelector,
+        _: AuthorityVersion,
         _: RevocationReason,
     ) -> PortFuture<'_, ()> {
         Box::pin(async { Ok(()) })
@@ -288,6 +281,7 @@ pub(super) async fn exercise(
                 },
                 preconditions: Preconditions::default(),
                 input: CreateNote {
+                    folder_page: false,
                     note: exported_note.clone(),
                     parent: None,
                     slug: "cross-node".into(),
@@ -344,8 +338,9 @@ pub(super) async fn exercise(
         .execute(&mut *effect)
         .await
         .unwrap();
+    let delivery_control = control.clone();
     let mut delivery = tokio::spawn(async move {
-        control
+        delivery_control
             .drain_revocations(authority(ServicePurpose::Revocation), 1)
             .await
     });
@@ -471,6 +466,45 @@ pub(super) async fn exercise(
         .read_to_string(&mut read)
         .unwrap();
     assert_eq!(read, export_bytes);
+
+    // Simulate another node changing admission after the chunk was authorized
+    // but before its bytes reach the transport. This registry has no listener.
+    let publication = canonical
+        .open_committed_export(ctx, &export.artifacts[0], async |origin| {
+            control.refresh_archive_job(budget(), origin).await
+        })
+        .await
+        .unwrap();
+    let readers = control
+        .register_archive_readers(budget(), publication.caller(), publication.origin())
+        .await
+        .unwrap();
+    let permit = canonical
+        .authorize_export_chunk(&publication, readers)
+        .await
+        .unwrap();
+    let changed = sqlx::query(
+        "UPDATE v1_control.space_admission SET admission_epoch=admission_epoch+1 WHERE space_id=$1",
+    )
+    .bind(space.as_str())
+    .execute(&mut backstop)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    let (send, mut receive) = tokio::sync::oneshot::channel();
+    let denied = canonical
+        .handoff_export_chunk(&budget(), permit, move || {
+            send.send(()).unwrap();
+            Ok(())
+        })
+        .await;
+    assert!(matches!(
+        denied,
+        Err(notarium_core::error::PortError::Domain(
+            notarium_core::DomainError::AuthenticationFailed
+        ))
+    ));
+    assert!(receive.try_recv().is_err());
     backstop.close().await.unwrap();
     eprintln!(
         "Cloud takeover retained {} committed note IDs through loss of worker storage and finished {entries} linked notes",

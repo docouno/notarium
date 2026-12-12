@@ -24,6 +24,25 @@ async fn waiting_reader_pid(
     }
 }
 
+async fn assert_session_closed(observer: &mut sqlx::PgConnection, pid: i32) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=$1)")
+                    .bind(pid)
+                    .fetch_one(&mut *observer)
+                    .await
+                    .unwrap();
+            if !exists {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the cancelled connection must leave the pool");
+}
+
 async fn seed_personal_chat(
     store: &CanonicalStore,
     seed: u8,
@@ -65,80 +84,39 @@ async fn seed_personal_chat(
     (scope, owner, thread)
 }
 
-#[tokio::test]
-async fn local_chat_stage_releases_postgres_wait_on_cancel() {
-    let fixtures = StorageTestFixtures::load_required();
-    let root = TempDataRoot::new("cancel-local-chat-stage");
-    let schema = fixtures.fresh_pg_schema();
-    let (store, runtime) = CanonicalRuntime::open(fixtures.pg_local_config(
-        sample_installation_id(0xc1),
-        &schema,
-        root.data_root(),
-    ))
-    .await
-    .unwrap();
-    let (scope, owner, _) = seed_personal_chat(&store, 0xc1).await;
-    let mut locker = fixtures.open_raw_pg().await;
-    let mut observer = fixtures.open_raw_pg().await;
-    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut locker)
-        .await
-        .unwrap();
-    let lock = sqlx::AssertSqlSafe(format!(
-        "SELECT space_id FROM {schema}.spaces WHERE space_id=$1 FOR UPDATE"
-    ));
-    let mut tx = locker.begin().await.unwrap();
-    sqlx::query(lock)
-        .bind(scope.space_id.as_str())
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-
-    let ctx = owner_ctx(&scope, owner.clone());
-    let cancellation = ctx.budget.cancellation.clone();
-    let body = "A staged local chat message. ".repeat(20);
-    let staging = store.stage_chat_blob(ctx, &body);
-    tokio::pin!(staging);
-    let waiting = tokio::select! {
-        result = &mut staging => panic!("stage finished before taking the lock: {result:?}"),
-        waiting = tokio::time::timeout(Duration::from_secs(3), waiting_reader_pid(&mut observer, blocker, None)) => waiting.unwrap(),
-    };
-    cancellation.cancel();
-    assert!(matches!(
-        staging.await,
-        Err(PortError::Cancelled(error)) if error.effect() == CommitEffect::NotCommitted
-    ));
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=$1)")
-                    .bind(waiting)
-                    .fetch_one(&mut observer)
-                    .await
-                    .unwrap();
-            if !exists {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("stage must release its session while the external row lock is held");
-    tx.rollback().await.unwrap();
-    store
-        .stage_chat_blob(owner_ctx(&scope, owner), &body)
-        .await
-        .unwrap();
-    runtime.shutdown().await.unwrap();
-    fixtures.drop_pg_schema(&schema).await;
+fn human_append(
+    scope: &HistoryScope,
+    owner: &PrincipalId,
+    thread: ChatThreadId,
+    body: String,
+) -> Mutation<AppendChat> {
+    next_mutation(
+        scope,
+        owner,
+        AppendChat {
+            thread,
+            parent: ThreadEntrySeq::ZERO,
+            kind: ChatEntryKind::Human,
+            body: ChatInputBody::Text(body),
+            referenced_notes: vec![],
+            tainted: false,
+            tool_calls: vec![],
+            compacts_through: None,
+            egress_delta: None,
+            interruption: None,
+            proposed_diff: None,
+            proposed_effect: None,
+        },
+    )
 }
 
 #[tokio::test]
 async fn fast_pg_chat_read_releases_slots_on_cancel_drop_and_shutdown() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();
-    let data = TempDataRoot::new("fast-pg-read-cancel");
-    let mut cfg = fixtures.pg_local_config(sample_installation_id(97), &schema, data.data_root());
+    let mut cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(97), &schema)
+        .await;
     let SqlBackendConfig::Postgres { pool_size, .. } = &mut cfg.sql else {
         unreachable!()
     };
@@ -149,18 +127,7 @@ async fn fast_pg_chat_read_releases_slots_on_cancel_drop_and_shutdown() {
     let leaf = store
         .append_chat(
             ctx(),
-            next_mutation(
-                &scope,
-                &owner,
-                AppendChat {
-                    thread: thread.clone(),
-                    parent: ThreadEntrySeq::ZERO,
-                    kind: ChatEntryKind::Human,
-                    body: ChatInputBody::Text("one".into()),
-                    referenced_notes: vec![],
-                    tainted: false,
-                },
-            ),
+            human_append(&scope, &owner, thread.clone(), "one".into()),
         )
         .await
         .unwrap()
@@ -170,6 +137,7 @@ async fn fast_pg_chat_read_releases_slots_on_cancel_drop_and_shutdown() {
         thread,
         leaf,
         before: None,
+        after: None,
         max_entries: PageLimit::new(1).unwrap(),
     };
     let mut blocker = fixtures.open_raw_pg().await;
@@ -213,23 +181,7 @@ async fn fast_pg_chat_read_releases_slots_on_cancel_drop_and_shutdown() {
         lock.rollback().await.unwrap();
         let fresh = store.read_chat(ctx(), request.clone()).await.unwrap();
         assert_eq!(fresh.entries.len(), 1);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let active: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=$1)",
-                )
-                .bind(pid)
-                .fetch_one(&mut observer)
-                .await
-                .unwrap();
-                if !active {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the cancelled connection must leave the pool");
+        assert_session_closed(&mut observer, pid).await;
     }
     runtime.shutdown().await.unwrap();
     // With a cacheable pool, a successful in-flight read must return its
@@ -277,8 +229,9 @@ async fn fast_pg_chat_read_releases_slots_on_cancel_drop_and_shutdown() {
 async fn pg_pool_returns_foreign_checkout_to_the_store_runtime() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();
-    let data = TempDataRoot::new("foreign-pg-checkout");
-    let mut cfg = fixtures.pg_local_config(sample_installation_id(98), &schema, data.data_root());
+    let mut cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(98), &schema)
+        .await;
     let SqlBackendConfig::Postgres { pool_size, .. } = &mut cfg.sql else {
         unreachable!()
     };
@@ -400,8 +353,9 @@ async fn pg_pool_returns_foreign_checkout_to_the_store_runtime() {
 async fn pg_append_chat_rechecks_an_expired_read_before_writer_admission() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();
-    let data = TempDataRoot::new("pg-chat-read-deadline");
-    let config = fixtures.pg_local_config(sample_installation_id(89), &schema, data.data_root());
+    let config = fixtures
+        .open_pg_s3_config(sample_installation_id(89), &schema)
+        .await;
     let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
     let (scope, owner, thread) = seed_personal_chat(&store, 89).await;
     let ctx = || owner_ctx(&scope, owner.clone());
@@ -419,18 +373,7 @@ async fn pg_append_chat_rechecks_an_expired_read_before_writer_admission() {
         .execute(&mut *lock)
         .await
         .unwrap();
-        let command = next_mutation(
-            &scope,
-            &owner,
-            AppendChat {
-                thread: thread.clone(),
-                parent: ThreadEntrySeq::ZERO,
-                kind: ChatEntryKind::Human,
-                body: ChatInputBody::Text(format!("branch {index}")),
-                referenced_notes: vec![],
-                tainted: false,
-            },
-        );
+        let command = human_append(&scope, &owner, thread.clone(), format!("branch {index}"));
         let mut append = store.append_chat(ctx(), command.clone());
         let first = tokio::select! {
             result = &mut append => panic!("append must wait at {table}: {result:?}"),
@@ -451,4 +394,143 @@ async fn pg_append_chat_rechecks_an_expired_read_before_writer_admission() {
     }
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn pg_chat_staging_releases_the_locked_session_on_cancel() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(0xc1), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    let (scope, owner, thread) = seed_personal_chat(&store, 0xc1).await;
+    let body = "x".repeat(ChatInputBody::INLINE_MAX_BYTES as usize + 1);
+    let command = human_append(&scope, &owner, thread, body);
+    let mut locker = fixtures.open_raw_pg().await;
+    let mut observer = fixtures.open_raw_pg().await;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut locker)
+        .await
+        .unwrap();
+    // A row lock allows the receipt read but stops S3 registration before the first PUT.
+    let mut tx = locker.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT space_id FROM {schema}.spaces WHERE space_id=$1 FOR UPDATE"
+    )))
+    .bind(scope.space_id.as_str())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    for drop_caller in [false, true] {
+        let ctx = owner_ctx(&scope, owner.clone());
+        let cancellation = ctx.budget.cancellation.clone();
+        let mut append = store.append_chat(ctx, command.clone());
+        let waiting = tokio::select! {
+            result = &mut append => panic!("append finished before taking the lock: {result:?}"),
+            pid = tokio::time::timeout(Duration::from_secs(5), waiting_reader_pid(&mut observer, blocker, None)) => pid.unwrap(),
+        };
+        if drop_caller {
+            drop(append);
+        } else {
+            cancellation.cancel();
+            assert!(matches!(
+                append.await,
+                Err(PortError::Cancelled(e)) if e.effect() == CommitEffect::NotCommitted
+            ));
+        }
+        // No publication was registered. A discard worker here would take the same lock.
+        assert_eq!(store.active_retirement_workers_for_test(), 0);
+        assert_session_closed(&mut observer, waiting).await;
+    }
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        store
+            .execute_diagnostic_read_sql_for_test(None, "SELECT COUNT(*) FROM blob_publications")
+            .await
+            .unwrap(),
+        0
+    );
+    let retried = store
+        .append_chat(owner_ctx(&scope, owner), command)
+        .await
+        .unwrap();
+    assert_eq!(retried.value.seq.get(), 1);
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn local_chat_staging_cannot_publish_after_cancellation_or_lease_turnover() {
+    use notarium_canonical::chats::preparation_test::pause_once;
+    use tokio::sync::Barrier;
+
+    let root = TempDataRoot::new("local-chat-stage");
+    let cfg = CanonicalConfig::local_default(sample_installation_id(0xc2), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    let (scope, owner, thread) = seed_personal_chat(&store, 0xc2).await;
+    let body = "x".repeat(ChatInputBody::INLINE_MAX_BYTES as usize + 1);
+    let command = human_append(&scope, &owner, thread, body);
+    for cancel in [true, false] {
+        let barrier = Arc::new(Barrier::new(2));
+        let ctx = owner_ctx(&scope, owner.clone());
+        let cancellation = ctx.budget.cancellation.clone();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                pause_once(barrier.clone(), store.append_chat(ctx, command.clone())),
+                async {
+                    barrier.wait().await;
+                    if cancel {
+                        cancellation.cancel();
+                    } else {
+                        store
+                            .advance_space_lease(
+                                &support::maintenance_ctx(ServicePurpose::Revocation),
+                                &scope,
+                                LeaseEpoch::new(2).unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    barrier.wait().await;
+                }
+            )
+        })
+        .await
+        .expect("append must stage before writer admission");
+        if cancel {
+            assert!(matches!(
+                result,
+                Err(PortError::Cancelled(e)) if e.effect() == CommitEffect::NotCommitted
+            ));
+        } else {
+            assert_validation_err(&result, ValidationReason::InvalidAuthority);
+        }
+        assert_eq!(
+            store
+                .execute_diagnostic_read_sql_for_test(
+                    None,
+                    "SELECT COUNT(*) FROM blob_publications"
+                )
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            !root
+                .data_root()
+                .root()
+                .join("blobs")
+                .join(scope.space_id.as_str())
+                .try_exists()
+                .unwrap()
+        );
+    }
+    let retried = store
+        .append_chat(owner_ctx(&scope, owner), command)
+        .await
+        .unwrap();
+    assert_eq!(retried.value.seq.get(), 1);
+    runtime.shutdown().await.unwrap();
 }

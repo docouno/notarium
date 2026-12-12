@@ -18,24 +18,15 @@ pub struct JobDelegation {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum CredentialReference {
-    Session {
-        id: AuthSessionId,
-    },
-    Pat {
-        id: CredentialTokenId,
-    },
-    OAuth {
-        token: CredentialTokenId,
-        grant: OAuthGrantId,
-        family: Option<OAuthFamilyId>,
-    },
+    Session { id: AuthSessionId },
     TrustedNone,
 }
 
 impl JobDelegation {
     pub fn capture(auth: &EngineAuthContext, scope: &HistoryScope) -> Option<Self> {
         let grant = auth.spaces.get(&scope.space_id)?;
-        if auth.taint.is_tainted()
+        if !auth.is_direct_human_job_actor()
+            || auth.taint.is_tainted()
             || grant.project_root.is_some()
             || auth
                 .write_space
@@ -46,28 +37,12 @@ impl JobDelegation {
         }
         let credential = match auth.credential.as_ref()? {
             AuthenticatedCredential::Session(id) => CredentialReference::Session { id: id.clone() },
-            AuthenticatedCredential::Pat(id) => CredentialReference::Pat { id: id.clone() },
-            AuthenticatedCredential::OAuth {
-                token,
-                grant,
-                family,
-            } => CredentialReference::OAuth {
-                token: token.clone(),
-                grant: grant.clone(),
-                family: family.clone(),
-            },
             AuthenticatedCredential::TrustedNone => CredentialReference::TrustedNone,
-            AuthenticatedCredential::ScheduledRun { .. }
-            | AuthenticatedCredential::SearchIndexing { .. } => return None,
+            AuthenticatedCredential::Pat(_)
+            | AuthenticatedCredential::OAuth { .. }
+            | AuthenticatedCredential::SearchIndexing { .. }
+            | AuthenticatedCredential::ScheduledRun { .. } => return None,
         };
-        // Deferred effects outlive the request, while a derived run's grant
-        // is bounded by that run and its branch taint.
-        if matches!(
-            auth.kind,
-            PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
-        ) {
-            return None;
-        }
         Some(Self {
             scope: scope.clone(),
             principal: auth.principal.clone(),
@@ -95,22 +70,14 @@ impl JobDelegation {
     pub fn credential_reference(&self) -> AuthenticatedCredential {
         match &self.credential {
             CredentialReference::Session { id } => AuthenticatedCredential::Session(id.clone()),
-            CredentialReference::Pat { id } => AuthenticatedCredential::Pat(id.clone()),
-            CredentialReference::OAuth {
-                token,
-                grant,
-                family,
-            } => AuthenticatedCredential::OAuth {
-                token: token.clone(),
-                grant: grant.clone(),
-                family: family.clone(),
-            },
             CredentialReference::TrustedNone => AuthenticatedCredential::TrustedNone,
         }
     }
 
     pub fn limit(&self, current: &EngineAuthContext) -> DomainResult<EngineAuthContext> {
-        if current.principal != self.principal
+        if !current.is_direct_human_job_actor()
+            || current.taint.is_tainted()
+            || current.principal != self.principal
             || current.grant != self.grant
             || current.credential.as_ref() != Some(&self.credential_reference())
             || current

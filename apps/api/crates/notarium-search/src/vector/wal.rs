@@ -132,12 +132,14 @@ impl MutableBuffer {
         Ok(buffer)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn len(&self) -> usize {
         self.chunks
     }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn mem_bytes(&self) -> usize {
         self.mem_bytes
     }
@@ -147,6 +149,7 @@ impl MutableBuffer {
     pub(super) fn is_failed(&self) -> bool {
         self.failed_write
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn supersedes(&self, note: &NoteId) -> bool {
         self.entries.contains_key(note)
     }
@@ -158,6 +161,7 @@ impl MutableBuffer {
     pub fn notes(&self) -> impl Iterator<Item = &NoteId> {
         self.entries.keys()
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn chunks(&self) -> impl Iterator<Item = &VectorChunk> {
         self.entries
             .values()
@@ -212,6 +216,7 @@ impl MutableBuffer {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn apply(&mut self, seq: SpaceSeq, operation: MutableOperation) -> Result<(), VectorError> {
         self.apply_batch(seq, vec![operation])
     }

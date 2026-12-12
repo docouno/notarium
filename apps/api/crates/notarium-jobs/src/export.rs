@@ -20,7 +20,7 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{BackupId, ContentDigest},
     model::HistoryScope,
-    ports::{CallBudget, Cancellation},
+    ports::{CallBudget, Cancellation, ChatInputBody, CompletionFinish, ProviderToolCall},
 };
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -166,44 +166,54 @@ impl ArchiveJobs {
             author: &'a str,
             seconds: i64,
             nanos: u32,
+            body: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tool_call_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            compacts_through: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            interruption: Option<CompletionFinish>,
+            #[serde(skip_serializing_if = "<[ProviderToolCall]>::is_empty")]
+            tool_calls: &'a [ProviderToolCall],
         }
         for entry in entries {
-            let redacted = matches!(&entry.body, ExportChatBody::Redacted);
+            check_cancelled(&budget.cancellation)?;
+            let turn = match &entry.body {
+                ExportChatBody::Redacted => None,
+                ExportChatBody::Inline(text) => Some(entry.decode_body(text.clone())?),
+                ExportChatBody::Blob(digest) => {
+                    let text = self.export_chat_blob(budget, source, *digest).await?;
+                    Some(entry.decode_body(text)?)
+                }
+            };
             let mut line = json(&Entry {
                 entry_type: "entry",
                 entry_seq: entry.seq,
                 parent_seq: entry.parent,
-                kind: if redacted { "redacted" } else { &entry.kind },
+                kind: &entry.kind,
                 author: entry.author.as_str(),
                 seconds: entry.seconds,
                 nanos: entry.nanos,
+                body: turn.as_ref().map(|t| t.text.as_str()),
+                tool_call_id: entry.tool_call_id.as_deref(),
+                compacts_through: entry.compacts_through,
+                interruption: turn.as_ref().and_then(|t| t.interruption),
+                tool_calls: turn.as_ref().map_or(&[], |t| t.tool_calls.as_slice()),
             })?;
-            line.pop();
-            line.extend(b",\"body\":");
-            match entry.body {
-                ExportChatBody::Inline(text) => line.extend(json(&text)?),
-                ExportChatBody::Redacted => line.extend(b"null"),
-                ExportChatBody::Blob(digest) => {
-                    line.push(b'"');
-                    send(output, Bytes::from(line), &budget.cancellation).await?;
-                    self.export_chat_blob(budget, source, digest, output)
-                        .await?;
-                    line = vec![b'"'];
-                }
-            }
-            line.extend(b"}\n");
+            line.push(b'\n');
             send(output, Bytes::from(line), &budget.cancellation).await?;
         }
         Ok(())
     }
 
+    // Model turns can store a JSON envelope in either carrier. Verify and
+    // decode one bounded entry at a time, never an entire thread.
     async fn export_chat_blob(
         &self,
         budget: &CallBudget,
         source: &ExportSource,
         digest: ContentDigest,
-        output: &mpsc::Sender<Bytes>,
-    ) -> Result<(), PortError> {
+    ) -> Result<String, PortError> {
         let (raw, mut chunks) = mpsc::channel(2);
         let read = async {
             let result = self
@@ -213,41 +223,22 @@ impl ArchiveJobs {
             drop(raw);
             result
         };
-        let encode = async move {
-            let mut carry = Vec::with_capacity(4);
+        let collect = async move {
+            let mut bytes = Vec::new();
             while let Some(chunk) = chunks.recv().await {
-                let mut input = Vec::with_capacity(carry.len() + chunk.len());
-                input.extend_from_slice(&carry);
-                input.extend_from_slice(&chunk);
-                carry.clear();
-                let text = match std::str::from_utf8(&input) {
-                    Ok(text) => text,
-                    Err(err) if err.error_len().is_none() => {
-                        carry.extend_from_slice(&input[err.valid_up_to()..]);
-                        std::str::from_utf8(&input[..err.valid_up_to()])
-                            .map_err(|_| invalid_utf8())?
-                    }
-                    Err(_) => return Err(invalid_utf8()),
-                };
-                if !text.is_empty() {
-                    let mut escaped = json(&text)?;
-                    escaped.pop();
-                    send(
-                        output,
-                        Bytes::from(escaped).slice(1..),
-                        &budget.cancellation,
-                    )
-                    .await?;
+                if chunk.len() > ChatInputBody::MAX_ENTRY_BYTES - bytes.len() {
+                    return Err(PortError::from(DomainError::validation(
+                        ValidationReason::BudgetExceeded,
+                    )));
                 }
+                bytes.extend_from_slice(&chunk);
             }
-            if !carry.is_empty() {
-                return Err(invalid_utf8());
-            }
-            Ok(())
+            String::from_utf8(bytes).map_err(|_| invalid_utf8())
         };
-        let (read, encoded) = tokio::join!(read, encode);
+        let (read, collected) = tokio::join!(read, collect);
+        let text = collected?;
         read?;
-        encoded
+        Ok(text)
     }
 }
 
