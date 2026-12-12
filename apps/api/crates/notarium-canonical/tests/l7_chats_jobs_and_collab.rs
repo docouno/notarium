@@ -9963,23 +9963,6 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
             .unwrap()
             .scope;
         let ctx = || owner_ctx(&scope, owner.clone());
-        // Bulk-load the valid depth boundary to exercise both snapshot readers
-        // without benchmarking 256 individual folder mutations.
-        let mut parent = sample_folder_id(0xb7);
-        let mut deep_folders = Vec::new();
-        for depth in 1_u128..=256 {
-            let folder = notarium_core::ids::FolderId::from_bytes(depth.to_be_bytes());
-            deep_folders.push(format!(
-                "('{}','{folder}','{parent}',0,'x','x','x',0,'active',0,'rev_{depth:032x}',0,0,0,0)",
-                scope.space_id
-            ));
-            parent = folder;
-        }
-        store.execute_diagnostic_write_sql_for_test(&format!(
-            "INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
-             is_project,lifecycle_state,rev_seq,head_rev_id,created_seq,updated_seq,updated_at_sec,updated_at_nsec)
-             VALUES {}", deep_folders.join(",")
-        )).await.unwrap();
         let deepest = sample_note_id(0xd1);
         store
             .create_note(
@@ -9999,10 +9982,6 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
             )
             .await
             .unwrap();
-        store.execute_diagnostic_write_sql_for_test(&format!(
-            "UPDATE note_heads SET parent_folder_id='{parent}' WHERE space_id='{}' AND note_id='{deepest}'", scope.space_id
-        )).await.unwrap();
-        let deep_path = format!("{}deep.md", "x/".repeat(256));
         let original_schema = "# Schema at the cut\n";
         let schema_note = sample_note_id(0xbe);
         let installed_schema = store
@@ -10149,7 +10128,6 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
         assert_eq!(claim.job.id, job.id);
         let check_schema =
             |entries: &[notarium_canonical::peers::archive_export::ExportEntry]| {
-                assert!(entries.iter().any(|entry| entry.path == deep_path));
                 let entry = entries
                     .iter()
                     .find(|entry| entry.path == ".notarium/fields/schema.yaml")
@@ -10165,11 +10143,39 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
             };
         let compact = store.capture_archive_export(&ctx(), &claim).await.unwrap();
         check_schema(&compact.entries);
+        assert!(compact.entries.iter().any(|entry| entry.path == "deep.md"));
         assert!(compact.entries.iter().any(|entry| {
             matches!(&entry.data, ExportData::Chat(chat)
                 if chat.header.page_taint_mask(&chat.entries) == chat_taint_mask)
         }));
         compact.release().await.unwrap();
+
+        // Bulk-load the valid depth boundary to exercise both snapshot readers
+        // without benchmarking 256 individual folder mutations.
+        let mut parent = sample_folder_id(0xb7);
+        let mut deep_folders = Vec::new();
+        for depth in 1_u128..=256 {
+            let folder = notarium_core::ids::FolderId::from_bytes(depth.to_be_bytes());
+            deep_folders.push(format!(
+                "('{}','{folder}','{parent}',0,'x','x','x',0,'active',0,'rev_{depth:032x}',0,0,0,0)",
+                scope.space_id
+            ));
+            parent = folder;
+        }
+        store.execute_diagnostic_write_sql_for_test(&format!(
+            "INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
+             is_project,lifecycle_state,rev_seq,head_rev_id,created_seq,updated_seq,updated_at_sec,updated_at_nsec)
+             VALUES {}", deep_folders.join(",")
+        )).await.unwrap();
+        store.execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE note_heads SET parent_folder_id='{parent}' WHERE space_id='{}' AND note_id='{deepest}'", scope.space_id
+        )).await.unwrap();
+        let deep_path = format!("{}deep.md", "x/".repeat(256));
+        let deep = store.capture_archive_export(&ctx(), &claim).await.unwrap();
+        check_schema(&deep.entries);
+        assert!(deep.entries.iter().any(|entry| entry.path == deep_path));
+        deep.release().await.unwrap();
+
         let mut latest_leaf = None;
         let cut = store
             .capture_archive_export_paged(&ctx(), &claim, async {
@@ -10237,6 +10243,7 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
         assert!(cut.snapshot_elapsed < Duration::from_millis(50));
         assert_eq!(cut.entries.len(), 4);
         check_schema(&cut.entries);
+        assert!(cut.entries.iter().any(|entry| entry.path == deep_path));
         assert!(cut.entries.iter().any(|entry| entry.path == "before.md"));
         let (header, chat) = cut
             .entries
@@ -10647,6 +10654,77 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
             .expect("an enqueued chunk has a committed receipt");
         assert_eq!(queue.try_recv().unwrap(), b'x');
         after_purge.release().await.unwrap();
+
+        // Each title exceeds a whole page of short titles. An append must
+        // preserve the first thread's unescaped title and its original tip.
+        let changed = sample_thread_id(0xc0);
+        let unchanged = sample_thread_id(0xc1);
+        let escaped = "\u{1}".repeat(2 * 1024 * 1024);
+        let plain = "x".repeat(escaped.len());
+        for (id, title) in [(&changed, &escaped), (&unchanged, &plain)] {
+            store
+                .create_chat(
+                    ctx(),
+                    next_mutation(
+                        &scope,
+                        &owner,
+                        CreateChat {
+                            thread: id.clone(),
+                            kind: ChatThreadKind::Personal,
+                            owner: owner.clone(),
+                            project_folder: None,
+                            title: title.clone(),
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+        let titles = store
+            .capture_archive_export_paged(&ctx(), &claim, async {
+                let mut mutation = append(ThreadEntrySeq::ZERO, "after the title cut");
+                mutation.input.thread = changed.clone();
+                store.append_chat(ctx(), mutation).await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for (id, title) in [(&changed, &escaped), (&unchanged, &plain)] {
+            let (header, entries) = titles
+                .entries
+                .iter()
+                .find_map(|file| match &file.data {
+                    ExportData::PagedChat(header, entries) if header.thread == *id => {
+                        Some((header, entries))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(header.title == *title);
+            assert_eq!(header.head, 0);
+            assert!(
+                entries
+                    .page(&store, &make_budget(), 0)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let raw_title = format!(
+            "UPDATE archive_export_shadows SET payload=payload
+             WHERE backup_id='{}' AND entity_kind='thread' AND entity_id='{changed}'
+               AND octet_length(thread_title)={} AND octet_length(payload)<1024",
+            titles.hold_id.as_str(),
+            escaped.len()
+        );
+        assert_eq!(
+            store
+                .execute_diagnostic_write_sql_for_test(&raw_title)
+                .await
+                .unwrap(),
+            1
+        );
+        titles.release().await.unwrap();
 
         use notarium_canonical::peers::archive_import::ArchiveCommitAuthority;
         use notarium_canonical::{ArchiveJobClass, JobCompletionOutcome};

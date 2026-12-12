@@ -165,6 +165,12 @@ enum Phase {
     },
 }
 
+fn component_names(external_keyring: bool) -> impl Iterator<Item = &'static str> {
+    ["v1", "blobs", "secret-keyring"]
+        .into_iter()
+        .filter(move |name| *name != "secret-keyring" || !external_keyring)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Identity {
     device: u64,
@@ -286,9 +292,7 @@ async fn restore_local(
         }
         journal.phase = Phase::Install {
             directory: identity,
-            components: ["v1", "blobs", "secret-keyring"]
-                .into_iter()
-                .filter(|name| *name != "secret-keyring" || keyring.is_provisioned())
+            components: component_names(journal.external_keyring)
                 .map(|name| {
                     let id = directory_identity(&stage.root().join(name))?
                         .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
@@ -407,11 +411,17 @@ fn materialize_local(
     }
     let mut canonical = Connection::open(root.canonical()).map_err(sql_error)?;
     let tx = canonical.transaction().map_err(sql_error)?;
+    // Physical parts belong to the source publication and may reference its
+    // primary key. Local files are complete frames and need no part rows.
+    tx.execute("DELETE FROM blob_parts", [])
+        .map_err(sql_error)?;
     let (records, mut index) = archive.restore_index()?;
     for _ in 0..records {
         check_cancelled(&budget.cancellation)?;
         let record = CasRecord::read(&mut index)?;
-        let publication = current_publication(&tx, &record)?;
+        // A missing pairing marker can be rebuilt from the live filenames.
+        // Give the restored database its own set even for identical content.
+        let publication = codec::new_prefixed_hex_id("pub_")?;
         let blob = root.blob(&record.space, &publication);
         let parent = blob.parent().expect("generated CAS path has parent");
         fs::create_dir_all(parent).map_err(io_error)?;
@@ -430,17 +440,7 @@ fn materialize_local(
         sync_dir(parent)?;
         // Verify the bytes read a second time before they can become live.
         verify_local_blob(File::open(&blob).map_err(io_error)?, &record, budget)?;
-        let params = rusqlite::params![
-            record.compressed as i64,
-            record.space.as_str(),
-            record.digest.as_bytes().as_slice()
-        ];
-        tx.execute(
-            "UPDATE blob_catalog SET compressed_size=?1 WHERE space_id=?2 AND content_blake3=?3",
-            params,
-        )
-        .map_err(sql_error)?;
-        tx.execute("UPDATE blob_publications SET compressed_size=?1 WHERE space_id=?2 AND content_blake3=?3 AND state='active'", params).map_err(sql_error)?;
+        rekey_publication(&tx, &record, &publication)?;
     }
     tx.commit().map_err(sql_error)?;
     canonical.close().map_err(|(_, error)| sql_error(error))?;
@@ -454,6 +454,46 @@ fn materialize_local(
         provision_keys(separately_saved, &root.keyring(), &archive.keys, budget)?;
     }
     sync_dir(root.root())
+}
+
+fn rekey_publication(
+    db: &Connection,
+    record: &CasRecord,
+    publication: &str,
+) -> Result<(), PortError> {
+    let space = record.space.as_str();
+    let digest = record.digest.as_bytes().as_slice();
+    let compressed =
+        i64::try_from(record.compressed).map_err(|_| invalid(ValidationReason::InvalidRange))?;
+    let raw = i64::try_from(record.raw).map_err(|_| invalid(ValidationReason::InvalidRange))?;
+    let owners: i64 = db
+        .query_row(
+            "UPDATE blob_catalog SET current_publication_id=?3, compressed_size=?4
+             WHERE space_id=?1 AND content_blake3=?2 AND current_publication_id<>?3
+               AND ref_count>0 AND blob_state='active' AND raw_size=?5
+             RETURNING ref_count",
+            (space, digest, publication, compressed, raw),
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    let active = db
+        .execute(
+            "UPDATE blob_publications SET publication_id=?3, compressed_size=?4
+             WHERE space_id=?1 AND content_blake3=?2 AND state='active'",
+            (space, digest, publication, compressed),
+        )
+        .map_err(sql_error)?;
+    let rebound = db
+        .execute(
+            "UPDATE blob_references SET publication_id=?3
+             WHERE space_id=?1 AND content_blake3=?2",
+            (space, digest, publication),
+        )
+        .map_err(sql_error)?;
+    if active != 1 || usize::try_from(owners).ok() != Some(rebound) {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(())
 }
 
 fn current_publication(db: &Connection, record: &CasRecord) -> Result<String, PortError> {
@@ -597,7 +637,6 @@ fn clear_operational_rows(stage: &DataRoot) -> Result<(), PortError> {
          DELETE FROM blob_retirement_targets;
          DELETE FROM blob_retirements;
          DELETE FROM pending_purges WHERE phase<>'completed';
-         DELETE FROM blob_parts;
          DELETE FROM blob_catalog WHERE ref_count=0;
          UPDATE content_jobs SET lease_owner=NULL, lease_until_ms=NULL, claim_space_epoch=NULL, artifacts_json='[]',
              result_msgpack=NULL, state=CASE WHEN state IN ('queued','running') THEN 'failed' ELSE state END;",
@@ -765,7 +804,7 @@ async fn install_local(
             sync_dir(root.root()).map_err(after_local_publication)?;
             return sync_dir(parent).map_err(after_local_publication);
         }
-        validate_components(root, &stage, components)?;
+        validate_components(root, &stage, journal)?;
         if !exists(&root.manifest())? {
             if !exists(&root.restore_guard())? {
                 fs::hard_link(
@@ -792,7 +831,7 @@ async fn install_local(
         require_installed_components(root, journal)?;
         recheck(root.clone()).await?;
         require_installed_components(root, journal)?;
-        validate_components(root, &stage, components)?;
+        validate_components(root, &stage, journal)?;
         verify_guard(root, journal.digest)?;
         if !exists(&root.manifest())? {
             before_publication()?;
@@ -815,10 +854,7 @@ async fn install_local(
         let pending = DataRoot::new(&stage);
         require_installed_components(&pending, journal)?;
         recheck(pending.clone()).await?;
-        require_installed_components(&pending, journal)?;
-        if regular_identity(&pending.manifest())?.is_none() || exists(&pending.restore_guard())? {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
+        validate_components(root, &stage, journal)?;
         verify_installed(&pending, journal, true)?;
         before_publication()?;
         rename_noreplace(&stage, root.root())?;
@@ -909,14 +945,51 @@ fn after_local_publication(error: PortError) -> PortError {
     codec::unknown_commit_outcome("restore_local_publication", error.to_string())
 }
 
-fn validate_components(
-    root: &DataRoot,
-    stage: &Path,
+fn validate_components(root: &DataRoot, stage: &Path, journal: &Journal) -> Result<(), PortError> {
+    let Phase::Install {
+        directory,
+        components,
+    } = &journal.phase
+    else {
+        return Err(invalid(ValidationReason::InvalidState));
+    };
+    if directory_identity(root.root())? != journal.existing
+        || directory_identity(stage)? != Some(*directory)
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let pending = DataRoot::new(stage);
+    validate_entries(stage, components, true)?;
+    if journal.existing.is_some() {
+        validate_entries(root.root(), components, false)?;
+        verify_guard(&pending, journal.digest)?;
+        // Check the source of the manifest link before touching the target.
+        verify_manifest(&pending, &journal.installation)?;
+    } else if exists(&pending.restore_guard())? {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    for (name, id) in components {
+        let installed = directory_identity(&root.root().join(name))?;
+        let pending = directory_identity(&stage.join(name))?;
+        if (installed, pending) != (Some(*id), None) && (installed, pending) != (None, Some(*id)) {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+    }
+    Ok(())
+}
+
+fn validate_entries(
+    path: &Path,
     components: &[(String, Identity)],
+    stage: bool,
 ) -> Result<(), PortError> {
-    for entry in fs::read_dir(root.root()).map_err(io_error)? {
+    for entry in fs::read_dir(path).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
         let name = entry.file_name();
+        if stage && name == "staging" {
+            verify_empty_spool(path)?;
+            continue;
+        }
         if name == LOCAL_MANIFEST || name == "v1-restore-in-progress" {
             if !entry.file_type().map_err(io_error)?.is_file() {
                 return Err(invalid(ValidationReason::InvalidState));
@@ -930,12 +1003,40 @@ fn validate_components(
             return Err(invalid(ValidationReason::InvalidState));
         }
     }
-    for (name, id) in components {
-        let installed = directory_identity(&root.root().join(name))?;
-        let pending = directory_identity(&stage.join(name))?;
-        if (installed, pending) != (Some(*id), None) && (installed, pending) != (None, Some(*id)) {
+    Ok(())
+}
+
+// The runtime may have created an empty staging/artifacts/backups directory
+// while rebinding the databases. No other spool belongs to this generation.
+fn verify_empty_spool(stage: &Path) -> Result<(), PortError> {
+    let root = Dir::open_ambient_dir(stage, ambient_authority()).map_err(io_error)?;
+    let mut dir = root.open_dir_nofollow("staging").map_err(io_error)?;
+    for name in ["artifacts", "backups"] {
+        let mut entries = dir.entries().map_err(io_error)?;
+        let Some(entry) = entries.next().transpose().map_err(io_error)? else {
+            return Ok(());
+        };
+        if entry.file_name() != name || entries.next().is_some() {
             return Err(invalid(ValidationReason::InvalidState));
         }
+        dir = dir.open_dir_nofollow(name).map_err(io_error)?;
+    }
+    if dir.entries().map_err(io_error)?.next().is_some() {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(())
+}
+
+fn verify_manifest(root: &DataRoot, installation: &InstallationId) -> Result<(), PortError> {
+    let expected = epoch_manifest(installation)?;
+    let mut marker = Vec::new();
+    File::open(root.manifest())
+        .map_err(io_error)?
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut marker)
+        .map_err(io_error)?;
+    if marker != expected {
+        return Err(invalid(ValidationReason::InvalidState));
     }
     Ok(())
 }
@@ -945,17 +1046,7 @@ fn verify_installed(
     journal: &Journal,
     require_cut: bool,
 ) -> Result<(), PortError> {
-    let mut marker = String::new();
-    File::open(root.manifest())
-        .map_err(io_error)?
-        .take(4096)
-        .read_to_string(&mut marker)
-        .map_err(io_error)?;
-    let epoch: EpochManifestV1 =
-        serde_json::from_str(&marker).map_err(|_| invalid(ValidationReason::InvalidState))?;
-    if epoch.installation_id != journal.installation || epoch.epoch_version != SUPPORTED_V1_EPOCH {
-        return Err(invalid(ValidationReason::InvalidState));
-    }
+    verify_manifest(root, &journal.installation)?;
     let canonical = Connection::open_with_flags(root.canonical(), OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(sql_error)?;
     let control = Connection::open_with_flags(root.control(), OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -1116,7 +1207,17 @@ fn read_journal(path: &Path) -> Result<Journal, PortError> {
     if bytes.len() > MAX_BACKUP_METADATA_JSON_BYTES {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
-    serde_json::from_slice(&bytes).map_err(|_| invalid(ValidationReason::InvalidState))
+    let journal: Journal =
+        serde_json::from_slice(&bytes).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    if let Phase::Install { components, .. } = &journal.phase
+        && components
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .ne(component_names(journal.external_keyring))
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(journal)
 }
 
 fn encode_journal(value: &impl Serialize) -> Result<String, PortError> {
@@ -1187,19 +1288,39 @@ mod journal_tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(notarium_canonical::schema::SQLITE_BASELINE_DDL)
             .unwrap();
-        db.execute_batch(
+        let record = CasRecord {
+            space: notarium_core::ids::SpaceId::from_bytes([1; 16]),
+            digest: ContentDigest::from_bytes([0; 32]),
+            offset: 0,
+            compressed: 2,
+            raw: 1,
+        };
+        db.execute(
             "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4000)
              INSERT INTO blob_publications
-             SELECT 'space',printf('p%d',i),randomblob(32),1,'local_zstd_v1','active',1,1,1,1,0,0
-             FROM n;
-             INSERT INTO blob_references
+             SELECT ?1,printf('p%d',i),CASE WHEN i=1 THEN zeroblob(32) ELSE randomblob(32) END,
+                    1,'local_zstd_v1','active',1,1,1,1,0,0 FROM n",
+            [record.space.as_str()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO blob_references
              SELECT space_id,'note_revision',publication_id,'rev','body',content_blake3,publication_id,1
+             FROM blob_publications;
+             INSERT INTO blob_catalog
+             SELECT space_id,content_blake3,1,1,1,publication_id,'open','active',1,NULL
              FROM blob_publications;
              INSERT INTO blob_publications
              SELECT space_id,'retired',content_blake3,1,'local_zstd_v1','retired',1,1,1,1,0,0
-             FROM blob_publications LIMIT 1;",
+             FROM blob_publications WHERE publication_id='p1';",
         )
         .unwrap();
+        // A per-digest update must finish well before a scan of all 4,000 rows.
+        let publication = codec::new_prefixed_hex_id("pub_").unwrap();
+        db.progress_handler(2_000, Some(|| true)).unwrap();
+        rekey_publication(&db, &record, &publication).unwrap();
+        db.progress_handler(0, None::<fn() -> bool>).unwrap();
+        assert_eq!(current_publication(&db, &record).unwrap(), publication);
         let mut cleanup = db.prepare(PRUNE_PUBLICATIONS).unwrap();
         assert_eq!(cleanup.execute([]).unwrap(), 1);
         assert!(cleanup.get_status(rusqlite::StatementStatus::VmStep) < 200_000);

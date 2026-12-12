@@ -56,9 +56,14 @@ pub(crate) const VERSIONED: &[Versioned] = &[
 
 fn capture(spec: &Versioned, pg: bool) -> String {
     let payload = spec.payload("OLD", pg);
+    let title = if spec.kind == "thread" {
+        "OLD.title"
+    } else {
+        "NULL"
+    };
     format!(
-        "INSERT INTO archive_export_shadows(backup_id,space_id,entity_kind,entity_id,payload)
-         SELECT c.backup_id,OLD.space_id,'{kind}',OLD.{key},{payload}
+        "INSERT INTO archive_export_shadows(backup_id,space_id,entity_kind,entity_id,payload,thread_title)
+         SELECT c.backup_id,OLD.space_id,'{kind}',OLD.{key},{payload},{title}
          FROM archive_export_cuts c WHERE c.space_id=OLD.space_id AND OLD.created_seq<=c.cutoff_seq
          ON CONFLICT(backup_id,space_id,entity_kind,entity_id) DO NOTHING",
         kind = spec.kind,
@@ -68,14 +73,16 @@ fn capture(spec: &Versioned, pg: bool) -> String {
 
 impl Versioned {
     pub(crate) fn payload(&self, row: &str, pg: bool) -> String {
-        let value_expr = self.values.iter().map(|&name| {
-        if name == "content_blake3" {
-            if pg { format!("encode({row}.content_blake3,'hex')") }
-            else { format!("CASE WHEN {row}.content_blake3 IS NULL THEN NULL ELSE lower(hex({row}.content_blake3)) END") }
-        } else {
-            format!("{row}.{name}")
-        }
-    }).collect::<Vec<_>>().join(",");
+        // Keep title in the UPDATE trigger's column list but store it verbatim.
+        // Escaping it in JSON could expand a revision-sized title sixfold.
+        let value_expr = self.values.iter().filter_map(|&name| match name {
+            "title" => None,
+            "content_blake3" if pg => Some(format!("encode({row}.content_blake3,'hex')")),
+            "content_blake3" => Some(format!(
+                "CASE WHEN {row}.content_blake3 IS NULL THEN NULL ELSE lower(hex({row}.content_blake3)) END"
+            )),
+            _ => Some(format!("{row}.{name}")),
+        }).collect::<Vec<_>>().join(",");
         if pg {
             format!("CAST(json_build_array({value_expr}) AS TEXT)")
         } else {

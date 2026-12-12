@@ -255,7 +255,7 @@ impl Worker {
         let started = Instant::now();
         let receipt = self.spool(budget, cancellation).await?;
         self.artifacts
-            .as_ref()
+            .as_mut()
             .ok_or_else(failure)?
             .complete(&receipt)?;
         self.session.check()?;

@@ -2,7 +2,8 @@
 //! buffer an entire adjacently tagged payload (including ignored fields) when
 //! the content precedes its tag. The SQL byte limit alone cannot bound that tree.
 use super::{PortError, ValidationReason, invalid, invalid_history};
-use notarium_canonical::codec::MAX_MSGPACK_DECODE_BYTES;
+use notarium_canonical::codec::{MAX_MSGPACK_DECODE_BYTES, decode_msgpack_bounded, encode_msgpack};
+use notarium_core::query::{FieldObservation, FieldSchema, FieldType};
 
 // Allow the 8,192 authored field nodes in both raw and evaluated form,
 // including their variant tags and wrappers. A nested YAML collection
@@ -10,7 +11,16 @@ use notarium_canonical::codec::MAX_MSGPACK_DECODE_BYTES;
 const MAX_NODES: usize = 128 * 1024;
 const MAX_DEPTH: usize = 2 * 64 + 16;
 const MAX_NOTE_BYTES: usize = 32 * 1024 * 1024;
-const TITLE_PATH: [&[u8]; 3] = [b"payload", b"data", b"title"];
+
+#[derive(Clone, Copy)]
+enum Path {
+    Other,
+    Envelope,
+    Payload,
+    Data { tagged: bool },
+    Title,
+    EvaluatedFields,
+}
 
 fn exhausted() -> PortError {
     invalid(ValidationReason::BudgetExceeded)
@@ -28,8 +38,15 @@ pub(super) fn check(kind: &str, raw: &[u8]) -> Result<(), PortError> {
     let mut scan = Scan {
         bytes: raw,
         nodes_left: MAX_NODES - 1, // The envelope itself is one node.
+        schema_left: MAX_MSGPACK_DECODE_BYTES,
     };
-    scan.value(0, kind == "note")?;
+    // A smaller envelope cannot exhaust either the node or scalar budget.
+    let path = if kind == "note" && raw.len() > MAX_NODES {
+        Path::Envelope
+    } else {
+        Path::Other
+    };
+    scan.value(0, path)?;
     if !scan.bytes.is_empty() {
         return Err(invalid_history());
     }
@@ -39,6 +56,7 @@ pub(super) fn check(kind: &str, raw: &[u8]) -> Result<(), PortError> {
 struct Scan<'a> {
     bytes: &'a [u8],
     nodes_left: usize,
+    schema_left: usize,
 }
 
 impl<'a> Scan<'a> {
@@ -65,10 +83,55 @@ impl<'a> Scan<'a> {
         Ok(())
     }
 
+    // evaluate_fields_with_schema adds one Absent per missing key. If the
+    // header cannot be read, it repeats a single Bad diagnostic for every key.
+    // Only these exact encodings may draw on the descriptor's byte budget.
+    fn evaluated_fields(&mut self, depth: usize, len: usize) -> Result<(), PortError> {
+        if len > self.bytes.len() / 2 {
+            return Err(invalid_history());
+        }
+        let absent = encode_msgpack(&FieldObservation::<()>::Absent)?;
+        // Map is the smallest declaration. Charge the encoded key as well.
+        let declaration = encode_msgpack(&FieldSchema {
+            kind: FieldType::Map,
+            nullable: false,
+        })?
+        .len();
+        let mut bad = None;
+        for i in 0..len {
+            let before = self.nodes_left;
+            self.reserve(2)?;
+            let start = self.bytes.len();
+            let key = self.value(depth + 1, Path::Other)?;
+            let value = self.bytes;
+            let cost = start - value.len() + declaration;
+            self.value(depth + 1, Path::Other)?;
+            let encoded = &value[..value.len() - self.bytes.len()];
+            if i == 0
+                && let Ok(observation @ FieldObservation::Bad { .. }) =
+                    decode_msgpack_bounded::<FieldObservation<()>>(
+                        encoded,
+                        MAX_MSGPACK_DECODE_BYTES,
+                    )
+                && encode_msgpack(&observation)? == encoded
+            {
+                bad = Some(encoded);
+            }
+            if key.is_some()
+                && (encoded == absent || bad == Some(encoded))
+                && let Some(left) = self.schema_left.checked_sub(cost)
+            {
+                self.schema_left = left;
+                self.nodes_left = before;
+            }
+        }
+        Ok(())
+    }
+
     // Return the borrowed key for a string. Only the historical title in
     // payload.data can exceed the ordinary scalar limit. Bound other strings
     // before an unexpected type can be escaped into a decoder diagnostic.
-    fn value(&mut self, depth: usize, title_path: bool) -> Result<Option<&'a [u8]>, PortError> {
+    fn value(&mut self, depth: usize, path: Path) -> Result<Option<&'a [u8]>, PortError> {
         let marker = self.take(1)?[0];
         let width = match marker {
             0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => 0,
@@ -86,10 +149,12 @@ impl<'a> Scan<'a> {
                 // A bin value can also deserialize as a sequence of bytes.
                 if (0xc4..=0xc6).contains(&marker) {
                     self.reserve(len)?;
+                    self.take(len)?;
+                    return Ok(None);
                 }
                 let value = self.take(len)?;
                 if len > MAX_MSGPACK_DECODE_BYTES {
-                    if !title_path || depth != TITLE_PATH.len() {
+                    if !matches!(path, Path::Title) {
                         return Err(exhausted());
                     }
                     // Invalid UTF-8 can fall back to a byte visitor.
@@ -107,17 +172,34 @@ impl<'a> Scan<'a> {
                     _ => usize::from(marker & 15),
                 };
                 if matches!(marker, 0x80..=0x8f | 0xde | 0xdf) {
+                    if matches!(path, Path::EvaluatedFields) {
+                        self.evaluated_fields(depth, len)?;
+                        return Ok(None);
+                    }
                     self.reserve(len.checked_mul(2).ok_or_else(invalid_history)?)?;
+                    let mut tagged = false;
                     for _ in 0..len {
-                        let key = self.value(depth + 1, false)?;
-                        let on_path = title_path
-                            && TITLE_PATH.get(depth).is_some_and(|&name| key == Some(name));
-                        self.value(depth + 1, on_path)?;
+                        let key = self.value(depth + 1, Path::Other)?;
+                        let next = match (path, key) {
+                            (Path::Envelope, Some(b"payload")) => Path::Payload,
+                            (Path::Payload, Some(b"data")) => Path::Data { tagged },
+                            (Path::Data { .. }, Some(b"title")) => Path::Title,
+                            // Data before its tag can be buffered as a generic
+                            // tree. Keep that entire form on the node budget.
+                            (Path::Data { tagged: true }, Some(b"evaluated_fields")) => {
+                                Path::EvaluatedFields
+                            }
+                            _ => Path::Other,
+                        };
+                        let value = self.value(depth + 1, next)?;
+                        if matches!(path, Path::Payload) && key == Some(b"kind") {
+                            tagged = value == Some(b"note");
+                        }
                     }
                 } else {
                     self.reserve(len)?;
                     for _ in 0..len {
-                        self.value(depth + 1, false)?;
+                        self.value(depth + 1, Path::Other)?;
                     }
                 }
                 return Ok(None);
@@ -134,7 +216,7 @@ impl<'a> Scan<'a> {
 mod tests {
     use super::*;
     use crate::db_integrity::revisions::metadata;
-    use notarium_canonical::codec::{RevisionMetadataPayload, encode_msgpack};
+    use notarium_canonical::codec::RevisionMetadataPayload;
 
     fn data_before_kind(extra: &[u8]) -> Vec<u8> {
         let mut bytes = encode_msgpack(&serde_json::json!({
@@ -173,6 +255,44 @@ mod tests {
         let mut deep = vec![0x91; MAX_DEPTH];
         deep.push(0xc0);
         assert_eq!(decode(&deep), Err(exhausted()));
+    }
+
+    #[test]
+    fn only_direct_schema_observations_can_use_the_descriptor_budget() {
+        use notarium_canonical::codec::evaluate_fields_with_schema;
+        use notarium_core::error::Diagnostic;
+        let schema = (0..16_384)
+            .map(|i| {
+                (
+                    format!("field{i}"),
+                    FieldSchema {
+                        kind: FieldType::Map,
+                        nullable: true,
+                    },
+                )
+            })
+            .collect();
+        let diagnostic = Diagnostic {
+            reason: ValidationReason::InvalidYaml,
+            location: None,
+        };
+        let fields = evaluate_fields_with_schema(None, Some(&diagnostic), Some(&schema));
+        let encoded = encode_msgpack(&fields).unwrap();
+        let envelope = b"\x81\xa7payload\x82".as_slice();
+        let tag = b"\xa4kind\xa4note".as_slice();
+        let data = b"\xa4data\x81\xb0evaluated_fields".as_slice();
+        let direct = [envelope, tag, data, &encoded].concat();
+        check("note", &direct).unwrap();
+        let buffered = [envelope, data, &encoded, tag].concat();
+        assert_eq!(check("note", &buffered), Err(exhausted()));
+        // The same bytes below an ignored key would be an arbitrary tree.
+        let mut ignored = direct;
+        ignored[envelope.len() + tag.len() + data.len() - 1] = b'X';
+        assert_eq!(check("note", &ignored), Err(exhausted()));
+        // A wide array instead of an observation still consumes every node.
+        let mut forged = [envelope, tag, data, b"\x81\xa1k\xdd\x00\x02\x00\x00"].concat();
+        forged.resize(forged.len() + MAX_NODES, 0xc0);
+        assert_eq!(check("note", &forged), Err(exhausted()));
     }
 
     #[test]

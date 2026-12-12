@@ -132,6 +132,142 @@ async fn local_ticket_survives_retirement_of_the_preceding_publication() {
 }
 
 #[tokio::test]
+async fn s3_confirmation_recovers_missing_put_versions_and_pins_the_held_read() {
+    use notarium_canonical::blobs::s3::S3BlobStore;
+    use notarium_core::{ids::BackupId, ports::BackupParticipantPort};
+
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let s3 = fixtures.s3_config(
+        fixtures.fresh_s3_bucket("cas-versions"),
+        S3BucketModePolicy::DetectFromBucket,
+    );
+    admin_ensure_bucket(&s3, Some("Enabled")).await.unwrap();
+    let audit = AuditingFaultS3Transport::new(ReqwestS3Transport::new(&s3).unwrap());
+    let origin = S3BlobStore::open(s3.clone(), Some(audit.clone()))
+        .await
+        .unwrap();
+    let config = fixtures.pg_s3_config(sample_installation_id(57), &schema, s3);
+    let (store, runtime) = CanonicalRuntime::open_with_s3_transport(config, Some(audit.clone()))
+        .await
+        .unwrap();
+    let (scope, epoch) = init_test_space(&store, 57).await;
+    let body = b"versioned CAS part";
+    let prepared = store.prepare_blob(body).unwrap();
+    audit.strip_put_version.store(true, Ordering::SeqCst);
+    audit.strip_get_version.store(true, Ordering::SeqCst);
+    let stage = || store.stage_blob(&scope, epoch, &prepared);
+    assert_validation_err(&stage().await, ValidationReason::InvalidAuthority);
+    audit
+        .drop_next_cas_put_response
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(stage().await, Err(PortError::Unavailable(_))));
+    assert_eq!(
+        store
+            .execute_diagnostic_read_sql_for_test(
+                None,
+                "SELECT COUNT(*) FROM blob_parts WHERE upload_confirmed=1"
+            )
+            .await
+            .unwrap(),
+        0
+    );
+    // A 412 against the same key cannot turn a stripped header into a
+    // fictional null version of a newly versioned object.
+    let failed_key = audit.recorded_cas_put_keys.lock().unwrap()[0].clone();
+    assert_validation_err(
+        &origin
+            .put_part_if_absent_or_reconcile(&failed_key, &prepared.s3_parts()[0])
+            .await,
+        ValidationReason::InvalidAuthority,
+    );
+
+    audit.strip_get_version.store(false, Ordering::SeqCst);
+    let ticket = stage().await.unwrap();
+    let key = format!(
+        "spaces/{}/cas-v1/{}/0",
+        scope.space_id,
+        ticket.publication_id()
+    );
+    let versions = origin.list_exact_key_versions(&key).await.unwrap();
+    assert_eq!(versions.len(), 1);
+    let version = versions[0].version_id.clone();
+    assert_ne!(version, "null");
+    // Reconcile a rejected duplicate PUT even if the first GET loses its
+    // connection. A continuing outage stops after the second GET.
+    let puts = || audit.recorded_cas_put_keys.lock().unwrap().len();
+    let before = puts();
+    let retry = || origin.put_part_if_absent_or_reconcile(&key, &prepared.s3_parts()[0]);
+    audit.interrupted_cas_reads.store(1, Ordering::SeqCst);
+    assert_eq!(retry().await.unwrap().as_ref(), Some(&version));
+    assert_eq!(puts(), before + 1);
+    audit.interrupted_cas_reads.store(3, Ordering::SeqCst);
+    assert!(matches!(retry().await, Err(PortError::Unavailable(_))));
+    assert_eq!(audit.interrupted_cas_reads.swap(0, Ordering::SeqCst), 1);
+    assert_eq!(puts(), before + 2);
+    bind(&store, &scope, epoch, &NoteId::from_bytes([57; 16]), ticket).await;
+    let id = BackupId::from_bytes([57; 16]);
+    let ctx = maintenance_ctx(ServicePurpose::Backup);
+    let mut source = store
+        .prepare(ctx.clone(), id.clone(), store.default_backup_budget())
+        .await
+        .unwrap();
+    let hold = source.acquire_hold().await.unwrap();
+    *audit.version_read_fault.lock().unwrap() = Some((version, VersionReadFault::NotFound));
+    let (output, mut reader) = tokio::sync::mpsc::channel(1);
+    let read = || store.stream_held_blob(&ctx.budget, &id, &scope, prepared.digest(), &output);
+    assert!(read().await.is_err());
+    assert!(audit.version_read_fault.lock().unwrap().is_none());
+    assert!(reader.is_empty());
+    assert_eq!(read().await.unwrap(), body.len() as u64);
+    assert_eq!(reader.try_recv().unwrap().as_ref(), body);
+    hold.release().await.unwrap();
+    source.abort().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn s3_duplicate_after_enabling_versions_requires_the_exact_null_part() {
+    use notarium_canonical::blobs::{BlobCodecTag, s3::S3BlobStore};
+
+    let fixtures = StorageTestFixtures::load_required();
+    let s3 = fixtures.s3_config(
+        fixtures.fresh_s3_bucket("cas-upgrade"),
+        S3BucketModePolicy::DetectFromBucket,
+    );
+    admin_ensure_bucket(&s3, None).await.unwrap();
+    let audit = AuditingFaultS3Transport::new(ReqwestS3Transport::new(&s3).unwrap());
+    let first = S3BlobStore::open(s3.clone(), Some(audit.clone()))
+        .await
+        .unwrap();
+    let key = format!("spaces/{}/cas-v1/pub_{:032x}/0", sample_space_id(58), 58);
+    let source = PreparedBlobSource::prepare(b"old part", BlobCodecTag::S3ChunkedV1).unwrap();
+    let part = &source.s3_parts()[0];
+    assert_eq!(
+        first
+            .put_part_if_absent_or_reconcile(&key, part)
+            .await
+            .unwrap(),
+        None
+    );
+    admin_set_bucket_versioning(&s3, "Enabled").await.unwrap();
+    let resumed = S3BlobStore::open(s3, Some(audit.clone())).await.unwrap();
+    *audit.version_read_fault.lock().unwrap() = Some(("null".into(), VersionReadFault::NotFound));
+    let retry = || resumed.put_part_if_absent_or_reconcile(&key, part);
+    assert!(retry().await.is_err());
+    assert!(audit.version_read_fault.lock().unwrap().is_none());
+    assert_eq!(retry().await.unwrap(), None);
+    let other = PreparedBlobSource::prepare(b"new part", BlobCodecTag::S3ChunkedV1).unwrap();
+    assert!(
+        resumed
+            .put_part_if_absent_or_reconcile(&key, &other.s3_parts()[0])
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn postgres_only_disarms_the_upload_selected_by_a_confirmed_commit() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();

@@ -5,7 +5,7 @@ use std::{
 
 use notarium_core::{
     DomainError, DomainResult,
-    classes::DocClass,
+    classes::{DocClass, authorize_field_key},
     error::{
         CommitEffect, Diagnostic, OperationalFailure, PortError, RetryAdvice, ValidationReason,
     },
@@ -264,6 +264,60 @@ pub fn decode_msgpack_bounded<T: DeserializeOwned>(
     }
     rmp_serde::from_slice(bytes)
         .map_err(|err| internal_not_committed("msgpack_decode", err.to_string()))
+}
+
+pub(crate) fn encode_schema_descriptor(
+    schema: &BTreeMap<String, FieldSchema>,
+) -> Result<(Vec<u8>, ContentDigest), PortError> {
+    for key in schema.keys() {
+        authorize_field_key(key)?;
+    }
+    let bytes = encode_msgpack_bounded::<MAX_MSGPACK_DECODE_BYTES>(schema, "schema_encode")?
+        .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
+    let fingerprint = schema_fingerprint(&bytes);
+    Ok((bytes, fingerprint))
+}
+
+fn schema_fingerprint(bytes: &[u8]) -> ContentDigest {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"notarium-space-schema-v1:");
+    hasher.update(bytes);
+    ContentDigest::from_bytes(*hasher.finalize().as_bytes())
+}
+
+pub(crate) fn decode_schema_descriptor(
+    bytes: &[u8],
+    expected: &[u8],
+) -> Result<(BTreeMap<String, FieldSchema>, ContentDigest), PortError> {
+    let corrupt = || internal_not_committed("corrupt_schema", "invalid schema descriptor");
+    if bytes.len() > MAX_MSGPACK_DECODE_BYTES {
+        return Err(corrupt());
+    }
+    let fingerprint = schema_fingerprint(bytes);
+    if fingerprint.as_bytes() != expected {
+        return Err(corrupt());
+    }
+    let mut decoder = rmp_serde::Deserializer::from_read_ref(bytes);
+    // The map, field struct and type variant are the only containers in v1.
+    // Bound even ignored fields before decoding untrusted backup contents.
+    decoder.set_max_depth(4);
+    let fields =
+        BTreeMap::<String, FieldSchema>::deserialize(&mut decoder).map_err(|_| corrupt())?;
+    Ok((fields, fingerprint))
+}
+
+/// Check the exact writer encoding as well as decoding and the fingerprint.
+/// This rejects duplicate fields and trailing data in an untrusted snapshot.
+pub fn verify_schema_descriptor(bytes: &[u8], expected: &[u8]) -> Result<(), PortError> {
+    let (fields, _) = decode_schema_descriptor(bytes, expected)?;
+    let (canonical, _) = encode_schema_descriptor(&fields)?;
+    if canonical != bytes {
+        return Err(internal_not_committed(
+            "corrupt_schema",
+            "noncanonical schema descriptor",
+        ));
+    }
+    Ok(())
 }
 
 pub fn group_key_hex(group: &GroupKey) -> Result<(Vec<u8>, String), PortError> {
@@ -656,6 +710,41 @@ fn convert_yaml_scalar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_descriptor_cannot_outgrow_its_reader() {
+        use notarium_core::query::{FieldType, ScalarType};
+
+        let schema = |size| {
+            BTreeMap::from([(
+                "x".repeat(size),
+                FieldSchema {
+                    kind: FieldType::List(ScalarType::String),
+                    nullable: true,
+                },
+            )])
+        };
+        let overhead = encode_msgpack(&schema(65_536)).unwrap().len() - 65_536;
+        let largest_key = MAX_MSGPACK_DECODE_BYTES - overhead;
+        let fields = schema(largest_key);
+        let (mut bytes, digest) = encode_schema_descriptor(&fields).unwrap();
+        assert_eq!(bytes.len(), MAX_MSGPACK_DECODE_BYTES);
+        let decoded = decode_schema_descriptor(&bytes, digest.as_bytes()).unwrap();
+        assert_eq!(decoded, (fields, digest));
+        assert!(encode_schema_descriptor(&schema(largest_key + 1)).is_err());
+        bytes.push(0xc0);
+        assert!(decode_schema_descriptor(&bytes, digest.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn archive_descriptor_requires_the_complete_writer_encoding() {
+        let mut bytes = encode_msgpack(&BTreeMap::<String, FieldSchema>::new()).unwrap();
+        bytes.push(0xc0);
+        let digest = schema_fingerprint(&bytes);
+        // A prefix decoder succeeds and the checksum covers all bytes.
+        assert!(rmp_serde::from_slice::<BTreeMap<String, FieldSchema>>(&bytes).is_ok());
+        assert!(verify_schema_descriptor(&bytes, digest.as_bytes()).is_err());
+    }
 
     fn thread_revision(size: usize) -> RevisionMetadataEnvelope {
         let envelope = |title| {

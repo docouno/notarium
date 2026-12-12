@@ -1378,8 +1378,14 @@ impl crate::CanonicalStore {
                         })?,
                     };
                     let parts = if uses_s3 && part_count > 0 {
-                        load_s3_manifest_parts_tx(tx, &space_cl, &pub_cl, part_count as u32)
-                            .await?
+                        load_s3_manifest_parts_tx(
+                            tx,
+                            &space_cl,
+                            &pub_cl,
+                            part_count as u32,
+                            |part, _| part,
+                        )
+                        .await?
                     } else {
                         Vec::new()
                     };
@@ -2329,6 +2335,7 @@ impl crate::CanonicalStore {
                                 &scope_cl.space_id,
                                 &pub_id,
                                 meta.part_count,
+                                |part, _| part,
                             )
                             .await?;
                             Ok((meta, pub_id, parts))
@@ -4441,63 +4448,30 @@ pub(crate) async fn load_active_blob_meta_tx(
     })
 }
 
-async fn load_s3_manifest_parts_tx(
+async fn load_s3_manifest_parts_tx<T>(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     publication_id: &str,
     expected_part_count: u32,
-) -> Result<Vec<S3ManifestPart>, PortError> {
-    let raw_rows: Vec<(i32, i64, i64, Vec<u8>, String, i32)> = match tx {
-        BackendConn::Sqlite(conn) => {
-            let rows = sqlx::query(
-                "SELECT part_index, raw_size, compressed_size, part_blake3, physical_key, upload_confirmed
-                 FROM blob_parts
-                 WHERE space_id = ? AND publication_id = ?
-                 ORDER BY part_index ASC",
-            )
+    project: fn(S3ManifestPart, Option<String>) -> T,
+) -> Result<Vec<T>, PortError> {
+    type PartRow = (i32, i64, i64, Vec<u8>, String, i32, Option<String>);
+    const SELECT: &str = "SELECT part_index, raw_size, compressed_size, part_blake3, physical_key,
+                upload_confirmed, observed_version_id
+         FROM blob_parts WHERE space_id=$1 AND publication_id=$2 ORDER BY part_index";
+    let raw_rows: Vec<PartRow> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(SELECT)
             .bind(space_id.as_str())
             .bind(publication_id)
             .fetch_all(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("sqlite_load_s3_parts", err.to_string()))?;
-            rows.into_iter()
-                .map(|r| {
-                    (
-                        r.get::<i64, _>("part_index") as i32,
-                        r.get("raw_size"),
-                        r.get("compressed_size"),
-                        r.get("part_blake3"),
-                        r.get("physical_key"),
-                        r.get::<i64, _>("upload_confirmed") as i32,
-                    )
-                })
-                .collect()
-        }
-        BackendConn::Postgres(conn) => {
-            let rows = sqlx::query(
-                "SELECT part_index, raw_size, compressed_size, part_blake3, physical_key, upload_confirmed
-                 FROM blob_parts
-                 WHERE space_id = $1 AND publication_id = $2
-                 ORDER BY part_index ASC",
-            )
+            .map_err(|err| internal_not_committed("sqlite_load_s3_parts", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_as(SELECT)
             .bind(space_id.as_str())
             .bind(publication_id)
             .fetch_all(&mut **conn)
             .await
-            .map_err(|err| crate::runtime::pg_read_error("pg_load_s3_parts", err))?;
-            rows.into_iter()
-                .map(|r| {
-                    (
-                        r.get("part_index"),
-                        r.get("raw_size"),
-                        r.get("compressed_size"),
-                        r.get("part_blake3"),
-                        r.get("physical_key"),
-                        r.get("upload_confirmed"),
-                    )
-                })
-                .collect()
-        }
+            .map_err(|err| crate::runtime::pg_read_error("pg_load_s3_parts", err))?,
     };
 
     if raw_rows.len() != expected_part_count as usize {
@@ -4511,9 +4485,8 @@ async fn load_s3_manifest_parts_tx(
     }
 
     let mut out = Vec::with_capacity(raw_rows.len());
-    for (expected_idx, (idx, raw_sz, comp_sz, digest_bytes, key, confirmed)) in
-        raw_rows.into_iter().enumerate()
-    {
+    for (expected_idx, row) in raw_rows.into_iter().enumerate() {
+        let (idx, raw_sz, comp_sz, digest_bytes, key, confirmed, version) = row;
         if idx < 0 || idx as usize != expected_idx {
             return Err(internal_not_committed(
                 "corrupt_s3_part_sequence",
@@ -4529,13 +4502,14 @@ async fn load_s3_manifest_parts_tx(
         let arr: [u8; 32] = digest_bytes
             .try_into()
             .map_err(|_| internal_not_committed("corrupt_part_digest", "part_blake3 != 32B"))?;
-        out.push(S3ManifestPart {
+        let part = S3ManifestPart {
             part_index: idx as u32,
             raw_size: raw_sz as u64,
             compressed_size: comp_sz as u64,
             part_blake3: ContentDigest::from_bytes(arr),
             physical_key: key,
-        });
+        };
+        out.push(project(part, version));
     }
 
     Ok(out)

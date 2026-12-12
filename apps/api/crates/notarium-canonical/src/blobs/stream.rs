@@ -22,8 +22,8 @@ use crate::{
 };
 
 use super::{
-    BlobBackendDriver, S3_MAX_RAW_CHUNK_BYTES, S3ManifestPart, TerminalMarkerMeta,
-    load_s3_manifest_parts_tx, local::LocalBlobOpenOutcome, s3::S3RawRequest,
+    BlobBackendDriver, S3_MAX_RAW_CHUNK_BYTES, TerminalMarkerMeta, load_s3_manifest_parts_tx,
+    local::LocalBlobOpenOutcome, s3::S3RawRequest,
 };
 
 const COPY_BUFFER: usize = 64 * 1024;
@@ -75,14 +75,14 @@ impl CanonicalStore {
                         if part_count as u64 != raw.div_ceil(S3_MAX_RAW_CHUNK_BYTES as u64).max(1) {
                             return Err(invalid_digest());
                         }
-                        let parts = load_s3_manifest_parts_tx(
+                        load_s3_manifest_parts_tx(
                             tx,
                             &owner.space_id,
                             &publication,
                             part_count,
+                            |part, version| (part, version),
                         )
-                        .await?;
-                        attach_versions(tx, &owner, &publication, parts).await?
+                        .await?
                     } else {
                         Vec::new()
                     };
@@ -243,30 +243,6 @@ async fn held_publication(
         u64::try_from(compressed).map_err(|_| invalid_digest())?,
         u32::try_from(count).map_err(|_| invalid_digest())?,
     ))
-}
-
-async fn attach_versions(
-    tx: &mut BackendConn<'_>,
-    scope: &HistoryScope,
-    publication: &str,
-    parts: Vec<S3ManifestPart>,
-) -> Result<Vec<(S3ManifestPart, Option<String>)>, PortError> {
-    let BackendConn::Postgres(conn) = tx else {
-        return Err(invalid_digest());
-    };
-    let versions: Vec<Option<String>> = sqlx::query_scalar(
-        "SELECT observed_version_id FROM blob_parts
-         WHERE space_id=$1 AND publication_id=$2 ORDER BY part_index",
-    )
-    .bind(scope.space_id.as_str())
-    .bind(publication)
-    .fetch_all(&mut **conn)
-    .await
-    .map_err(|err| crate::runtime::pg_read_error("held_cas_parts", err))?;
-    if parts.len() != versions.len() {
-        return Err(invalid_digest());
-    }
-    Ok(parts.into_iter().zip(versions).collect())
 }
 
 fn send_frame(

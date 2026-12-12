@@ -11,8 +11,8 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{ArtifactId, FolderId},
     ports::{
-        Cancellation, Committed, ContentJob, ContentJobKind, ContentJobPort, Mutation, PageLimit,
-        PortFuture, SpaceContext,
+        Cancellation, Committed, ContentJob, ContentJobKind, Mutation, PageLimit, PortFuture,
+        RevocationLease, SpaceContext,
     },
 };
 use tokio::{
@@ -78,13 +78,22 @@ impl ArchiveJobs {
     }
 
     pub async fn sweep_maintenance(&self, shutdown: &Cancellation) -> Result<(), PortError> {
+        // Every stage observes shutdown before new work. Run the independent
+        // stages in order even on failure, reporting the first error.
         let artifacts = self.artifacts.clone();
         let cancel = shutdown.clone();
-        tokio::task::spawn_blocking(move || artifacts.reap_scratch(&cancel))
+        let scratch = tokio::task::spawn_blocking(move || artifacts.reap_scratch(&cancel))
             .await
-            .map_err(|err| {
-                codec::internal_not_committed("reap_archive_scratch", err.to_string())
-            })??;
+            .map_err(|err| codec::internal_not_committed("reap_archive_scratch", err.to_string()))
+            .flatten();
+        scratch
+            .and(self.reap_holds(shutdown).await)
+            .and(self.reap_exports(shutdown).await)
+            .and(self.reap_uploads(shutdown).await)
+            .and(self.sweep_spaces(shutdown).await)
+    }
+
+    async fn reap_holds(&self, shutdown: &Cancellation) -> Result<(), PortError> {
         let mut hold = String::new();
         while let Some(after) = self
             .store
@@ -93,6 +102,10 @@ impl ArchiveJobs {
         {
             hold = after;
         }
+        Ok(())
+    }
+
+    async fn reap_exports(&self, shutdown: &Cancellation) -> Result<(), PortError> {
         let mut cleanup_error = None;
         let mut after = None;
         loop {
@@ -105,7 +118,7 @@ impl ArchiveJobs {
                 )
                 .await?;
             if expired.is_empty() {
-                break;
+                return cleanup_error.map_or(Ok(()), Err);
             }
             for (cursor, descriptor) in expired {
                 after = Some(cursor);
@@ -118,10 +131,14 @@ impl ArchiveJobs {
                         .await
                 };
                 if let Err(err) = cleanup.await {
-                    cleanup_error = Some(err);
+                    cleanup_error.get_or_insert(err);
                 }
             }
         }
+    }
+
+    async fn reap_uploads(&self, shutdown: &Cancellation) -> Result<(), PortError> {
+        let mut cleanup_error = None;
         let mut after = None;
         loop {
             let page = self
@@ -140,14 +157,18 @@ impl ArchiveJobs {
                         .await
                 };
                 if let Err(err) = cleanup.await {
-                    cleanup_error = Some(err);
+                    cleanup_error.get_or_insert(err);
                 }
             }
             let Some(next) = page.next else {
-                break;
+                return cleanup_error.map_or(Ok(()), Err);
             };
             after = Some(next);
         }
+    }
+
+    async fn sweep_spaces(&self, shutdown: &Cancellation) -> Result<(), PortError> {
+        let mut cleanup_error = None;
         let mut after = None;
         loop {
             let scopes = self
@@ -177,7 +198,7 @@ impl ArchiveJobs {
                             )
                             .await?;
                         if let Some(error) = page.failure {
-                            cleanup_error = Some(error);
+                            cleanup_error.get_or_insert(error);
                         }
                         next = page.next;
                         if next.is_none() {
@@ -186,7 +207,7 @@ impl ArchiveJobs {
                     }
                 };
                 if let Err(err) = sweep.await {
-                    cleanup_error = Some(err);
+                    cleanup_error.get_or_insert(err);
                 }
             }
         }
@@ -199,8 +220,8 @@ impl ArchiveJobs {
         ctx: SpaceContext,
         input: impl AsyncRead + Unpin,
     ) -> Result<ArtifactId, PortError> {
-        let request = RequestDeadline::new(ctx.budget.clone())?;
-        let ctx = self.fresh_writer(&ctx, &request).await?;
+        let request = Self::archive_request(&ctx)?;
+        let (mut ctx, registration) = self.fresh_writer(&ctx, &request).await?;
         let _upload = self
             .source_uploads
             .try_acquire()
@@ -214,7 +235,9 @@ impl ArchiveJobs {
                 |id, bytes| {
                     let mut ctx = ctx.clone();
                     let request = &request;
+                    let registration = &registration;
                     async move {
+                        registration.check()?;
                         ctx.budget = request.remaining()?;
                         self.store
                             .reserve_archive_source_upload(
@@ -228,10 +251,11 @@ impl ArchiveJobs {
                 },
             ))
             .await?;
-        let ctx = self.fresh_writer(&ctx, &request).await?;
+        registration.check()?;
+        ctx.budget = request.remaining()?;
         let id = artifact.id.clone();
         self.store
-            .finish_archive_source_upload(&ctx, artifact)
+            .finish_archive_source_upload(&ctx, artifact, registration)
             .await?;
         Ok(id)
     }
@@ -241,40 +265,49 @@ impl ArchiveJobs {
         ctx: SpaceContext,
         request: Mutation<ContentJobKind>,
     ) -> Result<Committed<ContentJob>, PortError> {
-        let deadline = RequestDeadline::new(ctx.budget.clone())?;
-        let verified = self.fresh_writer(&ctx, &deadline).await?;
-        match &request.input {
-            ContentJobKind::Import { .. } => {
-                self.store
-                    .create_archive_import_job(verified, request)
-                    .await
-            }
-            ContentJobKind::Export { .. } | ContentJobKind::ExportSpace { .. } => {
-                self.store.create_job(verified, request).await
-            }
-            _ => Err(invalid(ValidationReason::InvalidAuthority)),
+        let deadline = Self::archive_request(&ctx)?;
+        let (mut verified, registration) = self.fresh_writer(&ctx, &deadline).await?;
+        // A revocation cancels the registration's child token. Keep waiting
+        // for the writer's rollback unless the caller itself stops waiting.
+        verified.budget.cancellation = ctx.budget.cancellation;
+        self.store
+            .create_archive_job(verified, request, registration)
+            .await
+    }
+
+    fn archive_request(ctx: &SpaceContext) -> Result<RequestDeadline, PortError> {
+        // A confirmed step or an existing effect guard admits a specific
+        // operation. A new archive request cannot inherit that admission.
+        if ctx.confirmed_chat_step().is_some() || ctx.canonical_effect().is_some() {
+            return Err(invalid(ValidationReason::InvalidAuthority));
         }
+        let mut budget = ctx.budget.clone();
+        budget.cancellation = budget.cancellation.child();
+        RequestDeadline::new(budget)
     }
 
     async fn fresh_writer(
         &self,
         ctx: &SpaceContext,
         deadline: &RequestDeadline,
-    ) -> Result<SpaceContext, PortError> {
+    ) -> Result<(SpaceContext, Box<dyn RevocationLease>), PortError> {
         let delegation = JobDelegation::capture(ctx.auth(), ctx.scope())
             .ok_or_else(|| invalid(ValidationReason::InvalidAuthority))?;
-        let mut verified = self
+        let (current, registration) = self
             .control
-            .refresh_archive_job(deadline.remaining()?, &delegation)
+            .register_archive_job(deadline.remaining()?, &delegation)
             .await?;
+        // Keep the original branch's live taint through the writer handoff.
+        let auth = ctx.auth().intersect_current(current.auth())?;
         let space = self
             .store
-            .read_space_with_budget(&verified.scope().space_id, &deadline.remaining()?)
+            .read_space_with_budget(&ctx.scope().space_id, &deadline.remaining()?)
             .await?;
-        space.scope.check(verified.scope())?;
-        verified.auth().authorize_job_write(&space.space, None)?;
-        verified.budget = deadline.remaining()?;
-        Ok(verified)
+        space.scope.check(ctx.scope())?;
+        registration.check()?;
+        auth.authorize_job_write(&space.space, None)?;
+        let verified = SpaceContext::new(auth, space.scope, deadline.remaining()?)?;
+        Ok((verified, registration))
     }
 
     pub(crate) async fn seal_attempt(
@@ -442,14 +475,14 @@ impl ArchiveJobs {
         mut applied: u64,
         plan: &PinnedImportPlan,
     ) -> Result<(), PortError> {
-        let group_limit = self
-            .store
-            .import_write_group_limit()
-            .min(if self.artifacts.is_cloud() {
-                CLOUD_IMPORT_GROUP_LIMIT
-            } else {
-                LOCAL_IMPORT_GROUP_LIMIT
-            });
+        let mut group_limit =
+            self.store
+                .import_write_group_limit()
+                .min(if self.artifacts.is_cloud() {
+                    CLOUD_IMPORT_GROUP_LIMIT
+                } else {
+                    LOCAL_IMPORT_GROUP_LIMIT
+                });
         while applied < plan.entries {
             let batch = job
                 .blocking({
@@ -478,8 +511,10 @@ impl ArchiveJobs {
                     let mut notes = notes.into_iter();
                     while notes.len() > 0 {
                         let ctx = job.authorize().await?;
-                        let group = notes.by_ref().take(group_limit).collect();
-                        let outcomes = self
+                        let size = notes.len().min(group_limit);
+                        let last = applied + size as u64;
+                        let group = notes.by_ref().take(size).collect();
+                        let result = self
                             .store
                             .apply_import_notes(
                                 ctx,
@@ -488,12 +523,32 @@ impl ArchiveJobs {
                                 group,
                                 job.commit_authority(),
                             )
-                            .await?;
-                        for outcome in outcomes {
-                            outcome?;
-                            applied += 1;
+                            .await
+                            .and_then(|outcomes| {
+                                for outcome in outcomes {
+                                    outcome?;
+                                    applied += 1;
+                                    job.report_progress(applied, Some(plan.entries));
+                                }
+                                Ok(())
+                            });
+                        if matches!(result, Err(PortError::DeadlineExceeded(_))) && size > 1 {
+                            // Preparation shares a deadline across the group. The
+                            // writer may already have committed a byte-limited prefix.
+                            // Resume from the pinned plan, halving down to one item.
+                            let ctx = job.authorize().await?;
+                            let progress = self.store.import_progress(&ctx, job.claim()).await?;
+                            if progress.plan.as_ref() != Some(plan)
+                                || !(applied..=last).contains(&progress.applied)
+                            {
+                                return Err(invalid(ValidationReason::InvalidState));
+                            }
+                            applied = progress.applied;
                             job.report_progress(applied, Some(plan.entries));
+                            group_limit = size / 2;
+                            break;
                         }
+                        result?;
                         tokio::task::yield_now().await;
                     }
                 }

@@ -152,6 +152,45 @@ fn foreign_owner(bytes: &[u8]) -> Vec<u8> {
     change_note_metadata(bytes, |note| note.note_id = NoteId::from_bytes([0x95; 16]))
 }
 
+// Exercise the actual writer, including a superseded descriptor and a
+// current schema whose Absent observations alone exceed 131,072 nodes.
+async fn install_schemas(store: &CanonicalStore, ctx: &SpaceContext) -> NoteId {
+    use notarium_canonical::UpdateSpaceSchema;
+    use notarium_core::query::{FieldSchema, FieldType};
+    let mut previous = None;
+    let wide = NoteId::from_bytes([0x97; 16]);
+    for (note, name, count) in [
+        (NoteId::from_bytes([0x96; 16]), "initial-schema", 1),
+        (wide.clone(), "wide-schema", 65_536),
+    ] {
+        let schema = (0..count)
+            .map(|i| {
+                (
+                    format!("k{i:05}"),
+                    FieldSchema {
+                        kind: FieldType::Map,
+                        nullable: true,
+                    },
+                )
+            })
+            .collect();
+        let update = UpdateSpaceSchema {
+            schema_note: note,
+            parent: None,
+            slug: name.into(),
+            carrier: format!("# {name}\n"),
+            schema,
+            expected_schema_revision: previous,
+        };
+        let committed = store
+            .update_space_schema(ctx.clone(), mutation(ctx, update))
+            .await
+            .unwrap();
+        previous = Some(committed.value.schema_revision);
+    }
+    wide
+}
+
 pub(super) async fn round_trip(
     store: &CanonicalStore,
     control: &ControlBackup,
@@ -162,9 +201,14 @@ pub(super) async fn round_trip(
 ) {
     let history = AbilityHistory::create(store, scope, owner).await;
     history.check(store, scope, owner).await;
+    let schema = Box::pin(install_schemas(store, &auth(scope, owner))).await;
     let path = scratch.join("ability-history.zip");
     Box::pin(capture_verified_archive(store, control, &path, &target)).await;
     Box::pin(reject_corrupt_skills(&history, &path, scratch, &target)).await;
+    Box::pin(revision_integrity::reject_corrupt_schemas(
+        &path, scratch, &target,
+    ))
+    .await;
     let (options, _) = backup_parameters(&target);
     let restored = run_restore(
         authority(ServicePurpose::Restore),
@@ -179,6 +223,24 @@ pub(super) async fn round_trip(
     let rotated = &restored.histories[0].scope;
     assert_ne!(rotated.incarnation, scope.incarnation);
     history.check(&cold, rotated, owner).await;
+    let snapshot = cold
+        .get_note(
+            auth(rotated, owner),
+            GetNote {
+                note: schema,
+                revision: None,
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(snapshot.fields.len(), 65_536);
+    assert!(
+        snapshot
+            .fields
+            .values()
+            .all(|field| matches!(field, notarium_core::query::FieldObservation::Absent))
+    );
     runtime.shutdown().await.unwrap();
 }
 

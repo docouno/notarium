@@ -5,10 +5,10 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{ArtifactId, ContentDigest, HistoryIncarnation, PrincipalId},
     model::HistoryScope,
-    ports::{CallBudget, ContentJobKind, SpaceContext},
+    ports::{AuthorityGuard, CallBudget, ContentJobKind, RevocationLease, SpaceContext},
 };
 
-use super::archive_import::{ArchiveObject, ArchiveObjectKind};
+use super::archive_import::{ArchiveAdmission, ArchiveObject, ArchiveObjectKind};
 use super::{ArchiveCleanupCursor, job_clock_ms, lock_peer_space, require_active_job_lease_tx};
 use crate::{
     CanonicalStore, ClaimedContentJob,
@@ -86,6 +86,7 @@ impl CanonicalStore {
         &self,
         ctx: &SpaceContext,
         object: ArchiveObject,
+        registration: Box<dyn RevocationLease>,
     ) -> Result<(), PortError> {
         let scope = ctx.scope().clone();
         object.scope.check(&scope)?;
@@ -101,7 +102,9 @@ impl CanonicalStore {
         let auth = ctx.auth().clone();
         let inner = self.inner.clone();
         let deadline = CommandDeadline::start(&ctx.budget, "finish_archive_source");
-        self.with_standalone_command(scope.space_id.clone(), Some((&ctx.budget, deadline)), Ok, move |tx| {
+        let admission = ArchiveAdmission::new(registration, ctx, deadline);
+        let guard = AuthorityGuard::new(ctx.budget.cancellation.clone(), None, admission.clone());
+        self.with_guarded_standalone_command(scope.space_id.clone(), None, Some((&ctx.budget, deadline)), Some(guard), Ok, move |tx, _| {
             Box::pin(async move {
                 let space = lock_peer_space(tx, &inner, &scope).await?;
                 super::authorize_job_write_on_space(&auth, &space.space, None)?;
@@ -118,7 +121,10 @@ impl CanonicalStore {
                         .map(|result| result.rows_affected()) };
                 }
                 let changed = match tx { BackendConn::Sqlite(conn) => finish!(conn), BackendConn::Postgres(conn) => finish!(conn) }.map_err(sql_error)?;
-                if changed == 1 { Ok(()) } else { Err(invalid(ValidationReason::InvalidAuthority)) }
+                if changed != 1 {
+                    return Err(invalid(ValidationReason::InvalidAuthority));
+                }
+                admission.settle(tx).await
             })
         }).await
     }

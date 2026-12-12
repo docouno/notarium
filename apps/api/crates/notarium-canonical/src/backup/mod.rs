@@ -4125,6 +4125,41 @@ async fn reconcile_pg_hold(
     delete_backup_hold_rows(store, &mut owner, id, generation, None).await
 }
 
+// Keep the export lookup indexable under the SQLite writer lock and in
+// PostgreSQL generic plans. Only installation backups enumerate all Spaces.
+async fn load_hold_spaces(
+    tx: &mut BackendConn<'_>,
+    scope: Option<&HistoryScope>,
+) -> Result<Vec<(String, Vec<u8>, i64)>, PortError> {
+    const ALL: &str = "SELECT space_id, history_incarnation, last_seq
+                       FROM spaces ORDER BY space_id LIMIT $1";
+    const PG_ALL: &str = "SELECT space_id, history_incarnation, last_seq
+                          FROM spaces ORDER BY space_id LIMIT $1 FOR UPDATE";
+    let limit = MAX_BACKUP_SPACES as i64 + 1;
+    match tx {
+        BackendConn::Sqlite(conn) => {
+            let query = match scope {
+                Some(scope) => {
+                    sqlx::query_as(include_str!("hold_space.sql")).bind(scope.space_id.as_str())
+                }
+                None => sqlx::query_as(ALL).bind(limit),
+            };
+            query.fetch_all(&mut **conn).await
+        }
+        BackendConn::Postgres(conn) => {
+            let query = match scope {
+                Some(scope) => {
+                    sqlx::query_as(concat!(include_str!("hold_space.sql"), " FOR UPDATE"))
+                        .bind(scope.space_id.as_str())
+                }
+                None => sqlx::query_as(PG_ALL).bind(limit),
+            };
+            query.fetch_all(&mut **conn).await
+        }
+    }
+    .map_err(|err| internal_not_committed("backup_hold_spaces", err.to_string()))
+}
+
 async fn acquire_durable_backup_holds(
     store: &CanonicalStore,
     owner: &mut HoldOwnership,
@@ -4159,58 +4194,7 @@ async fn acquire_durable_backup_holds(
                 }
                 .map_err(|err| internal_not_committed("replace_abandoned_backup_hold", err.to_string()))?;
                 budget.check()?;
-                let spaces: Vec<(String, Vec<u8>, i64)> = match tx {
-                    BackendConn::Sqlite(conn) => {
-                        let rows = sqlx::query(
-                            "SELECT space_id, history_incarnation, last_seq
-                             FROM spaces
-                             WHERE CAST($1 AS TEXT) IS NULL OR space_id = $1
-                             ORDER BY space_id ASC LIMIT $2",
-                        )
-                        .bind(scope.as_ref().map(|scope| scope.space_id.as_str()))
-                        .bind(MAX_BACKUP_SPACES as i64 + 1)
-                        .fetch_all(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_hold_scan_spaces", err.to_string())
-                        })?;
-                        rows.into_iter()
-                            .map(|r| {
-                                (
-                                    r.get("space_id"),
-                                    r.get("history_incarnation"),
-                                    r.get("last_seq"),
-                                )
-                            })
-                            .collect()
-                    }
-                    BackendConn::Postgres(conn) => {
-                        let rows = sqlx::query(
-                            "SELECT space_id, history_incarnation, last_seq
-                             FROM spaces
-                             WHERE CAST($1 AS TEXT) IS NULL OR space_id = $1
-                             ORDER BY space_id ASC LIMIT $2
-                             FOR UPDATE",
-                        )
-                        .bind(scope.as_ref().map(|scope| scope.space_id.as_str()))
-                        .bind(MAX_BACKUP_SPACES as i64 + 1)
-                        .fetch_all(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("pg_hold_scan_spaces", err.to_string())
-                        })?;
-                        rows.into_iter()
-                            .map(|r| {
-                                (
-                                    r.get("space_id"),
-                                    r.get("history_incarnation"),
-                                    r.get("last_seq"),
-                                )
-                            })
-                            .collect()
-                    }
-                };
-
+                let spaces = load_hold_spaces(tx, scope.as_ref()).await?;
                 if spaces.len() > MAX_BACKUP_SPACES {
                     return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
                 }

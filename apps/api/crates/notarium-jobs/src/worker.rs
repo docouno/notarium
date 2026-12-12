@@ -326,16 +326,8 @@ impl ArchiveRunner {
         claim: ClaimedContentJob,
         shutdown: &Cancellation,
     ) {
-        let cancellation = Cancellation::default();
+        let cancellation = shutdown.child();
         let _stop_on_drop = StopOnDrop(cancellation.clone());
-        let child = cancellation.clone();
-        let shutdown = shutdown.clone();
-        let relay = tokio::spawn(async move {
-            tokio::select! {
-                () = shutdown.cancelled() => child.cancel(),
-                () = child.cancelled() => {}
-            }
-        });
         let result = self.admit_and_execute(&scope, &claim, &cancellation).await;
         if let Err(err) = result
             && terminal_failure(&err)
@@ -346,8 +338,6 @@ impl ArchiveRunner {
                 .fail_unadmitted_archive_job(&budget, &scope, &claim, failure_digest(&err))
                 .await;
         }
-        cancellation.cancel();
-        let _ = relay.await;
     }
 
     async fn admit_and_execute(
@@ -375,43 +365,47 @@ impl ArchiveRunner {
             blocking: self.blocking.clone(),
             progress: Mutex::new((claim.job.completed_units, claim.job.total_units)),
         };
-        let mut work = self.operation.execute(&execution);
-        let mut heartbeat = tokio::time::interval_at(
-            Instant::now() + self.config.heartbeat,
-            self.config.heartbeat,
-        );
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let outcome = loop {
-            tokio::select! {
-                biased;
-                () = cancellation.cancelled() => {
-                    let _ = work.await;
-                    return Err(cancelled());
+        // Staging may hold the Space row needed by a renewal. Keep polling both
+        // futures and settle any in-flight renewal before publishing the result.
+        let stop_renewals = cancellation.child();
+        let work = async {
+            let result = self.operation.execute(&execution).await;
+            stop_renewals.cancel();
+            result
+        };
+        let renewals = async {
+            let mut heartbeat = tokio::time::interval_at(
+                Instant::now() + self.config.heartbeat,
+                self.config.heartbeat,
+            );
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stop_renewals.cancelled() => break Ok(()),
+                    _ = heartbeat.tick() => {}
                 }
-                result = &mut work => {
-                    execution.authorize().await?;
-                    match result {
-                        Ok(outcome) => break outcome,
-                        Err(err) if terminal_failure(&err) => {
-                            let (completed_units, total_units) =
-                                *execution.progress.lock().unwrap_or_else(|e| e.into_inner());
-                            break JobCompletionOutcome::Failed {
-                                completed_units,
-                                total_units,
-                                error_ref: failure_digest(&err),
-                            };
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-                _ = heartbeat.tick() => {
-                    if let Err(err) = self.heartbeat(&execution).await {
-                        cancellation.cancel();
-                        let _ = work.await;
-                        return Err(err);
-                    }
+                if let Err(err) = self.heartbeat(&execution).await {
+                    cancellation.cancel();
+                    break Err(err);
                 }
             }
+        };
+        let (result, renewed) = tokio::join!(work, renewals);
+        renewed?;
+        execution.authorize().await?;
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) if terminal_failure(&err) => {
+                let (completed_units, total_units) =
+                    *execution.progress.lock().unwrap_or_else(|e| e.into_inner());
+                JobCompletionOutcome::Failed {
+                    completed_units,
+                    total_units,
+                    error_ref: failure_digest(&err),
+                }
+            }
+            Err(err) => return Err(err),
         };
         self.store
             .complete_archive_job(

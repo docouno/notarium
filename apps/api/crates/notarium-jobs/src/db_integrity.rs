@@ -537,7 +537,8 @@ fn check_sqlite_collab_lineage(db: &Connection) -> Result<(), PortError> {
     let bad: bool = db
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM collab_sessions c JOIN spaces s ON s.space_id=c.space_id
-               WHERE c.updated_seq>s.last_seq OR (c.room_state<>'closed' AND NOT EXISTS(
+               WHERE c.updated_seq>s.last_seq OR (c.room_state='fenced' AND c.owner_id IS NOT NULL)
+                 OR (c.room_state<>'closed' AND NOT EXISTS(
                  SELECT 1 FROM note_heads h WHERE h.space_id=c.space_id AND h.note_id=c.note_id
                    AND h.head_rev_id=c.carrier_rev_id AND h.doc_class='user-doc' AND h.lifecycle_state<>'purged')))
              OR EXISTS (SELECT 1 FROM collab_update_log w JOIN collab_sessions c
@@ -556,32 +557,34 @@ fn check_sqlite_collab_lineage(db: &Connection) -> Result<(), PortError> {
     Ok(())
 }
 
-pub(crate) fn check_sqlite_blob_owners(
-    db: &Connection,
-    cancellation: &Cancellation,
-) -> Result<(), PortError> {
-    const OWNERS: &str = "
-        SELECT space_id,'note_revision' AS kind,entity_key AS owner,rev_id AS rev,'carrier' AS resource,content_blake3 AS digest
+// Pending inputs retain the enqueue sequence instead of the event revision.
+// Check them separately so every immutable revision uses the full reference
+// primary key even when thousands of versions share one owner and digest.
+const MISSING_BLOB_REFERENCE_SQL: &str = "
+    WITH owners(space_id,kind,owner,rev,resource,digest) AS NOT MATERIALIZED (
+        SELECT space_id,'note_revision',entity_key,rev_id,'carrier',content_blake3
           FROM revisions WHERE entity_type='note' AND content_blake3 IS NOT NULL
         UNION ALL
         SELECT space_id,'chat_entry',thread_id||':'||entry_seq,revision_id,'body',payload_blake3
           FROM chat_entries WHERE payload_blake3 IS NOT NULL
-        UNION ALL
-        SELECT space_id,'chat_pending_input',thread_id||':'||input_id,CAST(enqueued_seq AS TEXT),'body',payload_blake3
-          FROM chat_pending_inputs WHERE status='pending' AND payload_blake3 IS NOT NULL";
-    let owners = format!(
-        "WITH owners AS ({OWNERS})
-         SELECT EXISTS(SELECT 1 FROM owners o WHERE NOT EXISTS (
-           SELECT 1 FROM blob_references r WHERE r.space_id=o.space_id AND r.owner_kind=o.kind
-             AND r.owner_id=o.owner AND r.resource_key=o.resource AND r.content_blake3=o.digest
-             AND CASE WHEN o.kind='chat_pending_input' THEN CAST(r.created_seq AS TEXT) ELSE r.owner_rev_id END=o.rev
-         ))"
-    );
-    // Inlining the trusted CTE keeps verification on the database's indexes
-    // instead of materializing all retained revisions in a temp table.
-    let owners = owners.replacen("owners AS (", "owners AS NOT MATERIALIZED (", 1);
+    )
+    SELECT EXISTS(SELECT 1 FROM owners o WHERE NOT EXISTS (
+        SELECT 1 FROM blob_references r WHERE r.space_id=o.space_id AND r.owner_kind=o.kind
+          AND r.owner_rev_id=o.rev AND r.owner_id=o.owner AND r.resource_key=o.resource
+          AND r.content_blake3=o.digest
+    )) OR EXISTS(SELECT 1 FROM chat_pending_inputs p
+        WHERE p.status='pending' AND p.payload_blake3 IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM blob_references r WHERE r.space_id=p.space_id AND r.owner_kind='chat_pending_input'
+            AND r.owner_id=p.thread_id||':'||p.input_id AND r.resource_key='body'
+            AND r.created_seq=p.enqueued_seq AND r.content_blake3=p.payload_blake3
+    ))";
+
+pub(crate) fn check_sqlite_blob_owners(
+    db: &Connection,
+    cancellation: &Cancellation,
+) -> Result<(), PortError> {
     let bad: bool = db
-        .query_row(&owners, [], |row| row.get(0))
+        .query_row(MISSING_BLOB_REFERENCE_SQL, [], |row| row.get(0))
         .map_err(sql_error)?;
     if bad || db.query_row(
         "SELECT EXISTS(SELECT 1 FROM note_heads h WHERE h.content_blake3 IS NOT NULL
@@ -989,9 +992,13 @@ impl Partition<'_> {
                     Text(rev),
                     hash,
                     Text(state),
+                    owner,
                     ..,
                 ],
             ) => {
+                if state == "fenced" && !matches!(owner, Null) {
+                    return Err(invalid(ValidationReason::InvalidArchive));
+                }
                 if state != "closed" {
                     self.domain_key("room_carrier", &[space, note, rev], &[], REQUIRED);
                 }
@@ -1420,6 +1427,49 @@ fn canonical_scalar(value: &PostgresSpoolValue, digest: &mut blake3::Hasher) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_reference_checks_scale_with_retained_revisions() {
+        let db = trusted(true).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<2000)
+             INSERT INTO revisions
+               (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
+                content_blake3,metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
+             SELECT 's',zeroblob(16),'r'||i,'note','n',i,i,zeroblob(32),x'00','actor',0,0 FROM seq;
+             INSERT INTO blob_references
+             SELECT space_id,'note_revision',entity_key,rev_id,'carrier',content_blake3,'pub',space_seq
+             FROM revisions;
+             INSERT INTO chat_entries
+               (space_id,thread_id,entry_seq,revision_id,kind,author_id,payload_blake3,
+                referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,created_space_seq)
+             VALUES ('s','t',1,'message','human','actor',zeroblob(32),'[]',0,1,0,2001);
+             INSERT INTO chat_pending_inputs
+               (space_id,thread_id,input_id,ordinal,author_id,payload_blake3,queued_base_leaf_seq,
+                in_flight_run_id,mentions_agent,status,enqueued_seq)
+             VALUES ('s','t','input',1,'actor',zeroblob(32),1,'run',0,'pending',2002);
+             INSERT INTO blob_references VALUES
+               ('s','chat_entry','t:1','message','body',zeroblob(32),'pub',2001),
+               ('s','chat_pending_input','t:input','event','body',zeroblob(32),'pub',2002);",
+        )
+        .unwrap();
+        let mut query = db.prepare(MISSING_BLOB_REFERENCE_SQL).unwrap();
+        assert!(!query.query_row([], |row| row.get::<_, bool>(0)).unwrap());
+        let steps = query.get_status(rusqlite::StatementStatus::VmStep);
+        assert!(steps < 200_000, "reference check used {steps} VM steps");
+        for change in [
+            "UPDATE blob_references SET created_seq=2001 WHERE owner_kind='chat_pending_input'",
+            "UPDATE blob_references SET owner_rev_id='other' WHERE owner_kind='chat_entry'",
+            "DELETE FROM blob_references WHERE owner_rev_id='r1000'",
+        ] {
+            db.execute_batch("SAVEPOINT change_reference").unwrap();
+            assert_eq!(db.execute(change, []).unwrap(), 1);
+            assert!(query.query_row([], |row| row.get::<_, bool>(0)).unwrap());
+            db.execute_batch("ROLLBACK TO change_reference; RELEASE change_reference")
+                .unwrap();
+        }
+    }
 
     #[test]
     fn note_carriers_require_content_unless_purged() {

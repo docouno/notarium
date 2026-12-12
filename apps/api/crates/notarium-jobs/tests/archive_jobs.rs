@@ -1051,7 +1051,27 @@ async fn exercise_local_archive_worker(entries: usize) {
         [input.as_str()],
     )
     .unwrap();
-    jobs.sweep_maintenance(&stop).await.unwrap();
+    // An unreadable export must surface an error without starving upload
+    // cleanup. Restoring its descriptor allows the next sweep to retire it.
+    let descriptor: Vec<u8> = db
+        .query_row(
+            "SELECT object_msgpack FROM archive_artifacts WHERE artifact_id=?1",
+            [id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let replace = |bytes: &[u8]| {
+        assert_eq!(
+            db.execute(
+                "UPDATE archive_artifacts SET object_msgpack=?1 WHERE artifact_id=?2",
+                (bytes, id.as_str()),
+            )
+            .unwrap(),
+            1
+        );
+    };
+    replace(&[0xc1]);
+    jobs.sweep_maintenance(&stop).await.unwrap_err();
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM archive_uploads WHERE artifact_id=?1",
@@ -1061,6 +1081,8 @@ async fn exercise_local_archive_worker(entries: usize) {
         .unwrap(),
         0,
     );
+    replace(&descriptor);
+    jobs.sweep_maintenance(&stop).await.unwrap();
     assert_eq!(
         jobs.enqueue(ctx.clone(), command).await.unwrap().value.id,
         accepted.id
@@ -1320,6 +1342,10 @@ async fn import_documents(
     (input, command, accepted)
 }
 
+fn exported_title() -> String {
+    format!("{}💬\n{}", "x".repeat(80_000), "\u{1}\"\\".repeat(16_384))
+}
+
 fn check_export_contents(
     bytes: Vec<u8>,
     thread: &ChatThreadId,
@@ -1359,6 +1385,11 @@ fn check_export_contents(
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(rows.len(), 8);
+        assert_eq!(rows[0]["type"], "thread");
+        assert_eq!(rows[0]["version"], 1);
+        assert_eq!(rows[0]["header"]["thread"], thread.as_str());
+        assert!(rows[0]["header"]["title"] == exported_title());
+        assert!(chat.starts_with(&serde_json::to_string(&rows[0]).unwrap()));
         assert_eq!(rows[1]["body"], retained_body);
         assert_eq!(rows[2]["parent_seq"], rows[1]["entry_seq"]);
         assert_eq!(rows[2]["kind"], "redacted");
@@ -2000,7 +2031,7 @@ async fn seed_archive_sections(
                     kind: ChatThreadKind::Personal,
                     owner,
                     project_folder: None,
-                    title: "Exported conversation".into(),
+                    title: exported_title(),
                 },
             ),
         )

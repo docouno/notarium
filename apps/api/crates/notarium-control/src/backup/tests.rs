@@ -140,6 +140,63 @@ async fn temporary_spool_outlives_its_worker_and_is_reclaimed_by_the_last_reader
     }
 }
 
+fn receipt_publication_recovery(data: &DataRoot, saved: &BackupSpool) {
+    let backup = BackupId::from_bytes([79; 16]);
+    let mut receipt = saved.clone();
+    let open = || artifacts::Artifacts::open(data, || Ok(())).unwrap();
+    receipt.artifact = ArtifactId::from_bytes([81; 16]);
+    let mut owner = open();
+    let partial = owner.begin(&receipt.artifact, &backup).unwrap();
+    let payload = partial.with_extension("data");
+    let interrupted = partial.with_extension("ready.tmp");
+    fs::rename(&partial, &payload).unwrap();
+    let bytes = serde_json::to_vec(&receipt).unwrap();
+    fs::write(&interrupted, &bytes[..bytes.len() - 1]).unwrap();
+    drop(owner);
+    // A corrupt public receipt must stop cleanup even with a pending marker.
+    let corrupt = partial.with_extension("ready");
+    fs::write(&corrupt, b"{").unwrap();
+    assert!(artifacts::Artifacts::open(data, || Ok(())).is_err());
+    assert_eq!(fs::read(&corrupt).unwrap(), b"{");
+    assert!(payload.exists() && interrupted.exists());
+    fs::remove_file(corrupt).unwrap();
+    drop(open());
+    assert!(!payload.exists());
+    assert!(!interrupted.exists());
+    assert!(!partial.with_extension("pending").exists());
+
+    // Both names survive if the process exits after linking the synced receipt.
+    receipt.artifact = ArtifactId::from_bytes([82; 16]);
+    let mut owner = open();
+    let partial = owner.begin(&receipt.artifact, &backup).unwrap();
+    let pending = partial.with_extension("pending");
+    let staged = partial.with_extension("ready.tmp");
+    let ready = partial.with_extension("ready");
+    let original = partial.with_file_name(format!("{}.data", saved.artifact));
+    fs::copy(original, partial.with_extension("data")).unwrap();
+    fs::remove_file(&partial).unwrap();
+    fs::write(&staged, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    fs::hard_link(&staged, &ready).unwrap();
+    drop(owner);
+    drop(open());
+    assert!(!staged.exists() && !pending.exists());
+    artifacts::open_completed(data, &receipt.artifact, || Ok(())).unwrap();
+
+    // A name can collide even after preflight. Neither publication nor abort
+    // may replace or unlink a file the participant failed to create.
+    for (id, suffix) in [(83, "data"), (84, "ready.tmp"), (85, "ready")] {
+        receipt.artifact = ArtifactId::from_bytes([id; 16]);
+        let mut owner = open();
+        let partial = owner.begin(&receipt.artifact, &backup).unwrap();
+        let other = partial.with_extension(suffix);
+        fs::write(&other, b"foreign").unwrap();
+        assert!(owner.complete(&receipt).is_err());
+        owner.abort().unwrap();
+        assert!(owner.begin(&receipt.artifact, &backup).is_err());
+        assert_eq!(fs::read(other).unwrap(), b"foreign");
+    }
+}
+
 async fn exercise(pg: bool) {
     let (mut fixture, participant, data) = fixture(
         pg,
@@ -283,6 +340,7 @@ async fn exercise(pg: bool) {
         .open_artifact(context(ServicePurpose::Backup), receipt.artifact.clone())
         .await
         .unwrap();
+    receipt_publication_recovery(&data, &receipt);
     // A crash leaves a durable pending marker; recovery removes only its files.
     let abandoned = ArtifactId::from_bytes([88; 16]);
     {

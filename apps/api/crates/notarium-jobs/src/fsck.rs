@@ -454,8 +454,8 @@ fn check_integrity(db: &Connection) -> Result<(), PortError> {
     Ok(())
 }
 
-// Local restore uses this identifier as a path component. Accept only the
-// canonical writer's generated publication names, both here and at write time.
+// Check archived publication names and the fresh local names used to
+// reopen a pending installation's files.
 pub(crate) fn check_local_publication_id(publication: &str) -> Result<(), PortError> {
     if !valid_publication(publication) {
         return Err(invalid(ValidationReason::InvalidArchive));

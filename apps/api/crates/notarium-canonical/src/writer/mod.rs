@@ -50,6 +50,7 @@ pub struct CommandIdentitySpec {
     pub command_key: CommandKey,
     pub command_hash: ContentDigest,
     fingerprint_proof: Option<Arc<fingerprint::ConfirmedCommandProof>>,
+    pub(crate) archive_admission: Option<Arc<crate::peers::archive_import::ArchiveAdmission>>,
     pub(crate) require_receipt_detail: bool,
     pub(crate) authority: Option<Arc<replay::ReplayAuthority>>,
 }
@@ -61,6 +62,7 @@ impl CommandIdentitySpec {
             command_hash,
             authority: None,
             fingerprint_proof: None,
+            archive_admission: None,
             require_receipt_detail: false,
         }
     }
@@ -299,6 +301,14 @@ impl From<PreparedWriteIntent> for BatchWriteIntent {
 }
 
 impl BatchWriteIntent {
+    fn archive_admission(&self) -> Option<&Arc<crate::peers::archive_import::ArchiveAdmission>> {
+        self.prepared
+            .idempotency
+            .as_ref()?
+            .archive_admission
+            .as_ref()
+    }
+
     fn canonical_effect(&self) -> Option<&AuthorityGuard> {
         self.canonical_effect.as_ref().or_else(|| {
             self.prepared
@@ -506,13 +516,21 @@ async fn maybe_pause_active_sql(faults: &WriterFaultState, guard: Option<&Author
     let Some(guard) = guard else {
         return;
     };
+    pause_active_sql(faults, guard.cancellation()).await;
+}
+
+#[cfg(feature = "test-support")]
+async fn pause_active_sql(
+    faults: &WriterFaultState,
+    cancellation: &notarium_core::ports::Cancellation,
+) {
     let pause = faults
         .active_sql_pause_once
         .lock()
         .expect("active sql pause mutex")
         .take();
     if let Some(pause) = pause {
-        let _ = pause.entered.send(guard.cancellation().clone());
+        let _ = pause.entered.send(cancellation.clone());
         let _ = pause.release.await;
     }
 }
@@ -1899,6 +1917,9 @@ fn compute_pipelined_batch_target(active_ops: usize, max_items: usize) -> usize 
 }
 
 fn is_isolated(entry: &QueuedWriteEntry) -> bool {
+    if let QueuedWriteEntry::Single { intent, .. } = entry {
+        return intent.archive_admission().is_some();
+    }
     matches!(
         entry,
         QueuedWriteEntry::Standalone(_)
@@ -3131,6 +3152,7 @@ async fn execute_batch_on_conn(
     let mut batch_retained_tickets: Vec<StagedBlobTicket> = Vec::new();
     let mut batch_retained_guards: Vec<Box<dyn Send>> = Vec::new();
     let mut archive_commits = Vec::new();
+    let mut archive_admission = None;
     let mut batch_authority_guards: Vec<(usize, AuthorityGuard)> = Vec::new();
     let mut slots: Vec<ItemOutcomeSlot> = Vec::with_capacity(intents.len());
 
@@ -3188,6 +3210,18 @@ async fn execute_batch_on_conn(
     let use_savepoints = intents.len() > 1;
 
     for intent in intents {
+        // Keep this registration through rollback too. Receipt replays skip
+        // the domain closure that would normally install a commit guard.
+        if let Some(admission) = intent.archive_admission() {
+            if use_savepoints {
+                transaction.rollback().await;
+                return BatchExecOutcome::AbortedBeforeCommit(internal_not_committed(
+                    "archive_admission",
+                    "archive enqueue must be isolated",
+                ));
+            }
+            archive_admission = Some(Arc::clone(admission));
+        }
         let space_id = intent.prepared.scope.space_id.clone();
 
         // Lock Space row OUTSIDE item savepoint on first encounter in this batch so a rolled-back
@@ -3401,9 +3435,17 @@ async fn execute_batch_on_conn(
         return BatchExecOutcome::AbortedBeforeCommit(sync_err);
     }
 
-    if let Err(err) =
-        crate::peers::archive_import::ArchiveCommitGuard::settle(tx, &archive_commits).await
-    {
+    #[cfg(feature = "test-support")]
+    if let Some(admission) = &archive_admission {
+        pause_active_sql(faults, admission.cancellation()).await;
+    }
+    let settlement = match &archive_admission {
+        Some(admission) => admission.settle(tx).await,
+        None => {
+            crate::peers::archive_import::ArchiveCommitGuard::settle(tx, &archive_commits).await
+        }
+    };
+    if let Err(err) = settlement {
         if transaction.rollback().await {
             store
                 .unlink_uncommitted_local_publications_async(newly_published_local)

@@ -531,7 +531,7 @@ impl ContentJobPort for CanonicalStore {
         request: Mutation<ContentJobKind>,
     ) -> PortFuture<'_, Committed<ContentJob>> {
         let store = self.clone();
-        Box::pin(async move { create_job_impl(&store, ctx, request, false).await })
+        Box::pin(async move { create_job_impl(&store, ctx, request, None).await })
     }
 
     fn get_job(&self, ctx: SpaceContext, job: JobId) -> PortFuture<'_, ContentJob> {
@@ -1564,7 +1564,7 @@ async fn create_job_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<ContentJobKind>,
-    attach_source: bool,
+    registration: Option<Box<dyn notarium_core::ports::RevocationLease>>,
 ) -> Result<Committed<ContentJob>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "create_job");
     validate_mutation_identity(&ctx, &request.identity)?;
@@ -1574,12 +1574,6 @@ async fn create_job_impl(
         ContentJobKind::Backup | ContentJobKind::Restore { .. }
     ) {
         return Err(DomainError::AccessDenied.into());
-    }
-    if attach_source
-        && (!matches!(request.input, ContentJobKind::Import { .. })
-            || JobDelegation::capture(ctx.auth(), ctx.scope()).is_none())
-    {
-        return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
     let space_rec = deadline
         .prepare(&ctx.budget, || {
@@ -1596,6 +1590,9 @@ async fn create_job_impl(
         | StoredJobPayloadV1::ExportSpace { .. } => JobDelegation::capture(ctx.auth(), ctx.scope()),
         _ => None,
     };
+    if registration.is_some() && delegation.is_none() {
+        return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+    }
     let delegated_bytes = if let Some(delegation) = delegation {
         let body = encode_job_payload(&DelegatedJobPayload {
             input: &payload_wire,
@@ -1613,9 +1610,17 @@ async fn create_job_impl(
         ContentJobKind::Export { notes, .. } => notes.as_slice(),
         _ => &[][..],
     };
-    let idemp =
+    let mut idemp =
         derive_command_identity_spec(&ctx, &request.identity, "create_job", &identity_payload)
             .for_job(ctx.auth(), None, export_notes, Some(input.clone()));
+    let attach_source = registration.is_some() && matches!(input, ContentJobKind::Import { .. });
+    if let Some(registration) = registration {
+        idemp.archive_admission = Some(archive_import::ArchiveAdmission::new(
+            registration,
+            &ctx,
+            deadline,
+        ));
+    }
     let payload_bytes = delegated_bytes.unwrap_or(identity_payload);
 
     let scope = space_rec.scope.clone();

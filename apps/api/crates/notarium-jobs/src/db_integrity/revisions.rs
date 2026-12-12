@@ -2,9 +2,11 @@
 mod shape;
 
 use super::*;
-use notarium_canonical::codec::{chat_thread_kind_to_db, doc_class_to_db, lifecycle_to_db};
+use notarium_canonical::codec::{
+    chat_thread_kind_to_db, doc_class_to_db, lifecycle_to_db, verify_schema_descriptor,
+};
 use notarium_core::{
-    ids::{AgentRunId, PrincipalId, RevisionId},
+    ids::{AgentRunId, NoteId, PrincipalId, RevisionId},
     model::Lifecycle,
 };
 
@@ -98,7 +100,42 @@ fn stored_ids(
     Ok(())
 }
 
+fn schema_descriptor(
+    revision: &str,
+    note: &str,
+    raw: &[u8],
+    fingerprint: &[u8],
+) -> Result<(), PortError> {
+    RevisionId::parse(revision).map_err(|_| invalid_history())?;
+    NoteId::parse(note).map_err(|_| invalid_history())?;
+    verify_schema_descriptor(raw, fingerprint).map_err(|_| invalid_history())
+}
+
+fn sqlite_schemas(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
+    // Historical reads can still select a superseded schema.
+    let mut schemas = db
+        .prepare(
+            "SELECT schema_rev_id,schema_note_id,descriptor_msgpack,descriptor_fingerprint
+             FROM space_field_schemas",
+        )
+        .map_err(sql_error)?;
+    let mut rows = schemas.query([]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        check_cancelled(cancellation)?;
+        let value = |column: usize| row.get_ref(column).map_err(sql_error);
+        let malformed = |_| invalid_history();
+        schema_descriptor(
+            value(0)?.as_str().map_err(malformed)?,
+            value(1)?.as_str().map_err(malformed)?,
+            value(2)?.as_blob().map_err(malformed)?,
+            value(3)?.as_blob().map_err(malformed)?,
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
+    sqlite_schemas(db, cancellation)?;
     let bad: bool = db.query_row(
         "SELECT EXISTS (SELECT 1 FROM note_heads n WHERE
            (n.lifecycle_state='purged')<>EXISTS(SELECT 1 FROM revision_purge_fences p
@@ -116,7 +153,8 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
                 r.space_id,r.content_blake3,c.raw_size,s.root_folder_id,
                 CASE r.entity_type
                  WHEN 'folder' THEN EXISTS(SELECT 1 FROM folder_heads f WHERE f.space_id=r.space_id AND f.folder_id=r.entity_key)
-                 WHEN 'note' THEN EXISTS(SELECT 1 FROM note_heads n WHERE n.space_id=r.space_id AND n.note_id=r.entity_key)
+                 WHEN 'note' THEN EXISTS(SELECT 1 FROM note_heads n WHERE n.space_id=r.space_id AND n.note_id=r.entity_key
+                                          AND (n.lifecycle_state<>'purged' OR r.content_blake3 IS NULL))
                  WHEN 'thread' THEN EXISTS(SELECT 1 FROM chat_threads t WHERE t.space_id=r.space_id AND t.thread_id=r.entity_key)
                  WHEN 'agent_run' THEN EXISTS(SELECT 1 FROM agent_run_heads a WHERE a.space_id=r.space_id AND a.run_id=r.entity_key)
                  ELSE 1 END
@@ -281,6 +319,7 @@ struct Entity {
     folder_is_root: Option<bool>,
     needs_owner: bool,
     has_owner: bool,
+    has_note_content: bool,
 }
 
 #[derive(Default)]
@@ -359,6 +398,13 @@ impl Partition<'_> {
         if self.full {
             return Ok(None);
         }
+        if table == "space_field_schemas" {
+            let revision = string(&row[1])?;
+            if self.includes(&key(&[string(&row[0])?, revision])) {
+                schema_descriptor(revision, string(&row[2])?, bytes(&row[4])?, bytes(&row[5])?)?;
+            }
+            return Ok(None);
+        }
         if matches!(table, "spaces" | "revisions" | "collab_sessions") {
             let scope = key(&[string(&row[0])?]);
             if self.includes(&scope) {
@@ -434,6 +480,8 @@ impl Partition<'_> {
                 let value = metadata(kind, owner, bytes(&row[11])?)?;
                 let state = self.history.entities.entry(id).or_default();
                 state.needs_owner = kind != "rank";
+                state.has_note_content |=
+                    kind == "note" && !matches!(row[10], PostgresSpoolValue::Null);
                 if let RevisionMetadataPayload::Folder(f) = &value
                     && state
                         .folder_is_root
@@ -511,6 +559,7 @@ impl Partition<'_> {
             }
             let state = self.history.entities.entry(id).or_default();
             state.has_owner = true;
+            // A purge tombstone owns no carrier, including historical versions.
             if table == "note_heads" && string(&row[11])? == "purged" {
                 return Ok(None);
             }
@@ -556,6 +605,7 @@ impl Partition<'_> {
             })
             || self.history.entities.values().any(|e| {
                 e.needs_owner && !e.has_owner
+                    || e.has_note_content && e.head.is_none()
                     || e.head.is_some()
                         && (e.tie || e.head != e.latest.map(|(_, rev)| rev) || e.root && !e.at_zero)
             })

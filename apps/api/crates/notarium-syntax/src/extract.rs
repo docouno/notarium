@@ -151,6 +151,22 @@ enum LinkScan {
     Import,
 }
 
+// Check the whole target before splitting it into path components. A colon
+// in a title such as "P/Release:v1" or "Release: v1" belongs to the name.
+fn external_wikilink(target: &str) -> bool {
+    if target.starts_with("//") {
+        return true;
+    }
+    let Some((scheme, rest)) = target.split_once(':') else {
+        return false;
+    };
+    let mut scheme = scheme.bytes();
+    scheme.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && scheme.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        && !rest.is_empty()
+        && !rest.contains(char::is_whitespace)
+}
+
 fn scan_links(
     source: &str,
     ranges: &[ByteSpan],
@@ -189,7 +205,7 @@ fn scan_links(
                 let target = target.trim();
                 if !target.is_empty() && !target.contains(['\r', '\n']) {
                     if mode == LinkScan::Import {
-                        if target.contains(':') || target.starts_with("//") {
+                        if external_wikilink(target) {
                             index = end + 2;
                             continue;
                         }
@@ -229,7 +245,7 @@ fn scan_links(
                             directory,
                             leaf_key: match mode {
                                 LinkScan::Import => {
-                                    normalize_wikilink_leaf(leaf).unwrap_or_default()
+                                    normalize_wikilink_leaf(target).unwrap_or_default()
                                 }
                                 LinkScan::Document => lookup_key(leaf),
                             },
@@ -458,6 +474,27 @@ pub fn format_link_line(
 #[cfg(test)]
 mod round_trip_tests {
     use super::*;
+
+    #[test]
+    fn import_keeps_named_targets_with_the_same_leaf_as_projection() {
+        let source = "[[01:23]] [[A_B:v1]] [[Release: v2]] [[../P/X:v3.MD]] \
+                      [[//P/X]] [[urn:example:value]] [[a+b.1-z://host/name]]";
+        let parsed = markdown::analyze(source, ByteSpan::new(0, source.len()).unwrap()).unwrap();
+        let links = import_wikilinks(source, &parsed).unwrap();
+        assert_eq!(
+            links
+                .iter()
+                .map(|link| link.raw.as_str())
+                .collect::<Vec<_>>(),
+            ["01:23", "A_B:v1", "Release: v2", "../P/X:v3.MD"]
+        );
+        for link in links {
+            let WikiTargetKind::NamePath { leaf_key, .. } = link.target else {
+                panic!("expected a named link");
+            };
+            assert_eq!(leaf_key, normalize_wikilink_leaf(&link.raw).unwrap());
+        }
+    }
 
     #[test]
     fn generated_links_must_survive_reference_definitions_in_the_body() {

@@ -20,7 +20,10 @@ use notarium_syntax::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
-use crate::zip_layout::{ZipLimits, open_zip};
+use crate::{
+    ArchiveStorage,
+    zip_layout::{ZipLimits, open_zip},
+};
 
 mod plan;
 pub(crate) use plan::{ImportBatch, bind_paths, read_batch, validate_plan};
@@ -151,7 +154,13 @@ pub(crate) fn prepare_import(
             entries: limits.entries,
         },
     )?;
-    let mut plan = create_plan(path, scope, job, source_digest)?;
+    let mut plan = create_plan(
+        path,
+        scope,
+        job,
+        source_digest,
+        ArchiveStorage::plan_limit(),
+    )?;
     let tx = plan.transaction().map_err(plan_error)?;
     let mut expanded = 0_u64;
     let mut remaining_entries = limits.entries;
@@ -229,11 +238,32 @@ pub(crate) fn prepare_import(
     Ok(sync_plan(path)?)
 }
 
+// SQLite's page limit belongs to the connection. Apply it before writing
+// the schema and again when binding the staged paths to existing folders.
+fn open_plan_writer(path: &Path, max_bytes: u64) -> Result<Connection, PortError> {
+    let db =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(plan_error)?;
+    let page_size: u32 = db
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .map_err(plan_error)?;
+    let pages = i64::try_from(max_bytes / u64::from(page_size))
+        .map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
+    let applied: i64 = db
+        .pragma_update_and_check(None, "max_page_count", pages, |row| row.get(0))
+        .map_err(plan_error)?;
+    // SQLite cannot reduce the page limit below the current database size.
+    if applied > pages {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
+    Ok(db)
+}
+
 fn create_plan(
     path: &Path,
     scope: &HistoryScope,
     job: &JobId,
     digest: ContentDigest,
+    max_bytes: u64,
 ) -> Result<Connection, PortError> {
     let mut file = OpenOptions::new();
     #[cfg(unix)]
@@ -245,8 +275,7 @@ fn create_plan(
         .create_new(true)
         .open(path)
         .map_err(io_error)?;
-    let plan =
-        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(plan_error)?;
+    let plan = open_plan_writer(path, max_bytes)?;
     plan.pragma_update(None, "user_version", PLAN_VERSION)
         .map_err(plan_error)?;
     plan.execute_batch(
@@ -638,6 +667,9 @@ pub(crate) fn check_cancelled(cancellation: &Cancellation) -> Result<(), PortErr
 }
 
 fn plan_error(error: rusqlite::Error) -> PortError {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+        return invalid(ValidationReason::BudgetExceeded);
+    }
     codec::internal_not_committed("archive_plan", error.to_string())
 }
 
@@ -711,6 +743,61 @@ mod tests {
             &Cancellation::default(),
         )
         .map_err(|failure| failure.error)
+    }
+
+    #[test]
+    fn limits_plan_growth_on_creation_and_reopen() {
+        const LIMIT: u64 = 128 * 1024;
+        let scratch = Scratch::new();
+        let path = scratch.0.join("plan.sqlite");
+        let mut db = create_plan(
+            &path,
+            &HistoryScope {
+                space_id: SpaceId::from_bytes([1; 16]),
+                incarnation: HistoryIncarnation::from_bytes([2; 16]),
+            },
+            &JobId::from_bytes([3; 16]),
+            ContentDigest::from_bytes([4; 32]),
+            LIMIT,
+        )
+        .unwrap();
+        // The carrier fits. Storing and indexing its title exceeds the limit.
+        let tx = db.transaction().unwrap();
+        let mut remaining = 2;
+        insert_note(&tx, 0, "A.md", "", "A.md", "# A".into(), &mut remaining).unwrap();
+        let error = insert_note(
+            &tx,
+            1,
+            "B.md",
+            "",
+            "B.md",
+            format!("# {}", "t".repeat(64 * 1024)),
+            &mut remaining,
+        )
+        .unwrap_err();
+        assert_eq!(error, invalid(ValidationReason::BudgetExceeded));
+        drop(tx);
+        drop(db);
+
+        let db = open_plan_writer(&path, LIMIT).unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        let error = db
+            .execute(
+                "INSERT INTO aliases VALUES (zeroblob(?1), 'id')",
+                [LIMIT as i64],
+            )
+            .map_err(plan_error)
+            .unwrap_err();
+        assert_eq!(error, invalid(ValidationReason::BudgetExceeded));
+        assert!(fs::metadata(&path).unwrap().len() <= LIMIT);
+        drop(db);
+        assert_eq!(
+            open_plan_writer(&path, 4096).unwrap_err(),
+            invalid(ValidationReason::BudgetExceeded)
+        );
     }
 
     #[test]
@@ -815,12 +902,64 @@ mod tests {
     }
 
     #[test]
+    fn resolves_colons_in_titles_and_preserves_external_targets() {
+        let scratch = Scratch::new();
+        let plan = scratch.0.join("plan.sqlite");
+        let external = "[[//P/A]] [[https://example.org/A]] [[mailto:a@example.org|Mail]] \
+                        [[X+app.v1-2:external]]";
+        prepare(
+            zip(&[
+                (
+                    "Source.md",
+                    &format!("[[P/Release notes: v1|Notes]] [[Release: v2]] [[P/X:v3]] {external}"),
+                ),
+                ("P/A.md", "# Release notes: v1"),
+                ("P/B.md", "# Release: v2"),
+                ("P/C.md", "# X:v3"),
+                ("Mail.md", "# mailto:a@example.org"),
+                ("External.md", "# X+app.v1-2:external"),
+            ]),
+            &plan,
+        )
+        .unwrap();
+        let db = Connection::open_with_flags(plan, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let id = |path| -> String {
+            db.query_row("SELECT id FROM entries WHERE path=?1", [path], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        let carrier: String = db
+            .query_row(
+                "SELECT carrier FROM entries WHERE path='Source.md'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            carrier,
+            format!(
+                "[[{}|Notes]] [[{}]] [[{}]] {external}",
+                id("P/A.md"),
+                id("P/B.md"),
+                id("P/C.md")
+            )
+        );
+    }
+
+    #[test]
     fn rejects_tied_candidates_in_the_winning_link_tier() {
         let scratch = Scratch::new();
         let slug = "---\nslug: Guide\n---\n";
         let alias = "---\naliases: [Guide]\n---\n";
         for (case, target, first, second) in [
             ("title", "P/Guide", "# Guide", "# gUide"),
+            (
+                "colon-title",
+                "P/Release notes: v1",
+                "# Release notes: v1",
+                "# release notes: V1",
+            ),
             ("slug", "/P/guide.md", slug, slug),
             ("global-title", "Guide", "# Guide", "# guide"),
             ("global-slug", "Guide", slug, slug),

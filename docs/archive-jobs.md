@@ -11,7 +11,12 @@ Only direct human sessions with Space-wide write access can admit archive jobs.
 Staging checks that authority before reading the first byte. Use
 `ArchiveJobs::stage_import` to seal an upload, then `ArchiveJobs::enqueue`
 to submit the returned artifact. Upload and enqueue each use one caller deadline
-across authority checks, storage and canonical admission. Each `ArchiveJobs`
+across authority checks, storage and canonical admission. The writer checks
+the caller's session again before sealing the upload, admitting a job or
+returning a previous admission. Refreshing access preserves the execution
+context's restrictions, including chat and cross-Space taint. A confirmed
+chat step or a permit for another operation cannot admit an archive request.
+Each `ArchiveJobs`
 instance admits two concurrent uploads. Further uploads receive
 `BudgetExceeded` before allocating scratch space. Enqueue accepts an explicit
 note selection or a whole-Space export. A job's encoded input,
@@ -49,7 +54,12 @@ up to 4,096 internal link candidates. Exceeding that limit fails the whole
 preflight. For links within the archive, the importer checks the target folder
 for a filename, title and authored slug in that order. Unqualified links can
 then match globally by the same keys or an authored alias. A tie at the first
-matching level fails preflight. The importer seals the path and link plan and
+matching level fails preflight. Links starting with `//` or a URI scheme
+followed by a nonempty, whitespace-free value remain external. Titles such as
+`Release: v1` and paths such as `P/Version:2` still resolve inside the archive.
+The SQLite plan file has a 12 GiB page budget throughout preflight. Exceeding
+it returns `BudgetExceeded` before any content is written.
+The importer seals the path and link plan and
 pins that plan to the job before its first content mutation. Successive
 leases use the plan's original IDs and committed ordinal. A concurrent write
 that claims a planned path can cause a conflict after a valid prefix has been
@@ -60,7 +70,9 @@ lists and change notifications carry only the shared job summary.
 The worker reads at most 200 notes from the plan at a time. It yields between
 writer groups of at most four notes on Local and 32 on Cloud. The smaller
 Local groups limit how long a foreground edit waits for the shared SQLite
-writer. A smaller configured writer limit takes precedence.
+writer. A smaller configured writer limit takes precedence. If a group runs
+out of time, the worker reads the durable ordinal and halves the group size
+down to one note. Lease renewal runs concurrently with staging.
 
 Accepted inputs expire after seven days. Admitting another import with the
 same input extends its retention. A queued or running job retains its input
@@ -82,8 +94,10 @@ selected heads and their authorized ancestors. A selection that exceeds the
 compact cut budget finishes with a budget error.
 Larger whole-Space exports register a cut and read keyset pages. Each page
 limits live and historical keys before choosing the row at the cut. The writer
-preserves a row's first pre-image while the cut is active. Large chat threads
-can be read a page at a time while the archive is written. When the current
+preserves a row's first pre-image while the cut is active. Chat pages account
+for up to 1 MiB of title bytes or one larger title before loading the rows.
+The ZIP writer escapes long titles incrementally in chunks of up to 64 KiB.
+The writer reads large chat threads one page at a time. When the current
 schema note differs from the installed revision, the ZIP preserves both the
 installed schema and the live note at its public path. Trashing the current
 schema carrier preserves the installed schema. Purging the carrier clears its
@@ -131,6 +145,10 @@ local scratch directory. No client supplies bucket names or object keys.
 
 ## CAS maintenance
 
+The runner reclaims holds, expired exports and uploads and sweeps Spaces
+independently. If a stage fails, it runs the remaining stages unless
+cancelled and returns the first error.
+
 The runner scans zero-reference catalog entries in indexed pages, including
 outstanding work in archived Spaces. The first
 pass stamps the current publication's quarantine age. The second can schedule
@@ -175,10 +193,15 @@ hold is released.
   revision pointers for folders, notes and threads, including Skill notes.
   It checks the current chat tip and allocation sequence across branches,
   active room carriers and the owners of retained collaboration snapshots.
-  Both backends bound revision metadata before decoding it to 131,072
+  A fenced room must have no live owner. A purged note cannot retain a
+  content revision. Space field descriptors must decode and match both the
+  canonical encoding and the stored fingerprint.
+  Before decoding, both backends limit ordinary revision metadata to 131,072
   MessagePack nodes and 144 nested containers. Map keys and values count
-  separately. Historical note titles can exceed the 4 MiB scalar limit
-  within the 32 MiB materialized value limit.
+  separately. In a tagged note, generated entries for missing fields and
+  copies of the same invalid-header diagnostic can use a separate allowance
+  bounded by the 4 MiB field descriptor. Historical note titles can exceed
+  the 4 MiB scalar limit within the 32 MiB materialized value limit.
   SQLite verification reads the stored database slices through a
   read-only range VFS in a separate process. The default worker caps SQLite's
   native heap at 80 MiB and reports the measured native high-water mark.
@@ -205,7 +228,8 @@ hold is released.
 Paired backup and live verification use private temporary database spools. The
 coordinator releases them when their last reader finishes, including cancelled
 and failed operations. An abandoned pending marker lets each participant
-recover its own spool after a process exits.
+recover its own spool after a process exits. If another process holds the
+Canonical spool identity lock, preparation returns a retryable error.
 Packing uses a private, installation-specific work directory beside the destination.
 A subsequent backup to the same parent reclaims marked packing attempts whose
 owner has exited. On Unix the published ZIP is created with mode `0600`.
@@ -238,8 +262,11 @@ the supplied cut without storing client cursor rows. Both stores must agree
 before the target is published.
 A restart with the same archive and target can recover the pending generation.
 Before publishing an interrupted installation, restore rechecks the target
-databases, keys and CAS. Local restore creates a fresh pairing between the
-canonical database and its blob directory. In Cloud, normal schema bootstrap
+databases, keys and CAS, even after an interruption between loading Control
+and loading Canonical. Local restore assigns fresh publication IDs and updates
+all references, pairing each database with its own blob directory. It checks
+the staged components and exact installation manifest before publication.
+In Cloud, normal schema bootstrap
 and restore coordinate through a PostgreSQL advisory lock. Opening a restored
 database requires both schemas to belong to the ready installation.
 Previously queued and running archive attempts require fresh admission against

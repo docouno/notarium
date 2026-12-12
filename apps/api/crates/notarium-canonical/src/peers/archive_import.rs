@@ -4,12 +4,14 @@ use std::sync::Arc;
 
 use notarium_core::{
     DomainError,
+    auth::BranchTaint,
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{ArtifactId, ContentDigest, FolderId, InstallationId, JobId, LeaseEpoch},
     model::{HistoryScope, PathTarget},
     ports::{
-        Committed, ContentJob, ContentJobKind, CreateNote, Mutation, RevocationLease, SpaceContext,
+        CallBudget, Committed, ContentJob, ContentJobKind, CreateNote, Mutation, RevocationLease,
+        SpaceContext,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -156,6 +158,15 @@ impl ArchiveCommitAuthority {
         self.0.check()
     }
 
+    async fn revalidate(&self, tx: &mut BackendConn<'_>) -> Result<(), PortError> {
+        if tx.is_postgres() {
+            // The shared transaction fence orders this read with revocation,
+            // even if the registry has not received its notification yet.
+            self.0.revalidate_archive().await?;
+        }
+        self.check()
+    }
+
     pub(crate) async fn check_before_commit(
         &self,
         tx: &mut BackendConn<'_>,
@@ -163,6 +174,64 @@ impl ArchiveCommitAuthority {
     ) -> Result<(), PortError> {
         let guard = ArchiveCommitGuard::new(Some(self.clone()), lease_until);
         ArchiveCommitGuard::settle(tx, &[guard]).await
+    }
+}
+
+/// A submission has no worker lease yet. Its original branch and Control
+/// registration must remain valid through upload, enqueue or receipt replay.
+pub(crate) struct ArchiveAdmission {
+    authority: ArchiveCommitAuthority,
+    taint: BranchTaint,
+    budget: CallBudget,
+    deadline: CommandDeadline,
+}
+
+impl std::fmt::Debug for ArchiveAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchiveAdmission").finish_non_exhaustive()
+    }
+}
+
+impl ArchiveAdmission {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn cancellation(&self) -> &notarium_core::ports::Cancellation {
+        &self.budget.cancellation
+    }
+
+    pub(crate) fn new(
+        registration: Box<dyn RevocationLease>,
+        ctx: &SpaceContext,
+        deadline: CommandDeadline,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            authority: ArchiveCommitAuthority::new(registration),
+            taint: ctx.auth().taint().clone(),
+            budget: ctx.budget.clone(),
+            deadline,
+        })
+    }
+
+    pub(crate) async fn settle(&self, tx: &mut BackendConn<'_>) -> Result<(), PortError> {
+        if tx.is_postgres() {
+            archive_commit_clock(tx).await?;
+        }
+        self.authority.revalidate(tx).await?;
+        self.check_request()
+    }
+
+    fn check_request(&self) -> Result<(), PortError> {
+        self.deadline.remaining(&self.budget)?;
+        if self.taint.is_tainted() {
+            return Err(DomainError::CrossSpaceTainted.into());
+        }
+        Ok(())
+    }
+}
+
+impl RevocationLease for ArchiveAdmission {
+    fn check(&self) -> Result<(), PortError> {
+        self.authority.check()?;
+        self.check_request()
     }
 }
 
@@ -205,12 +274,7 @@ impl ArchiveCommitGuard {
         };
         let deadline = crate::runtime::database_expiry_deadline(sampled_at, now, until);
         if let Some(authority) = &first.authority {
-            if tx.is_postgres() {
-                // Check the durable authority under the transaction fence even
-                // if the registration has not yet received its notification.
-                authority.0.revalidate_archive().await?;
-            }
-            authority.check()?;
+            authority.revalidate(tx).await?;
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(invalid(ValidationReason::InvalidAuthority));
@@ -373,12 +437,22 @@ impl CanonicalStore {
         })
     }
 
-    pub async fn create_archive_import_job(
+    pub async fn create_archive_job(
         &self,
         ctx: SpaceContext,
         request: Mutation<ContentJobKind>,
+        registration: Box<dyn RevocationLease>,
     ) -> Result<Committed<ContentJob>, PortError> {
-        super::create_job_impl(self, ctx, request, true).await
+        if !matches!(
+            request.input,
+            ContentJobKind::Import { .. }
+                | ContentJobKind::Export { .. }
+                | ContentJobKind::ExportSpace { .. }
+        ) || ctx.canonical_effect().is_some()
+        {
+            return Err(invalid(ValidationReason::InvalidAuthority));
+        }
+        super::create_job_impl(self, ctx, request, Some(registration)).await
     }
 
     pub async fn pinned_import_source(

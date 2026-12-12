@@ -95,9 +95,13 @@ requires separately retained key files.
 Artifacts live under `<DataRoot>/staging/artifacts/control/`. Participant directories
 are private, files are created exclusively with owner-only permissions, and
 regular-file reads and metadata have explicit bounds. The stable owner lock is
-never unlinked. A durable `.pending` marker authorizes cleanup of only that
-artifact's incomplete files. Recovery preserves unrelated files and completed
-artifacts; an existing durable `.ready` marker wins over a leftover pending marker.
+never unlinked. Recovery locks each `.pending` marker and checks that its name
+still identifies the same file. An interrupted marker write permits removal of
+the marker alone. A complete marker authorizes cleanup of that artifact's
+incomplete files. For permanent artifacts the worker syncs the receipt under
+a temporary name and publishes `.ready` with an exclusive hard link.
+A valid `.ready` takes precedence over a leftover pending marker. A damaged
+receipt stops recovery and preserves the files for inspection.
 Identifier collisions fail without taking ownership of existing files.
 
 `BackupSpool` identifies the artifact by typed ID, kind, byte count, witness and

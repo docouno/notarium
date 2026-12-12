@@ -62,7 +62,11 @@ struct AuditingFaultS3Transport {
     unversioned_cas_deletes: AtomicUsize,
     strip_if_none_match: AtomicBool,
     block_markers: AtomicBool,
+    blocked_deletes: Mutex<Option<Vec<String>>>,
+    strip_put_version: AtomicBool,
+    strip_get_version: AtomicBool,
     drop_next_cas_put_response: AtomicBool,
+    interrupted_cas_reads: AtomicUsize,
     versioning_on_next_marker: Mutex<Option<notarium_canonical::S3Config>>,
     recorded_cas_put_keys: Mutex<Vec<String>>,
     version_read_fault: Mutex<Option<(String, VersionReadFault)>>,
@@ -77,7 +81,11 @@ impl AuditingFaultS3Transport {
             unversioned_cas_deletes: AtomicUsize::new(0),
             strip_if_none_match: AtomicBool::new(false),
             block_markers: AtomicBool::new(false),
+            blocked_deletes: Mutex::new(None),
+            strip_put_version: AtomicBool::new(false),
+            strip_get_version: AtomicBool::new(false),
             drop_next_cas_put_response: AtomicBool::new(false),
+            interrupted_cas_reads: AtomicUsize::new(0),
             versioning_on_next_marker: Mutex::new(None),
             recorded_cas_put_keys: Mutex::new(Vec::new()),
             version_read_fault: Mutex::new(None),
@@ -142,6 +150,17 @@ impl S3Transport for AuditingFaultS3Transport {
             }
 
             if is_cas_key && req.method == Method::GET {
+                if self
+                    .interrupted_cas_reads
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Err(notarium_canonical::codec::unavailable_retryable(
+                        "injected_lost_origin_read",
+                        "simulated interrupted origin GET",
+                        std::time::Duration::from_millis(1),
+                    ));
+                }
                 let fault = self.version_read_fault.lock().unwrap().take_if(|(vid, _)| {
                     req.query.iter().any(|(k, v)| k == "versionId" && v == vid)
                 });
@@ -162,12 +181,20 @@ impl S3Transport for AuditingFaultS3Transport {
             }
 
             if is_cas_key && req.method == Method::DELETE {
-                let has_vid = req
+                let version = req
                     .query
                     .iter()
-                    .any(|(qk, qv)| qk == "versionId" && !qv.is_empty());
-                if !has_vid {
+                    .find(|(qk, qv)| qk == "versionId" && !qv.is_empty());
+                if version.is_none() {
                     self.unversioned_cas_deletes.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some(blocked) = self.blocked_deletes.lock().unwrap().as_mut() {
+                    blocked.push(version.expect("exact DELETE").1.clone());
+                    return Ok(S3RawResponse {
+                        status: 503,
+                        headers: Default::default(),
+                        body: Bytes::new(),
+                    });
                 }
             }
 
@@ -178,7 +205,14 @@ impl S3Transport for AuditingFaultS3Transport {
                     .drop_next_cas_put_response
                     .swap(false, Ordering::SeqCst);
 
-            let resp = self.inner.send(req).await?;
+            let strip_version = is_cas_key
+                && ((req.method == Method::PUT && self.strip_put_version.load(Ordering::SeqCst))
+                    || (req.method == Method::GET
+                        && self.strip_get_version.load(Ordering::SeqCst)));
+            let mut resp = self.inner.send(req).await?;
+            if strip_version {
+                resp.headers.remove("x-amz-version-id");
+            }
             if should_drop_resp {
                 return Err(notarium_canonical::codec::unavailable_retryable(
                     "injected_lost_put_response",
@@ -847,13 +881,35 @@ async fn l2_s3_minio_ce_modes_negative_controls_and_fencing_races() {
                     .unwrap();
             assert_eq!((saved, completed), (None, 0));
 
+            // Repeat failed exact DELETEs after the fence is in place. The first
+            // attempt above lost its read before the version journal committed.
+            let drive = || store.drive_retirement_to_completion(&scope, epoch2, &ret_id);
+            *audit_transport.blocked_deletes.lock().unwrap() = Some(Vec::new());
+            for _ in 0..3 {
+                assert!(matches!(drive().await, Err(PortError::Unavailable(_))));
+            }
+            assert_eq!(
+                audit_transport.blocked_deletes.lock().unwrap().take(),
+                Some(vec![vid.clone(); 3])
+            );
+            assert_eq!(
+                audit_transport
+                    .recorded_cas_put_keys
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|key| **key == part0_key)
+                    .count(),
+                2,
+                "one data PUT and one marker PUT across all attempts"
+            );
+
             // Pause the first driver at the listed data GET. The peer journals and deletes
             // that exact version, then the first driver receives the real MinIO 404.
             let (reached, paused) = oneshot::channel();
             let (release, resume) = oneshot::channel();
             *audit_transport.version_read_fault.lock().unwrap() =
                 Some((vid.clone(), VersionReadFault::Pause(reached, resume)));
-            let drive = || store.drive_retirement_to_completion(&scope, epoch2, &ret_id);
             let peer = async {
                 paused.await.unwrap();
                 drive().await.expect("peer retirement");

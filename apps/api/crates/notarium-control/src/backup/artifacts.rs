@@ -1,7 +1,7 @@
 //! confined participant artifacts and crash-recovery ownership.
 use super::failure;
 use crate::store::fence::FileFence;
-use cap_fs_ext::OpenOptionsSyncExt;
+use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::{
     ambient_authority,
     fs::{Dir, DirBuilder, OpenOptions},
@@ -37,7 +37,17 @@ pub(crate) struct Artifacts {
 
 struct OwnedArtifact {
     id: ArtifactId,
-    marker: File,
+    _marker: File,
+    publication: Publication,
+}
+
+// Each successful exclusive create or link grants one more name to abort.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Publication {
+    Partial,
+    Data,
+    Staged,
+    Ready,
 }
 
 struct TemporaryArtifact {
@@ -47,7 +57,7 @@ struct TemporaryArtifact {
 
 impl Drop for TemporaryArtifact {
     fn drop(&mut self) {
-        let _ = remove_owned_files(&self.root, &self.owned.id);
+        let _ = remove_owned_files(&self.root, &self.owned.id, self.owned.publication);
     }
 }
 fn sync(root: &Dir) -> Result<(), PortError> {
@@ -67,39 +77,55 @@ fn create_file(root: &Dir, name: &str) -> Result<cap_std::fs::File, PortError> {
 }
 fn open_regular(root: &Dir, name: &str, lockable: bool) -> Result<cap_std::fs::File, PortError> {
     let mut options = OpenOptions::new();
-    options.read(true).write(lockable).nonblock(true);
+    options
+        .read(true)
+        .write(lockable)
+        .nonblock(true)
+        .follow(FollowSymlinks::No);
     let file = root.open_with(name, &options).map_err(|_| failure())?;
     if !file.metadata().map_err(|_| failure())?.is_file() {
         return Err(failure());
     }
     Ok(file)
 }
-fn read_json<T: serde::de::DeserializeOwned>(root: &Dir, name: &str) -> Result<T, PortError> {
-    let mut file = open_regular(root, name, false)?;
+fn lock_marker(
+    root: &Dir,
+    name: &str,
+    marker: cap_std::fs::File,
+) -> Result<Option<File>, PortError> {
+    let opened = marker.metadata().map_err(|_| failure())?;
+    let lock = marker.into_std();
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Error(_)) => return Err(failure()),
+    }
+    // The last reader can unlink its marker between open and try_lock.
+    // Only the locked inode can authorize recovery of this name.
+    match root.symlink_metadata(name) {
+        Ok(current) if (current.dev(), current.ino()) != (opened.dev(), opened.ino()) => Ok(None),
+        Ok(current) if current.is_file() && current.nlink() == 1 => Ok(Some(lock)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(failure()),
+    }
+}
+fn read_marker(file: &File) -> Result<Vec<u8>, PortError> {
     let meta = file.metadata().map_err(|_| failure())?;
     if !meta.is_file() || meta.len() > MAX_MARKER as u64 {
         return Err(failure());
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    (&mut file)
-        .take((MAX_MARKER + 1) as u64)
+    file.take((MAX_MARKER + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| failure())?;
     if bytes.len() > MAX_MARKER || bytes.len() as u64 != meta.len() {
         return Err(failure());
     }
-    serde_json::from_slice(&bytes).map_err(|_| failure())
+    Ok(bytes)
 }
-fn write_json(root: &Dir, name: &str, value: &impl Serialize) -> Result<(), PortError> {
-    let bytes = serde_json::to_vec(value).map_err(|_| failure())?;
-    if bytes.len() > MAX_MARKER {
-        return Err(failure());
-    }
-    let mut file = create_file(root, name)?;
-    file.write_all(&bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|_| failure())?;
-    sync(root)
+fn read_json<T: serde::de::DeserializeOwned>(root: &Dir, name: &str) -> Result<T, PortError> {
+    let file = open_regular(root, name, false)?.into_std();
+    serde_json::from_slice(&read_marker(&file)?).map_err(|_| failure())
 }
 fn name(id: &ArtifactId, suffix: &str) -> String {
     format!("{}{suffix}", id.as_str())
@@ -112,19 +138,57 @@ fn remove(root: &Dir, name: &str) -> Result<(), PortError> {
     }
 }
 
-fn remove_owned_files(root: &Dir, id: &ArtifactId) -> Result<(), PortError> {
+fn remove_owned_files(
+    root: &Dir,
+    id: &ArtifactId,
+    publication: Publication,
+) -> Result<(), PortError> {
+    if publication == Publication::Ready {
+        remove(root, &name(id, ".ready"))?;
+    }
+    if publication >= Publication::Staged {
+        remove(root, &name(id, ".ready.tmp"))?;
+    }
+    if publication >= Publication::Data {
+        remove(root, &name(id, ".data"))?;
+    }
     for suffix in [
         ".partial",
         ".partial-journal",
         ".partial-wal",
         ".partial-shm",
-        ".data",
-        ".ready",
         ".pending",
     ] {
         remove(root, &name(id, suffix))?;
     }
     sync(root)
+}
+
+fn recover_publication(root: &Dir, id: &ArtifactId) -> Result<(), PortError> {
+    let ready = name(id, ".ready");
+    let staged = name(id, ".ready.tmp");
+    let published = match root.symlink_metadata(&ready) {
+        Ok(meta) if meta.is_file() => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return remove_owned_files(root, id, Publication::Staged);
+        }
+        _ => return Err(failure()),
+    };
+    let receipt: BackupSpool = read_json(root, &ready)?;
+    if receipt.artifact != *id {
+        return Err(failure());
+    }
+    // A crash after linking a complete receipt may leave both names.
+    // Preserve the receipt and only unlink an alias of the same file.
+    match root.symlink_metadata(&staged) {
+        Ok(meta) if (meta.dev(), meta.ino()) == (published.dev(), published.ino()) => {
+            remove(root, &staged)?;
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(failure()),
+    }
+    remove(root, &name(id, ".pending"))
 }
 
 impl Artifacts {
@@ -187,38 +251,28 @@ impl Artifacts {
             let Ok(id) = ArtifactId::parse_v1(raw) else {
                 continue;
             };
-            let lock = match open_regular(&self.root, file, true) {
-                Ok(marker) => marker.into_std(),
+            let marker = match open_regular(&self.root, file, true) {
+                Ok(marker) => marker,
                 Err(_) if !self.root.try_exists(file).map_err(|_| failure())? => continue,
                 Err(error) => return Err(error),
             };
-            match lock.try_lock() {
-                Ok(()) => {}
-                Err(TryLockError::WouldBlock) => continue,
-                Err(TryLockError::Error(_)) => return Err(failure()),
-            }
-            if !self.root.try_exists(file).map_err(|_| failure())? {
+            let Some(lock) = lock_marker(&self.root, file, marker)? else {
                 continue;
-            }
-            let marker: Pending = read_json(&self.root, file)?;
+            };
+            let marker: Pending = match serde_json::from_slice(&read_marker(&lock)?) {
+                Ok(marker) => marker,
+                // begin syncs the complete JSON before creating any payload.
+                // An interrupted write grants no ownership of sibling files.
+                Err(error) if error.is_eof() => {
+                    remove(&self.root, file)?;
+                    continue;
+                }
+                Err(_) => return Err(failure()),
+            };
             if marker.format != "notarium-control-pending-v1" || marker.artifact != id {
                 return Err(failure());
             }
-            // A durable ready marker may exist alongside pending after a crash. It was
-            // written and fsynced before any receipt could be acknowledged; retain it.
-            if self
-                .root
-                .try_exists(name(&id, ".ready"))
-                .map_err(|_| failure())?
-            {
-                let ready: BackupSpool = read_json(&self.root, &name(&id, ".ready"))?;
-                if ready.artifact != id {
-                    return Err(failure());
-                }
-                remove(&self.root, file)?;
-            } else {
-                remove_owned_files(&self.root, &id)?;
-            }
+            recover_publication(&self.root, &id)?;
         }
         sync(&self.root)
     }
@@ -236,6 +290,7 @@ impl Artifacts {
             ".partial-wal",
             ".partial-shm",
             ".data",
+            ".ready.tmp",
             ".ready",
         ] {
             match self.root.symlink_metadata(name(artifact, suffix)) {
@@ -250,42 +305,70 @@ impl Artifacts {
             backup: backup.clone(),
         })
         .map_err(|_| failure())?;
-        let marker = create_file(&self.root, &name(artifact, ".pending"))?.into_std();
-        // Ownership starts only after exclusive marker creation. A colliding ID must
-        // never authorize deleting a previous worker's files.
-        let owned = self.owned.insert(OwnedArtifact {
-            id: artifact.clone(),
-            marker,
-        });
-        owned.marker.try_lock().map_err(|_| failure())?;
-        owned
-            .marker
+        let pending = name(artifact, ".pending");
+        let marker = create_file(&self.root, &pending)?;
+        let mut marker = lock_marker(&self.root, &pending, marker)?.ok_or_else(failure)?;
+        let partial = marker
             .write_all(&bytes)
-            .and_then(|()| owned.marker.sync_all())
-            .map_err(|_| failure())?;
-        sync(&self.root)?;
-        create_file(&self.root, &name(artifact, ".partial"))?
-            .sync_all()
-            .map_err(|_| failure())?;
+            .and_then(|()| marker.sync_all())
+            .map_err(|_| failure())
+            .and_then(|()| sync(&self.root))
+            .and_then(|()| create_file(&self.root, &name(artifact, ".partial")));
+        // A failed exclusive create must never let abort or the next recovery
+        // delete a colliding payload.
+        let partial = match partial {
+            Ok(file) => file,
+            Err(error) => {
+                remove(&self.root, &pending)?;
+                sync(&self.root)?;
+                return Err(error);
+            }
+        };
+        self.owned = Some(OwnedArtifact {
+            id: artifact.clone(),
+            _marker: marker,
+            publication: Publication::Partial,
+        });
+        partial.sync_all().map_err(|_| failure())?;
         sync(&self.root)?;
         Ok(self.path.join(name(artifact, ".partial")))
     }
-    pub(crate) fn complete(&self, receipt: &BackupSpool) -> Result<(), PortError> {
+    pub(crate) fn complete(&mut self, receipt: &BackupSpool) -> Result<(), PortError> {
+        let owned = self.owned.as_mut().ok_or_else(failure)?;
+        if receipt.artifact != owned.id || owned.publication != Publication::Partial {
+            return Err(failure());
+        }
+        let bytes = serde_json::to_vec(receipt).map_err(|_| failure())?;
+        if bytes.len() > MAX_MARKER {
+            return Err(failure());
+        }
+        let partial = name(&owned.id, ".partial");
         self.root
-            .rename(
-                name(&receipt.artifact, ".partial"),
-                &self.root,
-                name(&receipt.artifact, ".data"),
-            )
+            .hard_link(&partial, &self.root, name(&owned.id, ".data"))
             .map_err(|_| failure())?;
+        owned.publication = Publication::Data;
+        remove(&self.root, &partial)?;
         sync(&self.root)?;
-        write_json(&self.root, &name(&receipt.artifact, ".ready"), receipt)?;
-        remove(&self.root, &name(&receipt.artifact, ".pending"))?;
+
+        // The public receipt name only ever exposes fully synced bytes.
+        let staged = name(&owned.id, ".ready.tmp");
+        let mut file = create_file(&self.root, &staged)?;
+        owned.publication = Publication::Staged;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|_| failure())?;
+        self.root
+            .hard_link(&staged, &self.root, name(&owned.id, ".ready"))
+            .map_err(|_| failure())?;
+        owned.publication = Publication::Ready;
+        remove(&self.root, &staged)?;
+        sync(&self.root)?;
+        remove(&self.root, &name(&owned.id, ".pending"))?;
         sync(&self.root)
     }
     pub(crate) fn abort(&mut self) -> Result<(), PortError> {
         if let Some(owned) = self.owned.take() {
-            remove_owned_files(&self.root, &owned.id)?;
+            remove_owned_files(&self.root, &owned.id, owned.publication)?;
         }
         Ok(())
     }
@@ -348,4 +431,81 @@ pub(crate) fn open_completed(
     file.rewind().map_err(|_| failure())?;
     check()?;
     Ok((receipt, file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backup::tests::{context, fixture, idle};
+    use notarium_core::ports::{BackupParticipantPort, ServicePurpose};
+    use std::fs;
+
+    #[tokio::test]
+    async fn interrupted_markers_never_authorize_payload_cleanup() {
+        let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+        for pg in [false, true] {
+            let (fixture, participant, data) = fixture(pg, "backup_marker").await;
+            let owner = Artifacts::open(&data, || Ok(())).unwrap();
+            let first = name(&ArtifactId::from_bytes([1; 16]), ".pending");
+            let second = name(&ArtifactId::from_bytes([2; 16]), ".pending");
+            let empty = owner.path.join(&first);
+            let truncated = owner.path.join(second);
+            let stale = create_file(&owner.root, &first).unwrap();
+            // Replace the entry after open, while recovery still holds the old descriptor.
+            fs::remove_file(&empty).unwrap();
+            let live = File::create_new(&empty).unwrap();
+            live.try_lock().unwrap();
+            assert!(lock_marker(&owner.root, &first, stale).unwrap().is_none());
+            fs::write(
+                &truncated,
+                br#"{"format":"notarium-control-pending-v1","artifact":"art"#,
+            )
+            .unwrap();
+            for path in [&empty, &truncated] {
+                fs::write(path.with_extension("partial"), b"foreign payload").unwrap();
+                fs::write(path.with_extension("data"), b"foreign data").unwrap();
+                fs::write(path.with_extension("ready"), b"foreign receipt").unwrap();
+            }
+            drop(owner);
+
+            let prepare = || {
+                participant.prepare(
+                    context(ServicePurpose::Backup),
+                    BackupId::from_bytes([3; 16]),
+                    participant.default_budget(),
+                )
+            };
+            prepare().await.unwrap().abort().await.unwrap();
+            idle(&participant).await;
+            assert!(empty.exists());
+            assert!(!truncated.exists());
+            drop(live);
+            prepare().await.unwrap().abort().await.unwrap();
+            idle(&participant).await;
+            assert!(!empty.exists());
+            for path in [&empty, &truncated] {
+                assert_eq!(
+                    fs::read(path.with_extension("partial")).unwrap(),
+                    b"foreign payload"
+                );
+                assert_eq!(
+                    fs::read(path.with_extension("data")).unwrap(),
+                    b"foreign data"
+                );
+                assert_eq!(
+                    fs::read(path.with_extension("ready")).unwrap(),
+                    b"foreign receipt"
+                );
+            }
+            // A complete, invalid marker remains a hard failure.
+            fs::write(&truncated, b"{}").unwrap();
+            assert!(Artifacts::open(&data, || Ok(())).is_err());
+            assert_eq!(fs::read(truncated).unwrap(), b"{}");
+            drop(participant);
+            fixture.close().await;
+            if pg {
+                fs::remove_dir_all(data.root()).unwrap();
+            }
+        }
+    }
 }

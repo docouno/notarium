@@ -101,12 +101,13 @@ pub enum ExportData {
 
 #[derive(Serialize)]
 pub struct ExportChatHeader {
-    pub thread: ChatThreadId,
-    pub owner: PrincipalId,
-    pub kind: String,
-    pub title: String,
-    pub project: Option<FolderId>,
+    // Preserve the v1 JSONL key order when serializing directly to the ZIP.
     pub head: u64,
+    pub kind: String,
+    pub owner: PrincipalId,
+    pub project: Option<FolderId>,
+    pub thread: ChatThreadId,
+    pub title: String,
     #[serde(skip)]
     taint_mask: u32,
 }
@@ -1380,17 +1381,20 @@ async fn note_entries(
     Ok(files)
 }
 
-// Drive SQLite's recursive step from each known parent. Reversing this
-// join can scan every sibling once for every folder, even after ANALYZE.
+// Drive recursion from each known parent. Reversing this join can scan
+// the whole Space at every depth, even after ANALYZE.
 macro_rules! space_notes {
-    ($folder_index:literal, $note_index:literal) => {
-        concat!("WITH RECURSIVE paths(folder_id, name, depth) AS (
+    ($children:literal, $note_index:literal) => {
+        concat!(
+            "WITH RECURSIVE paths(folder_id, name, depth) AS (
       SELECT folder_id, CAST('' AS TEXT), 0 FROM folder_heads
         WHERE space_id=$1 AND is_root=1 AND lifecycle_state='active'
       UNION ALL
       SELECT h.folder_id, p.name || h.slug || '/', p.depth+1
-        FROM paths p CROSS JOIN folder_heads h ", $folder_index, "
-        WHERE h.space_id=$1 AND h.parent_folder_id=p.folder_id AND h.lifecycle_state='active' AND p.depth<256
+        FROM paths p CROSS JOIN ",
+            $children,
+            "
+        WHERE h.lifecycle_state='active' AND p.depth<256
      ), schema_note AS MATERIALIZED (
        SELECT s.schema_note_id, r.content_blake3 FROM space_field_schemas s
        LEFT JOIN revisions r ON r.space_id=s.space_id AND r.entity_type='note'
@@ -1398,21 +1402,31 @@ macro_rules! space_notes {
        WHERE s.space_id=$1 AND s.is_current=1
      )
      SELECT p.name || n.slug || '.md', n.doc_class, n.content_blake3
-     FROM paths p CROSS JOIN note_heads n ", $note_index, "
+     FROM paths p CROSS JOIN note_heads n ",
+            $note_index,
+            "
      WHERE n.space_id=$1 AND n.parent_folder_id=p.folder_id AND n.lifecycle_state='active'
        AND NOT EXISTS(SELECT 1 FROM schema_note s WHERE s.schema_note_id=n.note_id
          AND s.content_blake3=n.content_blake3)
      UNION ALL
      SELECT '.notarium/fields/schema.yaml', 'user-doc', content_blake3 FROM schema_note
-     LIMIT $2")
+     LIMIT $2"
+        )
     };
 }
 
 const SQLITE_SPACE_NOTES: &str = space_notes!(
-    "INDEXED BY idx_folder_heads_parent_lifecycle",
+    "folder_heads h INDEXED BY idx_folder_heads_parent_lifecycle
+     ON h.space_id=$1 AND h.parent_folder_id=p.folder_id",
     "INDEXED BY idx_note_heads_parent_lifecycle"
 );
-const PG_SPACE_NOTES: &str = space_notes!("", "");
+// Keep PostgreSQL's lookup parameterized by both keys before filtering
+// active children. The compact cut has already bounded all folder states.
+const PG_SPACE_NOTES: &str = space_notes!(
+    "LATERAL (SELECT folder_id,slug,lifecycle_state FROM folder_heads
+              WHERE space_id=$1 AND parent_folder_id=p.folder_id OFFSET 0) h",
+    ""
+);
 
 type NoteExportRow = (String, String, Option<Vec<u8>>);
 

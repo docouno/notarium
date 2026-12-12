@@ -23,9 +23,9 @@ use notarium_core::{
 use crate::{
     BoxFuture, CanonicalStore,
     codec::{
-        FolderRevisionMetadata, MAX_MSGPACK_DECODE_BYTES, NoteRevisionMetadata,
-        RevisionMetadataEnvelope, RevisionMetadataPayload, decode_msgpack_bounded,
-        decode_timestamp_parts, i64_to_space_seq, internal_not_committed,
+        FolderRevisionMetadata, NoteRevisionMetadata, RevisionMetadataEnvelope,
+        RevisionMetadataPayload, decode_schema_descriptor, decode_timestamp_parts,
+        i64_to_space_seq, internal_not_committed,
     },
     domain::common::{CommandDeadline, note_rank_version_digest},
     runtime::{
@@ -715,15 +715,12 @@ pub(crate) async fn schema_at(
         scope.incarnation.as_bytes().as_slice(),
     )?
     .map(|(rev, note, fingerprint, descriptor)| {
+        let (fields, descriptor_fingerprint) = decode_schema_descriptor(&descriptor, &fingerprint)?;
         Ok(ProjectedSchemaSnapshot {
             schema_rev_id: RevisionId::parse(&rev)?,
             schema_note_id: NoteId::parse(&note)?,
-            descriptor_fingerprint: ContentDigest::from_bytes(
-                fingerprint
-                    .try_into()
-                    .map_err(|_| corrupt("invalid schema descriptor fingerprint"))?,
-            ),
-            fields: decode_msgpack_bounded(&descriptor, MAX_MSGPACK_DECODE_BYTES)?,
+            descriptor_fingerprint,
+            fields,
         })
     })
     .transpose()

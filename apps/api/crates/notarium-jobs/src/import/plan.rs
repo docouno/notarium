@@ -17,8 +17,8 @@ use notarium_core::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use super::{PLAN_VERSION, PreflightError, invalid, plan_error, sync_plan};
-use crate::JobExecution;
+use super::{PLAN_VERSION, PreflightError, invalid, open_plan_writer, plan_error, sync_plan};
+use crate::{ArchiveStorage, JobExecution};
 
 const MAX_BATCH_NOTES: usize = 200;
 const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
@@ -251,12 +251,11 @@ fn read_note(
 }
 
 fn open_plan(path: &Path, write: bool) -> Result<Connection, PortError> {
-    let flags = if write {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
+    let db = if write {
+        open_plan_writer(path, ArchiveStorage::plan_limit())?
     } else {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(plan_error)?
     };
-    let db = Connection::open_with_flags(path, flags).map_err(plan_error)?;
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(plan_error)?;

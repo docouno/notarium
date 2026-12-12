@@ -495,6 +495,7 @@ CREATE TABLE IF NOT EXISTS archive_export_shadows (
     entity_kind TEXT NOT NULL CHECK (entity_kind IN ('folder', 'note', 'schema', 'thread')),
     entity_id TEXT NOT NULL,
     payload TEXT NOT NULL,
+    thread_title TEXT CHECK ((entity_kind = 'thread') = (thread_title IS NOT NULL)),
     PRIMARY KEY (backup_id, space_id, entity_kind, entity_id),
     FOREIGN KEY (backup_id, space_id) REFERENCES archive_export_cuts (backup_id, space_id) ON DELETE CASCADE
 );

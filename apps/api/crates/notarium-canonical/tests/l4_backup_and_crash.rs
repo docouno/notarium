@@ -1958,6 +1958,94 @@ async fn postgres_spool_roundtrip_and_invalid_header_rejection() {
     case.shutdown().await;
 }
 
+#[tokio::test]
+async fn scoped_hold_seeks_one_space_even_with_a_generic_plan() {
+    use rusqlite::StatementStatus;
+
+    const QUERY: &str = include_str!("../src/backup/hold_space.sql");
+    let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+    sqlite
+        .execute_batch(notarium_canonical::schema::SQLITE_BASELINE_DDL)
+        .unwrap();
+    sqlite
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<65536)
+             INSERT INTO spaces SELECT CAST(i AS TEXT),zeroblob(16),'root',CAST(i AS TEXT),
+                CAST(i AS TEXT),'shared','owner','active',1,i,0,'{}',0,0 FROM n;
+             BEGIN IMMEDIATE",
+        )
+        .unwrap();
+    let mut statement = sqlite.prepare(QUERY).unwrap();
+    let cutoff: i64 = statement.query_row(["65535"], |r| r.get(2)).unwrap();
+    assert_eq!(cutoff, 65535);
+    assert_eq!(statement.get_status(StatementStatus::FullscanStep), 0);
+    assert!(statement.get_status(StatementStatus::VmStep) < 100);
+    sqlite.execute_batch("ROLLBACK").unwrap();
+
+    let mut pg = StorageTestFixtures::load_required().open_raw_pg().await;
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE spaces(space_id TEXT PRIMARY KEY, history_incarnation BYTEA, last_seq BIGINT);
+         INSERT INTO spaces SELECT i::text,decode(repeat('00',16),'hex'),i FROM generate_series(1,65536) i;
+         ANALYZE spaces;
+         SET plan_cache_mode = force_generic_plan",
+    )
+    .execute(&mut pg)
+    .await
+    .unwrap();
+    let plan = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {QUERY} FOR UPDATE"
+    )))
+    .bind("65535")
+    .fetch_all(&mut pg)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(plan.contains("Index Cond: (space_id ="), "{plan}");
+    assert!(plan.contains("LockRows"), "{plan}");
+}
+
+#[tokio::test]
+async fn busy_spool_identity_rejects_prepare_until_the_owner_releases_it() {
+    for case in [
+        BackendCase::open_sqlite().await,
+        BackendCase::open_pg_s3().await,
+    ] {
+        let id = BackupId::from_bytes([0xA1; 16]);
+        let budget = case.store.default_backup_budget();
+        let prepare = || {
+            case.store
+                .prepare(maintenance_ctx(ServicePurpose::Backup), id.clone(), budget)
+        };
+        prepare().await.unwrap().abort().await.unwrap();
+        let path = case.spool_dir.join(".spool-id");
+        let original = fs::read(&path).unwrap();
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        lock.try_lock().unwrap();
+        // Release from an independent thread even if a blocking lock stalls Tokio.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let owner = std::thread::spawn(move || {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            drop(lock);
+        });
+        let result = prepare().await;
+        drop(release);
+        owner.join().unwrap();
+        assert!(matches!(
+            result,
+            Err(PortError::Unavailable(failure))
+                if failure.effect() == CommitEffect::NotCommitted
+                    && matches!(failure.retry(), RetryAdvice::After(_))
+        ));
+        prepare().await.unwrap().abort().await.unwrap();
+        assert_eq!(fs::read(path).unwrap(), original);
+        case.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backup_scope_ownership_and_remote_writer_admission() {
     for case in [

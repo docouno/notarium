@@ -73,6 +73,33 @@ pub(super) async fn interrupted_install(
             sqlite_backup_options(),
         )
     };
+    let expected = fs::read(stage.manifest()).unwrap();
+    let mut stale: notarium_core::epoch::EpochManifestV1 =
+        serde_json::from_slice(&expected).unwrap();
+    stale.receipt_sha256 = Some(ContentDigest::from_bytes([7; 32]));
+    let stale = serde_json::to_vec(&stale).unwrap();
+    fs::write(stage.manifest(), &stale).unwrap();
+    assert!(retry().await.is_err());
+    assert!(journal.exists());
+    assert!(!root.manifest().exists());
+    assert_eq!(root.restore_guard().exists(), existing);
+    fs::write(stage.manifest(), &expected).unwrap();
+
+    let backups = stage.staging().join("backups");
+    fs::create_dir_all(&backups).unwrap();
+    let mut unexpected = vec![stage.migration_journal(), backups.join("foreign")];
+    if existing {
+        unexpected.push(root.migration_journal());
+    }
+    for path in unexpected {
+        fs::write(&path, b"preserve").unwrap();
+        assert!(retry().await.is_err(), "published with {path:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"preserve");
+        assert!(journal.exists());
+        assert!(!root.manifest().exists());
+        assert_eq!(root.restore_guard().exists(), existing);
+        fs::remove_file(path).unwrap();
+    }
     let mut files = vec![
         data.blob(&report.histories[0].scope.space_id, publication),
         data.root().join("blobs/.pairing.json"),
@@ -94,6 +121,10 @@ pub(super) async fn interrupted_install(
         // unpublished installation. Its Space cut alone cannot prove that
         // the retained owners or their on-disk contents survived.
         fs::hard_link(stage.manifest(), root.manifest()).unwrap();
+        fs::write(stage.manifest(), stale).unwrap();
+        assert!(retry().await.is_err());
+        assert!(root.restore_guard().exists());
+        fs::write(stage.manifest(), expected).unwrap();
         let blob = data.blob(&report.histories[0].scope.space_id, publication);
         let mut bytes = fs::read(&blob).unwrap();
         bytes[0] ^= 1;

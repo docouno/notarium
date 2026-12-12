@@ -1,6 +1,7 @@
 use std::{
     fs::File,
-    io::{self, Seek, SeekFrom, Write},
+    io::{self, BufWriter, Seek, SeekFrom, Write},
+    sync::Arc,
     time::Duration,
 };
 
@@ -32,6 +33,7 @@ const MAX_EXPORT_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 struct ZipEntry {
     path: String,
+    header: Option<Arc<ExportChatHeader>>,
     body: mpsc::Receiver<Bytes>,
 }
 
@@ -102,28 +104,34 @@ impl ArchiveJobs {
                     job.authorize().await?;
                 }
                 check_cancelled(job.cancellation())?;
-                let (out, body) = mpsc::channel(2);
-                commands
-                    .send(ZipEntry {
-                        path: entry.path,
-                        body,
-                    })
-                    .await
-                    .map_err(|_| cancelled())?;
+                let begin = async |header| {
+                    let (out, body) = mpsc::channel(2);
+                    commands
+                        .send(ZipEntry {
+                            path: entry.path,
+                            header,
+                            body,
+                        })
+                        .await
+                        .map_err(|_| cancelled())?;
+                    Ok::<_, PortError>(out)
+                };
                 match entry.data {
                     ExportData::Blob(digest) => {
+                        let out = begin(None).await?;
                         self.store
                             .stream_held_blob(budget, &source.hold, job.scope(), digest, &out)
                             .await?;
                     }
                     ExportData::Chat(chat) => {
                         chat_taint_mask |= chat.header.page_taint_mask(&chat.entries);
-                        export_chat_header(&chat.header, budget, &out).await?;
+                        let out = begin(Some(Arc::new(chat.header))).await?;
                         self.export_chat_entries(budget, source, chat.entries, &out)
                             .await?;
                     }
                     ExportData::PagedChat(header, chat) => {
-                        export_chat_header(&header, budget, &out).await?;
+                        let header = Arc::new(header);
+                        let out = begin(Some(header.clone())).await?;
                         let mut after = 0;
                         loop {
                             let page = chat.page(&self.store, budget, after).await?;
@@ -250,16 +258,74 @@ impl ArchiveJobs {
     }
 }
 
-async fn export_chat_header(
+const HEADER_CHUNK: usize = 64 * 1024;
+
+// BufWriter batches individual JSON escapes. Limit direct writes too, since
+// a long run without escapes bypasses the buffer.
+struct HeaderWriter<'a, W> {
+    output: &'a mut W,
+    cancellation: &'a Cancellation,
+}
+
+impl<W: Write> Write for HeaderWriter<'_, W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.cancellation.is_cancelled() {
+            return Err(io::Error::other("archive export cancelled"));
+        }
+        self.output.write(&data[..data.len().min(HEADER_CHUNK)])
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn direct_header_writes_observe_cancellation_between_chunks() {
+    let cancellation = Cancellation::default();
+    let mut output = Vec::new();
+    let mut writer = HeaderWriter {
+        output: &mut output,
+        cancellation: &cancellation,
+    };
+    let title = vec![b'x'; 2 * HEADER_CHUNK];
+    assert_eq!(writer.write(&title).unwrap(), HEADER_CHUNK);
+    cancellation.cancel();
+    assert!(writer.write_all(&title[HEADER_CHUNK..]).is_err());
+    assert_eq!(output.len(), HEADER_CHUNK);
+}
+
+fn write_chat_header(
+    output: &mut impl Write,
     header: &ExportChatHeader,
-    budget: &CallBudget,
-    output: &mpsc::Sender<Bytes>,
+    cancellation: &Cancellation,
 ) -> Result<(), PortError> {
-    let mut line = json(&serde_json::json!({
-        "type": "thread", "version": 1, "header": header,
-    }))?;
-    line.push(b'\n');
-    send(output, Bytes::from(line), &budget.cancellation).await
+    #[derive(Serialize)]
+    struct Line<'a> {
+        header: &'a ExportChatHeader,
+        #[serde(rename = "type")]
+        record_type: &'static str,
+        version: u8,
+    }
+    let mut writer = BufWriter::with_capacity(
+        HEADER_CHUNK,
+        HeaderWriter {
+            output,
+            cancellation,
+        },
+    );
+    let line = Line {
+        header,
+        record_type: "thread",
+        version: 1,
+    };
+    let result = serde_json::to_writer(&mut writer, &line)
+        .map_err(io::Error::from)
+        .and_then(|()| writer.write_all(b"\n"))
+        .and_then(|()| writer.into_inner().map_err(|e| e.into_error()));
+    check_cancelled(cancellation)?;
+    result.map(|_| ()).map_err(zip_io)
 }
 
 fn write_zip(
@@ -274,6 +340,9 @@ fn write_zip(
     while let Some(mut entry) = commands.blocking_recv() {
         check_cancelled(cancellation)?;
         zip.start_file(entry.path, options).map_err(zip_error)?;
+        if let Some(header) = entry.header {
+            write_chat_header(&mut zip, &header, cancellation)?;
+        }
         while let Some(data) = entry.body.blocking_recv() {
             check_cancelled(cancellation)?;
             zip.write_all(&data).map_err(zip_io)?;

@@ -389,19 +389,25 @@ retirements and re-uploads never collide:
   `x-amz-content-sha256`. Multipart upload APIs and `CopyObject` are never used.
   On `412 Precondition Failed` or ambiguous transport EOF, the adapter performs
   an origin `GET` and cryptographically verifies the stored frame before sealing.
+  In an `Enabled` bucket a new part needs an exact version from the write
+  response or a verified origin read. A rejected create (`412`) can reuse a
+  pre-versioning part only after an explicit `GET ?versionId=null` returns the
+  same bytes.
 - Two bucket modes are supported (`NeverVersioned` and `Enabled`); `Suspended`
   bucket versioning is rejected fail-closed, and startup runs a conditional
   write conformance probe (`If-None-Match: *` duplicate `PUT` must reject).
-  Startup sends each conditional write once. A transport interruption during
-  the origin read of that probe key allows one repeat within the original GET
-  timeout. An unexpected HTTP status or payload fails the probe immediately.
+  Startup and part reconciliation send each conditional write once. If the
+  following origin read encounters a transient transport error, the adapter
+  can repeat that GET once within the original timeout. A received status or
+  payload is evaluated immediately.
 - During retirement, the publication transitions to `Retiring`, blocking new
   part registrations or reference binds, writes a permanent nonsecret normal
   object (`NOTARIUM_RETIRED_BLOB_V1`) over every registered part key (including
   registered-but-unsent keys) instead of relying on S3 `DeleteMarker`s, and—on
   `Enabled` buckets—enumerates `ListObjectVersions` to issue exact `versionId`
   `DELETE` calls for prior data versions while preserving the terminal marker.
-  If recovery and a command replay overlap, a data version can disappear between
+  A retry in a versioned bucket reuses an existing current marker for the
+  same retirement. If recovery and a command replay overlap, a data version can disappear between
   listing and reading it. The writer skips a missing version only after a fresh
   listing of that key confirms its absence. Before confirming retirement, the
   writer verifies that every remaining version is a terminal marker, including

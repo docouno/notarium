@@ -350,7 +350,16 @@ fn namespace(dir: &Path) -> Result<ArtifactId, PortError> {
         opts.mode(0o600);
     }
     let mut file = opts.open(&path).map_err(fs_error)?;
-    file.lock().map_err(fs_error)?;
+    // Namespace checks also run on the async preparation and recovery paths.
+    // An external owner must never block the executor past the call deadline.
+    file.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => unavailable_retryable(
+            "backup_spool_id_busy",
+            "another process is accessing the backup spool identity",
+            Duration::from_millis(50),
+        ),
+        TryLockError::Error(error) => fs_error(error),
+    })?;
     if file.metadata().map_err(fs_error)?.len() == 0 {
         let id = mint_artifact_id()?;
         file.write_all(id.as_str().as_bytes()).map_err(fs_error)?;

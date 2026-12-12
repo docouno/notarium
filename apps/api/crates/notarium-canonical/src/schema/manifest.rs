@@ -497,6 +497,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("entity_kind", Text, false),
             col("entity_id", Text, false),
             col("payload", Text, false),
+            col("thread_title", Text, true),
         ],
         indexes: &[],
         history_incarnation: HistoryIncarnationPolicy::None,

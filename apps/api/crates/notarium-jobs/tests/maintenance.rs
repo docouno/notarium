@@ -31,6 +31,8 @@ use notarium_jobs::{
 
 #[path = "maintenance/ability_history.rs"]
 mod ability_history;
+#[path = "maintenance/admission.rs"]
+mod admission;
 #[path = "maintenance/cloud_recovery.rs"]
 mod cloud_recovery;
 #[path = "maintenance/cloud_takeover.rs"]
@@ -918,6 +920,18 @@ async fn sqlite_archive_verification_restore_and_rejection() {
                 |row| row.get(0),
             )
             .unwrap();
+        let source_publication: String = rusqlite::Connection::open(root.canonical())
+            .unwrap()
+            .query_row(
+                "SELECT current_publication_id FROM blob_catalog WHERE space_id=?1 AND ref_count>0",
+                [scope.space_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_ne!(publication, source_publication);
+        assert!(root.blob(&scope.space_id, &source_publication).is_file());
+        assert!(!root.blob(&scope.space_id, &publication).exists());
+        assert!(!restored.blob(&scope.space_id, &source_publication).exists());
         assert!(restored.blob(&scope.space_id, &publication).is_file());
         drop(db);
         #[cfg(unix)]
@@ -1041,20 +1055,52 @@ async fn sqlite_archive_verification_restore_and_rejection() {
     runtime.shutdown().await.unwrap();
     let restored = DataRoot::new(scratch.0.join("absent"));
     for (database, cas) in [(&root, &restored), (&restored, &root)] {
-        let mut config = CanonicalConfig::local_default(installation.clone(), database.clone());
-        config.blobs = notarium_canonical::BlobBackendConfig::Local {
-            data_root: cas.clone(),
-        };
-        let error = CanonicalRuntime::open(config)
+        let marker = cas.root().join("blobs/.pairing.json");
+        let original = fs::read(&marker).unwrap();
+        for (marked, detail) in [
+            (
+                true,
+                "local CAS pairing identity does not match canonical SQLite database",
+            ),
+            (
+                false,
+                "unmarked local CAS is missing live publications referenced by canonical SQLite",
+            ),
+        ] {
+            if !marked {
+                fs::remove_file(&marker).unwrap();
+            }
+            let mut config = CanonicalConfig::local_default(installation.clone(), database.clone());
+            config.blobs = notarium_canonical::BlobBackendConfig::Local {
+                data_root: cas.clone(),
+            };
+            let error = CanonicalRuntime::open(config)
+                .await
+                .expect_err("reject an unrelated CAS even for the same installation");
+            assert_eq!(
+                error,
+                codec::internal_not_committed("local_cas_pairing_mismatch", detail)
+            );
+            assert_eq!(marker.exists(), marked);
+        }
+
+        // Losing a marker on transfer must still allow the matching database
+        // to reclaim its own CAS and read the shared carrier.
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            installation.clone(),
+            cas.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), original);
+        let history = store.read_space(&scope.space_id).await.unwrap().scope;
+        let bytes = store
+            .read_verified_blob(&history, notarium_syntax::content_digest(body))
             .await
-            .expect_err("reject an unrelated CAS even for the same installation");
-        assert_eq!(
-            error,
-            codec::internal_not_committed(
-                "local_cas_pairing_mismatch",
-                "local CAS pairing identity does not match canonical SQLite database"
-            )
-        );
+            .unwrap();
+        assert_eq!(bytes, body.as_bytes());
+        drop(store);
+        runtime.shutdown().await.unwrap();
     }
 }
 
@@ -1470,6 +1516,7 @@ async fn large_checkpoint_round_trip(
         notarium_canonical::CollabRoomState::Fenced
     );
     assert!(observed.session.carrier_dirty);
+    assert!(observed.session.owner_id.is_none());
     assert_eq!(observed.session.yrs_snapshot_digest, Some(digest));
     let bytes = observed.session.yrs_snapshot_blob.unwrap();
     assert_eq!(bytes.len(), 33 * 1024 * 1024 + 17);

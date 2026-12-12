@@ -16,6 +16,7 @@ use crate::{
 
 const PAGE: i64 = 256;
 const PAGE_BUDGET: Duration = Duration::from_millis(45);
+const TITLE_PAGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone)]
 struct VersionedCut {
@@ -184,28 +185,109 @@ async fn check_cut(tx: &mut BackendConn<'_>, cut: &VersionedCut) -> Result<(), P
     }
 }
 
-fn page_sql(spec: &Versioned, pg: bool, page_size: i64) -> String {
+fn page_sql(spec: &Versioned, pg: bool) -> String {
+    let as_of = |old: &str, live: &str| {
+        format!(
+            "COALESCE(
+                (SELECT {old} FROM archive_export_shadows old WHERE old.space_id=$1
+                  AND old.backup_id=$3 AND old.entity_kind='{kind}' AND old.entity_id=k.id),
+                (SELECT {live} FROM {table} live WHERE live.space_id=$1
+                  AND live.{key}=k.id AND live.created_seq<=$2))",
+            key = spec.key,
+            table = spec.table,
+            kind = spec.kind,
+        )
+    };
+    let payload = as_of("old.payload", &spec.payload("live", pg));
+    // Measure indexed candidates before fetching large fields. Keep a prefix
+    // of keys, always advancing through at least one full-size thread title.
+    let (page, title) = if spec.kind == "thread" {
+        let length = as_of("octet_length(old.thread_title)", "octet_length(live.title)");
+        let title = as_of("old.thread_title", "live.title");
+        (
+            format!(
+                "(SELECT id, bytes FROM (
+                    SELECT id, bytes, SUM(bytes) OVER (ORDER BY id) AS total
+                    FROM (SELECT k.id, COALESCE({length},0) AS bytes FROM keys k) sizes
+                  ) measured WHERE total <= {TITLE_PAGE_BYTES} OR total = bytes)"
+            ),
+            format!("CASE WHEN k.bytes <= {MAX_MSGPACK_DECODE_BYTES} THEN {title} END"),
+        )
+    } else {
+        ("keys".to_string(), "CAST(NULL AS TEXT)".to_string())
+    };
     format!(
         "WITH keys(id) AS MATERIALIZED (
             SELECT id FROM (SELECT {key} AS id FROM {table}
-              WHERE space_id=$1 AND {key}>$4 AND {key}<=$5 ORDER BY {key} LIMIT {page_size}) live_keys
+              WHERE space_id=$1 AND {key}>$4 AND {key}<=$5 ORDER BY {key} LIMIT {PAGE}) live_keys
             UNION
             SELECT id FROM (SELECT entity_id AS id FROM archive_export_shadows
               WHERE space_id=$1 AND backup_id=$3 AND entity_kind='{kind}'
-                AND entity_id>$4 AND entity_id<=$5 ORDER BY entity_id LIMIT {page_size}) shadow_keys
-            ORDER BY id LIMIT {page_size}
+                AND entity_id>$4 AND entity_id<=$5 ORDER BY entity_id LIMIT {PAGE}) shadow_keys
+            ORDER BY id LIMIT {PAGE}
          )
-         SELECT k.id, COALESCE(
-             (SELECT old.payload FROM archive_export_shadows old WHERE old.space_id=$1
-               AND old.backup_id=$3 AND old.entity_kind='{kind}' AND old.entity_id=k.id),
-             (SELECT {payload} FROM {table} live WHERE live.space_id=$1
-               AND live.{key}=k.id AND live.created_seq<=$2))
-         FROM keys k ORDER BY k.id",
+         SELECT k.id, {payload}, {title} FROM {page} k ORDER BY k.id",
         key = spec.key,
         table = spec.table,
         kind = spec.kind,
-        payload = spec.payload("live", pg),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn title_pages_count_raw_bytes_at_the_cut_and_advance_past_a_large_title() {
+    use rusqlite::{Connection, named_params, params};
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+        .unwrap();
+    for sql in crate::schema::sqlite_archive_versions_ddl() {
+        db.execute_batch(&sql).unwrap();
+    }
+    db.execute_batch(
+        "PRAGMA foreign_keys=OFF; INSERT INTO archive_export_cuts VALUES ('cut','s',1);",
+    )
+    .unwrap();
+    let half = TITLE_PAGE_BYTES / 2;
+    for (id, bytes) in [
+        ("a", half),
+        ("b", half),
+        ("c", 1),
+        ("d", 4 * half),
+        ("e", 3),
+    ] {
+        db.execute(
+            "INSERT INTO chat_threads(space_id,history_incarnation,thread_id,kind,owner_id,title,
+              head_leaf_seq,head_rev_id,next_entry_seq,ext_space_tainted_mask,created_seq,updated_seq,
+              created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec)
+             VALUES ('s',zeroblob(16),?1,'personal','owner',?2,0,'r',1,0,1,1,0,0,0,0)",
+            params![id, "\u{1}".repeat(bytes)],
+        ).unwrap();
+    }
+    db.execute_batch(
+        "UPDATE chat_threads SET title='short' WHERE thread_id IN ('a','d');
+         DELETE FROM chat_threads WHERE thread_id='d';",
+    )
+    .unwrap();
+    let spec = VERSIONED.iter().find(|spec| spec.kind == "thread").unwrap();
+    let mut statement = db.prepare(&page_sql(spec, false)).unwrap();
+    let mut page = |after: &str| {
+        statement
+            .query_map(
+                named_params! {"$1": "s", "$2": 1, "$3": "cut", "$4": after, "$5": "e"},
+                |row| {
+                    assert!(row.get::<_, String>(1)?.len() < 1024);
+                    Ok(row.get::<_, String>(2)?.len())
+                },
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(page(""), [half, half]);
+    assert_eq!(page("b"), [1]);
+    assert_eq!(page("c"), [4 * half]);
+    assert_eq!(page("d"), [3]);
 }
 
 #[cfg(test)]
@@ -233,7 +315,7 @@ fn archive_pages_bound_shadow_work_and_advance_across_post_cut_keys() {
         key: "id",
         values: &["body"],
     };
-    let sql = page_sql(&spec, false, PAGE);
+    let sql = page_sql(&spec, false);
     let read = |space: &str, after: &str| {
         let mut page = db.prepare(&sql).unwrap();
         let rows: Vec<(String, Option<String>)> = page
@@ -307,7 +389,7 @@ async fn visit_pages<T: DeserializeOwned>(
     budget: &CallBudget,
     cut: &VersionedCut,
     kind: &str,
-    mut visit: impl FnMut(String, T) -> Result<(), PortError>,
+    mut visit: impl FnMut(String, T, Option<String>) -> Result<(), PortError>,
 ) -> Result<(), PortError> {
     let spec = VERSIONED
         .iter()
@@ -315,9 +397,7 @@ async fn visit_pages<T: DeserializeOwned>(
         .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
     let mut budget = budget.clone();
     budget.remaining = budget.remaining.min(PAGE_BUDGET);
-    // A thread title can fill an entire revision envelope. Bound the raw
-    // JSON page too, before charging the decoded title to the manifest.
-    let page_size = if kind == "thread" { 8 } else { PAGE };
+    type PageRow = (String, Option<String>, Option<String>);
     let mut count = 0;
     let mut after = String::new();
     let mut last = None;
@@ -338,10 +418,10 @@ async fn visit_pages<T: DeserializeOwned>(
                     };
                     // Read at most one page of raw keys from each peer index. Apply the
                     // as-of filter after choosing which keys this page visits.
-                    let select = page_sql(spec, tx.is_postgres(), page_size);
+                    let select = page_sql(spec, tx.is_postgres());
                     macro_rules! read {
                         ($conn:expr) => {
-                            sqlx::query_as::<_, (String, Option<String>)>(AssertSqlSafe(select))
+                            sqlx::query_as::<_, PageRow>(AssertSqlSafe(select))
                                 .bind(cut.scope.space_id.as_str())
                                 .bind(cut.seq.get() as i64)
                                 .bind(cut.hold.as_str())
@@ -360,13 +440,12 @@ async fn visit_pages<T: DeserializeOwned>(
                 })
             })
             .await?;
-        let Some((last_visited, _)) = rows.last() else {
+        let Some((last_visited, _, _)) = rows.last() else {
             return Ok(());
         };
         after.clone_from(last_visited);
         last = bound;
-        let more = rows.len() == page_size as usize && last.as_ref() != Some(&after);
-        for (id, row) in rows {
+        for (id, row, title) in rows {
             let Some(row) = row else {
                 continue;
             };
@@ -375,10 +454,10 @@ async fn visit_pages<T: DeserializeOwned>(
             }
             let value =
                 serde_json::from_str(&row).map_err(|_| invalid(ValidationReason::InvalidState))?;
-            visit(id, value)?;
+            visit(id, value, title)?;
             count += 1;
         }
-        if !more {
+        if last.as_ref() == Some(&after) {
             return Ok(());
         }
     }
@@ -392,7 +471,7 @@ async fn read_folders(
     cut: &VersionedCut,
 ) -> Result<HashMap<String, FolderRow>, PortError> {
     let mut folders = HashMap::new();
-    visit_pages(store, budget, cut, "folder", |id, row| {
+    visit_pages(store, budget, cut, "folder", |id, row, _| {
         folders.insert(id, row);
         Ok(())
     })
@@ -444,7 +523,7 @@ async fn read_schema(
         budget,
         cut,
         "schema",
-        |_, (note, active, sequence)| {
+        |_, (note, active, sequence), _| {
             if active == 1 && current.replace((note, sequence)).is_some() {
                 return Err(invalid(ValidationReason::InvalidState));
             }
@@ -506,7 +585,7 @@ async fn read_notes(
         budget,
         cut,
         "note",
-        |id, (folder, name, class, hash, lifecycle)| {
+        |id, (folder, name, class, hash, lifecycle), _| {
             if lifecycle != "active" {
                 return Ok(());
             }
@@ -556,7 +635,7 @@ async fn read_chats(
     files: &mut Vec<ExportEntry>,
     remaining: &mut usize,
 ) -> Result<(), PortError> {
-    type Head = (String, String, String, Option<String>, i64, i64, i64);
+    type Head = (String, String, Option<String>, i64, i64, i64);
     let mut chats = BTreeMap::new();
     let limit = MAX_EXPORT_ITEMS - files.len() as i64;
     visit_pages::<Head>(
@@ -564,7 +643,8 @@ async fn read_chats(
         budget,
         cut,
         "thread",
-        |id, (owner, kind, title, project, taint, head, next)| {
+        |id, (owner, kind, project, taint, head, next), title| {
+            let title = title.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             insert_chat_header(
                 space,
                 auth,

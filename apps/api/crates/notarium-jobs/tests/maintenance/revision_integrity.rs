@@ -10,7 +10,7 @@ use notarium_canonical::{
 use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
-    ids::FolderId,
+    ids::{FolderId, RevisionId},
     ports::ServicePurpose,
 };
 use notarium_jobs::{ArchiveInput, BackupOptions, FsckInput, run_fsck};
@@ -173,6 +173,9 @@ enum HistoryCase {
     MissingTip,
     OccupiedNext,
     StaleCarrier,
+    Fenced,
+    FencedWithOwner,
+    PurgedWithContent,
     SharedSnapshot,
     MissingRoom,
     WrongResource,
@@ -193,6 +196,31 @@ impl HistoryCase {
                 "UPDATE collab_sessions SET carrier_rev_id=(
                     SELECT head_rev_id FROM note_heads WHERE note_id<>collab_sessions.note_id LIMIT 1)",
             ).unwrap(),
+            Fenced | FencedWithOwner => {
+                let owner = (self == FencedWithOwner).then_some("checkpoint-owner");
+                assert_eq!(db.execute(
+                    "UPDATE collab_sessions SET room_state='fenced',lease_epoch=lease_epoch+1,owner_id=?1
+                     WHERE EXISTS(SELECT 1 FROM collab_update_log w
+                       WHERE w.space_id=collab_sessions.space_id AND w.note_id=collab_sessions.note_id)",
+                    [owner],
+                ).unwrap(), 1);
+            }
+            PurgedWithContent => {
+                // Leave the immutable revision, blob claim and CAS counts intact.
+                db.execute_batch(
+                    "PRAGMA foreign_keys=ON;
+                     INSERT INTO revision_purge_fences
+                     SELECT n.space_id,s.history_incarnation,n.note_id,s.last_seq,n.lifecycle_state,NULL,0,0
+                     FROM note_heads n JOIN spaces s ON s.space_id=n.space_id WHERE n.slug='restored';",
+                ).unwrap();
+                assert_eq!(db.execute(
+                    "UPDATE note_heads SET lifecycle_state='purged',content_blake3=NULL,byte_size=0,
+                        title='',title_fold='',slug='purged-'||note_id,slug_fold='purged-'||note_id,
+                        head_rev_id=?1,updated_seq=(SELECT purge_seq FROM revision_purge_fences)
+                     WHERE slug='restored'",
+                    [RevisionId::from_bytes([0x92; 16]).as_str()],
+                ).unwrap(), 1);
+            }
             _ => {
                 let snapshot = if self == WrongDigest { &[0, 0][..] } else { carrier };
                 assert_eq!(db.execute(
@@ -258,7 +286,38 @@ impl HistoryCase {
         let head = heads.iter().find(|h| h[1] == claim[2]).unwrap();
         let space = head[0].clone();
         let note = head[1].clone();
+        if self == PurgedWithContent {
+            let spaces = table_rows(spool, "spaces");
+            let scope = spaces.iter().find(|s| s[0] == space).unwrap();
+            change_table(spool, "revision_purge_fences", |rows| {
+                rows.push(vec![
+                    space,
+                    scope[1].clone(),
+                    note.clone(),
+                    scope[9].clone(),
+                    head[11].clone(),
+                    Null,
+                    Int(0),
+                    Int(0),
+                ]);
+            });
+            change_table(spool, "note_heads", |rows| {
+                let row = rows.iter_mut().find(|h| h[1] == note).unwrap();
+                let Text(id) = &note else { unreachable!() };
+                row[3] = Text(format!("purged-{id}"));
+                row[4] = row[3].clone();
+                row[5] = Text(String::new());
+                row[6] = Text(String::new());
+                row[8] = Text(RevisionId::from_bytes([0x92; 16]).to_string());
+                row[9] = Null;
+                row[10] = Int(0);
+                row[11] = Text("purged".into());
+                row[15] = scope[9].clone();
+            });
+            return;
+        }
         let stale = self == StaleCarrier;
+        let fenced = matches!(self, StaleCarrier | Fenced | FencedWithOwner);
         if self != MissingRoom {
             let snapshot = if self == WrongDigest {
                 &[0, 0][..]
@@ -270,7 +329,7 @@ impl HistoryCase {
                 rows.push(vec![
                     space.clone(),
                     note.clone(),
-                    Int(1),
+                    Int(if fenced { 2 } else { 1 }),
                     Int(1),
                     if stale {
                         claim[3].clone()
@@ -278,8 +337,12 @@ impl HistoryCase {
                         head[8].clone()
                     },
                     digest,
-                    Text(if stale { "fenced" } else { "closed" }.into()),
-                    Null,
+                    Text(if fenced { "fenced" } else { "closed" }.into()),
+                    if self == FencedWithOwner {
+                        Text("checkpoint-owner".into())
+                    } else {
+                        Null
+                    },
                     head[15].clone(),
                     Bytes(snapshot.to_vec()),
                 ]);
@@ -290,10 +353,10 @@ impl HistoryCase {
                     note.clone(),
                     Int(1),
                     Int(1),
-                    Int(i64::from(stale)),
+                    Int(i64::from(fenced)),
                 ]);
             });
-            if stale {
+            if fenced {
                 change_table(spool, "collab_update_log", |rows| {
                     rows.push(vec![
                         space,
@@ -336,6 +399,9 @@ pub(super) async fn check_chats_and_rooms(
         MissingTip,
         OccupiedNext,
         StaleCarrier,
+        Fenced,
+        FencedWithOwner,
+        PurgedWithContent,
         SharedSnapshot,
         MissingRoom,
         WrongResource,
@@ -359,7 +425,7 @@ pub(super) async fn check_chats_and_rooms(
             options,
         )
         .await;
-        if case == SharedSnapshot {
+        if matches!(case, SharedSnapshot | Fenced) {
             checked.unwrap();
         } else {
             let reason = match (sqlite_scratch, case) {
@@ -375,6 +441,69 @@ pub(super) async fn check_chats_and_rooms(
                         if diagnostic.reason == reason
                 ),
                 "{case:?}: {checked:?}"
+            );
+        }
+    }
+}
+
+pub(super) async fn reject_corrupt_schemas(
+    path: &Path,
+    scratch: &Path,
+    target: &notarium_jobs::RestoreTarget,
+) {
+    use PostgresSpoolValue::{Bytes, Int};
+    use notarium_jobs::{RestoreTarget, run_restore};
+
+    let (options, keyring) = super::backup_parameters(target);
+    // Forge a matching digest for undecodable bytes on the current row.
+    // On the historical row, keep a valid descriptor and break only the digest.
+    let malformed = [0xc1u8];
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"notarium-space-schema-v1:");
+    hash.update(&malformed);
+    for (current, fingerprint) in [(1_i64, *hash.finalize().as_bytes()), (0, [0; 32])] {
+        let archive = match target {
+            RestoreTarget::Local { .. } => {
+                change_sqlite_archive(path, scratch, "canonical", |db| {
+                    assert_eq!(
+                    db.execute(
+                        "UPDATE space_field_schemas SET descriptor_fingerprint=?1,
+                         descriptor_msgpack=CASE WHEN is_current=1 THEN ?2 ELSE descriptor_msgpack END
+                         WHERE is_current=?3",
+                        rusqlite::params![fingerprint.as_slice(), malformed.as_slice(), current],
+                    ).unwrap(), 1
+                );
+                })
+            }
+            RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
+                change_table(spool, "space_field_schemas", |rows| {
+                    let row = rows.iter_mut().find(|row| row[3] == Int(current)).unwrap();
+                    row[5] = Bytes(fingerprint.to_vec());
+                    if current == 1 {
+                        row[4] = Bytes(malformed.to_vec());
+                    }
+                });
+            }),
+        };
+        let checked = run_fsck(
+            authority(ServicePurpose::Fsck),
+            FsckInput::Archive(ArchiveInput::new(archive.clone()).unwrap()),
+            keyring,
+            options.clone(),
+        )
+        .await;
+        let restored = run_restore(
+            authority(ServicePurpose::Restore),
+            ArchiveInput::new(archive).unwrap(),
+            target.clone(),
+            options.clone(),
+        )
+        .await;
+        for error in [checked.unwrap_err(), restored.unwrap_err()] {
+            assert!(
+                matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidArchive),
+                "{current}: {error:?}"
             );
         }
     }

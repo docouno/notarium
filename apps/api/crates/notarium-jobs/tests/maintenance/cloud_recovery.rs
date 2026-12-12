@@ -114,30 +114,63 @@ pub(super) async fn exercise(
             .contains("/2</Key>")
     );
 
-    // Reconcile all three duplicate PUTs on a runtime with only one
-    // blocking worker, then interrupt the final publication.
+    let histories = pending(&mut db, false).await;
+    let installation: String = sqlx::query_scalar(
+        "SELECT installation_id FROM v1_control.v1_storage_epoch WHERE singleton=1 AND state='ready'",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(installation, store.installation_id().as_str());
+
+    // Only Control committed. Move one table aside without changing the epoch.
     sqlx::raw_sql(
         "DROP EVENT TRIGGER install_interrupt;
          DROP TRIGGER interrupt_load ON notarium_restore.readiness;
+         ALTER TABLE v1_control.oidc_transactions RENAME TO saved_oidc_transactions;",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    // Reconcile all three duplicate PUTs with a single blocking worker.
+    // The missing table must still prevent publication after Canonical commits.
+    let retry_on_one_worker = || {
+        let restore = retry();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .max_blocking_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        tokio::time::timeout(Duration::from_secs(30), restore).await
+                    })
+            })
+            .await
+            .unwrap()
+            .expect("multipart reconciliation must make progress with one blocking worker")
+        }
+    };
+    let missing = retry_on_one_worker().await.unwrap_err();
+    assert!(
+        matches!(&missing, PortError::Unavailable(failure)
+            if failure.effect() == CommitEffect::NotCommitted
+                && matches!(failure.retry(), notarium_core::error::RetryAdvice::Never)),
+        "expected the missing Control table to block publication, got {missing:?}"
+    );
+    assert_eq!(pending(&mut db, true).await, histories);
+
+    // Restore the table, then interrupt the final publication.
+    sqlx::raw_sql(
+        "ALTER TABLE v1_control.saved_oidc_transactions RENAME TO oidc_transactions;
          CREATE TRIGGER interrupt_ready BEFORE UPDATE ON notarium_restore.readiness
            FOR EACH ROW WHEN (NEW.phase='ready') EXECUTE FUNCTION public.interrupt_load();",
     )
     .execute(&mut db)
     .await
     .unwrap();
-    let restore = retry();
-    let resumed = tokio::task::spawn_blocking(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .max_blocking_threads(1)
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async { tokio::time::timeout(Duration::from_secs(30), restore).await })
-    })
-    .await
-    .unwrap()
-    .expect("multipart reconciliation must make progress with one blocking worker");
-    let interrupted = resumed.unwrap_err();
+    let interrupted = retry_on_one_worker().await.unwrap_err();
     assert!(
         matches!(&interrupted, PortError::Internal(failure) if failure.effect() == CommitEffect::Unknown),
         "expected interruption at the readiness update, got {interrupted:?}"
@@ -146,10 +179,10 @@ pub(super) async fn exercise(
         .execute(&mut db)
         .await
         .unwrap();
-    let histories = pending(&mut db).await;
+    assert_eq!(pending(&mut db, true).await, histories);
     let (key, replacement) = replace_pinned_version(&mut db, &transport).await;
     assert!(retry().await.is_err());
-    assert_eq!(pending(&mut db).await, histories);
+    assert_eq!(pending(&mut db, true).await, histories);
     // Repair the fixture explicitly. Retry must keep the original history assignment.
     sqlx::query("UPDATE v1_canonical.blob_parts SET observed_version_id=$1 WHERE physical_key=$2")
         .bind(replacement)
@@ -195,13 +228,15 @@ pub(super) async fn exercise(
     db.close().await.unwrap();
 }
 
-async fn pending(db: &mut PgConnection) -> Vec<ChangeCursor> {
-    let histories: String = sqlx::query_scalar(
-        "SELECT histories FROM notarium_restore.readiness WHERE phase='loading' AND canonical_loaded",
+async fn pending(db: &mut PgConnection, canonical_loaded: bool) -> Vec<ChangeCursor> {
+    let (phase, loaded, histories): (String, bool, String) = sqlx::query_as(
+        "SELECT phase,canonical_loaded,histories FROM notarium_restore.readiness WHERE singleton=1",
     )
     .fetch_one(db)
     .await
     .unwrap();
+    assert_eq!(phase, "loading");
+    assert_eq!(loaded, canonical_loaded);
     serde_json::from_str(&histories).unwrap()
 }
 

@@ -60,6 +60,7 @@ struct Gate {
     namespace_owner: Vec<u8>,
     installation: InstallationId,
     histories: Vec<ChangeCursor>,
+    reopened: bool,
     canonical_loaded: bool,
     ready: bool,
 }
@@ -226,6 +227,7 @@ async fn open_gate(
             namespace_owner,
             installation,
             histories,
+            reopened: true,
             canonical_loaded,
             ready: phase == "ready",
         });
@@ -280,6 +282,7 @@ async fn open_gate(
         namespace_owner,
         installation,
         histories,
+        reopened: false,
         canonical_loaded: false,
         ready: false,
     })
@@ -581,10 +584,6 @@ async fn restore_publication(
             part.part_index
         );
         let observed = store.put_part_if_absent_or_reconcile(&key, &part).await?;
-        if observed.is_some() != (store.bucket_mode() == notarium_canonical::S3BucketMode::Enabled)
-        {
-            return Err(invalid(ValidationReason::InvalidAuthority));
-        }
         sqlx::query(
             "INSERT INTO blob_parts(space_id,publication_id,part_index,raw_size,compressed_size,
                  part_blake3,physical_key,observed_version_id,upload_confirmed)
@@ -708,9 +707,9 @@ async fn rotate(
         backup
             .restore_cursors(ctx.clone(), gate.histories.clone())
             .await?;
-        if gate.canonical_loaded {
-            // This attempt did not upload the parts. Read the exact versions
-            // named by the committed catalog before publishing the installation.
+        if gate.reopened {
+            // Control can commit before the canonical transaction rolls back.
+            // Recheck both stores and the exact CAS versions on every resume.
             let live = Box::pin(run_fsck(
                 MaintenanceContext {
                     authority: ServiceAuthority::admit(ServicePurpose::Fsck),

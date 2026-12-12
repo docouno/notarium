@@ -30,10 +30,10 @@ use tokio::sync::Mutex;
 
 use crate::{
     codec::{
-        AgentRunRevisionMetadata, MAX_MSGPACK_DECODE_BYTES, RevisionMetadataEnvelope,
-        RevisionMetadataPayload, decode_msgpack_bounded, decode_timestamp_parts, doc_class_from_db,
-        encode_msgpack, encode_timestamp_parts, i64_to_space_seq, internal_not_committed,
-        lifecycle_from_db, new_revision_id,
+        AgentRunRevisionMetadata, RevisionMetadataEnvelope, RevisionMetadataPayload,
+        decode_schema_descriptor, decode_timestamp_parts, doc_class_from_db,
+        encode_timestamp_parts, i64_to_space_seq, internal_not_committed, lifecycle_from_db,
+        new_revision_id,
     },
     runtime::{insert_revision_row, load_folder_head_row},
     sql_exec::BackendConn,
@@ -1080,17 +1080,6 @@ pub(crate) fn note_rank_version_digest(
         hasher.update(extra.as_bytes());
     }
     ContentDigest::from_bytes(*hasher.finalize().as_bytes())
-}
-
-pub(crate) fn schema_descriptor_bytes_and_fingerprint(
-    schema: &BTreeMap<String, FieldSchema>,
-) -> Result<(Vec<u8>, ContentDigest), PortError> {
-    let bytes = encode_msgpack(schema)?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"notarium-space-schema-v1:");
-    hasher.update(&bytes);
-    let fp = ContentDigest::from_bytes(*hasher.finalize().as_bytes());
-    Ok((bytes, fp))
 }
 
 #[allow(dead_code)]
@@ -3008,7 +2997,20 @@ async fn load_space_schema_tx(
     space_id: &SpaceId,
     schema_rev_id: Option<&RevisionId>,
 ) -> Result<Option<CurrentSpaceSchema>, PortError> {
-    let raw: Option<(String, String, Vec<u8>, Vec<u8>)> = match (tx, schema_rev_id) {
+    read_space_schema_tx(tx, space_id, schema_rev_id)
+        .await?
+        .map(decode_space_schema)
+        .transpose()
+}
+
+pub(crate) type SpaceSchemaRow = (String, String, Vec<u8>, Vec<u8>);
+
+pub(crate) async fn read_space_schema_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    schema_rev_id: Option<&RevisionId>,
+) -> Result<Option<SpaceSchemaRow>, PortError> {
+    let raw = match (tx, schema_rev_id) {
         (BackendConn::Sqlite(conn), None) => {
             let row = sqlx::query(
                 "SELECT schema_rev_id, schema_note_id, descriptor_msgpack, descriptor_fingerprint
@@ -3095,25 +3097,24 @@ async fn load_space_schema_tx(
         }
     };
 
-    let Some((rev_raw, note_raw, msgpack, fp_bytes)) = raw else {
-        return Ok(None);
-    };
+    Ok(raw)
+}
+
+pub(crate) fn decode_space_schema(
+    (rev_raw, note_raw, msgpack, fp_bytes): SpaceSchemaRow,
+) -> Result<CurrentSpaceSchema, PortError> {
     let schema_revision = RevisionId::parse(&rev_raw)
         .map_err(|_| internal_not_committed("corrupt_schema_rev", "invalid schema_rev_id"))?;
     let schema_note_id = NoteId::parse(&note_raw)
         .map_err(|_| internal_not_committed("corrupt_schema_note", "invalid schema_note_id"))?;
-    let arr: [u8; 32] = fp_bytes.try_into().map_err(|_| {
-        internal_not_committed("corrupt_schema_fp", "descriptor_fingerprint != 32B")
-    })?;
-    let fields: BTreeMap<String, FieldSchema> =
-        decode_msgpack_bounded(&msgpack, MAX_MSGPACK_DECODE_BYTES)?;
+    let (fields, descriptor_fingerprint) = decode_schema_descriptor(&msgpack, &fp_bytes)?;
 
-    Ok(Some(CurrentSpaceSchema {
+    Ok(CurrentSpaceSchema {
         schema_revision,
         schema_note_id,
-        descriptor_fingerprint: ContentDigest::from_bytes(arr),
+        descriptor_fingerprint,
         fields,
-    }))
+    })
 }
 
 pub(crate) fn extract_note_preview(carrier: &str, class: DocClass) -> String {

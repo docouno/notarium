@@ -1,6 +1,9 @@
 use std::{
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use notarium_canonical::writer::ArchiveAckGate;
@@ -14,11 +17,23 @@ use sqlx::{Connection, PgConnection};
 
 use super::*;
 
-struct Registry;
-struct Lease;
+#[derive(Clone, Default)]
+struct Registry {
+    deadline_on_check: Arc<AtomicUsize>,
+}
 
-impl RevocationLease for Lease {
+impl RevocationLease for Registry {
     fn check(&self) -> Result<(), notarium_core::error::PortError> {
+        if self
+            .deadline_on_check
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            == Ok(1)
+        {
+            return Err(codec::deadline_not_committed(
+                "archive_test",
+                "authority check",
+            ));
+        }
         Ok(())
     }
 }
@@ -30,7 +45,7 @@ impl SessionRevocationPort for Registry {
         _: Vec<VersionedSelector>,
         _: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        Box::pin(async { Ok(Box::new(Lease) as Box<dyn RevocationLease>) })
+        Box::pin(async move { Ok(Box::new(self.clone()) as Box<dyn RevocationLease>) })
     }
     fn is_active(&self, _: &RevocationSelector) -> bool {
         false
@@ -53,12 +68,13 @@ async fn control_service(
     store: &CanonicalStore,
     db: ControlStore,
     owner: PrincipalId,
+    registry: Registry,
 ) -> Arc<ControlService> {
     Arc::new(
         ControlService::open(
             db,
             Arc::new(store.clone()),
-            Arc::new(Registry),
+            Arc::new(registry),
             Arc::new(SystemClock),
             ControlConfig {
                 authentication: AuthenticationMode::TrustedNone { owner },
@@ -141,7 +157,7 @@ async fn worker_child() {
     let db = ControlStore::postgres(PostgresConfig::from_connect_options(sql))
         .await
         .unwrap();
-    let control = control_service(&canonical, db, config.owner).await;
+    let control = control_service(&canonical, db, config.owner, Registry::default()).await;
     let storage = ArchiveStorage::cloud(
         &root,
         config.installation,
@@ -188,6 +204,174 @@ async fn enqueue_import(jobs: &ArchiveJobs, ctx: &SpaceContext, zip: &[u8]) -> C
     .await
     .unwrap()
     .value
+}
+
+fn deadline_zip(count: u8) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..count {
+        zip.start_file(
+            format!("slow-{index}.md"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        writeln!(zip, "# Slow {index}\n").unwrap();
+        for line in 0..18 {
+            writeln!(zip, "{}", blake3::hash(&[index, line])).unwrap();
+        }
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_deadline_resumes_after_the_last_durable_writer_group() {
+    let scratch = Scratch::new();
+    let root = DataRoot::new(scratch.0.clone());
+    fs::create_dir_all(root.root().join("v1")).unwrap();
+    let installation = InstallationId::from_bytes([32; 16]);
+    let db = ControlStore::sqlite(&root).await.unwrap();
+    rusqlite::Connection::open(root.control()).unwrap().execute(
+        "INSERT INTO v1_storage_epoch(singleton,epoch_version,state,installation_id) VALUES(1,1,'ready',?1)",
+        [installation.as_str()],
+    ).unwrap();
+    let mut config = CanonicalConfig::local_default(installation.clone(), root.clone());
+    // Each compressed note fits separately, forcing multiple physical commits
+    // within the worker's four-note group.
+    config.writer.max_staged_bytes = 1024;
+    let (canonical, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let registry = Registry::default();
+    let control = control_service(
+        &canonical,
+        db.clone(),
+        PrincipalId::from_bytes([90; 16]),
+        registry.clone(),
+    )
+    .await;
+    let ctx = worker_context(&canonical, &control, &installation).await;
+    let storage = ArchiveStorage::local(&root, installation).unwrap();
+    let jobs = Arc::new(
+        ArchiveJobs::new(canonical.clone(), control, storage, ImportLimits::default()).unwrap(),
+    );
+    let job = enqueue_import(&jobs, &ctx, &deadline_zip(4)).await;
+    let observer = rusqlite::Connection::open(root.canonical()).unwrap();
+    let gate = Arc::new(ArchiveAckGate::new(1));
+    *canonical.writer_faults().unwrap().archive_ack.lock().await = Some(gate.clone());
+    let stop = Cancellation::default();
+    let running = tokio::spawn(
+        jobs.runner(JobWorkerConfig {
+            exports: 0,
+            ..Default::default()
+        })
+        .unwrap()
+        .run(stop.clone()),
+    );
+    let first = tokio::time::timeout(Duration::from_secs(10), gate.wait_until_durable()).await;
+    let prefix = observer.query_row(
+        "SELECT completed_units FROM content_jobs WHERE job_id=?1",
+        [job.id.as_str()],
+        |row| row.get::<_, i64>(0),
+    );
+    // Allow the next item's check, then fail its pre-commit check. The failed
+    // call returns no outcomes, including the first committed item's ordinal.
+    registry.deadline_on_check.store(2, Ordering::Release);
+    gate.resume();
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let current = canonical
+                .get_job(ctx.clone(), job.id.clone())
+                .await
+                .unwrap();
+            if !matches!(current.state, JobState::Queued | JobState::Running) {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    stop.cancel();
+    running.await.unwrap().unwrap();
+    first.expect("the first physical group must commit");
+    assert_eq!(prefix.unwrap(), 1);
+    assert_eq!(registry.deadline_on_check.load(Ordering::Acquire), 0);
+    let done = done.expect("the same worker must finish the pinned plan");
+    assert_eq!((done.state, done.completed_units), (JobState::Succeeded, 4));
+    assert_eq!(done.lease.get(), job.lease.get() + 2);
+    let notes: i64 = observer
+        .query_row(
+            "SELECT count(*) FROM note_heads WHERE slug LIKE 'slow-%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(notes, 4);
+    db.close().await;
+    runtime.shutdown().await.unwrap();
+}
+
+async fn check_slow_staging(jobs: &Arc<ArchiveJobs>, ctx: &SpaceContext, db: &mut PgConnection) {
+    // Each staging registration holds FOR UPDATE on the Space for longer than
+    // a heartbeat interval. The 32 registrations exceed one command budget.
+    sqlx::raw_sql(
+        "CREATE SEQUENCE public.staging_calls;
+         CREATE FUNCTION public.delay_staging() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM nextval('public.staging_calls');
+                 PERFORM pg_sleep(0.1);
+                 RETURN NEW;
+             END; $$;
+         CREATE TRIGGER slow_staging BEFORE INSERT ON v1_canonical.blob_publications
+             FOR EACH ROW WHEN (NEW.state='staging') EXECUTE FUNCTION public.delay_staging();",
+    )
+    .execute(&mut *db)
+    .await
+    .unwrap();
+    let job = enqueue_import(jobs, ctx, &deadline_zip(32)).await;
+    let space = &ctx.scope().space_id;
+    let stop = Cancellation::default();
+    let running = tokio::spawn(
+        jobs.runner(JobWorkerConfig {
+            exports: 0,
+            lease: Duration::from_secs(3),
+            heartbeat: Duration::from_millis(40),
+            ..Default::default()
+        })
+        .unwrap()
+        .run(stop.clone()),
+    );
+    let done = tokio::time::timeout(
+        Duration::from_secs(30),
+        wait_for(db, space, &job.id, 32, true),
+    )
+    .await;
+    stop.cancel();
+    running.await.unwrap().unwrap();
+    let calls: i64 = sqlx::query_scalar("SELECT last_value FROM public.staging_calls")
+        .fetch_one(&mut *db)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "DROP TRIGGER slow_staging ON v1_canonical.blob_publications;
+         DROP FUNCTION public.delay_staging();
+         DROP SEQUENCE public.staging_calls;",
+    )
+    .execute(&mut *db)
+    .await
+    .unwrap();
+    assert_eq!(
+        done.expect("staging and renewal must both make progress"),
+        ("succeeded".into(), 32)
+    );
+    assert!(calls > 32, "the first group must exhaust its deadline");
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT attempts::bigint,
+            (SELECT count(*) FROM v1_canonical.note_heads WHERE space_id=$1 AND slug LIKE 'slow-%')
+         FROM v1_canonical.content_jobs WHERE space_id=$1 AND job_id=$2",
+    )
+    .bind(space.as_str())
+    .bind(job.id.as_str())
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 32), "one lease must cover the entire import");
 }
 
 async fn check_busy_space(
@@ -297,21 +481,11 @@ async fn check_busy_space(
         .expect("no late claim changed the blocked job");
 }
 
-pub(super) async fn exercise(
+async fn worker_context(
     canonical: &CanonicalStore,
-    control: ControlStore,
-    source: &notarium_canonical::PgConnectConfig,
+    control: &ControlService,
     installation: &InstallationId,
-    bucket: &str,
-    root: &Path,
-) {
-    let Ok(entries) = std::env::var("NOTARIUM_CLOUD_ARCHIVE_TAKEOVER") else {
-        return;
-    };
-    let entries: usize = entries.parse().unwrap();
-    assert!((201..=10_000).contains(&entries));
-    let owner = PrincipalId::from_bytes([90; 16]);
-    let control = control_service(canonical, control, owner.clone()).await;
+) -> SpaceContext {
     let account = control
         .bootstrap(
             EmptyRootAuthorization::from_classification(
@@ -339,7 +513,22 @@ pub(super) async fn exercise(
         .trusted_none(PerimeterAttestation::attest_checked(), budget())
         .await
         .unwrap();
-    let ctx = SpaceContext::new(auth, scope.clone(), budget()).unwrap();
+    SpaceContext::new(auth, scope, budget()).unwrap()
+}
+
+pub(super) async fn exercise(
+    canonical: &CanonicalStore,
+    control: ControlStore,
+    source: &notarium_canonical::PgConnectConfig,
+    installation: &InstallationId,
+    bucket: &str,
+    root: &Path,
+) {
+    let owner = PrincipalId::from_bytes([90; 16]);
+    let control = control_service(canonical, control, owner.clone(), Registry::default()).await;
+    let ctx = worker_context(canonical, &control, installation).await;
+    let scope = ctx.scope().clone();
+    let space = scope.space_id.clone();
     let gateway = DataRoot::new(root.join("archive-gateway"));
     fs::create_dir(gateway.root()).unwrap();
     let staged = ArchiveStorage::cloud(
@@ -362,6 +551,13 @@ pub(super) async fn exercise(
         PgConnection::connect_with(&notarium_canonical::build_pg_connect_options(source))
             .await
             .unwrap();
+    Box::pin(check_slow_staging(&jobs, &ctx, &mut backstop)).await;
+    let Ok(entries) = std::env::var("NOTARIUM_CLOUD_ARCHIVE_TAKEOVER") else {
+        backstop.close().await.unwrap();
+        return;
+    };
+    let entries: usize = entries.parse().unwrap();
+    assert!((201..=10_000).contains(&entries));
     Box::pin(check_busy_space(canonical, &jobs, &ctx, &mut backstop)).await;
     let exported_note = NoteId::from_bytes(codec::ordered_id_16().unwrap());
     let export_bytes = "# Opened from a separate node\n";
