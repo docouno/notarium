@@ -7801,6 +7801,109 @@ async fn postgres_title_aliases_recorded_on_collab_observation_and_schema() {
     fixtures.drop_pg_schema(&schema).await;
 }
 
+async fn check_redaction_spine_budget(store: &CanonicalStore, ctx: &SpaceContext) {
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
+    let thread = ChatThreadId::from_bytes(random_bytes_16());
+    let created = store
+        .create_chat(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateChat {
+                    thread: thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner.clone(),
+                    project_folder: None,
+                    title: "Redaction on sibling branches".to_owned(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Root 1 has a short branch 2 -> 3 and a long branch 4 .. 2051.
+    // Each checkpoint summarizes through its immediate human parent.
+    let space = scope.space_id.as_str();
+    let id = thread.as_str();
+    store
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "WITH RECURSIVE seq(g) AS (
+                 SELECT 1 UNION ALL SELECT g + 1 FROM seq WHERE g < 2051
+             ), nodes AS (
+                 SELECT g, CASE WHEN g <= 3 THEN g - 1 ELSE g - 3 END AS depth,
+                        g = 3 OR (g > 3 AND (g - 3) % 4 = 0) AS checkpoint
+                 FROM seq
+             )
+             INSERT INTO chat_entries (
+                 space_id, thread_id, entry_seq, parent_seq, revision_id, kind,
+                 author_id, inline_text, referenced_notes_json, ext_space_tainted,
+                 is_chain_node, branch_depth, anc_16_seq, anc_256_seq, created_space_seq,
+                 compacts_through
+             )
+             SELECT '{space}', '{id}', g, CASE WHEN g = 1 THEN NULL WHEN g = 4 THEN 1 ELSE g - 1 END,
+                    'rev_' || CAST(10000000 + g AS TEXT) || '000000000000000000000000',
+                    CASE WHEN checkpoint THEN 'compaction' ELSE 'human' END,
+                    '{}', 'text', '[]', 0, 1, depth,
+                    CASE WHEN depth = 16 THEN 1 WHEN depth > 16 THEN g - 16 END,
+                    CASE WHEN depth = 256 THEN 1 WHEN depth > 256 THEN g - 256 END,
+                    1, CASE WHEN checkpoint THEN g - 1 END
+             FROM nodes",
+            owner.as_str(),
+        ))
+        .await
+        .unwrap();
+    store
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE chat_threads SET head_leaf_seq = 2051, next_entry_seq = 2052
+             WHERE space_id = '{space}' AND thread_id = '{id}'"
+        ))
+        .await
+        .unwrap();
+
+    // The short branch fits the local probe regardless of sibling depth.
+    // The long branch needs two pages with 4 and 8 spine rows. Each fits
+    // separately, but their combined cost exceeds a single budget of 8.
+    let mut revision = created.value.revision;
+    let mut fallbacks = Vec::new();
+    for (entry, budget) in [(2, 1), (4, 8)] {
+        let before = store.downward_compaction_fallback_hits_for_test();
+        store.set_max_anc256_spine_rows_for_test(Some(budget));
+        let result = store
+            .redact_chat_entry(
+                ctx.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    RedactChatEntry {
+                        thread: thread.clone(),
+                        entry: ThreadEntrySeq::new(entry).unwrap(),
+                        expected_thread_revision: revision,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        store.set_max_anc256_spine_rows_for_test(None);
+        fallbacks.push(store.downward_compaction_fallback_hits_for_test() - before);
+        revision = result.value.thread_revision;
+        let expected = if entry == 2 {
+            vec![3]
+        } else {
+            (7..=2051).step_by(4).collect()
+        };
+        let invalidated = result
+            .value
+            .invalidated_contexts
+            .iter()
+            .map(|seq| seq.get())
+            .collect::<Vec<_>>();
+        assert_eq!(invalidated, expected);
+    }
+    assert_eq!(fallbacks, [0, 1], "short branch, then two-page branch");
+}
+
 /// Verify chat replay, `ChatRead.after` SQL pushdown, and adaptive redaction
 /// invariants on both SQLite and PostgreSQL:
 /// - `AppendChat` idempotent replay returns `replayed == true`.
@@ -7808,9 +7911,8 @@ async fn postgres_title_aliases_recorded_on_collab_observation_and_schema() {
 ///   `read_chat_context`, and `read_chat_compaction_prefix`, including
 ///   `before + after` combinations and untainted `InvalidRange` rejection.
 /// - Adaptive redaction checkpoint invalidation marks ONLY on-branch descendant
-///   compactions stale across both multi-hop Align-then-Spine (`<= 4096`
-///   raw compactions, depth >= 512) and downward CTE (`> 4096` raw compactions)
-///   paths, preserving off-branch sibling compactions.
+///   compactions stale across the bounded subtree probe, paged ancestor
+///   checks and downward CTE fallback, preserving sibling compactions.
 async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg: bool) {
     let scope = HistoryScope {
         space_id: sample_space_id(0x9A),
@@ -8522,10 +8624,12 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
         redacted_downward.value.invalidated_contexts
     );
 
-    // Verify the exact 4096 (Align-then-Spine upper bound: 4095 on-branch + 1 off-branch
-    // = 4096 total raw compactions) vs 4097 (downward CTE fallback: 4096 on-branch + 1
-    // off-branch = 4097 total raw compactions) redaction boundary.
-    for (raw_total, count) in [(4096u64, 4095u64), (4097u64, 4096u64)] {
+    check_redaction_spine_budget(store, &ctx).await;
+
+    // More than 4,096 checkpoints still fit the default budget. Force a
+    // downward walk only in the middle case by lowering the spine limit.
+    for raw_total in [4096u64, 4097, 4098] {
+        let count = raw_total - 1;
         let th_id = ChatThreadId::from_bytes(random_bytes_16());
         store
             .create_chat(
@@ -8601,7 +8705,7 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg
         // entry_seq = count + 3 descending directly from `seed_root` (entry_seq=1).
         let max_on = count + 2;
         let off_seq = count + 3;
-        let rev_tag = if raw_total == 4096 { "a4096" } else { "b4097" };
+        let rev_tag = format!("a{raw_total}");
         let (seed_on_sql, seed_off_sql) = if is_pg {
             (
                 format!(

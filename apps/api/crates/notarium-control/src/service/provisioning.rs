@@ -88,11 +88,7 @@ impl ControlOperationsRow {
         }
     }
 
-    pub(crate) fn creates_instance(&self) -> Result<bool, PortError> {
-        Ok(self.kind == "create-space" && self.decode_creation()?.0.kind == SpaceKind::Instance)
-    }
-
-    pub(crate) fn check_pending_transition(
+    pub(crate) fn check_imported_space(
         &self,
         admission: &SpaceAdmissionRow,
         instance: bool,
@@ -108,14 +104,19 @@ impl ControlOperationsRow {
         match self.kind.as_str() {
             "create-space" => {
                 let (pending, _) = self.decode_creation()?;
-                let member = (kind != SpaceKind::Instance).then_some(pending.owner.as_str());
                 if pending.kind != kind
-                    || pending_owner != member
                     || personal_owner.is_some_and(|owner| owner != pending.owner.as_str())
                 {
                     return Err(invalid(ValidationReason::InvalidState));
                 }
-                pending.check_admission(admission)
+                if self.state != "committed" {
+                    let member = (kind != SpaceKind::Instance).then_some(pending.owner.as_str());
+                    if pending_owner != member {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    pending.check_admission(admission)?;
+                }
+                Ok(())
             }
             "lifecycle" => {
                 let (pending, receipt) = self.decode_lifecycle()?;
@@ -123,7 +124,11 @@ impl ControlOperationsRow {
                     return Err(invalid(ValidationReason::InvalidState));
                 }
                 pending.check_space_kind(kind, personal_owner)?;
-                pending.check_admission(admission)
+                // A retained receipt can precede a later transition.
+                if self.state != "committed" {
+                    pending.check_admission(admission)?;
+                }
+                Ok(())
             }
             _ => Err(invalid(ValidationReason::InvalidState)),
         }

@@ -8,11 +8,13 @@ use notarium_core::{
         SpaceContext,
     },
 };
-use notarium_syntax::unicode::{lookup_key, validate_component};
+use notarium_syntax::unicode::{PortableFilename, lookup_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::super::{ToolCallContext, ToolName, corpus, decode, invalid, session};
+use super::super::{
+    ToolCallContext, ToolName, corpus, decode, invalid, note_tools::validate_folder_path, session,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,26 +65,6 @@ enum ParsedFolderArgs {
     RenameProject(RenameProjectArgs),
 }
 
-fn validate_folder_path(raw: &str, allow_empty: bool) -> Result<(), PortError> {
-    let trimmed = raw.trim_matches('/');
-    if trimmed.is_empty() {
-        return if allow_empty {
-            Ok(())
-        } else {
-            Err(invalid(ValidationReason::InvalidPathComponent))
-        };
-    }
-    let mut depth = 0usize;
-    for segment in trimmed.split('/') {
-        depth += 1;
-        if depth > notarium_core::model::MAX_FOLDER_DEPTH {
-            return Err(invalid(ValidationReason::InvalidPathComponent));
-        }
-        validate_component(segment)?;
-    }
-    Ok(())
-}
-
 fn parse_args(name: ToolName, args: Value) -> Result<ParsedFolderArgs, PortError> {
     match name {
         ToolName::MoveFolder => {
@@ -94,12 +76,12 @@ fn parse_args(name: ToolName, args: Value) -> Result<ParsedFolderArgs, PortError
         ToolName::RenameFolder => {
             let args: RenameArgs = decode(args)?;
             validate_folder_path(&args.folder, false)?;
-            validate_component(&args.name)?;
+            PortableFilename::parse(&args.name)?;
             Ok(ParsedFolderArgs::Rename(args))
         }
         ToolName::RenameProject => {
             let args: RenameProjectArgs = decode(args)?;
-            validate_component(&args.slug)?;
+            PortableFilename::parse(&args.slug)?;
             if lookup_key(&args.slug) == notarium_syntax::ability::ABILITIES_FOLDER_SLUG {
                 return Err(invalid(ValidationReason::InvalidPathComponent));
             }
@@ -1168,6 +1150,37 @@ async fn replay_folder_unchanged(
 #[cfg(test)]
 mod tests {
     use super::corpus::strip_folder_prefix;
+
+    #[test]
+    fn folder_operations_reject_oversized_components_before_lookup() {
+        use super::{DomainError, PortError, ToolName, ValidationReason, json, parse_args};
+
+        let long = "é".repeat(128);
+        for (tool, args) in [
+            (
+                ToolName::MoveFolder,
+                json!({ "folder": "a", "toFolder": format!("b/{long}") }),
+            ),
+            (
+                ToolName::RenameFolder,
+                json!({ "folder": long, "name": "b" }),
+            ),
+            (
+                ToolName::RenameFolder,
+                json!({ "folder": "a", "name": long }),
+            ),
+            (
+                ToolName::RenameProject,
+                json!({ "project": "a/b", "slug": long }),
+            ),
+        ] {
+            assert!(matches!(
+                parse_args(tool, args),
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == ValidationReason::FilenameTooLong
+            ));
+        }
+    }
 
     #[test]
     fn pasted_space_relative_path_has_a_component_boundary() {

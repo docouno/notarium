@@ -220,8 +220,11 @@ live. Completed submissions return their original receipt. A
 queued input after an intervening peer message is materialized as an ordinary
 Human entry from its sender. Starting a new run requires a separate activation.
 Redaction erases the peer body and retains the minimum author and turn
-classification needed for this rule. Repeating a committed redaction preserves
-streams opened against the updated history. Peer messages reach the model with their
+classification needed for this rule. If a redaction loses its commit
+acknowledgement, the supervisor preserves the unknown outcome and invalidates
+potentially stale viewer history. Retry with the same command identity.
+Repeating a committed redaction preserves streams opened against the updated
+history. Peer messages reach the model with their
 canonical author and an untrusted-content marker. The initiating principal
 can stop its run. Stopping another participant's run requires current Owner
 or Editor access to the Space. `stop` checks the caller's `AuthorityGuard`

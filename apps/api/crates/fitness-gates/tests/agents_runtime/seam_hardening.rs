@@ -16645,6 +16645,10 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
         .seq;
     let fake_note = NoteId::from_bytes([0xFE; 16]).to_string();
     let fake_proj = format!("{}/does-not-exist-proj", s2.slug);
+    let foreign_project = format!("{}/h-s2-p1", s2.slug);
+    let view_key = ViewKey::from_bytes([0xFE; 16]);
+    let missing_view = format!("{fake_note}:{view_key}");
+    let foreign_view = format!("{s2_hidden_note}:{view_key}");
     let prop_binding = PersonalToolInvocation {
         source: pscope.clone(),
         thread: oracle_thread.clone(),
@@ -16674,13 +16678,78 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
             "remember_about_project",
             json!({ "project": fake_proj, "observation": "   " }),
         ),
+        // These edits are invalid for every view, regardless of the note or schema.
+        (
+            "edit_note",
+            json!({ "ref": fake_note, "view": {
+                "viewRef": missing_view, "common": { "remove": ["id"] }
+            } }),
+        ),
+        (
+            "edit_note",
+            json!({ "ref": fake_note, "view": {
+                "viewRef": missing_view, "common": { "remove": ["source"] }
+            } }),
+        ),
+        (
+            "edit_note",
+            json!({ "ref": s2_hidden_note, "view": {
+                "viewRef": foreign_view, "common": { "set": { "options": {} } }
+            } }),
+        ),
+        (
+            "edit_note",
+            json!({ "ref": fake_note, "view": {
+                "viewRef": missing_view, "source": { "remove": ["folder", "folder"] }
+            } }),
+        ),
+        (
+            "edit_note",
+            json!({ "ref": s2_hidden_note, "view": {
+                "viewRef": foreign_view,
+                "options": { "set": { "compact": true }, "remove": ["compact"] }
+            } }),
+        ),
+        (
+            "edit_note",
+            json!({ "ref": fake_note, "view": {
+                "viewRef": missing_view,
+                "common": { "set": { "title": "New" }, "remove": ["title"] }
+            } }),
+        ),
+        // The portable filename includes the extension. Each folder component
+        // has its own byte limit, even when the whole path fits the schema.
+        (
+            "create_note",
+            json!({ "project": fake_proj, "body": "x", "fileName": "a".repeat(253) }),
+        ),
+        (
+            "create_note",
+            json!({ "project": foreign_project, "body": "x",
+                "fileName": format!("{}a.MD", "é".repeat(126)) }),
+        ),
+        (
+            "create_notes",
+            json!({ "project": foreign_project, "notes": [
+                { "body": "x", "fileName": "b".repeat(253) }
+            ] }),
+        ),
+        (
+            "create_note",
+            json!({ "project": foreign_project, "body": "x",
+                "path": format!("parent/{}/child", "é".repeat(128)) }),
+        ),
+        (
+            "move_note",
+            json!({ "ref": fake_note, "toFolder": format!("parent/{}", "a".repeat(256)) }),
+        ),
     ]
     .into_iter()
     .enumerate()
     {
-        let err = local
+        let (error, egress) = *local
             .registry
-            .call_personal_tool(
+            .call_personal_tool_with_egress_for_test(
                 McpInvocationContext {
                     account: AccountContext::new(run_prop_auth.clone(), budget()),
                     target: EgressTarget::InAppProvider {
@@ -16711,14 +16780,19 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
                 tool,
                 args,
             )
-            .await;
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("case {idx}: invalid {tool} reached approval or execution"));
         assert!(
             matches!(
-                err,
-                Err(PortError::Domain(DomainError::ValidationFailed { .. }))
+                error,
+                PortError::Domain(DomainError::ValidationFailed { .. })
             ),
-            "invalid {tool} against nonexistent target must return ValidationFailed (not ResourceNotFound oracle), got {:?}",
-            err.err()
+            "case {idx}: invalid {tool} must fail validation before target lookup, got {error:?}"
+        );
+        assert!(
+            egress.is_empty(),
+            "case {idx}: invalid {tool} must not disclose target metadata: {egress:?}"
         );
         assert!(
             !run_prop_auth.taint().is_tainted(),

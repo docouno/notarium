@@ -620,20 +620,24 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
     receipt_result(call, scope, &route.note, committed, "trashed").await
 }
 
-/// Validate a path without making folders. The empty path names the base.
-pub(super) fn clean_path(input: &str) -> Result<String, PortError> {
+/// Validate each component before resolving a folder or creating a missing suffix.
+pub(super) fn validate_folder_path(input: &str, allow_empty: bool) -> Result<&str, PortError> {
     let path = input.trim_matches('/');
-    if !path.is_empty() {
-        let mut depth = 0usize;
-        for component in path.split('/') {
-            depth += 1;
-            if depth > 256 {
-                return Err(invalid(ValidationReason::InvalidPathComponent));
-            }
-            notarium_syntax::unicode::validate_component(component)?;
-        }
+    if path.is_empty() && allow_empty {
+        return Ok(path);
     }
-    Ok(path.to_owned())
+    for (index, component) in path.split('/').enumerate() {
+        if index >= notarium_core::model::MAX_FOLDER_DEPTH {
+            return Err(invalid(ValidationReason::InvalidPathComponent));
+        }
+        notarium_syntax::unicode::PortableFilename::parse(component)?;
+    }
+    Ok(path)
+}
+
+/// The empty path names the base.
+pub(super) fn clean_path(input: &str) -> Result<String, PortError> {
+    Ok(validate_folder_path(input, true)?.to_owned())
 }
 
 fn separator_after(text: &str, eol: &str) -> &'static str {
@@ -972,7 +976,7 @@ fn note_slug(
     let slug = basename
         .strip_suffix(".md")
         .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
-    notarium_syntax::unicode::validate_component(slug)?;
+    notarium_syntax::unicode::PortableFilename::note_slug(slug)?;
     Ok(slug.to_owned())
 }
 

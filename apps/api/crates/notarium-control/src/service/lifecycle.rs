@@ -54,8 +54,12 @@ fn lifecycle_digest(
 }
 
 fn allows_lifecycle(kind: SpaceKind, lifecycle: SpaceLifecycle) -> bool {
-    lifecycle == SpaceLifecycle::Active
-        || (kind == SpaceKind::Shared && lifecycle == SpaceLifecycle::Archived)
+    // Instance has no owner membership to authorize a lifecycle transition.
+    match kind {
+        SpaceKind::Shared => lifecycle != SpaceLifecycle::Closing,
+        SpaceKind::Personal => lifecycle == SpaceLifecycle::Active,
+        SpaceKind::Instance => false,
+    }
 }
 
 impl ControlOperationsRow {
@@ -92,9 +96,7 @@ impl PendingLifecycle {
         kind: SpaceKind,
         personal_owner: Option<&str>,
     ) -> Result<(), PortError> {
-        // Instance has no owner membership to authorize a lifecycle transition.
-        if kind == SpaceKind::Instance
-            || !allows_lifecycle(kind, self.lifecycle)
+        if !allows_lifecycle(kind, self.lifecycle)
             || personal_owner.is_some_and(|owner| owner != self.owner.as_str())
         {
             return Err(invalid(ValidationReason::InvalidState));
@@ -243,6 +245,14 @@ impl ControlService {
         let current =
             Box::pin(self.finish_lifecycle(&budget, &saved.value.operation, delivered_locally))
                 .await?;
+        // A replay can predate later lifecycle changes. Its Space identity
+        // and kind must still match the catalog consulted for this request.
+        if current.history != catalog.history || current.space.kind != catalog.space.kind {
+            return Err(unavailable(
+                "control lifecycle receipt mismatch",
+                CommitEffect::Unknown,
+            ));
+        }
         Ok(ControlCommit {
             revision,
             value: AccessibleSpace {

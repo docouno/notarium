@@ -981,7 +981,17 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
         post_snaps.iter().all(|snap| !snap.redacted),
         "post-redaction run must never be marked redacted by an earlier redaction replay"
     );
-    idle_leaf(fixture, personal, &thread).await;
+    let completed = idle_leaf(fixture, personal, &thread).await;
+    Box::pin(cancel_redaction_after_commit(
+        fixture,
+        personal,
+        &supervisor,
+        post_witness,
+        mutation(224),
+        &thread,
+        completed,
+    ))
+    .await;
     })
     .await;
 
@@ -995,6 +1005,72 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
     ))
     .await;
     supervisor.shutdown();
+}
+
+async fn cancel_redaction_after_commit(
+    fixture: &RuntimeFixture,
+    personal: &SpaceContext,
+    supervisor: &AgentRunSupervisor,
+    mut viewer: ChatSubscription,
+    identity: CommandIdentity,
+    thread: &ChatThreadId,
+    entry: ThreadEntrySeq,
+) {
+    use notarium_core::error::{CommitEffect, RetryAdvice};
+
+    let before = branch(fixture, personal, thread, entry).await.thread;
+    let request = Mutation {
+        identity,
+        preconditions: Preconditions::default(),
+        input: RedactChatEntry {
+            thread: thread.clone(),
+            entry,
+            expected_thread_revision: before.revision,
+        },
+    };
+    let account = AccountContext::new(fixture.human.auth().clone(), budget());
+    let cancel = account.budget.cancellation.clone();
+    // Keep the writer from acknowledging the committed change until the
+    // supervisor has settled the cancellation for the retained viewer.
+    let (committed, resume) = fixture.canonical.pause_next_visibility_commit_for_test();
+    let result = timeout(Duration::from_secs(15), async {
+        let mut redact = Box::pin(supervisor.redact_chat_entry(account, request.clone()));
+        tokio::select! {
+            observed = committed => observed.unwrap(),
+            early = &mut redact => panic!("redaction returned before the commit pause: {early:?}"),
+        }
+        cancel.cancel();
+        redact.await
+    })
+    .await
+    .expect("redaction must settle without the writer acknowledgement");
+    resume.send(()).unwrap();
+
+    let after = branch(fixture, personal, thread, entry).await;
+    assert!(
+        after
+            .entries
+            .iter()
+            .any(|item| item.seq == entry && matches!(item.body, ChatBody::Redacted))
+    );
+    let StreamRead::Snapshot(reset) = viewer.next().await else {
+        panic!("expected a terminal snapshot for the retained viewer");
+    };
+    assert_eq!(reset.terminal, Some(RunTerminal::Finished));
+    assert!(
+        matches!(&result, Err(PortError::Unavailable(failure))
+            if failure.effect() == CommitEffect::Unknown
+                && failure.retry() == RetryAdvice::RetrySameCommand)
+            && reset.redacted,
+        "committed redaction lost its acknowledgement: {result:?}, viewer reset: {reset:?}"
+    );
+    let replay = supervisor
+        .redact_chat_entry(fixture.human.clone(), request)
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.receipt.seq(), after.thread.updated_seq);
+    assert_eq!(replay.value.thread_revision, after.thread.revision);
 }
 
 async fn begin_ollama_stream(stream: &mut tokio::io::BufReader<tokio::net::TcpStream>) {

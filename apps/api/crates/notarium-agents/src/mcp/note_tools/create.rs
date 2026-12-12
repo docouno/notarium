@@ -17,7 +17,7 @@ use notarium_syntax::{
     extract::{finalize_document, verify_generated_link_block},
     frontmatter::{self, FieldEdit},
     markdown, patch,
-    unicode::{lookup_key, validate_component},
+    unicode::{PortableFilename, lookup_key},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -290,10 +290,11 @@ fn validated_link_lines(draft: &NoteDraft) -> Result<String, PortError> {
     Ok(lines)
 }
 
-fn validate_draft_syntax(
+fn draft_metadata(
     draft: &NoteDraft,
     folder_page: bool,
-) -> Result<(CarrierPatchPlan, usize), PortError> {
+    note: &NoteId,
+) -> Result<(String, String), PortError> {
     if folder_page && draft.file_name.is_some() {
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
@@ -306,27 +307,35 @@ fn validate_draft_syntax(
             notarium_syntax::unicode::validate_content(tag)?;
         }
     }
-    if !folder_page {
-        let slug = if let Some(raw) = &draft.file_name {
-            let name = raw.trim();
-            let name = name
-                .get(..name.len().saturating_sub(3))
-                .filter(|_| name.to_ascii_lowercase().ends_with(".md"))
-                .unwrap_or(name);
-            validate_component(name)?;
-            name.to_owned()
-        } else {
-            generated_slug(&title, &NoteId::from_bytes([1; 16]))
-        };
-        if lookup_key(&slug) == "index" {
-            return Err(invalid(ValidationReason::InvalidPathComponent));
-        }
+    let slug = if folder_page {
+        "index".to_owned()
+    } else if let Some(raw) = &draft.file_name {
+        let name = raw.trim();
+        name.rsplit_once('.')
+            .filter(|(_, ext)| ext.eq_ignore_ascii_case("md"))
+            .map_or(name, |(stem, _)| stem)
+            .to_owned()
+    } else {
+        generated_slug(&title, note)
+    };
+    PortableFilename::note_slug(&slug)?;
+    if !folder_page && lookup_key(&slug) == "index" {
+        return Err(invalid(ValidationReason::InvalidPathComponent));
     }
-    let _ = clean_path(draft.path.as_deref().unwrap_or_default())?;
+    Ok((title, slug))
+}
+
+fn validate_draft_syntax(
+    draft: &NoteDraft,
+    folder_page: bool,
+) -> Result<(CarrierPatchPlan, usize), PortError> {
+    let note = NoteId::from_bytes([1; 16]);
+    let (title, _) = draft_metadata(draft, folder_page, &note)?;
+    super::validate_folder_path(draft.path.as_deref().unwrap_or_default(), true)?;
     let plan = finalize_document(
         &draft.body,
         DocClass::UserDoc,
-        &NoteId::from_bytes([1; 16]),
+        &note,
         &fields(draft, &title),
     )?;
     let lines = validated_link_lines(draft)?;
@@ -348,40 +357,10 @@ impl PreparedDraft {
         position: u16,
         item_hash: Option<ContentDigest>,
     ) -> Result<Self, PortError> {
-        if folder_page && draft.file_name.is_some() {
-            return Err(invalid(ValidationReason::InvalidPathComponent));
-        }
         let project = &placement.project;
         let command = item_command(call, project, &draft, position, item_hash);
         let note = stable_note_id(&command.key, &project.reference);
-        let title = draft_title(&draft)?;
-        if let Some(note_type) = &draft.note_type {
-            notarium_syntax::unicode::validate_content(note_type)?;
-        }
-        if let Some(tags) = &draft.tags {
-            for tag in tags {
-                notarium_syntax::unicode::validate_content(tag)?;
-            }
-        }
-        let slug = if folder_page {
-            "index".to_owned()
-        } else {
-            let slug = if let Some(raw) = &draft.file_name {
-                let name = raw.trim();
-                let name = name
-                    .get(..name.len().saturating_sub(3))
-                    .filter(|_| name.to_ascii_lowercase().ends_with(".md"))
-                    .unwrap_or(name);
-                validate_component(name)?;
-                name.to_owned()
-            } else {
-                generated_slug(&title, &note)
-            };
-            if lookup_key(&slug) == "index" {
-                return Err(invalid(ValidationReason::InvalidPathComponent));
-            }
-            slug
-        };
+        let (title, slug) = draft_metadata(&draft, folder_page, &note)?;
         let lines = validated_link_lines(&draft)?;
         let raw_path = clean_path(draft.path.as_deref().unwrap_or_default())?;
         let plan = finalize_document(

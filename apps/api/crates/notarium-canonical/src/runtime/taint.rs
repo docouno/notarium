@@ -90,7 +90,11 @@ impl BoundaryTaint {
         budget: &CallBudget,
         err: PortError,
     ) -> Result<T, PortError> {
-        deadline.remaining(budget)?;
-        self.to_pending().finish_boundary(auth, Err(err))
+        // Check the budget before disclosing a domain result. Operational
+        // failures already carry the writer's commit effect and retry advice.
+        if matches!(err, PortError::Domain(_)) {
+            deadline.remaining(budget)?;
+        }
+        self.finish_err(auth, err)
     }
 }

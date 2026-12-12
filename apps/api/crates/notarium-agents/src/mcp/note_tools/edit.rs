@@ -221,7 +221,7 @@ impl EditInput {
         }
         if let Some(view) = &self.view {
             view.reference(&self.note)?;
-            view.patch()?;
+            view.patch()?.validate()?;
         }
         Ok(())
     }

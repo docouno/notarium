@@ -33,6 +33,32 @@ pub struct ViewBlockPatch {
     pub options: Vec<FieldEdit>,
 }
 
+impl ViewBlockPatch {
+    /// Check the patch itself before looking up its note or Space schema.
+    pub fn validate(&self) -> DomainResult<()> {
+        if self
+            .common
+            .iter()
+            .any(|edit| matches!(edit.key(), "id" | "source" | "options"))
+        {
+            return Err(invalid_view());
+        }
+        for group in [&self.source, &self.common, &self.options] {
+            let mut seen = BTreeSet::new();
+            for edit in group {
+                authorize_field_key(edit.key())?;
+                if edit.key().is_empty() || !seen.insert(edit.key()) {
+                    return Err(invalid_view());
+                }
+                if let FieldEdit::Set { value, .. } = edit {
+                    value.validate_keys()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Effective view identity shared between pre-commit patching (`edit_note.view`)
 /// and derived view compilation (`compile_views` / `notarium-projections`).
 pub fn effective_view_id(block: &ViewBlock) -> Option<ViewKey> {
@@ -55,6 +81,7 @@ pub fn patch_view_block(
     edits: &ViewBlockPatch,
     schema: &BTreeMap<String, FieldSchema>,
 ) -> DomainResult<CarrierPatchPlan> {
+    edits.validate()?;
     let header = frontmatter::analyze(source, class)?;
     let body = header.carrier.body;
     let markdown = crate::markdown::analyze(source, body)?;
@@ -81,13 +108,6 @@ pub fn patch_view_block(
         .iter()
         .find(|fence| fence.span == target.span)
         .ok_or_else(invalid_view)?;
-    if edits
-        .common
-        .iter()
-        .any(|edit| matches!(edit.key(), "id" | "source" | "options"))
-    {
-        return Err(invalid_view());
-    }
 
     let mut nested_expected = Vec::new();
     for (key, group) in [("source", &edits.source), ("options", &edits.options)] {
@@ -100,12 +120,12 @@ pub fn patch_view_block(
             Some(_) => return Err(invalid_view()),
             None => BTreeMap::new(),
         };
-        apply_fields(&mut fields, group)?;
+        apply_fields(&mut fields, group);
         if expected.contains_key(key) || !fields.is_empty() {
             nested_expected.push((key, fields));
         }
     }
-    apply_fields(&mut expected, &edits.common)?;
+    apply_fields(&mut expected, &edits.common);
     for (key, fields) in nested_expected {
         expected.insert(key.to_owned(), YamlValue::Mapping(fields));
     }
@@ -155,16 +175,10 @@ fn invalid_view() -> DomainError {
     DomainError::validation(ValidationReason::InvalidView)
 }
 
-fn apply_fields(fields: &mut BTreeMap<String, YamlValue>, edits: &[FieldEdit]) -> DomainResult<()> {
-    let mut seen = BTreeSet::new();
+fn apply_fields(fields: &mut BTreeMap<String, YamlValue>, edits: &[FieldEdit]) {
     for edit in edits {
-        authorize_field_key(edit.key())?;
-        if edit.key().is_empty() || !seen.insert(edit.key()) {
-            return Err(invalid_view());
-        }
         match edit {
             FieldEdit::Set { key, value } => {
-                value.validate_keys()?;
                 fields.insert(key.clone(), value.clone());
             }
             FieldEdit::Unset { key } => {
@@ -172,7 +186,6 @@ fn apply_fields(fields: &mut BTreeMap<String, YamlValue>, edits: &[FieldEdit]) -
             }
         }
     }
-    Ok(())
 }
 
 fn map_view_edit(
@@ -556,6 +569,21 @@ mod tests {
             recover_top_level_id(&double_quote_in_plain_scalar),
             Some(key)
         );
+    }
+
+    #[test]
+    fn view_patch_keys_are_unique_within_each_mapping() {
+        use super::{FieldEdit, ViewBlockPatch};
+
+        let remove = FieldEdit::Unset { key: "tag".into() };
+        let mut edits = ViewBlockPatch {
+            source: vec![remove.clone()],
+            common: vec![remove.clone()],
+            options: vec![remove.clone()],
+        };
+        edits.validate().unwrap();
+        edits.options.push(remove);
+        assert_eq!(edits.validate(), Err(super::invalid_view()));
     }
 
     #[test]

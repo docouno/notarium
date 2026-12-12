@@ -4,7 +4,6 @@ use cron::TimeUnitSpec;
 use notarium_core::{DomainError, DomainResult, error::ValidationReason, value::Timestamp};
 
 const MIN_INTERVAL_MS: i64 = 60_000;
-const MAX_CALENDAR_SCAN_CANDIDATES: usize = 4096;
 
 pub(super) struct Calendar {
     cron: cron::Schedule,
@@ -38,51 +37,32 @@ impl Calendar {
         Some(zoned.to_utc())
     }
 
-    fn after_with_floor(
-        &self,
-        instant: Timestamp,
-        floor_ms: Option<i64>,
-    ) -> DomainResult<impl Iterator<Item = i64> + '_> {
-        // Cron steps through civil fields carried by UTC. Normalizing each
-        // candidate independently gives one window during autumn's fold and
-        // no window for a nonexistent local time in the spring. Cap raw
-        // candidates so degenerate DST gaps cannot spin indefinitely, and
-        // enforce `MIN_INTERVAL_MS` in the shared UTC slot generator so
-        // sub-minute historical timezone transitions never wedge `claim_schedule`.
-        let date =
-            DateTime::from_timestamp(instant.unix_seconds(), 0).ok_or_else(invalid_timestamp)?;
-        let civil = date.with_timezone(&self.zone).naive_local().and_utc();
-        let mut min_next_ms = floor_ms.map(|prev| prev.saturating_add(MIN_INTERVAL_MS));
-        Ok(self
-            .cron
-            .after_owned(civil)
-            .take(MAX_CALENDAR_SCAN_CANDIDATES)
-            .filter_map(move |candidate| self.utc(candidate.naive_utc()))
-            .map(|candidate| candidate.timestamp_millis())
-            .filter(move |candidate| candidate.div_euclid(1000) > instant.unix_seconds())
-            .filter(move |&candidate| {
-                if min_next_ms.is_some_and(|floor| candidate < floor) {
-                    return false;
-                }
-                min_next_ms = Some(candidate.saturating_add(MIN_INTERVAL_MS));
-                true
-            }))
-    }
-
-    #[cfg(test)]
-    pub(super) fn next_ms(&self, after: Timestamp) -> DomainResult<Option<i64>> {
-        Ok(self.after_with_floor(after, None)?.next())
-    }
-
     pub(super) fn next_ms_after_slot(
         &self,
         claimed_slot: Timestamp,
         now: Timestamp,
     ) -> DomainResult<Option<i64>> {
-        let claimed_ms = claimed_slot.unix_seconds().saturating_mul(1000);
+        // Cron steps through civil fields carried by UTC. Normalizing each
+        // candidate independently gives one window during autumn's fold and
+        // none in a spring gap. Cron's finite year range and the single
+        // permitted second per minute bound the scan. Only exhaustion of
+        // that range proves that no valid window remains.
+        let instant = claimed_slot.max(now);
+        let floor_ms = claimed_slot
+            .unix_seconds()
+            .saturating_mul(1000)
+            .saturating_add(MIN_INTERVAL_MS);
+        let date =
+            DateTime::from_timestamp(instant.unix_seconds(), 0).ok_or_else(invalid_timestamp)?;
+        let civil = date.with_timezone(&self.zone).naive_local().and_utc();
         Ok(self
-            .after_with_floor(claimed_slot.max(now), Some(claimed_ms))?
-            .next())
+            .cron
+            .after(&civil)
+            .filter_map(|candidate| self.utc(candidate.naive_utc()))
+            .map(|candidate| candidate.timestamp_millis())
+            .find(|&candidate| {
+                candidate.div_euclid(1000) > instant.unix_seconds() && candidate >= floor_ms
+            }))
     }
 
     /// Compare a persisted UTC due with the single UTC instant for its civil
@@ -195,6 +175,19 @@ mod tests {
     }
 
     #[test]
+    fn finite_calendar_continues_after_many_spring_gaps() {
+        let cron = "0 * 1-2 24-31 3 Sun 2030-2040,2042-2046,2048-2051,2053-2057,2059-2069";
+        let zone = "Antarctica/Troll";
+        let slot = Timestamp::parse("2030-03-24T02:59:00Z").unwrap();
+        let next = Timestamp::parse("2069-03-24T01:00:00Z").unwrap();
+        let calendar = Calendar::parse(cron, zone).unwrap();
+        calendar.validate_slot(slot.unix_seconds() * 1000).unwrap();
+        calendar.validate_slot(next.unix_seconds() * 1000).unwrap();
+        // The 35 intervening spring transitions each skip 120 matching minutes.
+        assert_eq!(compute_next_slot(cron, zone, slot, slot), Ok(Some(next)));
+    }
+
+    #[test]
     fn sub_minute_cron_is_rejected_and_dst_scan_is_bounded() {
         for sub_minute in ["* * * * * * *", "*/10 * * * * * *", "0,30 * * * * * *"] {
             assert!(
@@ -210,12 +203,12 @@ mod tests {
             * 1000;
         assert!(cal.validate_slot(slot).is_ok());
 
-        // Degenerate spring-forward DST gap scan stays bounded (hits MAX_CALENDAR_SCAN_CANDIDATES
-        // across 60 candidates/year x 75 years = 4500 > 4096 inside the 2nd-Sunday gap and stops).
-        let gap_cal = Calendar::parse("0 * 2 8-14 3 Sun *", "America/New_York").unwrap();
+        // All 4,440 matching minutes through 2099 fall inside spring gaps.
+        // The bundled zone data permits the March 2100 window.
+        let gap_cal = Calendar::parse("0 * 2 8-14 3 Sun 2026-2099", "America/New_York").unwrap();
         let start = Timestamp::parse("2026-03-08T06:00:00Z").unwrap();
         let started = std::time::Instant::now();
-        assert_eq!(gap_cal.next_ms(start).unwrap(), None);
+        assert_eq!(gap_cal.next_ms_after_slot(start, start).unwrap(), None);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
             "DST gap scan must remain bounded"
@@ -223,8 +216,8 @@ mod tests {
 
         // Historical sub-minute offset jump (`Africa/Monrovia`, 1972-01-07):
         // civil `23:59:30` (-00:44:30) = 00:44:00Z and `00:44:30` (+00:00) = 00:44:30Z
-        // are only 30s apart. Both `validate_slot` and `next_ms_after_slot` skip
-        // 00:44:30Z and advance to 00:45:30Z so creation and claim stay consistent.
+        // are only 30s apart. The slot is valid by itself, but a claim at
+        // 00:44:00Z must skip it to preserve the minimum interval.
         let monrovia = Calendar::parse("30 * * * * * *", "Africa/Monrovia").unwrap();
         let slot_42 = Timestamp::parse("1972-01-07T00:42:00Z").unwrap();
         let slot_43 = Timestamp::parse("1972-01-07T00:43:00Z").unwrap();

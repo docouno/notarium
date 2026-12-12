@@ -80,7 +80,11 @@ receipt must match the target Space and, for lifecycle changes, its history
 incarnation. Older receipts may omit the slug. At finish, a streaming join
 checks the operation ID, kind, Space and command identity, including the
 derived personal Space identity for account creation. Either side may arrive
-first on separate pages. Each pending or closing Space admission needs
+first on separate pages. Import also checks the immutable Space kind of every
+retained operation, even after its command expires. A lifecycle receipt may
+describe an earlier revision of the same Space. The Instance Space has no
+owner and cannot have a lifecycle receipt.
+Each pending or closing Space admission needs
 exactly one matching unfinished operation and vice versa. A new Space also
 needs its pending owner or the Instance record so startup can finish creation.
 The Instance record must match any retained bootstrap operation. Its admission

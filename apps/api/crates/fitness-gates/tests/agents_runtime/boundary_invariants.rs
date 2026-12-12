@@ -5673,7 +5673,7 @@ async fn exercise_authored_link_sec7_f1_to_f3(
         //     proposal envelope limit (both >262 KiB body and 128 duplicate long tags),
         //     and a tainted `create_note` proposal with 128 duplicate 700-CJK-char tags
         //     (raw JSON ~269 KiB, normalized carrier ~2.2 KiB) MUST succeed, as must a
-        //     `create_notes` proposal containing one valid draft plus one invalid 265 KiB draft.
+        //     `create_notes` proposal containing one valid draft plus several invalid oversized drafts.
         let dup_cjk_tag = "\u{4E2D}".repeat(700);
         let dup_tags: Vec<String> = vec![dup_cjk_tag; 128];
         let direct_large = local
@@ -5718,6 +5718,25 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             dedup_prop.structured_content["outcome"],
             json!("approvalRequired")
         );
+        let portable_limits = local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(tainted_ok_run.clone(), 147),
+                prop_binding_1.clone(),
+                "create_note",
+                json!({
+                    "project": proj_handle,
+                    "body": "Portable limits",
+                    "fileName": format!("{}.MD", "é".repeat(126)),
+                    "path": format!("parent/{}", "a".repeat(255)),
+                }),
+            )
+            .await
+            .expect("252-byte stem plus .md and a 255-byte folder component must fit");
+        assert_eq!(
+            portable_limits.structured_content["outcome"],
+            json!("approvalRequired")
+        );
         let batch_mixed_prop = local
             .registry
             .call_personal_tool_with_egress_for_test(
@@ -5729,11 +5748,13 @@ async fn exercise_authored_link_sec7_f1_to_f3(
                     "notes": [
                         { "title": "Compact Valid Draft", "body": "ok" },
                         { "title": "Invalid Huge Draft", "body": "z".repeat(265_000), "fileName": "index.md" },
+                        { "title": "Long Stem", "body": "z".repeat(265_000), "fileName": "a".repeat(253) },
+                        { "title": "Long Component", "body": "z".repeat(265_000), "path": "b".repeat(256) },
                     ],
                 }),
             )
             .await
-            .expect("create_notes proposal with 1 valid draft + 1 invalid >256 KiB draft must succeed");
+            .expect("invalid drafts must not consume the proposal budget for a valid sibling");
         assert_eq!(
             batch_mixed_prop.structured_content["outcome"],
             json!("approvalRequired")

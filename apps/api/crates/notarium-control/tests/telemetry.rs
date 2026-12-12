@@ -2240,11 +2240,131 @@ async fn recover_pending_operations(pg: bool) {
         0
     );
     let replay = recovered
-        .change_space_lifecycle(management, archive)
+        .change_space_lifecycle(management, archive.clone())
         .await
         .unwrap();
     assert_eq!(replay.value.space.lifecycle, SpaceLifecycle::Archived);
     assert_eq!(replay.revision.get(), 1);
+
+    // Both Personal and Shared can report Active. Restore their actual
+    // receipts, including the older archive of the same Shared Space.
+    let auth = recovered.trusted_none(perimeter(), budget()).await.unwrap();
+    let personal = recovered
+        .list_spaces(
+            AccountContext::new(auth.clone(), budget()),
+            ControlPageRequest::new(10, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|item| item.space.kind == SpaceKind::Personal)
+        .unwrap();
+    let personal = recovered
+        .change_space_lifecycle(
+            SpaceContext::new(auth.clone(), personal.history, budget()).unwrap(),
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([5; 16]),
+                lifecycle: SpaceLifecycle::Active,
+                expected: ControlRevision::ZERO,
+            },
+        )
+        .await
+        .unwrap();
+    let management = recovered
+        .admit_space_management(AccountContext::new(auth, budget()), replay.value.history)
+        .await
+        .unwrap();
+    let activate = SpaceLifecycleChange {
+        command: CommandKey::from_bytes([4; 16]),
+        lifecycle: SpaceLifecycle::Active,
+        expected: replay.revision,
+    };
+    let active = recovered
+        .change_space_lifecycle(management.clone(), activate.clone())
+        .await
+        .unwrap();
+    assert_eq!(active.value.space.kind, SpaceKind::Shared);
+    assert_eq!(active.value.space.lifecycle, SpaceLifecycle::Active);
+
+    let (_, operations) = operation_cut(&fixture, pg).await;
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='migrating'")
+        .await;
+    fixture
+        .observer
+        .execute("DELETE FROM control_operations")
+        .await;
+    for (space, wrong_kind) in [
+        (&active.value.space, SpaceKind::Instance),
+        (&active.value.space, SpaceKind::Personal),
+        (&personal.value.space, SpaceKind::Shared),
+    ] {
+        let mut cut = operations.records.clone();
+        let mut changed = 0;
+        for row in &mut cut {
+            if let TargetRecord::ControlOperations {
+                kind,
+                canonical_receipt: Some(raw),
+                ..
+            } = row
+                && kind == "lifecycle"
+            {
+                let mut receipt: serde_json::Value = serde_json::from_str(raw).unwrap();
+                if receipt[0] == serde_json::json!(space) {
+                    receipt[0]["kind"] = serde_json::json!(wrong_kind);
+                    *raw = receipt.to_string();
+                    changed += 1;
+                }
+            }
+        }
+        assert_eq!(changed, 1);
+        assert_invalid_state(
+            fixture
+                .store
+                .import_target_batch(restore_ctx(), &cut)
+                .await
+                .expect_err("reactivation receipt changed the Space kind"),
+        );
+    }
+    fixture
+        .store
+        .import_target_batch(restore_ctx(), &operations.records)
+        .await
+        .unwrap();
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='ready'")
+        .await;
+    let archived = recovered
+        .change_space_lifecycle(management.clone(), archive)
+        .await
+        .unwrap();
+    assert_eq!(archived.value.space.lifecycle, SpaceLifecycle::Archived);
+    assert_eq!(archived.revision, replay.revision);
+    let replay = recovered
+        .change_space_lifecycle(management.clone(), activate.clone())
+        .await
+        .unwrap();
+    assert_eq!(replay.revision, active.revision);
+    assert_eq!(replay.value.space, active.value.space);
+
+    // A row written before import validation was tightened must also be
+    // checked against the live catalog before returning the saved result.
+    fixture
+        .observer
+        .execute(
+            r#"UPDATE control_operations
+               SET canonical_receipt=replace(canonical_receipt,'"kind":"Shared"','"kind":"Personal"')
+               WHERE kind='lifecycle' AND canonical_receipt LIKE '%"lifecycle":"Active"%'"#,
+        )
+        .await;
+    assert!(matches!(
+        recovered.change_space_lifecycle(management, activate).await,
+        Err(PortError::Unavailable(failure))
+            if failure.effect() == notarium_core::error::CommitEffect::Unknown
+    ));
     drop(recovered);
     fixture.close().await;
 }
