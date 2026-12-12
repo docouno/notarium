@@ -109,6 +109,7 @@ impl RetirementReason {
 
 /// Nonsecret terminal marker written over every retired S3 part key (including unsent keys).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TerminalMarkerMeta {
     pub space_id: String,
     pub publication_id: String,
@@ -129,6 +130,26 @@ impl TerminalMarkerMeta {
 
     pub fn is_terminal_marker(bytes: &[u8]) -> bool {
         bytes.starts_with(TERMINAL_MARKER_MAGIC)
+    }
+
+    // Discard and digest retirement can fence the same immutable part. The
+    // journal ID and reason describe the first writer of the fence.
+    fn fences_same_part(&self, bytes: &[u8]) -> Result<bool, PortError> {
+        let Some(json) = bytes.strip_prefix(TERMINAL_MARKER_MAGIC) else {
+            return Ok(false);
+        };
+        if let Ok(marker) = serde_json::from_slice::<Self>(json)
+            && marker.space_id == self.space_id
+            && marker.publication_id == self.publication_id
+            && marker.part_index == self.part_index
+        {
+            return Ok(true);
+        }
+        // Never journal an invalid or misplaced marker as a data version.
+        Err(internal_not_committed(
+            "s3_invalid_terminal_marker",
+            "terminal marker does not identify the registered S3 part",
+        ))
     }
 }
 

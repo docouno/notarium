@@ -255,6 +255,7 @@ async fn restore_local(
         journal
     };
 
+    let expected_revisions = verified.report.revisions;
     let recovery = if let Phase::Build { directory } = journal.phase {
         check_cancelled(&ctx.budget.cancellation)?;
         require_empty_target(&root, journal.existing)?;
@@ -313,20 +314,28 @@ async fn restore_local(
         require_installed_components(&root, &journal)?;
     } else {
         let recheck = async |pending: DataRoot| {
-            if let Some(archive) = recovery {
-                let worker_lock = lock.try_clone().map_err(io_error)?;
-                let budget = ctx.budget.clone();
-                let keys = match keyring {
-                    RestoreKeyring::External(path) => path,
-                    RestoreKeyring::ProvisionDefault { .. } => pending.keyring(),
-                };
-                crate::maintenance::read_source(&ctx.budget.cancellation, move || {
-                    let _lock = worker_lock;
-                    verify_pending(&pending, &archive, &keys, &verifier, &budget)
-                })
-                .await?;
-            }
-            Ok(())
+            let worker_lock = lock.try_clone().map_err(io_error)?;
+            let budget = ctx.budget.clone();
+            crate::maintenance::read_source(&ctx.budget.cancellation, move || {
+                let _lock = worker_lock;
+                if let Some(archive) = recovery {
+                    let keys = match keyring {
+                        RestoreKeyring::External(path) => path,
+                        RestoreKeyring::ProvisionDefault { .. } => pending.keyring(),
+                    };
+                    return verify_pending(&pending, &archive, &keys, &verifier, &budget);
+                }
+                let db = Connection::open_with_flags(
+                    pending.canonical(),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .map_err(sql_error)?;
+                let count = db
+                    .query_row("SELECT count(*) FROM revisions", [], |row| row.get(0))
+                    .map_err(sql_error)?;
+                verify_revision_count(count, expected_revisions)
+            })
+            .await
         };
         install_local(&parent, &root, &journal, recheck, || {
             deadline.check(&ctx.budget.cancellation)
@@ -353,6 +362,15 @@ async fn restore_local(
         archive_digest: digest,
         histories: journal.histories,
     })
+}
+
+// A fresh restore checks the rotated database directly. Recovery already has
+// the count from the full verification of the unpublished installation.
+fn verify_revision_count(count: i64, expected: u64) -> Result<(), PortError> {
+    if u64::try_from(count).ok() != Some(expected) {
+        return Err(invalid(ValidationReason::InvalidDigest));
+    }
+    Ok(())
 }
 
 fn discard_interrupted_stage(path: &Path, recorded: Option<Identity>) -> Result<(), PortError> {
@@ -721,6 +739,9 @@ fn verify_pending(
         None,
         &budget.cancellation,
     )?;
+    if facts.revisions != archive.report.revisions {
+        return Err(invalid(ValidationReason::InvalidDigest));
+    }
     let actual = verify_backup_keys(keys, facts.keys, budget.clone())?;
     if !actual
         .iter()

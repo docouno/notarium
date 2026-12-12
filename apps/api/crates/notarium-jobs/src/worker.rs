@@ -26,6 +26,7 @@ const COMMAND_BUDGET: Duration = Duration::from_secs(3);
 pub struct JobWorkerConfig {
     pub imports: usize,
     pub exports: usize,
+    /// Simultaneous blocking archive operations, excluding Tokio services.
     pub blocking_threads: usize,
     pub lease: Duration,
     pub heartbeat: Duration,
@@ -199,7 +200,10 @@ impl ArchiveRunner {
                 let result = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .worker_threads(2)
-                    .max_blocking_threads(self.config.blocking_threads)
+                    // ZIP writers can hold every archive permit waiting for
+                    // their producers. Leave room for Tokio work such as DNS
+                    // resolution on a cold S3 connection.
+                    .max_blocking_threads(self.config.blocking_threads + 1)
                     .thread_name("notarium-archive")
                     .build()
                     .map_err(|_| failure("archive_runtime_build"))

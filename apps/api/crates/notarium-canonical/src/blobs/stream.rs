@@ -16,17 +16,25 @@ use notarium_core::{
 use tokio::sync::mpsc;
 
 use crate::{
-    CanonicalStore,
+    BlobBackendConfig, CanonicalStore,
     codec::{cancelled_not_committed, internal_not_committed},
     sql_exec::BackendConn,
 };
 
 use super::{
-    BlobBackendDriver, S3_MAX_RAW_CHUNK_BYTES, TerminalMarkerMeta, load_s3_manifest_parts_tx,
-    local::LocalBlobOpenOutcome, s3::S3RawRequest,
+    BlobBackendDriver, S3_MAX_RAW_CHUNK_BYTES, S3ManifestPart, TerminalMarkerMeta,
+    load_s3_manifest_parts_tx, local::LocalBlobOpenOutcome, s3::S3RawRequest,
 };
 
 const COPY_BUFFER: usize = 64 * 1024;
+const EXPORT_PROCESSING_PER_CHUNK: Duration = Duration::from_secs(3);
+
+struct HeldPublication {
+    publication: String,
+    raw: u64,
+    compressed: u64,
+    parts: Vec<(S3ManifestPart, Option<String>)>,
+}
 
 impl CanonicalStore {
     /// Stream and verify the raw logical blob under a durable CAS hold. No
@@ -39,57 +47,115 @@ impl CanonicalStore {
         digest: ContentDigest,
         output: &mpsc::Sender<Bytes>,
     ) -> Result<u64, PortError> {
-        // A dropped request must also release a blocking sender waiting on a
-        // full channel, including its local CAS shutdown gate.
-        let cancellation = budget.cancellation.child();
-        let _cancel = crate::backup::CancelOnDrop(cancellation.clone());
-        let stream = self.stream_publication(budget, hold, scope, digest, output, cancellation);
+        self.run_held_io(budget, async {
+            let blob = self.resolve_held_blob(budget, hold, scope, digest).await?;
+            self.stream_publication(blob, scope, digest, output, &budget.cancellation)
+                .await
+        })
+        .await
+    }
+
+    /// A leased ZIP export has a short SQL budget and a separate transfer
+    /// deadline. The worker cancels both on lease loss or shutdown.
+    pub async fn stream_export_blob(
+        &self,
+        sql_budget: &CallBudget,
+        hold: &BackupId,
+        scope: &HistoryScope,
+        digest: ContentDigest,
+        output: &mpsc::Sender<Bytes>,
+    ) -> Result<u64, PortError> {
+        let lookup = self.resolve_held_blob(sql_budget, hold, scope, digest);
+        let blob = self.run_held_io(sql_budget, lookup).await?;
+        // Allow one request timeout per sequential GET plus time for local
+        // decoding and ZIP backpressure per 4 MiB of verified output.
+        let chunks = blob.raw.div_ceil(S3_MAX_RAW_CHUNK_BYTES as u64).max(1) as u32;
+        let fetch = match &self.inner.config.blobs {
+            BlobBackendConfig::Local { .. } => Duration::ZERO,
+            BlobBackendConfig::S3(config) => config.request_timeout,
+        };
+        let transfer = CallBudget {
+            remaining: fetch
+                .saturating_add(EXPORT_PROCESSING_PER_CHUNK)
+                .saturating_mul(chunks),
+            ..sql_budget.clone()
+        };
+        let stream = self.stream_publication(blob, scope, digest, output, &transfer.cancellation);
+        self.run_held_io(&transfer, stream).await
+    }
+
+    async fn run_held_io<T>(
+        &self,
+        budget: &CallBudget,
+        work: impl Future<Output = Result<T, PortError>>,
+    ) -> Result<T, PortError> {
         tokio::select! {
             biased;
             () = self.inner.backup_shutdown.cancelled() => Err(cancelled()),
-            result = super::run_blob_io_with_budget(Some(budget), stream) => result,
+            result = super::run_blob_io_with_budget(Some(budget), work) => result,
         }
     }
 
-    async fn stream_publication(
+    async fn resolve_held_blob(
         &self,
         budget: &CallBudget,
         hold: &BackupId,
         scope: &HistoryScope,
         digest: ContentDigest,
-        output: &mpsc::Sender<Bytes>,
-        cancellation: Cancellation,
-    ) -> Result<u64, PortError> {
+    ) -> Result<HeldPublication, PortError> {
         let owner = scope.clone();
         let hold = hold.clone();
-        let (publication, raw, compressed, parts) = self
-            .with_read_tx_budget(Some(budget), |tx| {
-                Box::pin(async move {
-                    let (publication, raw, compressed, part_count) =
-                        held_publication(tx, &hold, &owner, digest).await?;
-                    if !super::valid_publication(&publication) || raw > super::MAX_BLOB_DECODE_BYTES
-                    {
+        self.with_read_tx_budget(Some(budget), |tx| {
+            Box::pin(async move {
+                let (publication, raw, compressed, part_count) =
+                    held_publication(tx, &hold, &owner, digest).await?;
+                if !super::valid_publication(&publication) || raw > super::MAX_BLOB_DECODE_BYTES {
+                    return Err(invalid_digest());
+                }
+                let parts = if tx.is_postgres() {
+                    if part_count as u64 != raw.div_ceil(S3_MAX_RAW_CHUNK_BYTES as u64).max(1) {
                         return Err(invalid_digest());
                     }
-                    let parts = if tx.is_postgres() {
-                        if part_count as u64 != raw.div_ceil(S3_MAX_RAW_CHUNK_BYTES as u64).max(1) {
-                            return Err(invalid_digest());
-                        }
-                        load_s3_manifest_parts_tx(
-                            tx,
-                            &owner.space_id,
-                            &publication,
-                            part_count,
-                            |part, version| (part, version),
-                        )
-                        .await?
-                    } else {
-                        Vec::new()
-                    };
-                    Ok((publication, raw, compressed, parts))
+                    load_s3_manifest_parts_tx(
+                        tx,
+                        &owner.space_id,
+                        &publication,
+                        part_count,
+                        |part, version| (part, version),
+                    )
+                    .await?
+                } else {
+                    Vec::new()
+                };
+                Ok(HeldPublication {
+                    publication,
+                    raw,
+                    compressed,
+                    parts,
                 })
             })
-            .await?;
+        })
+        .await
+    }
+
+    async fn stream_publication(
+        &self,
+        blob: HeldPublication,
+        scope: &HistoryScope,
+        digest: ContentDigest,
+        output: &mpsc::Sender<Bytes>,
+        parent: &Cancellation,
+    ) -> Result<u64, PortError> {
+        // A dropped request must also release a blocking sender waiting on a
+        // full channel, including its local CAS shutdown gate.
+        let cancellation = parent.child();
+        let _cancel = crate::backup::CancelOnDrop(cancellation.clone());
+        let HeldPublication {
+            publication,
+            raw,
+            compressed,
+            parts,
+        } = blob;
         match &self.inner.blobs {
             BlobBackendDriver::Local(store) => {
                 let store = Arc::clone(store);

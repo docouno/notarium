@@ -2604,6 +2604,94 @@ async fn event_scrub_on_redact_chat_and_restricted_subscriber_floor() {
 }
 
 #[tokio::test]
+async fn external_wikilinks_matching_local_paths_and_titles_create_no_graph_edges() {
+    use notarium_core::ports::{GraphNodeId, GraphQuery, GraphTier};
+
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let (scope, owner) = open_space(&store, SpaceKind::Personal).await;
+    let (folder, _) = create_folder(&store, &owner, None, "p", false).await;
+    for (slug, title) in [("a", "Other"), ("mail", "mailto:a@example.org")] {
+        create_note(
+            &store,
+            &owner,
+            Some(folder.clone()),
+            slug,
+            DocClass::UserDoc,
+            format!("# {title}\n"),
+        )
+        .await;
+    }
+    let internal = create_note(
+        &store,
+        &owner,
+        Some(folder),
+        "release",
+        DocClass::UserDoc,
+        "# X:v3\n".into(),
+    )
+    .await;
+    let source = create_note(
+        &store,
+        &owner,
+        None,
+        "source",
+        DocClass::UserDoc,
+        "[[//P/A]] [[mailto:a@example.org|Mail]] [[/P/X:v3|Notes]]".into(),
+    )
+    .await;
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root,
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let engine = runtime.engine();
+    let outgoing = engine
+        .note_links(
+            owner.clone(),
+            &source.note,
+            NoteLinkDirection::Outgoing,
+            None,
+            PageLimit::new(8).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outgoing.links.len(), 1);
+    assert_eq!(outgoing.links[0].raw_target, "/P/X:v3");
+    assert_eq!(outgoing.links[0].target.as_ref(), Some(&internal.note));
+    let graph = engine
+        .query_graph(
+            owner,
+            GraphQuery {
+                tier: GraphTier::Neighborhood {
+                    note: source.note.clone(),
+                    hops: 1,
+                },
+                filter: empty_filter(),
+                causal: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(graph.edges.len(), 1);
+    assert_eq!(graph.edges[0].source, GraphNodeId::Note(source.note));
+    assert_eq!(graph.edges[0].target, GraphNodeId::Note(internal.note));
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn live_single_purge_recovers_incrementally_without_reading_surviving_blobs() {
     let scratch = Scratch::new();
     let root = scratch.root();

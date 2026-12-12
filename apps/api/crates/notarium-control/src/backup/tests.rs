@@ -1054,6 +1054,67 @@ async fn postgres_prepare_observes_cancellation_before_worker_launch() {
     assert!(cancelled, "prepare must preserve the cancellation outcome");
 }
 
+#[tokio::test]
+async fn sqlite_integrity_scan_interrupts_with_the_original_budget_error() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let _guard = crate::TEST_RESOURCE_LOCK.lock().await;
+    let (fixture, participant, data) = fixture(false, "backup_integrity").await;
+    let mut limits = participant.default_budget();
+    limits.retention = BackupRetentionBudget::SqliteWal {
+        max_pinned_bytes: 1,
+    };
+    let copy = rusqlite::Connection::open_in_memory().unwrap();
+    copy.execute_batch(
+        "CREATE TABLE items(id INTEGER NOT NULL UNIQUE);
+         WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<4096)
+         INSERT INTO items SELECT n FROM seq;",
+    )
+    .unwrap();
+
+    // Grow the observed WAL during PRAGMA preparation, after the last preflight.
+    // No background task runs here. Only the SQLite callback can record the failure.
+    let wal = data.root().join("verification-wal");
+    let file = File::create(&wal).unwrap();
+    let session = session::Session::new(budget(), limits, Some(wal.clone()));
+    session.mark_pinned().unwrap();
+    session.check().unwrap();
+    copy.authorizer(Some(move |ctx: AuthContext<'_>| {
+        if let AuthAction::Pragma {
+            pragma_name: "integrity_check",
+            ..
+        } = ctx.action
+        {
+            file.set_len(2).unwrap();
+        }
+        Authorization::Allow
+    }))
+    .unwrap();
+    let error = sqlite::verify_destination(&copy, &session).unwrap_err();
+    assert_eq!(error, invalid(ValidationReason::BudgetExceeded));
+    session.unpin();
+    assert_eq!(session.check(), Err(error));
+
+    let cancelled = session::Session::new(budget(), limits, Some(wal.clone()));
+    let token = Cancellation::default();
+    cancelled.spool_budget(limits, token.clone()).unwrap();
+    token.cancel();
+    assert!(matches!(
+        sqlite::verify_destination(&copy, &cancelled),
+        Err(PortError::Cancelled(_))
+    ));
+    let mut expired = budget();
+    expired.remaining = Duration::ZERO;
+    let expired = session::Session::new(expired, limits, Some(wal));
+    assert!(matches!(
+        sqlite::verify_destination(&copy, &expired),
+        Err(PortError::DeadlineExceeded(_))
+    ));
+    drop(copy);
+    drop(participant);
+    fixture.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_pinned_cut_close_survives_concurrent_interrupts() {
     let _guard = crate::TEST_RESOURCE_LOCK.lock().await;

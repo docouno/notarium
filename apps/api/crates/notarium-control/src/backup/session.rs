@@ -238,17 +238,21 @@ impl Session {
         }
         delay
     }
+    pub(super) fn should_interrupt(&self) -> bool {
+        let Err(error) = self.check() else {
+            return false;
+        };
+        if let Ok(mut saved) = self.failure.lock() {
+            saved.get_or_insert(error);
+        }
+        true
+    }
     pub(crate) async fn watch_background(self: Arc<Self>) {
         while !self.done.load(Ordering::SeqCst) {
             let notified = self.watch_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Err(error) = self.check() {
-                if let Ok(mut saved) = self.failure.lock()
-                    && saved.is_none()
-                {
-                    *saved = Some(error);
-                }
+            if self.should_interrupt() {
                 self.cancel();
                 return;
             }

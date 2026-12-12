@@ -388,7 +388,11 @@ mod tests {
             })
             .collect();
         let report = Report::Verified {
-            facts: SqliteFacts { keys, histories },
+            facts: SqliteFacts {
+                keys,
+                histories,
+                revisions: u64::MAX,
+            },
             peak: DEFAULT_HEAP_BYTES,
         };
         let mut frame = Vec::new();
@@ -398,6 +402,7 @@ mod tests {
             panic!("verified report")
         };
         assert_eq!(facts.histories.len(), MAX_BACKUP_SPACES);
+        assert_eq!(facts.revisions, u64::MAX);
         assert_eq!(facts.keys.len(), MAX_BACKUP_KEYS);
     }
 }

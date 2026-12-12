@@ -11,7 +11,12 @@ pub use spool::SpoolReader;
 use crate::{
     error::{invalid, unavailable},
     keyring::Keyring,
-    store::{Backend, ControlStore, lease::OperationBudget, target::TARGET_SCHEMA_VERSION},
+    store::{
+        Backend, ControlStore, Transaction,
+        lease::OperationBudget,
+        statements::{execute, page_rows},
+        target::{ControlOperationsRow, TARGET_SCHEMA_VERSION, TargetTable},
+    },
 };
 use notarium_core::{
     DomainError,
@@ -24,7 +29,7 @@ use notarium_core::{
     receipt::ChangeCursor,
 };
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fs::File,
     sync::{Arc, Mutex},
     time::Duration,
@@ -269,16 +274,70 @@ impl BackupParticipantPort for ControlBackup {
         Box::pin(async move {
             ctx.authority.require(ServicePurpose::Restore)?;
             let budget = OperationBudget::new(ctx.budget);
-            let mut spaces = BTreeSet::new();
+            let mut spaces = BTreeMap::new();
             for cursor in &restored {
                 budget.check(CommitEffect::NotCommitted)?;
-                if !spaces.insert(&cursor.scope.space_id) {
+                if spaces
+                    .insert(cursor.scope.space_id.as_str(), cursor)
+                    .is_some()
+                {
                     return Err(invalid(ValidationReason::DuplicateKey));
                 }
             }
-            // Control no longer stores per-Space delta acknowledgement cursors.
-            Ok(())
+            let mut tx = self.store.write(budget.clone()).await?;
+            budget
+                .run(
+                    rebind_creation_receipts(tx.inner_mut(), &spaces, &budget),
+                    CommitEffect::NotCommitted,
+                )
+                .await?;
+            budget.commit_tx(tx).await
         })
+    }
+}
+
+// Creation is an account command whose replay returns the stored Space history.
+// Lifecycle commands bind the original history in their payload and fingerprint.
+async fn rebind_creation_receipts(
+    tx: &mut Transaction,
+    spaces: &BTreeMap<&str, &ChangeCursor>,
+    budget: &OperationBudget,
+) -> Result<(), PortError> {
+    let mut after = String::new();
+    loop {
+        let page = page_rows!(
+            tx,
+            ControlOperationsRow,
+            TargetTable::ControlOperations,
+            200,
+            "SELECT * FROM control_operations WHERE operation_id>$1
+             AND kind='create-space' AND state='committed' ORDER BY operation_id LIMIT 201",
+            "SELECT * FROM v1_control.control_operations WHERE operation_id>$1
+             AND kind='create-space' AND state='committed' ORDER BY operation_id LIMIT 201";
+            &after
+        )?;
+        for row in page.rows {
+            budget.check(CommitEffect::NotCommitted)?;
+            let cursor = spaces
+                .get(row.target_space.as_str())
+                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            if let Some(receipt) = row.restored_creation_receipt(cursor)? {
+                let changed = execute!(
+                    tx,
+                    "UPDATE control_operations SET canonical_receipt=$1 WHERE operation_id=$2",
+                    "UPDATE v1_control.control_operations SET canonical_receipt=$1 WHERE operation_id=$2";
+                    &receipt,
+                    &row.operation_id
+                )?;
+                if changed != 1 {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+            }
+            after = row.operation_id;
+        }
+        if !page.has_more {
+            return Ok(());
+        }
     }
 }
 use crate::keyring::KeyringWitness;
@@ -286,5 +345,7 @@ use std::path::PathBuf;
 
 #[cfg(test)]
 mod latency_tests;
+#[cfg(test)]
+mod restore_tests;
 #[cfg(test)]
 mod tests;

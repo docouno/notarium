@@ -591,6 +591,13 @@ async fn paired_archive_completes_with_a_single_caller_blocking_thread() {
         .await
         .unwrap()
         .scope;
+    Box::pin(check_initial_cut(
+        &canonical,
+        &binding,
+        &root,
+        sqlite_backup_options(),
+    ))
+    .await;
     for ordinal in 0..20 {
         let mut key = [0; 16];
         key[0] = 0xf4;
@@ -697,6 +704,24 @@ async fn paired_archive_completes_with_a_single_caller_blocking_thread() {
     drop(binding);
     control.close().await;
     runtime.shutdown().await.unwrap();
+}
+
+// A freshly created Space has a root revision and no change command.
+async fn check_initial_cut(
+    canonical: &CanonicalStore,
+    control: &ControlBackup,
+    root: &DataRoot,
+    options: BackupOptions,
+) {
+    let report = run_fsck(
+        authority(ServicePurpose::Fsck),
+        FsckInput::Live { canonical, control },
+        &root.keyring(),
+        options,
+    )
+    .await
+    .unwrap();
+    assert_eq!((report.spaces, report.revisions, report.blobs), (1, 1, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1263,6 +1288,14 @@ async fn reject_corrupt_sqlite_archives(scratch: &Scratch, root: &DataRoot, dest
     for (database, corruption) in [
         ("canonical", "UPDATE schema_meta SET schema_version=2"),
         ("canonical", "UPDATE schema_meta SET manifest_checksum=zeroblob(32)"),
+        ("canonical", "DELETE FROM change_commands WHERE last_seq=(SELECT last_seq FROM spaces)"),
+        ("canonical", "UPDATE change_commands SET history_incarnation=zeroblob(16)"),
+        ("canonical", "UPDATE spaces SET owner_id='bad'"),
+        ("canonical", "UPDATE spaces SET active_epoch=9223372036854775807"),
+        ("canonical", "UPDATE spaces SET created_at_sec=9223372036854775807"),
+        // SQLite's column affinity and CHECK constraints allow these storage classes.
+        ("canonical", "UPDATE spaces SET active_epoch=1.5"),
+        ("canonical", "UPDATE spaces SET slug=x'ff'"),
         ("canonical", "DROP TRIGGER archive_privacy_spaces"),
         ("canonical", "UPDATE note_heads SET doc_class='skill' WHERE doc_class='user-doc'"),
         ("canonical", "UPDATE note_heads SET slug='forged',slug_fold='forged' WHERE slug='restored'"),
@@ -1798,6 +1831,13 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         .await
         .unwrap()
         .scope;
+    Box::pin(check_initial_cut(
+        &store,
+        &adapter,
+        &root,
+        BackupOptions::default(),
+    ))
+    .await;
     let carrier = format!(
         "# {}\n\nAn immutable version in the source bucket.\n",
         "x".repeat(2100),
@@ -2305,17 +2345,14 @@ async fn reject_corrupt_cloud_archives(
     cloud_target: &notarium_jobs::CloudRestoreTarget,
     original_metadata: &[u8],
 ) {
-    use notarium_canonical::build_pg_connect_options;
-    use revision_integrity::RevisionFault;
+    use notarium_canonical::{
+        backup::PostgresSpoolValue::{Bytes, Int, Text},
+        build_pg_connect_options,
+    };
+    use notarium_core::error::ValidationReason;
+    use revision_integrity::{RevisionFault, change_table, table_rows};
     use sqlx::{Connection, PgConnection};
-    for fault in [
-        RevisionFault::NoteCarrier,
-        RevisionFault::MissingRoot,
-        RevisionFault::MalformedFolder,
-        RevisionFault::ForeignFolderOwner,
-        RevisionFault::FutureVisibility,
-    ] {
-        let forged = fault.postgres_archive(path, original_metadata);
+    let reject = async |forged: Cursor<Vec<u8>>, case: &str, reason: ValidationReason| {
         let fsck = run_fsck(
             authority(ServicePurpose::Fsck),
             FsckInput::Archive(ArchiveInput::new(forged.clone()).unwrap()),
@@ -2332,11 +2369,52 @@ async fn reject_corrupt_cloud_archives(
         .await;
         for error in [fsck.unwrap_err(), restore.unwrap_err()] {
             assert!(
-                matches!(&error, notarium_core::error::PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic }) if diagnostic.reason == fault.reason()),
-                "{fault:?}: {error:?}",
+                matches!(&error, notarium_core::error::PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic }) if diagnostic.reason == reason),
+                "{case}: {error:?}",
             );
         }
+    };
+    for fault in [
+        RevisionFault::NoteCarrier,
+        RevisionFault::MissingRoot,
+        RevisionFault::MalformedFolder,
+        RevisionFault::ForeignFolderOwner,
+        RevisionFault::FutureVisibility,
+    ] {
+        reject(
+            fault.postgres_archive(path, original_metadata),
+            &format!("{fault:?}"),
+            fault.reason(),
+        )
+        .await;
     }
+    for (name, column, value) in [
+        ("owner_id", 6, Text("bad".to_owned())),
+        ("active_epoch", 8, Int(i64::MAX)),
+        ("created_at_sec", 12, Int(i64::MAX)),
+    ] {
+        let forged = repackage_database(path, "canonical", |spool| {
+            change_table(spool, "spaces", |rows| rows[0][column] = value);
+        });
+        reject(forged, name, ValidationReason::InvalidArchive).await;
+    }
+    let missing = repackage_database(path, "canonical", |spool| {
+        let spaces = table_rows(spool, "spaces");
+        change_table(spool, "change_commands", |rows| {
+            let before = rows.len();
+            rows.retain(|row| row[4] != spaces[0][9]);
+            assert_eq!(rows.len() + 1, before);
+        });
+    });
+    reject(missing, "missing command", ValidationReason::InvalidArchive).await;
+    let stale = repackage_database(path, "canonical", |spool| {
+        change_table(spool, "change_commands", |rows| {
+            for row in rows {
+                row[1] = Bytes(vec![0; 16]);
+            }
+        });
+    });
+    reject(stale, "foreign history", ValidationReason::InvalidArchive).await;
     let mut fresh = PgConnection::connect_with(&build_pg_connect_options(&cloud_target.database))
         .await
         .unwrap();

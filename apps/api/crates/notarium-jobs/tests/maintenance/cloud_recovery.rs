@@ -9,7 +9,7 @@ use notarium_control::store::PostgresConfig;
 use notarium_core::{
     DomainError,
     epoch::CLOUD_RESTORE_LOCK,
-    error::{CommitEffect, PortError},
+    error::{CommitEffect, PortError, ValidationReason},
 };
 use notarium_jobs::CloudRestoreTarget;
 use sqlx::{Connection, PgConnection};
@@ -123,6 +123,30 @@ pub(super) async fn exercise(
     .unwrap();
     assert_eq!(installation, store.installation_id().as_str());
 
+    // Both schema bootstraps committed, but Canonical is still empty. Losing
+    // the journal table must not expose either store while its schema exists.
+    let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM v1_canonical.spaces)")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert!(empty);
+    sqlx::query("ALTER TABLE notarium_restore.readiness RENAME TO saved_readiness")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(matches!(
+        ControlStore::postgres(PostgresConfig::from_connect_options(options.clone())).await,
+        Err(PortError::Domain(DomainError::MigrationInProgress))
+    ));
+    assert!(matches!(
+        CanonicalRuntime::open(config.clone()).await,
+        Err(PortError::Domain(DomainError::MigrationInProgress))
+    ));
+    sqlx::query("ALTER TABLE notarium_restore.saved_readiness RENAME TO readiness")
+        .execute(&mut db)
+        .await
+        .unwrap();
+
     // Only Control committed. Move one table aside without changing the epoch.
     sqlx::raw_sql(
         "DROP EVENT TRIGGER install_interrupt;
@@ -180,6 +204,34 @@ pub(super) async fn exercise(
         .await
         .unwrap();
     assert_eq!(pending(&mut db, true).await, histories);
+    // A lost historical revision can leave the entire current cut intact.
+    sqlx::query(
+        "CREATE TEMP TABLE saved_revision AS
+           SELECT r.* FROM v1_canonical.revisions r JOIN v1_canonical.chat_threads t
+             ON t.space_id=r.space_id AND t.thread_id=r.entity_key
+           WHERE r.entity_type='thread' AND r.rev_id<>t.head_rev_id LIMIT 1",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let deleted = sqlx::query(
+        "DELETE FROM v1_canonical.revisions r USING saved_revision s
+         WHERE r.space_id=s.space_id AND r.rev_id=s.rev_id",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(deleted.rows_affected(), 1);
+    assert!(matches!(
+        retry().await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidDigest
+    ));
+    assert_eq!(pending(&mut db, true).await, histories);
+    sqlx::query("INSERT INTO v1_canonical.revisions SELECT * FROM saved_revision")
+        .execute(&mut db)
+        .await
+        .unwrap();
     let (key, replacement) = replace_pinned_version(&mut db, &transport).await;
     assert!(retry().await.is_err());
     assert_eq!(pending(&mut db, true).await, histories);

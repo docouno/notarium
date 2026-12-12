@@ -36,7 +36,7 @@ use notarium_core::{
 use sqlx::{Connection, PgConnection, Postgres, Transaction};
 use tokio::sync::mpsc;
 
-use super::{RestoreReport, same_cuts};
+use super::{RestoreReport, same_cuts, verify_revision_count};
 use crate::{
     BackupOptions,
     backup_format::{CasRecord, authenticated_payload, invalid, io_error},
@@ -724,12 +724,19 @@ async fn rotate(
             ))
             .await?;
             if live.installation != gate.installation
+                || live.revisions != archive.report.revisions
                 || live.blobs != archive.report.blobs
                 || live.raw_blob_bytes != archive.report.raw_blob_bytes
                 || live.readable_keys != archive.report.readable_keys
             {
                 return Err(invalid(ValidationReason::InvalidDigest));
             }
+        } else {
+            let count = sqlx::query_scalar("SELECT count(*) FROM v1_canonical.revisions")
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(pg_error)?;
+            verify_revision_count(count, archive.report.revisions)?;
         }
         Ok::<_, PortError>(())
     }

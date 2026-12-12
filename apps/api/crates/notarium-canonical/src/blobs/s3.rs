@@ -945,6 +945,9 @@ impl S3BlobStore {
         marker: &TerminalMarkerMeta,
     ) -> Result<(), PortError> {
         if !super::valid_publication(&target.publication_id)
+            || marker.space_id != scope.space_id.as_str()
+            || marker.publication_id != target.publication_id
+            || marker.part_index != target.part_index
             || target.physical_key
                 != super::s3_part_key(
                     self.application_prefix(),
@@ -955,10 +958,9 @@ impl S3BlobStore {
         {
             return Err(internal_not_committed(
                 "s3_invalid_cas_key",
-                "retirement key does not match the registered publication",
+                "retirement key or marker does not match the registered part",
             ));
         }
-        let marker_bytes = Bytes::from(marker.encode()?);
 
         // Re-verify Space epoch & zero backup holds before issuing S3 retirement I/O.
         let scope_pre = scope.clone();
@@ -985,7 +987,7 @@ impl S3BlobStore {
         match self.bucket_mode {
             S3BucketMode::NeverVersioned => {
                 let marker_version = self
-                    .put_terminal_marker(&target.physical_key, marker_bytes)
+                    .put_terminal_marker(&target.physical_key, marker)
                     .await?;
                 if marker_version.is_some() {
                     return Err(internal_not_committed(
@@ -998,7 +1000,7 @@ impl S3BlobStore {
                     .get_object(&target.physical_key, None)
                     .await?
                     .into_object_bytes(&target.physical_key)?;
-                if !TerminalMarkerMeta::is_terminal_marker(&head_bytes) {
+                if !marker.fences_same_part(&head_bytes)? {
                     return Err(unavailable_retryable(
                         "s3_marker_verify_failed",
                         "origin GET after marker overwrite did not return terminal marker",
@@ -1031,10 +1033,14 @@ impl S3BlobStore {
                 // A failed DELETE or a lost marker PUT reply can leave the fence
                 // in place, even before its journal entry has committed.
                 let current = self.get_object(&target.physical_key, None).await?;
-                if current.status == 404
-                    || current.into_object_bytes(&target.physical_key)? != marker_bytes
-                {
-                    self.put_terminal_marker(&target.physical_key, marker_bytes)
+                let needs_marker = if current.status == 404 {
+                    true
+                } else {
+                    let body = current.into_object_bytes(&target.physical_key)?;
+                    !marker.fences_same_part(&body)?
+                };
+                if needs_marker {
+                    self.put_terminal_marker(&target.physical_key, marker)
                         .await?;
                 }
 
@@ -1067,7 +1073,7 @@ impl S3BlobStore {
                         continue;
                     }
                     let body = response.into_object_bytes(&target.physical_key)?;
-                    if TerminalMarkerMeta::is_terminal_marker(&body) {
+                    if marker.fences_same_part(&body)? {
                         fenced |= entry.is_latest;
                     } else if !data_vids.contains(&entry.version_id) {
                         data_vids.push(entry.version_id.clone());
@@ -1140,7 +1146,7 @@ impl S3BlobStore {
                         .get_object(&target.physical_key, Some(&entry.version_id))
                         .await?
                         .into_object_bytes(&target.physical_key)?;
-                    if !TerminalMarkerMeta::is_terminal_marker(&body) {
+                    if !marker.fences_same_part(&body)? {
                         return Err(unavailable_retryable(
                             "s3_data_version_survived_delete",
                             format!(
@@ -1189,7 +1195,7 @@ impl S3BlobStore {
     async fn put_terminal_marker(
         &self,
         physical_key: &str,
-        marker_bytes: Bytes,
+        marker: &TerminalMarkerMeta,
     ) -> Result<Option<String>, PortError> {
         let resp = self
             .transport
@@ -1201,7 +1207,7 @@ impl S3BlobStore {
                     "content-type".to_owned(),
                     "application/octet-stream".to_owned(),
                 )],
-                body: marker_bytes,
+                body: marker.encode()?.into(),
             })
             .await?;
 

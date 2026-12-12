@@ -186,9 +186,45 @@ async fn install_schemas(store: &CanonicalStore, ctx: &SpaceContext) -> NoteId {
             .update_space_schema(ctx.clone(), mutation(ctx, update))
             .await
             .unwrap();
+        if count == 1 {
+            // A later edit retains the schema ID but is not its installation.
+            let mut rename = mutation(
+                ctx,
+                RenameNote {
+                    note: committed.value.schema_note,
+                    slug: "renamed-schema".into(),
+                    title: Some("Renamed schema".into()),
+                    plan: None,
+                },
+            );
+            rename.preconditions.revision = Some(committed.value.note_revision);
+            store.rename_note(ctx.clone(), rename).await.unwrap();
+        }
         previous = Some(committed.value.schema_revision);
     }
     wide
+}
+
+async fn replace_cover(store: &CanonicalStore, ctx: &SpaceContext) {
+    // Older folder revisions retain the old cover and the intermediate
+    // empty state. Only the latest one describes the current assignment.
+    for id in [0x98, 0x99] {
+        let cover = CreateNote {
+            folder_page: true,
+            note: NoteId::from_bytes([id; 16]),
+            parent: None,
+            slug: "index".into(),
+            class: DocClass::UserDoc,
+            carrier: "# Cover\n".into(),
+        };
+        let created = store
+            .create_note(ctx.clone(), mutation(ctx, cover))
+            .await
+            .unwrap();
+        if id == 0x98 {
+            disposition(store, ctx, &created.value.note, DeleteDisposition::Trash).await;
+        }
+    }
 }
 
 pub(super) async fn round_trip(
@@ -201,6 +237,7 @@ pub(super) async fn round_trip(
 ) {
     let history = AbilityHistory::create(store, scope, owner).await;
     history.check(store, scope, owner).await;
+    Box::pin(replace_cover(store, &auth(scope, owner))).await;
     let schema = Box::pin(install_schemas(store, &auth(scope, owner))).await;
     let path = scratch.join("ability-history.zip");
     Box::pin(capture_verified_archive(store, control, &path, &target)).await;

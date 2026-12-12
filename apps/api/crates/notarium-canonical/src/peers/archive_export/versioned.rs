@@ -384,6 +384,37 @@ async fn last_key(
     .map_err(sql_error)
 }
 
+// Nothing is emitted until the read transaction completes. A short snapshot
+// timeout can discard the whole page and reopen it once at the same cursor.
+// Each attempt checks the retained cut inside its own bounded transaction.
+async fn read_page<T, F>(
+    store: &CanonicalStore,
+    budget: &CallBudget,
+    read: F,
+) -> Result<T, PortError>
+where
+    F: Clone
+        + for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
+{
+    let started = Instant::now();
+    let mut page = budget.clone();
+    page.remaining = page.remaining.min(PAGE_BUDGET);
+    let result = store.with_read_tx_budget(Some(&page), read.clone()).await;
+    if matches!(result, Err(PortError::DeadlineExceeded(_)))
+        && budget.remaining > PAGE_BUDGET
+        && !budget.cancellation.is_cancelled()
+    {
+        page.remaining = budget
+            .remaining
+            .saturating_sub(started.elapsed())
+            .min(PAGE_BUDGET);
+        if !page.remaining.is_zero() {
+            return store.with_read_tx_budget(Some(&page), read).await;
+        }
+    }
+    result
+}
+
 async fn visit_pages<T: DeserializeOwned>(
     store: &CanonicalStore,
     budget: &CallBudget,
@@ -395,8 +426,6 @@ async fn visit_pages<T: DeserializeOwned>(
         .iter()
         .find(|spec| spec.kind == kind)
         .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-    let mut budget = budget.clone();
-    budget.remaining = budget.remaining.min(PAGE_BUDGET);
     type PageRow = (String, Option<String>, Option<String>);
     let mut count = 0;
     let mut after = String::new();
@@ -405,41 +434,40 @@ async fn visit_pages<T: DeserializeOwned>(
         let from = after.clone();
         let upper = last.clone();
         let cut = cut.clone();
-        let (bound, rows) = store
-            .with_read_tx_budget(Some(&budget), move |tx| {
-                Box::pin(async move {
-                    check_cut(tx, &cut).await?;
-                    let limit = match upper {
-                        Some(key) => Some(key),
-                        None => last_key(tx, &cut, spec).await?,
+        let (bound, rows) = read_page(store, budget, move |tx| {
+            Box::pin(async move {
+                check_cut(tx, &cut).await?;
+                let limit = match upper {
+                    Some(key) => Some(key),
+                    None => last_key(tx, &cut, spec).await?,
+                };
+                let Some(limit) = limit else {
+                    return Ok((None, Vec::new()));
+                };
+                // Read at most one page of raw keys from each peer index. Apply the
+                // as-of filter after choosing which keys this page visits.
+                let select = page_sql(spec, tx.is_postgres());
+                macro_rules! read {
+                    ($conn:expr) => {
+                        sqlx::query_as::<_, PageRow>(AssertSqlSafe(select))
+                            .bind(cut.scope.space_id.as_str())
+                            .bind(cut.seq.get() as i64)
+                            .bind(cut.hold.as_str())
+                            .bind(from)
+                            .bind(&limit)
+                            .fetch_all(&mut **$conn)
+                            .await
                     };
-                    let Some(limit) = limit else {
-                        return Ok((None, Vec::new()));
-                    };
-                    // Read at most one page of raw keys from each peer index. Apply the
-                    // as-of filter after choosing which keys this page visits.
-                    let select = page_sql(spec, tx.is_postgres());
-                    macro_rules! read {
-                        ($conn:expr) => {
-                            sqlx::query_as::<_, PageRow>(AssertSqlSafe(select))
-                                .bind(cut.scope.space_id.as_str())
-                                .bind(cut.seq.get() as i64)
-                                .bind(cut.hold.as_str())
-                                .bind(from)
-                                .bind(&limit)
-                                .fetch_all(&mut **$conn)
-                                .await
-                        };
-                    }
-                    let rows = match tx {
-                        BackendConn::Sqlite(conn) => read!(conn),
-                        BackendConn::Postgres(conn) => read!(conn),
-                    }
-                    .map_err(sql_error)?;
-                    Ok((Some(limit), rows))
-                })
+                }
+                let rows = match tx {
+                    BackendConn::Sqlite(conn) => read!(conn),
+                    BackendConn::Postgres(conn) => read!(conn),
+                }
+                .map_err(sql_error)?;
+                Ok((Some(limit), rows))
             })
-            .await?;
+        })
+        .await?;
         let Some((last_visited, _, _)) = rows.last() else {
             return Ok(());
         };
@@ -512,6 +540,9 @@ fn folder_path(
     Err(invalid(ValidationReason::InvalidArchive))
 }
 
+pub(super) const SCHEMA_DIGEST: &str = "SELECT content_blake3 FROM revisions
+    WHERE space_id=$1 AND entity_type='note' AND entity_key=$2 AND space_seq=$3 AND history_incarnation=$4";
+
 async fn read_schema(
     store: &CanonicalStore,
     budget: &CallBudget,
@@ -536,32 +567,28 @@ async fn read_schema(
     };
     let schema_note = note.clone();
     let cut = cut.clone();
-    let mut budget = budget.clone();
-    budget.remaining = budget.remaining.min(PAGE_BUDGET);
-    let bytes: Option<Vec<u8>> = store
-        .with_read_tx_budget(Some(&budget), move |tx| {
-            Box::pin(async move {
-                check_cut(tx, &cut).await?;
-                const SQL: &str = "SELECT content_blake3 FROM revisions
-                WHERE space_id=$1 AND entity_type='note' AND entity_key=$2 AND space_seq=$3";
-                macro_rules! row {
-                    ($conn:expr) => {
-                        sqlx::query_scalar(SQL)
-                            .bind(cut.scope.space_id.as_str())
-                            .bind(note)
-                            .bind(sequence)
-                            .fetch_one(&mut **$conn)
-                            .await
-                    };
-                }
-                match tx {
-                    BackendConn::Sqlite(conn) => row!(conn),
-                    BackendConn::Postgres(conn) => row!(conn),
-                }
-                .map_err(sql_error)
-            })
+    let bytes: Option<Vec<u8>> = read_page(store, budget, move |tx| {
+        Box::pin(async move {
+            check_cut(tx, &cut).await?;
+            macro_rules! row {
+                ($conn:expr) => {
+                    sqlx::query_scalar(SCHEMA_DIGEST)
+                        .bind(cut.scope.space_id.as_str())
+                        .bind(note)
+                        .bind(sequence)
+                        .bind(cut.scope.incarnation.as_bytes().as_slice())
+                        .fetch_one(&mut **$conn)
+                        .await
+                };
+            }
+            match tx {
+                BackendConn::Sqlite(conn) => row!(conn),
+                BackendConn::Postgres(conn) => row!(conn),
+            }
+            .map_err(sql_error)
         })
-        .await?;
+    })
+    .await?;
     let hash = digest(bytes.ok_or_else(|| invalid(ValidationReason::InvalidDigest))?)?;
     Ok(Some((schema_note, hash)))
 }
@@ -722,39 +749,36 @@ impl VersionedChatEntries {
         after: u64,
     ) -> Result<Vec<ExportChatEntry>, PortError> {
         let after = i64::try_from(after).map_err(|_| invalid(ValidationReason::InvalidRange))?;
-        let mut budget = budget.clone();
-        budget.remaining = budget.remaining.min(PAGE_BUDGET);
         let cut = self.cut.clone();
         let thread = self.thread.clone();
         let next_entry_seq = self.next_entry_seq;
         let space_kind = self.space_kind;
-        store
-            .with_read_tx_budget(Some(&budget), move |tx| {
-                Box::pin(async move {
-                    check_cut(tx, &cut).await?;
-                    macro_rules! read {
-                        ($conn:expr) => {
-                            sqlx::query_as::<_, ChatRow>(CHAT_PAGE)
-                                .bind(cut.scope.space_id.as_str())
-                                .bind(thread)
-                                .bind(after)
-                                .bind(next_entry_seq)
-                                .bind(cut.seq.get() as i64)
-                                .bind(PAGE)
-                                .fetch_all(&mut **$conn)
-                                .await
-                        };
-                    }
-                    let rows = match tx {
-                        BackendConn::Sqlite(conn) => read!(conn),
-                        BackendConn::Postgres(conn) => read!(conn),
-                    }
-                    .map_err(sql_error)?;
-                    rows.into_iter()
-                        .map(|row| chat_entry(row, space_kind))
-                        .collect()
-                })
+        read_page(store, budget, move |tx| {
+            Box::pin(async move {
+                check_cut(tx, &cut).await?;
+                macro_rules! read {
+                    ($conn:expr) => {
+                        sqlx::query_as::<_, ChatRow>(CHAT_PAGE)
+                            .bind(cut.scope.space_id.as_str())
+                            .bind(thread)
+                            .bind(after)
+                            .bind(next_entry_seq)
+                            .bind(cut.seq.get() as i64)
+                            .bind(PAGE)
+                            .fetch_all(&mut **$conn)
+                            .await
+                    };
+                }
+                let rows = match tx {
+                    BackendConn::Sqlite(conn) => read!(conn),
+                    BackendConn::Postgres(conn) => read!(conn),
+                }
+                .map_err(sql_error)?;
+                rows.into_iter()
+                    .map(|row| chat_entry(row, space_kind))
+                    .collect()
             })
-            .await
+        })
+        .await
     }
 }

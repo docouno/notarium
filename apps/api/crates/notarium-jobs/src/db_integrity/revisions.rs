@@ -6,6 +6,7 @@ use notarium_canonical::codec::{
     chat_thread_kind_to_db, doc_class_to_db, lifecycle_to_db, verify_schema_descriptor,
 };
 use notarium_core::{
+    classes::DocClass,
     ids::{AgentRunId, NoteId, PrincipalId, RevisionId},
     model::Lifecycle,
 };
@@ -57,11 +58,15 @@ fn head_link(value: &RevisionMetadataPayload) -> Option<&str> {
 }
 
 // Reader-visible note paths and authorization fields must describe the
-// selected revision. A thread may accumulate additional taint without a new
-// revision, so compare only the committed owner, kind and branch tip.
+// selected revision. Thread taint has a separate monotonicity check.
 fn head_witness(rev: &str, value: &RevisionMetadataPayload) -> Key {
     let parent = head_link(value).unwrap_or("");
     match value {
+        RevisionMetadataPayload::Folder(f) => key(&[
+            rev,
+            parent,
+            f.cover_note_id.as_ref().map_or("", NoteId::as_str),
+        ]),
         RevisionMetadataPayload::Note(n) => key(&[
             rev,
             parent,
@@ -81,6 +86,16 @@ fn head_witness(rev: &str, value: &RevisionMetadataPayload) -> Key {
         ]),
         _ => key(&[rev, parent]),
     }
+}
+
+fn check_taint(live: i64, required: u32, tainted: bool) -> Result<(), PortError> {
+    let live = u32::try_from(live).map_err(|_| invalid_history())?;
+    // Older revisions may record only the boolean. Any nonempty mask
+    // preserves that witness without inventing a particular taint bit.
+    if live & required != required || (tainted && live == 0) {
+        return Err(invalid_history());
+    }
+    Ok(())
 }
 
 fn stored_ids(
@@ -105,18 +120,44 @@ fn schema_descriptor(
     note: &str,
     raw: &[u8],
     fingerprint: &[u8],
+) -> Result<(NoteId, RevisionId), PortError> {
+    let revision = RevisionId::parse(revision).map_err(|_| invalid_history())?;
+    let note = NoteId::parse(note).map_err(|_| invalid_history())?;
+    verify_schema_descriptor(raw, fingerprint).map_err(|_| invalid_history())?;
+    Ok((note, revision))
+}
+
+// The installation writes distinct note and schema revision IDs. The note
+// head can move afterwards, but the original carrier must remain readable.
+fn schema_carrier(
+    value: &RevisionMetadataPayload,
+    (note, schema): &(NoteId, RevisionId),
 ) -> Result<(), PortError> {
-    RevisionId::parse(revision).map_err(|_| invalid_history())?;
-    NoteId::parse(note).map_err(|_| invalid_history())?;
-    verify_schema_descriptor(raw, fingerprint).map_err(|_| invalid_history())
+    if !matches!(value, RevisionMetadataPayload::Note(n)
+        if n.note_id == *note && n.schema_revision.as_ref() == Some(schema)
+            && n.doc_class == DocClass::UserDoc && n.lifecycle == Lifecycle::Active)
+    {
+        return Err(invalid_history());
+    }
+    Ok(())
 }
 
 fn sqlite_schemas(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
     // Historical reads can still select a superseded schema.
     let mut schemas = db
         .prepare(
-            "SELECT schema_rev_id,schema_note_id,descriptor_msgpack,descriptor_fingerprint
-             FROM space_field_schemas",
+            "SELECT s.schema_rev_id,s.schema_note_id,s.descriptor_msgpack,s.descriptor_fingerprint,
+                    s.space_id,p.history_incarnation,s.created_seq,s.visibility_seq
+             FROM space_field_schemas s LEFT JOIN spaces p ON p.space_id=s.space_id",
+        )
+        .map_err(sql_error)?;
+    let mut carrier = db
+        .prepare(
+            "SELECT r.visibility_seq,r.metadata_msgpack FROM revisions r
+             JOIN change_commands c ON c.space_id=r.space_id AND c.history_incarnation=r.history_incarnation
+               AND c.last_seq=r.space_seq AND c.first_seq=c.last_seq AND c.command_kind='update_space_schema'
+             WHERE r.space_id=?1 AND r.history_incarnation=?2 AND r.entity_type='note'
+               AND r.entity_key=?3 AND r.space_seq=?4 LIMIT 2",
         )
         .map_err(sql_error)?;
     let mut rows = schemas.query([]).map_err(sql_error)?;
@@ -124,17 +165,45 @@ fn sqlite_schemas(db: &Connection, cancellation: &Cancellation) -> Result<(), Po
         check_cancelled(cancellation)?;
         let value = |column: usize| row.get_ref(column).map_err(sql_error);
         let malformed = |_| invalid_history();
-        schema_descriptor(
+        let note = value(1)?.as_str().map_err(malformed)?;
+        let sequence = value(6)?.as_i64().map_err(malformed)?;
+        let schema = schema_descriptor(
             value(0)?.as_str().map_err(malformed)?,
-            value(1)?.as_str().map_err(malformed)?,
+            note,
             value(2)?.as_blob().map_err(malformed)?,
             value(3)?.as_blob().map_err(malformed)?,
         )?;
+        let mut versions = carrier
+            .query(params![
+                value(4)?.as_str().map_err(malformed)?,
+                value(5)?.as_blob().map_err(malformed)?,
+                note,
+                sequence,
+            ])
+            .map_err(sql_error)?;
+        let version = versions
+            .next()
+            .map_err(sql_error)?
+            .ok_or_else(invalid_history)?;
+        if sequence != value(7)?.as_i64().map_err(malformed)?
+            || sequence != version.get::<_, i64>(0).map_err(sql_error)?
+        {
+            return Err(invalid_history());
+        }
+        let raw = version
+            .get_ref(1)
+            .map_err(sql_error)?
+            .as_blob()
+            .map_err(malformed)?;
+        schema_carrier(&metadata("note", note, raw)?, &schema)?;
+        if versions.next().map_err(sql_error)?.is_some() {
+            return Err(invalid_history());
+        }
     }
     Ok(())
 }
 
-pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
+pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64, PortError> {
     sqlite_schemas(db, cancellation)?;
     let bad: bool = db.query_row(
         "SELECT EXISTS (SELECT 1 FROM note_heads n WHERE
@@ -155,15 +224,18 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
                  WHEN 'folder' THEN EXISTS(SELECT 1 FROM folder_heads f WHERE f.space_id=r.space_id AND f.folder_id=r.entity_key)
                  WHEN 'note' THEN EXISTS(SELECT 1 FROM note_heads n WHERE n.space_id=r.space_id AND n.note_id=r.entity_key
                                           AND (n.lifecycle_state<>'purged' OR r.content_blake3 IS NULL))
-                 WHEN 'thread' THEN EXISTS(SELECT 1 FROM chat_threads t WHERE t.space_id=r.space_id AND t.thread_id=r.entity_key)
                  WHEN 'agent_run' THEN EXISTS(SELECT 1 FROM agent_run_heads a WHERE a.space_id=r.space_id AND a.run_id=r.entity_key)
-                 ELSE 1 END
+                 ELSE 1 END,
+                CASE WHEN r.entity_type='thread' THEN (SELECT t.ext_space_tainted_mask FROM chat_threads t
+                  WHERE t.space_id=r.space_id AND t.thread_id=r.entity_key) END
          FROM revisions r LEFT JOIN spaces s ON s.space_id=r.space_id
          LEFT JOIN blob_catalog c ON r.entity_type='note' AND c.space_id=r.space_id AND c.content_blake3=r.content_blake3",
     ).map_err(sql_error)?;
+    let mut revision_count = 0;
     let mut rows = all.query([]).map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
         check_cancelled(cancellation)?;
+        revision_count += 1;
         if row.get::<_, Option<bool>>(7).map_err(sql_error)? != Some(true)
             || !row.get::<_, bool>(12).map_err(sql_error)?
         {
@@ -190,6 +262,9 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
             .map_err(|_| invalid_history())?;
         let value = metadata(&kind, &owner, raw)?;
         match value {
+            RevisionMetadataPayload::Thread(t) => {
+                check_taint(row.get(13).map_err(sql_error)?, t.taint_mask, t.tainted)?;
+            }
             RevisionMetadataPayload::Note(_) => {
                 let digest: Option<Vec<u8>> = row.get(9).map_err(sql_error)?;
                 if note_size(&value, digest.as_deref())?
@@ -209,11 +284,11 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
         }
     }
     let mut heads = db.prepare(
-        "SELECT space_id,'folder',folder_id,head_rev_id,parent_folder_id,NULL,NULL,NULL,NULL,NULL,NULL FROM folder_heads
-         UNION ALL SELECT space_id,'note',note_id,head_rev_id,parent_folder_id,doc_class,lifecycle_state,byte_size,visibility_mask,slug,slug_fold FROM note_heads WHERE lifecycle_state<>'purged'
-         UNION ALL SELECT space_id,'thread',thread_id,head_rev_id,project_folder_id,kind,owner_id,head_leaf_seq,NULL,NULL,NULL FROM chat_threads
-         UNION ALL SELECT space_id,'rank',view_note_id||':'||view_key||':'||target_note_id,rank_rev_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM view_rank_overlays
-         UNION ALL SELECT space_id,'agent_run',run_id,run_revision,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM agent_run_heads",
+        "SELECT space_id,'folder',folder_id,head_rev_id,parent_folder_id,cover_note_id,NULL,NULL,NULL,NULL,NULL,NULL FROM folder_heads
+         UNION ALL SELECT space_id,'note',note_id,head_rev_id,parent_folder_id,doc_class,lifecycle_state,byte_size,visibility_mask,slug,slug_fold,last_actor_id FROM note_heads
+         UNION ALL SELECT space_id,'thread',thread_id,head_rev_id,project_folder_id,kind,owner_id,head_leaf_seq,NULL,NULL,NULL,NULL FROM chat_threads
+         UNION ALL SELECT space_id,'rank',view_note_id||':'||view_key||':'||target_note_id,rank_rev_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM view_rank_overlays
+         UNION ALL SELECT space_id,'agent_run',run_id,run_revision,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM agent_run_heads",
     ).map_err(sql_error)?;
     let mut latest = db
         .prepare(
@@ -230,6 +305,13 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
         check_cancelled(cancellation)?;
         let space: String = row.get(0).map_err(sql_error)?;
         let kind: String = row.get(1).map_err(sql_error)?;
+        if kind == "note" {
+            PrincipalId::parse(&row.get::<_, String>(11).map_err(sql_error)?)
+                .map_err(|_| invalid_history())?;
+            if row.get::<_, String>(6).map_err(sql_error)? == "purged" {
+                continue;
+            }
+        }
         let owner: String = row.get(2).map_err(sql_error)?;
         let expected: String = row.get(3).map_err(sql_error)?;
         let link: Option<String> = row.get(4).map_err(sql_error)?;
@@ -258,6 +340,15 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
             return Err(invalid_history());
         }
         match payload {
+            RevisionMetadataPayload::Folder(f)
+                if row
+                    .get::<_, Option<String>>(5)
+                    .map_err(sql_error)?
+                    .as_deref()
+                    != f.cover_note_id.as_ref().map(NoteId::as_str) =>
+            {
+                return Err(invalid_history());
+            }
             RevisionMetadataPayload::Note(n)
                 if row.get::<_, String>(5).map_err(sql_error)? != doc_class_to_db(n.doc_class)
                     || row.get::<_, String>(6).map_err(sql_error)?
@@ -296,7 +387,7 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
             return Err(invalid_history());
         }
     }
-    Ok(())
+    Ok(revision_count)
 }
 
 type Key = [u8; 32];
@@ -325,6 +416,7 @@ struct Entity {
 #[derive(Default)]
 pub(super) struct Histories {
     entities: BTreeMap<Key, Entity>,
+    schemas: BTreeMap<Key, SchemaWitness>,
     threads: BTreeMap<Key, ThreadEntries>,
     // Each Space and its room and revision sequence bounds meet in one
     // partition. Room rows have a Space ID but no incarnation of their own.
@@ -332,16 +424,35 @@ pub(super) struct Histories {
     collab: BTreeMap<Key, CollabBounds>,
 }
 
+// In spool order an installation first needs its original note revision,
+// then its command in that revision's history. A later edit of the same
+// note can carry the same schema ID, but cannot satisfy the command check.
+enum SchemaWitness {
+    Carrier((NoteId, RevisionId)),
+    Command([u8; 16]),
+}
+
+fn schema_key(space: &str, sequence: i64) -> Key {
+    let mut hash = blake3::Hasher::new();
+    scalar(&mut hash, b't', space.as_bytes());
+    scalar(&mut hash, b'i', &sequence.to_be_bytes());
+    *hash.finalize().as_bytes()
+}
+
+#[derive(Default)]
 struct ThreadEntries {
     missing_tip: i64,
     next: i64,
     largest: i64,
+    required_mask: u32,
+    tainted: bool,
 }
 
 #[derive(Default)]
 struct SpaceCut {
     incarnation: Option<[u8; 16]>,
     last_seq: Option<i64>,
+    command_end: bool,
     used: i64,
 }
 
@@ -354,7 +465,11 @@ struct CollabBounds {
 
 impl Histories {
     pub(super) fn len(&self) -> usize {
-        self.entities.len() + self.threads.len() + self.cuts.len() + self.collab.len()
+        self.entities.len()
+            + self.schemas.len()
+            + self.threads.len()
+            + self.cuts.len()
+            + self.collab.len()
     }
 }
 
@@ -399,18 +514,53 @@ impl Partition<'_> {
             return Ok(None);
         }
         if table == "space_field_schemas" {
-            let revision = string(&row[1])?;
-            if self.includes(&key(&[string(&row[0])?, revision])) {
-                schema_descriptor(revision, string(&row[2])?, bytes(&row[4])?, bytes(&row[5])?)?;
+            let id = schema_key(string(&row[0])?, int(&row[6])?);
+            if self.includes(&id) {
+                let schema = schema_descriptor(
+                    string(&row[1])?,
+                    string(&row[2])?,
+                    bytes(&row[4])?,
+                    bytes(&row[5])?,
+                )?;
+                if row[6] != row[7]
+                    || self
+                        .history
+                        .schemas
+                        .insert(id, SchemaWitness::Carrier(schema))
+                        .is_some()
+                {
+                    return Err(invalid_history());
+                }
             }
             return Ok(None);
         }
-        if matches!(table, "spaces" | "revisions" | "collab_sessions") {
+        if table == "change_commands"
+            && !self.history.schemas.is_empty()
+            && row[3] == row[4]
+            && string(&row[5])? == "update_space_schema"
+        {
+            let id = schema_key(string(&row[0])?, int(&row[4])?);
+            if let Some(SchemaWitness::Command(history)) = self.history.schemas.get(&id)
+                && history.as_slice() == bytes(&row[1])?
+            {
+                self.history.schemas.remove(&id);
+            }
+        }
+        if matches!(
+            table,
+            "spaces" | "revisions" | "collab_sessions" | "change_commands"
+        ) {
             let scope = key(&[string(&row[0])?]);
             if self.includes(&scope) {
                 let cut = self.history.cuts.entry(scope).or_default();
                 if table == "collab_sessions" {
                     cut.used = cut.used.max(int(&row[8])?);
+                } else if table == "change_commands" {
+                    // The spool puts spaces first. Keep only the witness for the
+                    // advertised boundary, regardless of command ID ordering.
+                    let history = bytes(&row[1])?;
+                    cut.command_end |= cut.last_seq == Some(int(&row[4])?)
+                        && cut.incarnation.is_some_and(|inc| inc.as_slice() == history);
                 } else {
                     let incarnation = bytes(&row[1])?.try_into().map_err(|_| invalid_history())?;
                     if cut
@@ -444,8 +594,8 @@ impl Partition<'_> {
                 }
             }
         }
-        // The spool puts chat_threads before chat_entries. Track just the
-        // requested tip and the allocation boundary per partitioned thread.
+        // The spool orders thread revisions, heads and entries. Accumulate
+        // taint first, then check the tip and allocation boundary.
         if table == "chat_entries" {
             let id = key(&[string(&row[0])?, "thread", string(&row[1])?]);
             if self.includes(&id) {
@@ -470,7 +620,15 @@ impl Partition<'_> {
                 string(&row[4])?,
             );
             let id = key(&[space, kind, owner]);
-            if self.includes(&id) {
+            let included = self.includes(&id);
+            let carrier = if kind == "note" && !self.history.schemas.is_empty() {
+                self.history
+                    .schemas
+                    .get_mut(&schema_key(space, int(&row[5])?))
+            } else {
+                None
+            };
+            if included || carrier.is_some() {
                 stored_ids(
                     rev,
                     string(&row[13])?,
@@ -478,6 +636,26 @@ impl Partition<'_> {
                     optional(&row[9])?,
                 )?;
                 let value = metadata(kind, owner, bytes(&row[11])?)?;
+                if let Some(carrier) = carrier {
+                    let SchemaWitness::Carrier(schema) = carrier else {
+                        return Err(invalid_history());
+                    };
+                    if row[5] != row[6] {
+                        return Err(invalid_history());
+                    }
+                    schema_carrier(&value, schema)?;
+                    *carrier = SchemaWitness::Command(
+                        bytes(&row[1])?.try_into().map_err(|_| invalid_history())?,
+                    );
+                }
+                if !included {
+                    return Ok(Some(value));
+                }
+                if let RevisionMetadataPayload::Thread(t) = &value {
+                    let thread = self.history.threads.entry(id).or_default();
+                    thread.required_mask |= t.taint_mask;
+                    thread.tainted |= t.tainted;
+                }
                 let state = self.history.entities.entry(id).or_default();
                 state.needs_owner = kind != "rank";
                 state.has_note_content |=
@@ -548,23 +726,33 @@ impl Partition<'_> {
         let id = key(&[space, kind, &owner]);
         if self.includes(&id) {
             if table == "chat_threads" {
-                self.history.threads.insert(
-                    id,
-                    ThreadEntries {
-                        missing_tip: int(&row[7])?,
-                        next: int(&row[9])?,
-                        largest: 0,
-                    },
-                );
+                let thread = self
+                    .history
+                    .threads
+                    .get_mut(&id)
+                    .ok_or_else(invalid_history)?;
+                check_taint(int(&row[11])?, thread.required_mask, thread.tainted)?;
+                thread.missing_tip = int(&row[7])?;
+                thread.next = int(&row[9])?;
             }
             let state = self.history.entities.entry(id).or_default();
             state.has_owner = true;
-            // A purge tombstone owns no carrier, including historical versions.
-            if table == "note_heads" && string(&row[11])? == "purged" {
-                return Ok(None);
+            if table == "note_heads" {
+                PrincipalId::parse(string(&row[20])?).map_err(|_| invalid_history())?;
+                // A purge tombstone owns no carrier, including historical versions.
+                if string(&row[11])? == "purged" {
+                    return Ok(None);
+                }
             }
             let parent = link.unwrap_or("");
             state.head = Some(match table {
+                "folder_heads" => {
+                    let cover = optional(&row[11])?;
+                    if let Some(note) = cover {
+                        NoteId::parse(note).map_err(|_| invalid_history())?;
+                    }
+                    key(&[rev, parent, cover.unwrap_or("")])
+                }
                 "note_heads" => key(&[
                     rev,
                     parent,
@@ -590,11 +778,10 @@ impl Partition<'_> {
     }
 
     pub(super) fn check_histories(&self) -> Result<(), PortError> {
-        if self
-            .history
-            .cuts
-            .values()
-            .any(|cut| cut.last_seq.is_none_or(|last| last < cut.used))
+        if self.history.cuts.values().any(|cut| {
+            cut.last_seq
+                .is_none_or(|last| last < cut.used || (last != 0 && !cut.command_end))
+        }) || !self.history.schemas.is_empty()
             || self.history.threads.values().any(|thread| {
                 thread.missing_tip != 0 || thread.largest.checked_add(1) != Some(thread.next)
             })

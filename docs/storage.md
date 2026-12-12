@@ -407,7 +407,8 @@ retirements and re-uploads never collide:
   `Enabled` buckets—enumerates `ListObjectVersions` to issue exact `versionId`
   `DELETE` calls for prior data versions while preserving the terminal marker.
   A retry in a versioned bucket reuses an existing current marker for the
-  same retirement. If recovery and a command replay overlap, a data version can disappear between
+  same Space, publication and part, even across retirement plans. If recovery
+  and a command replay overlap, a data version can disappear between
   listing and reading it. The writer skips a missing version only after a fresh
   listing of that key confirms its absence. Before confirming retirement, the
   writer verifies that every remaining version is a terminal marker, including

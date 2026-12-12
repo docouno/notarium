@@ -267,6 +267,8 @@ impl Drop for ChunkDelivery {
     }
 }
 
+pub type ExpiredExport = (ArchiveCleanupCursor, Result<StoredExport, PortError>);
+
 impl CanonicalStore {
     /// Returns a bounded worklist. The committed registry doubles as the
     /// cleanup journal until deletion of the exact sealed generation succeeds.
@@ -275,7 +277,7 @@ impl CanonicalStore {
         budget: &CallBudget,
         namespace: ContentDigest,
         after: Option<&ArchiveCleanupCursor>,
-    ) -> Result<Vec<(ArchiveCleanupCursor, StoredExport)>, PortError> {
+    ) -> Result<Vec<ExpiredExport>, PortError> {
         let ArchiveCleanupCursor(created, space, artifact) = ArchiveCleanupCursor::after(after);
         self.with_read_tx_budget(Some(budget), |tx| {
             Box::pin(async move {
@@ -294,12 +296,23 @@ impl CanonicalStore {
                     BackendConn::Sqlite(conn) => get!(conn),
                     BackendConn::Postgres(conn) => get!(conn),
                 }.map_err(sql_error)?;
-                rows.into_iter().map(|(expires, space, id, bytes)| {
-                    Ok((
-                        ArchiveCleanupCursor(expires, space, id),
-                        decode_msgpack_bounded(&bytes, MAX_MSGPACK_DECODE_BYTES)?,
-                    ))
-                }).collect()
+                // Keep the cursor even for an unreadable row. No descriptor may
+                // authorize retirement of an object owned by another registry key.
+                Ok(rows.into_iter().map(|(expires, space, id, bytes)| {
+                    let descriptor = decode_msgpack_bounded(&bytes, MAX_MSGPACK_DECODE_BYTES)
+                        .and_then(|export: StoredExport| {
+                            let object = &export.object;
+                            if object.namespace != namespace
+                                || object.scope.space_id.as_str() != space
+                                || object.id.as_str() != id
+                                || object.kind != ArchiveObjectKind::Export
+                            {
+                                return Err(invalid(ValidationReason::InvalidDigest));
+                            }
+                            Ok(export)
+                        });
+                    (ArchiveCleanupCursor(expires, space, id), descriptor)
+                }).collect())
             })
         }).await
     }
@@ -1094,9 +1107,14 @@ fn capture_full_sqlite(
         .prepare_cached(SQLITE_SPACE_NOTES)
         .map_err(native_error)?;
     let rows = notes
-        .query_map(params![sid, MAX_EXPORT_ITEMS + 1], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+        .query_map(
+            params![
+                sid,
+                scope.incarnation.as_bytes().as_slice(),
+                MAX_EXPORT_ITEMS + 1
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .map_err(native_error)?;
     let mut files = Vec::new();
     let mut remaining = MAX_EXPORT_METADATA_BYTES;
@@ -1367,6 +1385,7 @@ async fn note_entries(
             }
             let mut rows = sqlx::query_as::<_, NoteExportRow>($query)
                 .bind(scope.space_id.as_str())
+                .bind(scope.incarnation.as_bytes().as_slice())
                 .bind(MAX_EXPORT_ITEMS + 1)
                 .fetch(&mut **$conn);
             while let Some(row) = rows.try_next().await.map_err(sql_error)? {
@@ -1398,7 +1417,7 @@ macro_rules! space_notes {
      ), schema_note AS MATERIALIZED (
        SELECT s.schema_note_id, r.content_blake3 FROM space_field_schemas s
        LEFT JOIN revisions r ON r.space_id=s.space_id AND r.entity_type='note'
-         AND r.entity_key=s.schema_note_id AND r.space_seq=s.created_seq
+         AND r.entity_key=s.schema_note_id AND r.space_seq=s.created_seq AND r.history_incarnation=$2
        WHERE s.space_id=$1 AND s.is_current=1
      )
      SELECT p.name || n.slug || '.md', n.doc_class, n.content_blake3
@@ -1410,7 +1429,7 @@ macro_rules! space_notes {
          AND s.content_blake3=n.content_blake3)
      UNION ALL
      SELECT '.notarium/fields/schema.yaml', 'user-doc', content_blake3 FROM schema_note
-     LIMIT $2"
+     LIMIT $3"
         )
     };
 }
@@ -1881,6 +1900,53 @@ mod tests {
     }
 
     #[test]
+    fn schema_cut_seeks_the_installed_revision_in_a_long_history() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO spaces VALUES('space',zeroblob(16),'root','space','space','personal','owner','active',1,0,0,'{}',0,0);
+             INSERT INTO folder_heads(space_id,folder_id,is_root,slug,slug_fold,display_name,is_project,lifecycle_state,
+                 rev_seq,head_rev_id,created_seq,updated_seq,updated_at_sec,updated_at_nsec)
+             VALUES('space','root',1,'','','',0,'active',0,'rev',0,0,0,0);
+             INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,head_rev_id,
+                 content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
+             VALUES('space','carrier','root','s','s','','','user-doc','r2000',randomblob(32),1,'active',1,2000,0,0,0,0,'actor');
+             INSERT INTO space_field_schemas VALUES('space','schema','carrier',1,x'00',zeroblob(32),1,1,0,0);
+             WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<2000)
+             INSERT INTO revisions(space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,content_blake3,
+                 metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
+             SELECT 'space',zeroblob(16),printf('r%d',i),'note','carrier',i,i,
+                 CASE WHEN i=1 THEN zeroblob(32) ELSE randomblob(32) END,x'00','actor',0,0 FROM seq;"
+        ).unwrap();
+        let history = &[0_u8; 16][..];
+        for analyzed in [false, true] {
+            if analyzed {
+                db.execute_batch("ANALYZE").unwrap();
+            }
+            let mut compact = db.prepare(SQLITE_SPACE_NOTES).unwrap();
+            let files = compact
+                .query_map(params!["space", history, 10_001], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(2)?))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(files.len(), 2);
+            assert!(files.contains(&(super::SCHEMA_PATH.to_string(), vec![0; 32])));
+            let mut page = db.prepare(super::versioned::SCHEMA_DIGEST).unwrap();
+            let data: Vec<u8> = page
+                .query_row(params!["space", "carrier", 1, history], |row| row.get(0))
+                .unwrap();
+            assert_eq!(data, vec![0; 32]);
+            for query in [compact, page] {
+                let steps = query.get_status(rusqlite::StatementStatus::VmStep);
+                assert!(steps < 2_000, "{steps} steps with analyzed={analyzed}");
+            }
+        }
+    }
+
+    #[test]
     fn compact_cut_does_not_rescan_siblings_per_folder() {
         let db = space_with_many_sibling_folders();
         let limit = super::MAX_COMPACT_FOLDERS + 1;
@@ -1898,7 +1964,7 @@ mod tests {
             }
             let mut query = db.prepare(SQLITE_SPACE_NOTES).unwrap();
             let count = query
-                .query_map(params!["space", 10_001], |_| Ok(()))
+                .query_map(params!["space", &[0_u8; 16][..], 10_001], |_| Ok(()))
                 .unwrap()
                 .try_fold(0, |n, row| row.map(|()| n + 1))
                 .unwrap();

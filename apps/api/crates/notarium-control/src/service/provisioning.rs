@@ -22,7 +22,7 @@ use notarium_core::{
     ids::*,
     model::HistoryScope,
     ports::{control::*, *},
-    receipt::AccountCommandIdentity,
+    receipt::{AccountCommandIdentity, ChangeCursor},
 };
 use serde::{Deserialize, Serialize};
 
@@ -175,6 +175,26 @@ impl ControlOperationsRow {
             return Err(invalid(ValidationReason::InvalidState));
         }
         Ok((pending, receipt))
+    }
+
+    pub(crate) fn restored_creation_receipt(
+        &self,
+        cursor: &ChangeCursor,
+    ) -> Result<Option<String>, PortError> {
+        let (_, Some(mut receipt)) = self.decode_creation()? else {
+            return Err(invalid(ValidationReason::InvalidState));
+        };
+        if receipt.1.space_id != cursor.scope.space_id || receipt.2 > cursor.after {
+            return Err(invalid(ValidationReason::InvalidCutoff));
+        }
+        if receipt.1 == cursor.scope {
+            return Ok(None);
+        }
+        // Keep the original creation result, including its sequence and optional slug.
+        receipt.1.incarnation = cursor.scope.incarnation;
+        serde_json::to_string(&receipt)
+            .map(Some)
+            .map_err(|_| invalid(ValidationReason::InvalidState))
     }
 }
 

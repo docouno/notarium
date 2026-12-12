@@ -15,9 +15,11 @@ across authority checks, storage and canonical admission. The writer checks
 the caller's session again before sealing the upload, admitting a job or
 returning a previous admission. Refreshing access preserves the execution
 context's restrictions, including chat and cross-Space taint. A confirmed
-chat step or a permit for another operation cannot admit an archive request.
-Each `ArchiveJobs`
-instance admits two concurrent uploads. Further uploads receive
+chat step or a permit for another operation cannot admit an archive request
+or open a download. The base job port refuses delegated archive work without
+registration. The writer checks for cancellation before admission and between
+pages of note ownership records, including on replay.
+Each `ArchiveJobs` instance admits two concurrent uploads. Further uploads receive
 `BudgetExceeded` before allocating scratch space. Enqueue accepts an explicit
 note selection or a whole-Space export. A job's encoded input,
 including its delegation, must fit within 4 MiB. Enqueue returns `BudgetExceeded`
@@ -25,7 +27,8 @@ before creating a job when the input exceeds this limit. A worker marks an
 oversized export left by an earlier writer as failed and continues processing
 the queue. The worker revalidates the submitting credential and Space grant at
 claim and during execution. The default runner admits one import and one export
-on its own runtime with a bounded blocking pool.
+on its own runtime with a bounded blocking pool. The pool leaves one slot
+available for supporting operations such as DNS while ZIP workers are busy.
 Each worker polls its class for Spaces with queued jobs or reclaimable leases.
 After a claim it continues with the next Space and wraps to the beginning before
 applying the idle interval. A single busy Space can therefore drain continuously.
@@ -80,7 +83,9 @@ until it reaches a terminal state. Finishing the job releases its source
 reference while leaving the upload available through its retention window.
 Unsealed uploads become eligible for cleanup at their request deadline
 or when their Space history changes. Cleanup scans bounded pages and
-rechecks eligible generations before taking ownership.
+rechecks eligible generations before taking ownership. Local replay verifies
+and copies the sealed plan into private scratch in one pass, checking for
+cancellation every 128 KiB.
 
 Export cuts record one history, Space sequence and privacy generation. The
 compact cut has a 50 ms SQL transaction budget. It captures paths, the active
@@ -93,7 +98,10 @@ when present. Explicit selections resolve paths from the
 selected heads and their authorized ancestors. A selection that exceeds the
 compact cut budget finishes with a budget error.
 Larger whole-Space exports register a cut and read keyset pages. Each page
-limits live and historical keys before choosing the row at the cut. The writer
+limits live and historical keys before choosing the row at the cut. If a
+45 ms page transaction times out, the reader can retry that unconsumed page
+once within the caller's remaining budget. Both attempts check the same cut.
+Schema lookups use the Space history and installation sequence. The writer
 preserves a row's first pre-image while the cut is active. Chat pages account
 for up to 1 MiB of title bytes or one larger title before loading the rows.
 The ZIP writer escapes long titles incrementally in chunks of up to 64 KiB.
@@ -103,7 +111,10 @@ installed schema and the live note at its public path. Trashing the current
 schema carrier preserves the installed schema. Purging the carrier clears its
 descriptor and invalidates exports that captured it.
 An encrypted note requires explicit ciphertext opt-in. Exports use an owned CAS
-hold and bounded buffers. A privacy mutation invalidates the export generation
+hold and bounded buffers. The runner limits blob transfer separately from SQL.
+It allows three seconds of processing per 4 MiB of raw content plus one S3
+request timeout per remote part. Lease loss or shutdown cancels the transfer.
+A privacy mutation invalidates the export generation
 while paired installation backups protect their captured cut. The final ZIP
 becomes visible after its immutable
 storage generation is sealed and its canonical pointer commits. The artifact ID
@@ -135,19 +146,22 @@ expires seven days after publication. The maintenance loop retires its sealed
 storage generation and then removes the pointer.
 
 Local content job inputs, plans and outputs use the installation's private
-`staging/archives/` area. On Unix, opening an existing archive directory
+`staging/archives/` area. The runtime verifies that the local archive root
+is the same directory as the canonical data root. On Unix, opening an existing archive directory
 requires owner-only permissions. Cloud uses private, create-only object generations
 and saves exact S3 version IDs when versioning is enabled. After enabling
 versioning, reads and cleanup address older segments by the explicit S3 null
-version. Configure an archive
-bucket or prefix disjoint from content CAS. Each Cloud worker uses its own
+version. A missing historical version during cleanup requires confirmation
+from a fresh listing. Configure an archive bucket or prefix disjoint from content CAS. Each Cloud worker uses its own
 local scratch directory. No client supplies bucket names or object keys.
 
 ## CAS maintenance
 
 The runner reclaims holds, expired exports and uploads and sweeps Spaces
 independently. If a stage fails, it runs the remaining stages unless
-cancelled and returns the first error.
+cancelled and returns the first error. Before deleting an expired export,
+cleanup matches its descriptor against the registry Space, artifact ID and
+namespace. It continues past malformed records and leaves them for inspection.
 
 The runner scans zero-reference catalog entries in indexed pages, including
 outstanding work in archived Spaces. The first
@@ -195,7 +209,9 @@ hold is released.
   active room carriers and the owners of retained collaboration snapshots.
   A fenced room must have no live owner. A purged note cannot retain a
   content revision. Space field descriptors must decode and match both the
-  canonical encoding and the stored fingerprint.
+  canonical encoding and the stored fingerprint. Each schema must reference
+  its installation revision. Thread heads retain the accumulated taint of
+  their entries. A nonzero Space cutoff must end on a recorded command.
   Before decoding, both backends limit ordinary revision metadata to 131,072
   MessagePack nodes and 144 nested containers. Map keys and values count
   separately. In a tagged note, generated entries for missing fields and
@@ -258,8 +274,9 @@ safe-point acquisition after the wait budget expires.
 
 Restore assigns a new incarnation to every Space at its captured cutoff.
 Clients with a cursor from the old history must re-seed. Control validates
-the supplied cut without storing client cursor rows. Both stores must agree
-before the target is published.
+the supplied cut and rebinds creation receipts without storing client cursor
+rows. Before publication both stores must agree and the number of retained
+canonical revisions (`FsckReport.revisions`) must match the verified archive.
 A restart with the same archive and target can recover the pending generation.
 Before publishing an interrupted installation, restore rechecks the target
 databases, keys and CAS, even after an interruption between loading Control
@@ -269,6 +286,8 @@ the staged components and exact installation manifest before publication.
 In Cloud, normal schema bootstrap
 and restore coordinate through a PostgreSQL advisory lock. Opening a restored
 database requires both schemas to belong to the ready installation.
+A reserved restore schema with missing readiness metadata cannot bootstrap
+as a fresh database.
 Previously queued and running archive attempts require fresh admission against
 restored storage. Derived indexes rebuild from the new history.
 

@@ -117,7 +117,9 @@ process exits with readers still active.
 
 `SqliteSnapshotV1` is a standalone SQLite database produced with the safe native
 backup API in bounded page steps. Destination close and integrity checking occur
-before its source cut is released. No database-wide RAM serialization is used.
+before its source cut is released. During integrity checking, SQLite checks
+cancellation, the deadline and the pinned WAL limit every 2,048 VM steps.
+No database-wide RAM serialization is used.
 
 `PostgresSpoolV1` is a versioned length-delimited JSON frame stream: header/witness,
 each target table in schema order, typed rows in primary-key order, per-table
@@ -134,9 +136,10 @@ references in its transaction; stream parsing alone does not publish a ready epo
 ## Restore cursors
 
 `restore_cursors` validates `ServicePurpose::Restore` authority and rejects
-duplicate Space IDs. Because control storage does not persist per-owner or
-per-session delta cursors, no cursor rows are mutated during restore; repeating
-the same restore input is idempotent. Clients holding canonical change-log
+duplicate Space IDs. It rebinds completed Space creation receipts to restored
+histories in a single transaction. Lifecycle commands retain their original
+history binding. Control stores no per-owner or per-session delta cursor rows.
+Repeating the same restore input is idempotent. Clients holding canonical change-log
 cursors detect history incarnation shifts via `HistoryIncarnationMismatch` and
 must re-seed after restore.
 

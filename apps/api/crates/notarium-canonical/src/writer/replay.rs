@@ -480,6 +480,7 @@ impl CommandIdentitySpec {
                         job.as_ref(),
                         notes,
                         kind.as_ref(),
+                        self.archive_admission.as_deref(),
                     )
                     .await?,
                 );

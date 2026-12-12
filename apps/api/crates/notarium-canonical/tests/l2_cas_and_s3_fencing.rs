@@ -48,6 +48,7 @@ use crate::support::{
 #[derive(Debug)]
 enum VersionReadFault {
     NotFound,
+    MisplacedMarker(TerminalMarkerMeta),
     Pause(oneshot::Sender<()>, oneshot::Receiver<()>),
 }
 
@@ -170,6 +171,13 @@ impl S3Transport for AuditingFaultS3Transport {
                             status: 404,
                             headers: Default::default(),
                             body: Bytes::new(),
+                        });
+                    }
+                    Some((_, VersionReadFault::MisplacedMarker(marker))) => {
+                        return Ok(S3RawResponse {
+                            status: 200,
+                            headers: Default::default(),
+                            body: marker.encode()?.into(),
                         });
                     }
                     Some((_, VersionReadFault::Pause(reached, resume))) => {

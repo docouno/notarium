@@ -1,6 +1,10 @@
 use std::os::unix::fs::MetadataExt;
 
 use super::*;
+use notarium_core::{
+    DomainError,
+    error::{PortError, ValidationReason},
+};
 use notarium_jobs::RestoreReport;
 
 fn identity(path: &Path) -> serde_json::Value {
@@ -116,6 +120,28 @@ pub(super) async fn interrupted_install(
         assert_eq!(root.restore_guard().exists(), existing);
         fs::rename(&missing, file).unwrap();
     }
+    // Drop a superseded thread revision. No head, cut, or blob owner changes.
+    let intact = fs::read(data.canonical()).unwrap();
+    let deleted = rusqlite::Connection::open(data.canonical())
+        .unwrap()
+        .execute(
+            "DELETE FROM revisions WHERE rowid=(
+               SELECT r.rowid FROM revisions r JOIN chat_threads t
+                 ON t.space_id=r.space_id AND t.thread_id=r.entity_key
+               WHERE r.entity_type='thread' AND r.rev_id<>t.head_rev_id LIMIT 1)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(deleted, 1);
+    assert!(matches!(
+        retry().await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidDigest
+    ));
+    assert!(journal.exists());
+    assert!(!root.manifest().exists());
+    assert_eq!(root.restore_guard().exists(), existing);
+    fs::write(data.canonical(), intact).unwrap();
     if existing {
         // Even after the manifest link, the guard still protects an
         // unpublished installation. Its Space cut alone cannot prove that

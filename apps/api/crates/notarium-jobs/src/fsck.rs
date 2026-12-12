@@ -36,8 +36,8 @@ use crate::{
         io_error,
     },
     db_integrity::{
-        Partition, PgRowChecks, Relations, check_sqlite_blob_owners, check_sqlite_canonical,
-        check_sqlite_control,
+        Partition, PgRowChecks, Relations, check_space_record, check_sqlite_blob_owners,
+        check_sqlite_canonical, check_sqlite_control,
     },
     import::check_cancelled,
     range_source::RangeSource,
@@ -86,6 +86,7 @@ pub struct FsckReport {
     pub backend: BackupArtifactKind,
     pub archive_digest: Option<ContentDigest>,
     pub spaces: usize,
+    pub revisions: u64,
     pub blobs: u64,
     pub raw_blob_bytes: u64,
     pub readable_keys: usize,
@@ -275,6 +276,7 @@ pub(crate) fn verify_archive(
         backend: manifest.backend,
         archive_digest: Some(archive_digest),
         spaces: databases.histories.len(),
+        revisions: databases.revisions,
         blobs,
         raw_blob_bytes,
         readable_keys: databases.keys.len(),
@@ -292,6 +294,7 @@ pub(crate) fn verify_archive(
 
 struct Databases {
     histories: Vec<ChangeCursor>,
+    revisions: u64,
     keys: Vec<KeyCanary>,
     native_peak: Option<u64>,
 }
@@ -309,7 +312,7 @@ fn verify_databases(
         return Err(invalid(ValidationReason::InvalidDigest));
     }
     let mut native_peak = None;
-    let (keys, histories) = match manifest.backend {
+    let (keys, histories, revisions) = match manifest.backend {
         BackupArtifactKind::SqliteSnapshotV1 => {
             let (facts, peak) = crate::sqlite_process::verify_sqlite(
                 &options.sqlite_verifier,
@@ -323,16 +326,19 @@ fn verify_databases(
             (
                 verify_backup_keys(keyring, facts.keys, budget.clone())?,
                 facts.histories,
+                facts.revisions,
             )
         }
         BackupArtifactKind::PostgresSpoolV1 => {
             let keys = verify_control_spool(control, manifest, keyring, budget)?;
-            let histories = verify_canonical_spool(canonical, manifest, budget, options, cas)?;
-            (keys, histories)
+            let (histories, revisions) =
+                verify_canonical_spool(canonical, manifest, budget, options, cas)?;
+            (keys, histories, revisions)
         }
     };
     Ok(Databases {
         histories,
+        revisions,
         keys,
         native_peak,
     })
@@ -345,6 +351,7 @@ const MAX_BACKUP_KEY_FIELDS_BYTES: usize = MAX_BACKUP_KEYS * 256;
 pub(crate) struct SqliteFacts {
     pub(crate) keys: Vec<BackupKeyRow>,
     pub(crate) histories: Vec<ChangeCursor>,
+    pub(crate) revisions: u64,
 }
 
 pub(crate) fn inspect_sqlite(
@@ -392,38 +399,73 @@ pub(crate) fn inspect_sqlite(
         }
         Ok(keys)
     })?;
-    let histories = with_database(canonical, manifest.canonical.bytes, cancellation, |db| {
-        // Reject replacement views before querying any archive-owned object.
-        check_sqlite_canonical(db)?;
-        let (install, epoch, version, checksum, state): (String, i64, u32, Vec<u8>, String) = db.query_row(
+    let (histories, revisions) = with_database(
+        canonical,
+        manifest.canonical.bytes,
+        cancellation,
+        |db| {
+            // Reject replacement views before querying any archive-owned object.
+            check_sqlite_canonical(db)?;
+            let (install, epoch, version, checksum, state): (String, i64, u32, Vec<u8>, String) = db.query_row(
             "SELECT installation_id,epoch_version,schema_version,manifest_checksum,migration_state
              FROM schema_meta WHERE singleton_id=1",
             [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
         ).map_err(sql_error)?;
-        verify_schema_witness(version, &checksum)?;
-        if install != manifest.installation.as_str()
-            || epoch != i64::from(SUPPORTED_V1_EPOCH)
-            || state != "ready"
-        {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        check_integrity(db)?;
-        verify_sqlite_references(db, index, cancellation)?;
-        let mut query = db
-            .prepare("SELECT space_id,history_incarnation,last_seq FROM spaces ORDER BY space_id")
+            verify_schema_witness(version, &checksum)?;
+            if install != manifest.installation.as_str()
+                || epoch != i64::from(SUPPORTED_V1_EPOCH)
+                || state != "ready"
+            {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            check_integrity(db)?;
+            let archive = index.is_some();
+            let revisions = verify_sqlite_references(db, index, cancellation)?;
+            let mut query = db
+            .prepare(
+                "SELECT s.space_id,s.history_incarnation,s.last_seq,s.root_folder_id,s.owner_id,
+                        s.active_epoch,s.created_at_sec,s.created_at_nsec,s.slug,
+                        s.last_seq=0 OR EXISTS (
+                          SELECT 1 FROM change_commands c WHERE c.space_id=s.space_id
+                            AND c.history_incarnation=s.history_incarnation AND c.last_seq=s.last_seq)
+                 FROM spaces s ORDER BY s.space_id",
+            )
             .map_err(sql_error)?;
-        let mut rows = query.query([]).map_err(sql_error)?;
-        let mut history = Vec::new();
-        while let Some(row) = rows.next().map_err(sql_error)? {
-            let space: String = row.get(0).map_err(sql_error)?;
-            let incarnation: Vec<u8> = row.get(1).map_err(sql_error)?;
-            let seq: i64 = row.get(2).map_err(sql_error)?;
-            history.push(cursor(&space, &incarnation, seq)?);
-            check_history_count(history.len())?;
-        }
-        Ok(history)
-    })?;
-    Ok(SqliteFacts { keys, histories })
+            let mut rows = query.query([]).map_err(sql_error)?;
+            let mut history = Vec::new();
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                if !row.get::<_, bool>(9).map_err(sql_error)? {
+                    return Err(invalid(ValidationReason::InvalidArchive));
+                }
+                let text = |i: usize| {
+                    row.get_ref(i)
+                        .map_err(sql_error)?
+                        .as_str()
+                        .map_err(|_| invalid(ValidationReason::InvalidArchive))
+                };
+                // The canonical reader decodes the slug as UTF-8 even during rotation.
+                text(8)?;
+                check_space_record(
+                    text(3)?,
+                    text(4)?,
+                    row.get(5).map_err(sql_error)?,
+                    row.get(6).map_err(sql_error)?,
+                    row.get(7).map_err(sql_error)?,
+                    archive,
+                )?;
+                let incarnation: Vec<u8> = row.get(1).map_err(sql_error)?;
+                let seq: i64 = row.get(2).map_err(sql_error)?;
+                history.push(cursor(text(0)?, &incarnation, seq)?);
+                check_history_count(history.len())?;
+            }
+            Ok((history, revisions))
+        },
+    )?;
+    Ok(SqliteFacts {
+        keys,
+        histories,
+        revisions,
+    })
 }
 
 fn check_integrity(db: &Connection) -> Result<(), PortError> {
@@ -467,7 +509,7 @@ pub(crate) fn verify_sqlite_references(
     db: &Connection,
     mut index: Option<&mut CasIndex>,
     cancellation: &notarium_core::ports::Cancellation,
-) -> Result<(), PortError> {
+) -> Result<u64, PortError> {
     let missing_root: bool = db
         .query_row(
             "SELECT EXISTS (
@@ -483,7 +525,7 @@ pub(crate) fn verify_sqlite_references(
     if missing_root {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    check_sqlite_blob_owners(db, cancellation)?;
+    let revisions = check_sqlite_blob_owners(db, cancellation)?;
     let lost: bool = db.query_row(
         "SELECT EXISTS (SELECT 1 FROM blob_references r
             LEFT JOIN blob_catalog c ON c.space_id=r.space_id AND c.content_blake3=r.content_blake3
@@ -528,7 +570,7 @@ pub(crate) fn verify_sqlite_references(
     if index.is_some_and(|index| index.count != ordinal) {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
-    Ok(())
+    Ok(revisions)
 }
 
 fn verify_control_spool(
@@ -634,10 +676,11 @@ fn verify_canonical_spool(
     budget: &CallBudget,
     options: &BackupOptions,
     cas: Option<(&mut CasIndex, &ArchiveRange)>,
-) -> Result<Vec<ChangeCursor>, PortError> {
+) -> Result<(Vec<ChangeCursor>, u64), PortError> {
     use PostgresSpoolValue::{Bytes, Int, Text};
     let (mut index, data) = cas.unzip();
     let mut histories = Vec::new();
+    let mut revisions = 0;
     let mut schema_version = 0;
     let mut ordinal = 0;
     let mut checks = PgRowChecks::new(true)?;
@@ -673,10 +716,30 @@ fn verify_canonical_spool(
                         .map_err(|_| invalid(ValidationReason::InvalidState))?;
                     verify_schema_witness(schema_version, checksum)?;
                 }
-                ("spaces", [Text(id), Bytes(history), _, _, _, _, _, _, _, Int(seq), ..]) => {
+                (
+                    "spaces",
+                    [
+                        Text(id),
+                        Bytes(history),
+                        Text(root),
+                        _,
+                        _,
+                        _,
+                        Text(owner),
+                        _,
+                        Int(epoch),
+                        Int(seq),
+                        _,
+                        _,
+                        Int(sec),
+                        Int(nsec),
+                    ],
+                ) => {
+                    check_space_record(root, owner, *epoch, *sec, *nsec, index.is_some())?;
                     histories.push(cursor(id, history, *seq)?);
                     check_history_count(histories.len())?;
                 }
+                ("revisions", _) => revisions += 1,
                 ("blob_catalog", [Text(space), Bytes(digest), Int(raw), _, Int(refs), ..]) => {
                     if *refs > 0
                         && let Some(index) = index.as_deref_mut()
@@ -736,7 +799,7 @@ fn verify_canonical_spool(
         )?;
         Ok(())
     })?;
-    Ok(histories)
+    Ok((histories, revisions))
 }
 
 fn note_archived_parts(
@@ -992,6 +1055,7 @@ async fn verify_live(
             backend,
             archive_digest: None,
             spaces: databases.histories.len(),
+            revisions: databases.revisions,
             blobs,
             raw_blob_bytes,
             readable_keys: databases.keys.len(),

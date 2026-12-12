@@ -156,12 +156,19 @@ async fn check_postgres_restore(conn: &mut sqlx::PgConnection) -> Result<(), Por
     if !acquired {
         return Err(notarium_core::DomainError::MigrationInProgress.into());
     }
-    let exists: bool =
-        sqlx::query_scalar("SELECT to_regclass('notarium_restore.readiness') IS NOT NULL")
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(database)?;
-    if exists {
+    // The reserved schema survives a lost journal table. Neither store
+    // can bootstrap a partially restored database without its ready record.
+    let (reserved, journal): (bool, bool) = sqlx::query_as(
+        "SELECT to_regnamespace('notarium_restore') IS NOT NULL,
+                to_regclass('notarium_restore.readiness') IS NOT NULL",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(database)?;
+    if reserved {
+        if !journal {
+            return Err(notarium_core::DomainError::MigrationInProgress.into());
+        }
         let ready: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM notarium_restore.readiness r
                JOIN v1_control.v1_storage_epoch e ON e.installation_id=r.installation_id

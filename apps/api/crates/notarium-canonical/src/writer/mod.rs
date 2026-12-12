@@ -34,6 +34,7 @@ use crate::{
         unknown_commit_outcome,
     },
     config::WriterConfig,
+    peers::archive_import::{ArchiveAdmission, check_admission},
     runtime::{
         CanonicalInner, SpaceRecord, SqlDriverState, are_any_notes_purge_fenced_tx,
         lock_and_load_space_outer_tx,
@@ -1054,10 +1055,11 @@ impl WriteCoordinator {
         if let Some(guard) = intent.canonical_effect() {
             guard.check()?;
         }
+        check_admission(intent.archive_admission().map(Arc::as_ref))?;
         let is_idempotent = intent.replay_safe();
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        // Once sent through `permit.send(...)`, the item is admitted: caller drop/cancel NEVER aborts commit!
+        // After enqueue the writer owns settlement, including any admission checks.
         let entry = if intent.room_wal.is_some() {
             QueuedWriteEntry::RoomWal {
                 intent,
@@ -3138,6 +3140,12 @@ async fn execute_batch_on_conn(
     {
         return BatchExecOutcome::CleanAbort(error);
     }
+    // The isolated command may have waited for a safe point or a connection.
+    if let [intent] = intents.as_slice()
+        && let Err(error) = check_admission(intent.archive_admission().map(Arc::as_ref))
+    {
+        return BatchExecOutcome::CleanAbort(error);
+    }
     let is_sqlite = matches!(tx, BackendConn::Sqlite(_));
     let mut transaction = match WriteTransaction::begin(tx).await {
         Ok(transaction) => transaction,
@@ -3655,6 +3663,8 @@ async fn execute_single_item_in_savepoint(
     expires_at_ms: i64,
     #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] faults: &WriterFaultState,
 ) -> Result<SingleItemSuccess, ItemFailure> {
+    // Check again after taking the Space lock, including on receipt replay.
+    check_admission(intent.archive_admission().map(Arc::as_ref))?;
     let (space_rec, current_effective_cut) = match space_entry {
         SpaceBatchEntry::Missing => return Err(DomainError::ResourceNotFound.into()),
         SpaceBatchEntry::Loaded {
@@ -4086,6 +4096,54 @@ async fn lookup_active_command_receipt_tx(
     Ok(Some(receipt))
 }
 
+/// A selection can own thousands of notes through both the job and its
+/// receipt. Bound each SQL statement and recheck admission between pages.
+pub(crate) async fn insert_job_owners_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceId,
+    kind: &str,
+    id: &str,
+    notes: &[NoteId],
+    admission: Option<&ArchiveAdmission>,
+) -> Result<(), PortError> {
+    let page_size = if tx.is_postgres() { 1024 } else { 200 };
+    for page in notes.chunks(page_size) {
+        check_admission(admission)?;
+        match tx {
+            BackendConn::Sqlite(conn) => {
+                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "INSERT OR IGNORE INTO payload_owners (space_id,payload_kind,payload_id,note_id) ",
+                );
+                qb.push_values(page, |mut b, note| {
+                    b.push_bind(space.as_str())
+                        .push_bind(kind)
+                        .push_bind(id)
+                        .push_bind(note.as_str());
+                });
+                qb.build().execute(&mut **conn).await.map_err(|err| {
+                    internal_not_committed("sqlite_job_payload_owner", err.to_string())
+                })?;
+            }
+            BackendConn::Postgres(conn) => {
+                let note_ids: Vec<_> = page.iter().map(NoteId::as_str).collect();
+                sqlx::query(
+                    "INSERT INTO payload_owners (space_id,payload_kind,payload_id,note_id)
+                     SELECT $1,$2,$3,note_id FROM UNNEST($4::text[]) AS note_id
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(space.as_str())
+                .bind(kind)
+                .bind(id)
+                .bind(&note_ids[..])
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| internal_not_committed("pg_job_payload_owner", err.to_string()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn persist_payloads_command_events_and_receipt_tx(
     tx: &mut BackendConn<'_>,
@@ -4105,6 +4163,8 @@ async fn persist_payloads_command_events_and_receipt_tx(
     receipt_owner_note_ids: &[NoteId],
     expires_at_ms: i64,
 ) -> Result<(), PortError> {
+    let admission = idemp_opt.and_then(|identity| identity.archive_admission.as_deref());
+    check_admission(admission)?;
     let seq_i64 = last_seq.get() as i64;
     let rcpt_meta = idemp_opt.map(|idemp| {
         let owner_key = format!("{}:{}", idemp.actor.as_str(), idemp.command_key.as_str());
@@ -4127,8 +4187,21 @@ async fn persist_payloads_command_events_and_receipt_tx(
         }
     }
     if let Some((_, ref owner_key, Some(_))) = rcpt_meta {
-        for nid in receipt_owner_note_ids {
-            all_owners.push(("command_receipt", owner_key.as_str(), nid.as_str()));
+        if admission.is_some() {
+            insert_job_owners_tx(
+                tx,
+                &scope.space_id,
+                "command_receipt",
+                owner_key,
+                receipt_owner_note_ids,
+                admission,
+            )
+            .await?;
+            check_admission(admission)?;
+        } else {
+            for nid in receipt_owner_note_ids {
+                all_owners.push(("command_receipt", owner_key.as_str(), nid.as_str()));
+            }
         }
     }
     all_owners.sort_unstable_by_key(|&(pkind, pid, nid)| (nid, pkind, pid));

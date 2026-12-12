@@ -12,11 +12,14 @@ use notarium_core::{
     auth::{JobDelegation, ProposalHumanAccess, SecretString},
     error::{PortError, ValidationReason},
 };
-use notarium_jobs::{ArchiveJobs, ArchiveStorage, ImportLimits};
+use notarium_jobs::{ArchiveJobs, ArchiveStorage, ImportLimits, JobWorkerConfig};
 use sqlx::{Connection, PgConnection, Postgres, QueryBuilder};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
-fn command(ctx: &SpaceContext, input: ContentJobKind) -> Mutation<ContentJobKind> {
+fn command<T>(ctx: &SpaceContext, input: T) -> Mutation<T> {
     Mutation {
         identity: CommandIdentity {
             scope: ctx.scope().clone(),
@@ -64,10 +67,13 @@ fn confirmed_step(ctx: &SpaceContext) -> SpaceContext {
 }
 
 async fn check_restricted_contexts(
-    jobs: &ArchiveJobs,
+    jobs: &Arc<ArchiveJobs>,
     control: &ControlService,
     ctx: &SpaceContext,
+    artifact: &ArtifactId,
 ) {
+    let download = jobs.open_export(ctx.clone(), artifact).await.unwrap();
+    assert_eq!(&download.metadata().id, artifact);
     let delegation = JobDelegation::capture(ctx.auth(), ctx.scope()).unwrap();
     let (_, lease) = control
         .register_archive_job(budget(), &delegation)
@@ -93,8 +99,194 @@ async fn check_restricted_contexts(
                 .unwrap_err(),
         );
         assert_eq!(input.position(), 0);
+        let Err(error) = jobs.open_export(restricted.clone(), artifact).await else {
+            panic!("an operation-bound admission must not open a reader");
+        };
+        deny(error);
         let export = command(ctx, ContentJobKind::ExportSpace { encrypted: false });
         deny(jobs.enqueue(restricted, export).await.unwrap_err());
+    }
+}
+
+async fn publish_export(
+    jobs: &Arc<ArchiveJobs>,
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    id: &JobId,
+) -> ArtifactId {
+    let stop = Cancellation::default();
+    let worker = tokio::spawn(
+        jobs.runner(JobWorkerConfig {
+            imports: 0,
+            ..Default::default()
+        })
+        .unwrap()
+        .run(stop.clone()),
+    );
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let job = store.get_job(ctx.clone(), id.clone()).await.unwrap();
+            if !matches!(job.state, JobState::Queued | JobState::Running) {
+                break job;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    stop.cancel();
+    worker.await.unwrap().unwrap();
+    let job = result.unwrap();
+    assert_eq!(job.state, JobState::Succeeded);
+    job.artifacts[0].clone()
+}
+
+async fn check_archive_port(
+    jobs: &ArchiveJobs,
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    source: &ArtifactId,
+) {
+    let import = command(
+        ctx,
+        ContentJobKind::Import {
+            artifact: source.clone(),
+        },
+    );
+    for request in [
+        import.clone(),
+        command(ctx, ContentJobKind::ExportSpace { encrypted: false }),
+        command(
+            ctx,
+            ContentJobKind::Export {
+                notes: vec![],
+                encrypted: false,
+            },
+        ),
+    ] {
+        assert!(matches!(
+            store.create_job(ctx.clone(), request).await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidAuthority
+        ));
+    }
+    let accepted = jobs.enqueue(ctx.clone(), import.clone()).await.unwrap();
+    assert!(!accepted.replayed);
+    let retry = jobs.enqueue(ctx.clone(), import).await.unwrap();
+    assert!(retry.replayed);
+    assert_eq!(retry.value.id, accepted.value.id);
+    let claim = store
+        .claim_next_archive_job(
+            &budget(),
+            ctx.scope(),
+            "admission-test",
+            Duration::from_secs(30),
+            ArchiveJobClass::Import,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.job.id, accepted.value.id);
+    assert_eq!(
+        &store.pinned_import_source(ctx, &claim).await.unwrap().id,
+        source
+    );
+
+    // The low-level port remains available without an executable credential.
+    let local = auth(ctx.scope(), ctx.auth().principal());
+    let request = command(ctx, ContentJobKind::ExportSpace { encrypted: false });
+    let inert = store.create_job(local, request.clone()).await.unwrap();
+    assert!(
+        store
+            .archive_job_delegation(&budget(), ctx.scope(), &inert.value.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        jobs.enqueue(ctx.clone(), request).await,
+        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+    ));
+}
+
+async fn check_cancelled_selection(
+    jobs: &ArchiveJobs,
+    store: &CanonicalStore,
+    control: &ControlService,
+    ctx: &SpaceContext,
+) {
+    let select = |note| {
+        command(
+            ctx,
+            ContentJobKind::Export {
+                notes: vec![note; 4096],
+                encrypted: false,
+            },
+        )
+    };
+    let delegation = JobDelegation::capture(ctx.auth(), ctx.scope()).unwrap();
+    let registration = budget();
+    let cancel = registration.cancellation.clone();
+    let (_, lease) = control
+        .register_archive_job(registration, &delegation)
+        .await
+        .unwrap();
+    let gate = store.acquire_writer_safe_point().await.unwrap();
+    let interrupt = async {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            store.wait_for_writer_safe_point_block_for_test(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        cancel.cancel();
+        drop(gate);
+    };
+    // Looking up the missing note before checking the lease would return ResourceNotFound.
+    let missing = select(NoteId::from_bytes([71; 16]));
+    let (result, ()) = tokio::join!(
+        store.create_archive_job(ctx.clone(), missing, lease),
+        interrupt
+    );
+    assert!(matches!(result, Err(PortError::Cancelled(_))));
+
+    // Allow setup and the first pages. Both a new command and an exact replay
+    // must recheck the registration throughout the selection.
+    struct StopDuringScan(AtomicUsize);
+    impl RevocationLease for StopDuringScan {
+        fn check(&self) -> Result<(), PortError> {
+            if self.0.fetch_add(1, Ordering::Relaxed) >= 10 {
+                return Err(DomainError::AuthenticationFailed.into());
+            }
+            Ok(())
+        }
+    }
+    let note = NoteId::from_bytes([72; 16]);
+    store
+        .create_note(
+            ctx.clone(),
+            command(
+                ctx,
+                CreateNote {
+                    note: note.clone(),
+                    parent: None,
+                    folder_page: false,
+                    slug: "selected".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Selected\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let replay = select(note.clone());
+    jobs.enqueue(ctx.clone(), replay.clone()).await.unwrap();
+    for request in [select(note), replay] {
+        let lease = Box::new(StopDuringScan(AtomicUsize::new(0)));
+        assert!(matches!(
+            store.create_archive_job(ctx.clone(), request, lease).await,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ));
     }
 }
 
@@ -199,10 +391,10 @@ async fn exercise(db: &ControlStore, store: &CanonicalStore, storage: ArchiveSto
         ImportLimits::default(),
     )
     .unwrap();
+    let jobs = Arc::new(jobs);
     assert!(!ctx.auth().human_management());
     let manager = control.resolve(management(&session)).await.unwrap();
     let manager = SpaceContext::new(manager, scope.clone(), budget()).unwrap();
-    check_restricted_contexts(&jobs, &control, &manager).await;
     let uploader = resolve(&session).await;
     let error = interrupt_submission(
         store,
@@ -218,10 +410,14 @@ async fn exercise(db: &ControlStore, store: &CanonicalStore, storage: ArchiveSto
         .stage_import(ctx.clone(), b"private".as_slice())
         .await
         .unwrap();
-    let new = command(&ctx, ContentJobKind::Import { artifact: source });
     let replay = command(&ctx, ContentJobKind::ExportSpace { encrypted: false });
     let original = jobs.enqueue(ctx.clone(), replay.clone()).await.unwrap();
     assert!(!original.replayed);
+    let artifact = publish_export(&jobs, store, &ctx, &original.value.id).await;
+    check_restricted_contexts(&jobs, &control, &manager, &artifact).await;
+    check_archive_port(&jobs, store, &ctx, &source).await;
+    check_cancelled_selection(&jobs, store, &control, &ctx).await;
+    let new = command(&ctx, ContentJobKind::Import { artifact: source });
     let cut = store.read_space(&space).await.unwrap().last_seq;
 
     for request in [&new, &replay] {
@@ -308,7 +504,7 @@ async fn archive_submission_rechecks_live_session_and_branch_before_commit_and_r
             ))
         })
         .unwrap();
-    assert_eq!(counts, (1, 1, 1, 0, 1));
+    assert_eq!(counts, (4, 7, 5, 1, 1));
     db.close().await;
     runtime.shutdown().await.unwrap();
 
@@ -355,7 +551,7 @@ async fn archive_submission_rechecks_live_session_and_branch_before_commit_and_r
         .unwrap();
     let counts: (i64, i64, i64, i64, i64) =
         sqlx::query_as(COUNTS).fetch_one(&mut sql).await.unwrap();
-    assert_eq!(counts, (1, 1, 1, 0, 1));
+    assert_eq!(counts, (4, 7, 5, 1, 1));
     sql.close().await.unwrap();
     db.close().await;
     runtime.shutdown().await.unwrap();

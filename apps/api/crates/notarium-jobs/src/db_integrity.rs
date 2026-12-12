@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use notarium_canonical::{
     backup::{PostgresSpoolValue, chat_reference_occurrences},
-    codec::{RevisionMetadataEnvelope, RevisionMetadataPayload},
+    codec::{RevisionMetadataEnvelope, RevisionMetadataPayload, decode_timestamp_parts},
     schema::{
         POSTGRES_BASELINE_DDL, SQLITE_BASELINE_DDL, manifest::TableSpec,
         sqlite_archive_privacy_ddl, sqlite_archive_versions_ddl,
@@ -18,6 +18,7 @@ use notarium_control::store::{
 };
 use notarium_core::{
     error::{PortError, ValidationReason},
+    ids::{FolderId, LeaseEpoch, PrincipalId},
     model::NoteRef,
     ports::{AppendChat, Cancellation},
 };
@@ -127,6 +128,30 @@ pub(crate) fn check_sqlite_canonical(db: &Connection) -> Result<(), PortError> {
         expected.execute_batch(&sql).map_err(sql_error)?;
     }
     check_catalog(db, &expected, false)
+}
+
+// The schema checks the kind and lifecycle enums. Rotation also loads these
+// typed fields before it can advance the epoch, even for an empty Space.
+pub(crate) fn check_space_record(
+    root: &str,
+    owner: &str,
+    epoch: i64,
+    sec: i64,
+    nsec: i64,
+    require_rotation: bool,
+) -> Result<(), PortError> {
+    let malformed = |_| invalid(ValidationReason::InvalidArchive);
+    FolderId::parse(root).map_err(malformed)?;
+    PrincipalId::parse(owner).map_err(malformed)?;
+    let nsec = i32::try_from(nsec).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+    decode_timestamp_parts(sec, nsec).map_err(malformed)?;
+    let raw = u64::try_from(epoch).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+    let active = LeaseEpoch::new(raw).map_err(malformed)?;
+    // Live verification also runs after a committed rotation on crash recovery.
+    if require_rotation {
+        active.checked_next().map_err(malformed)?;
+    }
+    Ok(())
 }
 
 // Both stores use a single clean baseline. Compare the SQLite-normalized
@@ -582,7 +607,7 @@ const MISSING_BLOB_REFERENCE_SQL: &str = "
 pub(crate) fn check_sqlite_blob_owners(
     db: &Connection,
     cancellation: &Cancellation,
-) -> Result<(), PortError> {
+) -> Result<u64, PortError> {
     let bad: bool = db
         .query_row(MISSING_BLOB_REFERENCE_SQL, [], |row| row.get(0))
         .map_err(sql_error)?;
@@ -620,7 +645,7 @@ pub(crate) fn check_sqlite_blob_owners(
     ).map_err(sql_error)? {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
-    revisions::sqlite(db, cancellation)?;
+    let revisions = revisions::sqlite(db, cancellation)?;
     check_sqlite_chat_refs(db, cancellation)?;
     check_sqlite_collab_lineage(db)?;
     let mut proposals = db
@@ -670,7 +695,7 @@ pub(crate) fn check_sqlite_blob_owners(
             return Err(invalid(ValidationReason::InvalidDigest));
         }
     }
-    Ok(())
+    Ok(revisions)
 }
 
 fn note_carrier_size(
@@ -1429,6 +1454,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn archived_space_must_have_room_for_one_rotation() {
+        let root = FolderId::from_bytes([1; 16]);
+        let owner = PrincipalId::from_bytes([2; 16]);
+        let check = |epoch, archive| {
+            check_space_record(root.as_str(), owner.as_str(), epoch, 0, 0, archive)
+        };
+        check(i64::MAX - 1, true).unwrap();
+        assert!(check(i64::MAX, true).is_err());
+        check(i64::MAX, false).unwrap();
+    }
+
+    #[test]
     fn sqlite_reference_checks_scale_with_retained_revisions() {
         let db = trusted(true).unwrap();
         db.pragma_update(None, "foreign_keys", false).unwrap();
@@ -1612,6 +1649,10 @@ mod tests {
                         Null,
                         Int(7),
                     ],
+                )?;
+                keys.history_row(
+                    "change_commands",
+                    &[space.clone(), Bytes(vec![1; 16]), Null, Int(6), Int(7)],
                 )?;
                 keys.history_row(
                     "collab_sessions",

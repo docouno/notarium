@@ -6,14 +6,21 @@ use std::{
     },
 };
 
-use notarium_canonical::writer::ArchiveAckGate;
+use notarium_canonical::{
+    blobs::{
+        S3_MAX_RAW_CHUNK_BYTES,
+        s3::{ReqwestS3Transport, S3RawRequest, S3RawResponse, S3Transport, admin_ensure_bucket},
+    },
+    build_pg_connect_options,
+    writer::ArchiveAckGate,
+};
 use notarium_control::{
     service::{AuthenticationMode, ControlConfig, ControlService, SystemClock},
     store::PostgresConfig,
 };
 use notarium_jobs::{ArchiveJobs, ArchiveStorage, ImportLimits, JobWorkerConfig};
 use serde::{Deserialize, Serialize};
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, Postgres, QueryBuilder};
 
 use super::*;
 
@@ -514,6 +521,164 @@ async fn worker_context(
         .await
         .unwrap();
     SpaceContext::new(auth, scope, budget()).unwrap()
+}
+
+#[derive(Debug)]
+struct SlowReads {
+    origin: ReqwestS3Transport,
+    gets: AtomicUsize,
+}
+
+impl S3Transport for SlowReads {
+    fn send(&self, request: S3RawRequest) -> PortFuture<'_, S3RawResponse> {
+        Box::pin(async move {
+            if request.method == http::Method::GET
+                && request.key.as_ref().is_some_and(|k| k.contains("/cas-v1/"))
+            {
+                self.gets.fetch_add(1, Ordering::Relaxed);
+                // Stand in for a cold connection's DNS task. By the second
+                // GET the ZIP writer has drained the first part and holds
+                // the worker's only archive permit.
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1600)).await;
+            }
+            self.origin.send(request).await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_multipart_export_renews_a_single_lease_with_one_blocking_slot() {
+    let fixture = StorageFixture::load();
+    let mut pg = fixture.database();
+    let mut admin = PgConnection::connect_with(&build_pg_connect_options(&pg))
+        .await
+        .unwrap();
+    pg.database = codec::new_prefixed_hex_id("jobs_export_").unwrap();
+    QueryBuilder::<Postgres>::new("CREATE DATABASE ")
+        .push(&pg.database)
+        .build()
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let options = build_pg_connect_options(&pg);
+    let db = ControlStore::postgres(PostgresConfig::from_connect_options(options.clone()))
+        .await
+        .unwrap();
+    let mut sql = PgConnection::connect_with(&options).await.unwrap();
+    let installation = InstallationId::from_bytes([32; 16]);
+    sqlx::query("INSERT INTO v1_control.v1_storage_epoch(singleton,epoch_version,state,installation_id) VALUES(1,1,'ready',$1)")
+        .bind(installation.as_str())
+        .execute(&mut sql)
+        .await
+        .unwrap();
+    let bucket = codec::new_prefixed_hex_id("jobs-export-").unwrap();
+    let content = fixture.s3("content", bucket.clone());
+    admin_ensure_bucket(&content, Some("Enabled"))
+        .await
+        .unwrap();
+    let reads = Arc::new(SlowReads {
+        origin: ReqwestS3Transport::new(&content).unwrap(),
+        gets: AtomicUsize::new(0),
+    });
+    let (canonical, runtime) = CanonicalRuntime::open_with_s3_transport(
+        cloud_config(installation.clone(), pg.clone(), content),
+        Some(reads.clone()),
+    )
+    .await
+    .unwrap();
+    let owner = PrincipalId::from_bytes([90; 16]);
+    let control = control_service(&canonical, db.clone(), owner.clone(), Registry::default()).await;
+    let ctx = worker_context(&canonical, &control, &installation).await;
+    let scratch = Scratch::new();
+    let root = DataRoot::new(scratch.0.clone());
+    let storage = ArchiveStorage::cloud(&root, installation, fixture.s3("archive", bucket))
+        .await
+        .unwrap();
+    let jobs = Arc::new(
+        ArchiveJobs::new(canonical.clone(), control, storage, ImportLimits::default()).unwrap(),
+    );
+    let identity = || CommandIdentity {
+        scope: ctx.scope().clone(),
+        actor: owner.clone(),
+        key: CommandKey::from_bytes(codec::ordered_id_16().unwrap()),
+        hash: ContentDigest::from_bytes([0; 32]),
+    };
+    let note = NoteId::from_bytes(codec::ordered_id_16().unwrap());
+    canonical
+        .create_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: note.clone(),
+                    parent: None,
+                    slug: "multipart".into(),
+                    class: DocClass::UserDoc,
+                    carrier: format!("# Multipart\n\n{}", "x".repeat(S3_MAX_RAW_CHUNK_BYTES)),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let job = jobs
+        .enqueue(
+            ctx.clone(),
+            Mutation {
+                identity: identity(),
+                preconditions: Preconditions::default(),
+                input: ContentJobKind::Export {
+                    notes: vec![note],
+                    encrypted: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    reads.gets.store(0, Ordering::Relaxed);
+    let stop = Cancellation::default();
+    let running = tokio::spawn(
+        jobs.runner(JobWorkerConfig {
+            imports: 0,
+            blocking_threads: 1,
+            lease: Duration::from_secs(3),
+            heartbeat: Duration::from_millis(250),
+            ..Default::default()
+        })
+        .unwrap()
+        .run(stop.clone()),
+    );
+    let done = tokio::time::timeout(
+        Duration::from_secs(15),
+        wait_for(&mut sql, &ctx.scope().space_id, &job.id, 1, true),
+    )
+    .await;
+    stop.cancel();
+    running.await.unwrap().unwrap();
+    let attempts: i32 =
+        sqlx::query_scalar("SELECT attempts FROM v1_canonical.content_jobs WHERE job_id=$1")
+            .bind(job.id.as_str())
+            .fetch_one(&mut sql)
+            .await
+            .unwrap();
+    sql.close().await.unwrap();
+    db.close().await;
+    runtime.shutdown().await.unwrap();
+    QueryBuilder::<Postgres>::new("DROP DATABASE ")
+        .push(&pg.database)
+        .build()
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        done.expect("both GETs must finish while the ZIP writer is active"),
+        ("succeeded".into(), 1)
+    );
+    assert_eq!(attempts, 1);
+    assert_eq!(reads.gets.load(Ordering::Relaxed), 2);
 }
 
 pub(super) async fn exercise(

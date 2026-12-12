@@ -9627,8 +9627,14 @@ async fn oversized_export_jobs_are_rejected_or_failed_before_the_next_claim() {
             make_budget(),
         )
         .unwrap();
+        struct Registration;
+        impl notarium_core::ports::RevocationLease for Registration {
+            fn check(&self) -> Result<(), PortError> {
+                Ok(())
+            }
+        }
         let delegated = store
-            .create_job(
+            .create_archive_job(
                 delegated_ctx,
                 next_mutation(
                     &scope,
@@ -9638,6 +9644,7 @@ async fn oversized_export_jobs_are_rejected_or_failed_before_the_next_claim() {
                         encrypted: false,
                     },
                 ),
+                Box::new(Registration),
             )
             .await;
         assert_validation_err(&delegated, ValidationReason::BudgetExceeded);
@@ -10500,7 +10507,14 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
         ));
         let publish = async |kind, object: ArchiveObject, chat_taint_mask| {
             let publication_job = store
-                .create_job(download_ctx(), next_mutation(&scope, &owner, kind))
+                .create_archive_job(
+                    download_ctx(),
+                    next_mutation(&scope, &owner, kind),
+                    Box::new(Registration {
+                        entered: Default::default(),
+                        released: Default::default(),
+                    }),
+                )
                 .await
                 .unwrap()
                 .value;

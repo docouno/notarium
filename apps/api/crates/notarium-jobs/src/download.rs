@@ -38,7 +38,7 @@ impl ArchiveJobs {
         ctx: SpaceContext,
         artifact: &ArtifactId,
     ) -> Result<ArchiveDownload, PortError> {
-        let request = RequestDeadline::new(ctx.budget.clone())?;
+        let request = Self::archive_request(&ctx)?;
         let caller =
             JobDelegation::capture(ctx.auth(), ctx.scope()).ok_or(DomainError::AccessDenied)?;
         let mut live = request

@@ -454,6 +454,19 @@ async fn exercise_local_archive_worker(entries: usize) {
         SpaceContext::new(auth, scope.clone(), budget()).unwrap()
     };
     let ctx = resolve(&session).await;
+    let other = DataRoot::new(root.root().join("other"));
+    std::fs::create_dir(other.root()).unwrap();
+    assert!(matches!(
+        ArchiveJobs::new(
+            store.clone(),
+            control_service.clone(),
+            ArchiveStorage::local(&other, installation.clone()).unwrap(),
+            ImportLimits::default(),
+        ),
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidAuthority
+    ));
+    std::fs::remove_dir_all(other.root()).unwrap();
     let jobs = Arc::new(
         ArchiveJobs::new(
             store.clone(),
@@ -1041,6 +1054,34 @@ async fn exercise_local_archive_worker(entries: usize) {
     }
     assert!(jobs.open_export(ctx.clone(), id).await.is_err());
 
+    // A copied descriptor in an expired row must not retire the live ZIP.
+    let zip_exists = || {
+        std::fs::read_dir(root.root().join("staging/archives/objects"))
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains(id.as_str()))
+    };
+    assert!(zip_exists());
+    assert_eq!(
+        db.execute(
+            "INSERT INTO archive_artifacts
+         SELECT space_id, 'stale-copy',job_id,privacy_generation,-1,object_msgpack,object_namespace
+         FROM archive_artifacts WHERE artifact_id=?1",
+            [id.as_str()],
+        )
+        .unwrap(),
+        1
+    );
+    jobs.sweep_maintenance(&stop).await.unwrap_err();
+    assert!(zip_exists());
+
+    // A malformed descriptor before a valid one must not starve other
+    // expired exports on the page or uploads in a separate journal.
+    db.execute(
+        "UPDATE archive_artifacts SET object_msgpack=x'C1' WHERE artifact_id='stale-copy'",
+        [],
+    )
+    .unwrap();
     db.execute(
         "UPDATE archive_artifacts SET expires_at_ms=0 WHERE artifact_id=?1",
         [id.as_str()],
@@ -1051,26 +1092,6 @@ async fn exercise_local_archive_worker(entries: usize) {
         [input.as_str()],
     )
     .unwrap();
-    // An unreadable export must surface an error without starving upload
-    // cleanup. Restoring its descriptor allows the next sweep to retire it.
-    let descriptor: Vec<u8> = db
-        .query_row(
-            "SELECT object_msgpack FROM archive_artifacts WHERE artifact_id=?1",
-            [id.as_str()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let replace = |bytes: &[u8]| {
-        assert_eq!(
-            db.execute(
-                "UPDATE archive_artifacts SET object_msgpack=?1 WHERE artifact_id=?2",
-                (bytes, id.as_str()),
-            )
-            .unwrap(),
-            1
-        );
-    };
-    replace(&[0xc1]);
     jobs.sweep_maintenance(&stop).await.unwrap_err();
     assert_eq!(
         db.query_row(
@@ -1081,7 +1102,15 @@ async fn exercise_local_archive_worker(entries: usize) {
         .unwrap(),
         0,
     );
-    replace(&descriptor);
+    assert!(!zip_exists());
+    assert_eq!(
+        db.execute(
+            "DELETE FROM archive_artifacts WHERE artifact_id='stale-copy'",
+            [],
+        )
+        .unwrap(),
+        1
+    );
     jobs.sweep_maintenance(&stop).await.unwrap();
     assert_eq!(
         jobs.enqueue(ctx.clone(), command).await.unwrap().value.id,

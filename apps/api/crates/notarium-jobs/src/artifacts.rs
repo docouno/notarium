@@ -1,7 +1,7 @@
 use std::{fs, io::ErrorKind, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 #[cfg(unix)]
 use cap_std::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use cap_std::{
@@ -10,7 +10,10 @@ use cap_std::{
 };
 use http::Method;
 use notarium_canonical::{
-    blobs::s3::{S3BlobStore, S3RawRequest, S3RawResponse, namespace_fingerprint},
+    CanonicalStore,
+    blobs::s3::{
+        S3BlobStore, S3ObjectVersionEntry, S3RawRequest, S3RawResponse, namespace_fingerprint,
+    },
     codec,
     config::{S3BucketMode, S3Config},
     peers::{
@@ -47,13 +50,14 @@ static LOCAL_DOWNLOAD_OPENS: Semaphore = Semaphore::const_new(16);
 /// used only as a disposable seekable cache.
 #[derive(Clone)]
 pub struct ArchiveStorage {
-    pub(crate) installation: InstallationId,
+    installation: InstallationId,
     pub(crate) namespace: ContentDigest,
     local: Arc<LocalArchiveStorage>,
     remote: Option<Arc<S3BlobStore>>,
 }
 
 struct LocalArchiveStorage {
+    root_identity: (u64, u64),
     work: Dir,
     work_path: PathBuf,
     objects: Dir,
@@ -222,8 +226,9 @@ impl ArchiveStorage {
         self.remote.is_some()
     }
 
-    pub(crate) fn cloud_namespace(&self) -> Option<&S3BlobStore> {
-        self.remote.as_deref()
+    pub(crate) fn matches_store(&self, store: &CanonicalStore) -> bool {
+        store.installation_id() == &self.installation
+            && store.accepts_archive_namespace(self.local.root_identity, self.remote.as_deref())
     }
 
     pub(crate) fn plan_limit() -> u64 {
@@ -385,6 +390,7 @@ impl ArchiveStorage {
         name: &'static str,
         cancellation: &Cancellation,
     ) -> Result<tokio::fs::File, PortError> {
+        check_cancelled(cancellation)?;
         self.check_object(object)?;
         let base = base_key(object);
         let mut hasher = blake3::Hasher::new();
@@ -405,6 +411,13 @@ impl ArchiveStorage {
             if file.metadata().await.map_err(storage_io)?.len() != object.bytes {
                 return Err(invalid(ValidationReason::InvalidDigest));
             }
+            // SQLite needs a private path. Copy the very bytes being hashed,
+            // observing cancellation between chunks even on a large replay.
+            let mut plan = if object.kind == ArchiveObjectKind::ImportPlan {
+                Some(tokio::fs::File::from_std(scratch.open_new(name)?))
+            } else {
+                None
+            };
             let mut bytes = vec![0; 128 * 1024];
             loop {
                 check_cancelled(cancellation)?;
@@ -413,10 +426,18 @@ impl ArchiveStorage {
                     break;
                 }
                 hasher.update(&bytes[..read]);
+                if let Some(output) = &mut plan {
+                    output.write_all(&bytes[..read]).await.map_err(storage_io)?;
+                }
             }
-            file.seek(std::io::SeekFrom::Start(0))
-                .await
-                .map_err(storage_io)?;
+            if let Some(mut output) = plan {
+                output.flush().await.map_err(storage_io)?;
+                file = tokio::fs::File::from_std(scratch.open(name)?);
+            } else {
+                file.seek(std::io::SeekFrom::Start(0))
+                    .await
+                    .map_err(storage_io)?;
+            }
         }
         if hasher.finalize().as_bytes() != object.digest.as_bytes() {
             return Err(invalid(ValidationReason::InvalidDigest));
@@ -548,12 +569,14 @@ impl ArchiveStorage {
             if marker.body.as_ref() != RETIRED_SEGMENT {
                 return Err(invalid(ValidationReason::InvalidDigest));
             }
-            // A marker written before the upgrade may itself be the null
-            // version. Keep that fence on replay.
-            if let Some(version) = remote.pinned_version(segment.version.as_deref())
-                && marker.version_id() != segment.version
-            {
-                delete_segment_version(remote, &key, version.to_owned(), cancellation).await?;
+            if let Some(version) = remote.pinned_version(segment.version.as_deref()) {
+                if marker.version_id() != segment.version {
+                    delete_segment_version(remote, &key, version, cancellation).await?;
+                } else if version == "null" {
+                    // A missing header can mean an old fence or a newer
+                    // marker hiding the original, unversioned ZIP.
+                    retire_if_data(remote, &key, version, Some(segment), cancellation).await?;
+                }
             }
         }
         Ok(())
@@ -719,11 +742,13 @@ fn scratch_lock(dir: &Dir, create: bool) -> std::io::Result<fs::File> {
 
 fn open_local(root: &DataRoot) -> Result<LocalArchiveStorage, PortError> {
     let root_dir = Dir::open_ambient_dir(root.root(), ambient_authority()).map_err(storage_io)?;
+    let metadata = root_dir.dir_metadata().map_err(storage_io)?;
     let staging = child_dir(&root_dir, "staging", false)?;
     let archives = child_dir(&staging, "archives", true)?;
     let work = child_dir(&archives, "work", true)?;
     let objects = child_dir(&archives, "objects", true)?;
     Ok(LocalArchiveStorage {
+        root_identity: (metadata.dev(), metadata.ino()),
         work,
         objects,
         work_path: root.root().join("staging/archives/work"),
@@ -854,29 +879,68 @@ async fn retire_unsealed_key(
         return Err(invalid(ValidationReason::InvalidDigest));
     }
     if remote.bucket_mode() == S3BucketMode::Enabled {
-        let physical = remote_key(remote, key);
-        for version in remote.list_exact_key_versions(&physical).await? {
+        for version in segment_versions(remote, key, cancellation).await? {
             check_cancelled(cancellation)?;
-            if version.key != physical || version.is_delete_marker || version.is_latest {
+            if version.is_delete_marker || version.is_latest {
                 continue;
             }
-            match get_segment(
-                remote,
-                key,
-                Some(&version.version_id),
-                SEGMENT_BYTES,
-                cancellation,
-            )
-            .await
-            {
-                Ok(data) if data.body.as_ref() == RETIRED_SEGMENT => continue,
-                Ok(_) => {
-                    delete_segment_version(remote, key, version.version_id, cancellation).await?
-                }
-                Err(PortError::Domain(DomainError::ResourceNotFound)) => {}
-                Err(error) => return Err(error),
-            }
+            retire_if_data(remote, key, &version.version_id, None, cancellation).await?;
         }
+    }
+    Ok(())
+}
+
+async fn retire_if_data(
+    store: &S3BlobStore,
+    key: &str,
+    version: &str,
+    sealed: Option<&ArchiveSegment>,
+    cancellation: &Cancellation,
+) -> Result<(), PortError> {
+    match get_segment(store, key, Some(version), SEGMENT_BYTES, cancellation).await {
+        Ok(data) if data.body.as_ref() == RETIRED_SEGMENT => Ok(()),
+        Ok(data) => {
+            if sealed.is_some_and(|segment| {
+                data.body.len() != segment.bytes as usize || digest(&data.body) != segment.digest
+            }) {
+                return Err(invalid(ValidationReason::InvalidDigest));
+            }
+            delete_segment_version(store, key, version, cancellation).await
+        }
+        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+            confirm_version_absent(store, key, version, cancellation).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn segment_versions(
+    store: &S3BlobStore,
+    key: &str,
+    cancellation: &Cancellation,
+) -> Result<Vec<S3ObjectVersionEntry>, PortError> {
+    let physical = remote_key(store, key);
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(codec::cancelled_not_committed("archive_s3_cancelled", "operational storage cancelled")),
+        result = store.list_exact_key_versions(&physical) => result,
+    }
+}
+
+// A peer may have already deleted the version. A single 404 on GET or
+// DELETE cannot distinguish that race from a transient storage failure.
+async fn confirm_version_absent(
+    store: &S3BlobStore,
+    key: &str,
+    version: &str,
+    cancellation: &Cancellation,
+) -> Result<(), PortError> {
+    if segment_versions(store, key, cancellation)
+        .await?
+        .iter()
+        .any(|entry| entry.version_id == version)
+    {
+        return Err(remote_error());
     }
     Ok(())
 }
@@ -908,7 +972,7 @@ async fn put_retired_segment(
 async fn delete_segment_version(
     store: &S3BlobStore,
     key: &str,
-    version: String,
+    version: &str,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
     let result = s3_request(
@@ -916,7 +980,7 @@ async fn delete_segment_version(
         S3RawRequest {
             method: Method::DELETE,
             key: Some(remote_key(store, key)),
-            query: vec![("versionId".to_owned(), version)],
+            query: vec![("versionId".to_owned(), version.to_owned())],
             headers: Vec::new(),
             body: Bytes::new(),
         },
@@ -924,10 +988,10 @@ async fn delete_segment_version(
         cancellation,
     )
     .await?;
-    if matches!(result.status, 200 | 204 | 404) {
-        Ok(())
-    } else {
-        Err(remote_error())
+    match result.status {
+        200 | 204 => Ok(()),
+        404 => confirm_version_absent(store, key, version, cancellation).await,
+        _ => Err(remote_error()),
     }
 }
 
@@ -1085,12 +1149,22 @@ mod tests {
             req: S3RawRequest,
         ) -> Pin<Box<dyn Future<Output = Result<S3RawResponse, PortError>> + Send + 'a>> {
             Box::pin(async move {
-                if req.key.is_none() {
-                    assert_eq!(req.query[0].0, "versioning");
+                if req.key.is_none() && req.query[0].0 == "versioning" {
                     return Ok(response(200, None, b"<Status>Enabled</Status>"));
                 }
                 let (method, version, reply) = self.0.lock().unwrap().pop_front().unwrap();
                 assert_eq!(req.method, method);
+                if req.key.is_none() {
+                    assert_eq!(version, None);
+                    assert_eq!(
+                        req.query,
+                        [
+                            ("versions".to_owned(), String::new()),
+                            ("prefix".to_owned(), "ops/archives/key".to_owned()),
+                        ]
+                    );
+                    return Ok(reply);
+                }
                 assert_eq!(
                     req.query,
                     version
@@ -1182,6 +1256,7 @@ mod tests {
 
     #[tokio::test]
     async fn upgraded_bucket_reads_and_retires_the_pinned_null_version() {
+        let marker = || (Method::GET, None, response(200, None, RETIRED_SEGMENT));
         let (remote, transport) = enabled_store([
             (Method::GET, Some("null"), response(200, None, b"x")),
             (Method::GET, Some("null"), response(200, Some("null"), b"x")),
@@ -1194,8 +1269,22 @@ mod tests {
             ),
             (Method::DELETE, Some("null"), response(204, None, b"")),
             // A separate replay finds a fence already written before the upgrade.
-            (Method::GET, None, response(200, None, RETIRED_SEGMENT)),
-            (Method::GET, None, response(200, None, RETIRED_SEGMENT)),
+            marker(),
+            marker(),
+            (
+                Method::GET,
+                Some("null"),
+                response(200, None, RETIRED_SEGMENT),
+            ),
+            // The same headerless response can hide bytes behind a newer fence.
+            marker(),
+            marker(),
+            (Method::GET, Some("null"), response(200, None, b"x")),
+            (Method::DELETE, Some("null"), response(503, None, b"")),
+            marker(),
+            marker(),
+            (Method::GET, Some("null"), response(200, Some("null"), b"x")),
+            (Method::DELETE, Some("null"), response(204, None, b"")),
         ])
         .await;
         let root = DataRoot::new(
@@ -1234,9 +1323,120 @@ mod tests {
         storage.retire_export(&object, &cancel).await.unwrap();
         object.id = ArtifactId::from_bytes([5; 16]);
         storage.retire_export(&object, &cancel).await.unwrap();
+        object.id = ArtifactId::from_bytes([6; 16]);
+        assert!(matches!(
+            storage.retire_export(&object, &cancel).await,
+            Err(PortError::Unavailable(_))
+        ));
+        storage.retire_export(&object, &cancel).await.unwrap();
         assert!(transport.0.lock().unwrap().is_empty());
         drop(storage);
         fs::remove_dir_all(root.root()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn abandoned_segments_require_confirmation_after_get_or_delete_not_found() {
+        let marker = || {
+            (
+                Method::GET,
+                None,
+                response(200, Some("end"), RETIRED_SEGMENT),
+            )
+        };
+        let listed = || {
+            (Method::GET, None, response(200, None, b"<ListVersionsResult>
+                <Version><Key>ops/archives/key</Key><VersionId>end</VersionId><IsLatest>true</IsLatest></Version>
+                <Version><Key>ops/archives/key</Key><VersionId>data</VersionId><IsLatest>false</IsLatest></Version>
+            </ListVersionsResult>"))
+        };
+        let gone = response(200, None, b"<ListVersionsResult>
+            <Version><Key>ops/archives/key</Key><VersionId>end</VersionId><IsLatest>true</IsLatest></Version>
+        </ListVersionsResult>");
+        let (store, transport) = enabled_store([
+            marker(),
+            marker(),
+            listed(),
+            (Method::GET, Some("data"), response(404, None, b"")),
+            listed(),
+            marker(),
+            marker(),
+            listed(),
+            (Method::GET, Some("data"), response(200, Some("data"), b"x")),
+            (Method::DELETE, Some("data"), response(404, None, b"")),
+            listed(),
+            // A peer actually removed the version between LIST and GET.
+            marker(),
+            marker(),
+            listed(),
+            (Method::GET, Some("data"), response(404, None, b"")),
+            (Method::GET, None, gone),
+        ])
+        .await;
+        let cancel = Cancellation::default();
+        for _ in 0..2 {
+            assert!(matches!(
+                retire_unsealed_key(&store, "key", &cancel).await,
+                Err(PortError::Unavailable(_))
+            ));
+        }
+        retire_unsealed_key(&store, "key", &cancel).await.unwrap();
+        assert!(transport.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_plan_replay_copies_only_into_private_scratch_and_observes_cancellation() {
+        let root = DataRoot::new(
+            std::env::temp_dir().join(codec::new_prefixed_hex_id("plan_test_").unwrap()),
+        );
+        fs::create_dir(root.root()).unwrap();
+        let dir = Dir::open_ambient_dir(root.root(), ambient_authority()).unwrap();
+        let storage = ArchiveStorage::local(&root, InstallationId::from_bytes([1; 16])).unwrap();
+        let scratch = storage.scratch().unwrap();
+        let data = vec![3; 512 * 1024 + 1];
+        scratch.open_new("plan").unwrap().write_all(&data).unwrap();
+        let layout = storage
+            .measure_upload(&scratch, "plan", MAX_OBJECT_BYTES)
+            .unwrap();
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([2; 16]),
+            incarnation: HistoryIncarnation::from_bytes([3; 16]),
+        };
+        let active = Cancellation::default();
+        let object = storage
+            .seal(
+                &scratch,
+                "plan",
+                &scope,
+                ArchiveObjectKind::ImportPlan,
+                layout,
+                &active,
+            )
+            .await
+            .unwrap();
+        let stopped = Cancellation::default();
+        stopped.cancel();
+        assert!(matches!(
+            storage
+                .materialize(&object, &scratch, "cancelled", &stopped)
+                .await,
+            Err(PortError::Cancelled(_))
+        ));
+        assert!(!scratch.file("cancelled").exists());
+
+        storage
+            .materialize(&object, &scratch, "copy", &active)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(scratch.file("copy")).unwrap(), data);
+        fs::write(scratch.file("copy"), b"modified").unwrap();
+        storage
+            .materialize(&object, &scratch, "retry", &active)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(scratch.file("retry")).unwrap(), data);
+        drop(scratch);
+        drop(storage);
+        dir.remove_open_dir_all().unwrap();
     }
 
     #[tokio::test]

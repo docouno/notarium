@@ -201,14 +201,13 @@ fn scan_links(
                 let raw = &source[index + 2..end];
                 let (target, label) = raw
                     .split_once('|')
-                    .map_or((raw, None), |(t, l)| (t, Some(l.to_owned())));
+                    .map_or((raw, None), |(t, l)| (t, Some(l)));
                 let target = target.trim();
-                if !target.is_empty() && !target.contains(['\r', '\n']) {
+                if !target.is_empty()
+                    && !target.contains(['\r', '\n'])
+                    && !external_wikilink(target)
+                {
                     if mode == LinkScan::Import {
-                        if external_wikilink(target) {
-                            index = end + 2;
-                            continue;
-                        }
                         // A relative path can climb to the root and descend
                         // once. Bound the number of allocated path segments.
                         if links.len() == MAX_EXTRACTED_LINKS
@@ -254,7 +253,7 @@ fn scan_links(
                     links.push(WikiTarget {
                         span: ByteSpan::new(index, end + 2)?,
                         raw: target.into(),
-                        label,
+                        label: label.map(str::to_owned),
                         target: kind,
                     });
                 }
@@ -420,9 +419,9 @@ pub fn authored_frontmatter_link_keys(
 
 /// Validates an authored wikilink name (`LinkTarget::AuthoredName`).
 ///
-/// Rejects stable `NoteId` / `FolderId` tokens and path/fragment navigation
-/// characters (`/`, `#`, `.`, `..`, `\`, control chars) so authored links can
-/// never forge a `WikiTargetKind::StableNoteId` edge or traverse folders.
+/// Rejects external URIs, stable `NoteId` / `FolderId` tokens and path/fragment
+/// navigation characters (`/`, `#`, `.`, `..`, `\`, control chars). The name
+/// must round-trip as a local, unqualified wikilink.
 pub fn validate_authored_link_name(raw: &str) -> DomainResult<&str> {
     let name = validate_link_label(raw)?;
     if name.contains(['/', '#'])
@@ -474,6 +473,20 @@ pub fn format_link_line(
 #[cfg(test)]
 mod round_trip_tests {
     use super::*;
+
+    #[test]
+    fn external_wikilinks_leave_the_internal_link_budget_intact() {
+        let mut source = "[[//P/A| #ignored]] ".repeat(MAX_EXTRACTED_LINKS);
+        source.push_str("[[mailto:a@example.org|Mail]] [[/P/X:v3|Notes]] #kept");
+        let parsed = markdown::analyze(&source, ByteSpan::new(0, source.len()).unwrap()).unwrap();
+        let (links, tags) = links_and_tags(&source, &parsed.text_ranges).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].span.slice(&source).unwrap(), "[[/P/X:v3|Notes]]");
+        assert_eq!(links[0].label.as_deref(), Some("Notes"));
+        assert_eq!(links, import_wikilinks(&source, &parsed).unwrap());
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].key, "kept");
+    }
 
     #[test]
     fn import_keeps_named_targets_with_the_same_leaf_as_projection() {
@@ -548,6 +561,8 @@ mod round_trip_tests {
             validate_authored_link_name("code`title").is_err(),
             "authored link name with backtick must fail round-trip validation"
         );
+        assert!(validate_authored_link_name("mailto:a@example.org").is_err());
+        assert!(validate_authored_link_name("Release: v2").is_ok());
         for bad_leaf in [".md", "..md", "...md", ".MD"] {
             assert!(
                 validate_authored_link_name(bad_leaf).is_err(),

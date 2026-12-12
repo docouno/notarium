@@ -120,7 +120,7 @@ impl ArchiveJobs {
                     ExportData::Blob(digest) => {
                         let out = begin(None).await?;
                         self.store
-                            .stream_held_blob(budget, &source.hold, job.scope(), digest, &out)
+                            .stream_export_blob(budget, &source.hold, job.scope(), digest, &out)
                             .await?;
                     }
                     ExportData::Chat(chat) => {
@@ -234,7 +234,7 @@ impl ArchiveJobs {
         let read = async {
             let result = self
                 .store
-                .stream_held_blob(budget, &source.hold, &source.scope, digest, &raw)
+                .stream_export_blob(budget, &source.hold, &source.scope, digest, &raw)
                 .await;
             drop(raw);
             result

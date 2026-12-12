@@ -9,6 +9,7 @@ use notarium_canonical::{
 };
 use notarium_core::{
     DomainError,
+    auth::{TAINT_EXTERNAL_SPACE, TAINT_SECRET_CONTENT},
     error::{PortError, ValidationReason},
     ids::{FolderId, RevisionId},
     ports::ServicePurpose,
@@ -84,7 +85,7 @@ pub(super) fn change_postgres_revisions(
     })
 }
 
-fn change_table(
+pub(super) fn change_table(
     spool: &mut Vec<u8>,
     name: &str,
     change: impl FnOnce(&mut Vec<Vec<PostgresSpoolValue>>),
@@ -118,7 +119,7 @@ fn change_table(
     }
 }
 
-fn table_rows(spool: &[u8], name: &str) -> Vec<Vec<PostgresSpoolValue>> {
+pub(super) fn table_rows(spool: &[u8], name: &str) -> Vec<Vec<PostgresSpoolValue>> {
     let mut rows = Vec::new();
     scan_postgres_spool_v1(
         spool,
@@ -172,6 +173,12 @@ fn encode_rows(rows: &[Vec<PostgresSpoolValue>]) -> Vec<u8> {
 enum HistoryCase {
     MissingTip,
     OccupiedNext,
+    LostTaint,
+    ReplacedTaint,
+    AddedTaint,
+    EmptyActor,
+    EmptyCover,
+    WrongCover,
     StaleCarrier,
     Fenced,
     FencedWithOwner,
@@ -183,7 +190,26 @@ enum HistoryCase {
     WrongRevision,
 }
 
+fn with_secret_taint(bytes: &[u8]) -> Vec<u8> {
+    let mut envelope = RevisionMetadataEnvelope::decode(bytes).unwrap();
+    let RevisionMetadataPayload::Thread(thread) = &mut envelope.payload else {
+        panic!("expected a thread revision")
+    };
+    thread.taint_mask = TAINT_SECRET_CONTENT;
+    thread.tainted = true;
+    envelope.encode().unwrap()
+}
+
 impl HistoryCase {
+    fn live_mask(self) -> i64 {
+        i64::from(match self {
+            Self::LostTaint => 0,
+            Self::ReplacedTaint => TAINT_EXTERNAL_SPACE,
+            Self::AddedTaint => TAINT_SECRET_CONTENT | TAINT_EXTERNAL_SPACE,
+            _ => unreachable!(),
+        })
+    }
+
     fn sqlite(self, db: &rusqlite::Connection, carrier: &[u8]) {
         use HistoryCase::*;
         match self {
@@ -192,6 +218,24 @@ impl HistoryCase {
                  UPDATE chat_threads SET next_entry_seq=1;",
             ).unwrap(),
             OccupiedNext => db.execute_batch("UPDATE chat_threads SET next_entry_seq=1").unwrap(),
+            LostTaint | ReplacedTaint | AddedTaint => {
+                let bytes: Vec<u8> = db.query_row(
+                    "SELECT metadata_msgpack FROM revisions WHERE rev_id=(SELECT head_rev_id FROM chat_threads)",
+                    [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(db.execute(
+                    "UPDATE revisions SET metadata_msgpack=?1 WHERE rev_id=(SELECT head_rev_id FROM chat_threads)",
+                    [with_secret_taint(&bytes)],
+                ).unwrap(), 1);
+                assert_eq!(db.execute(
+                    "UPDATE chat_threads SET ext_space_tainted_mask=?1", [self.live_mask()],
+                ).unwrap(), 1);
+            }
+            EmptyActor => db.execute_batch("UPDATE note_heads SET last_actor_id=''").unwrap(),
+            EmptyCover => db.execute_batch("UPDATE folder_heads SET cover_note_id=''").unwrap(),
+            WrongCover => db.execute_batch(
+                "UPDATE folder_heads SET cover_note_id=(SELECT note_id FROM note_heads LIMIT 1)",
+            ).unwrap(),
             StaleCarrier => db.execute_batch(
                 "UPDATE collab_sessions SET carrier_rev_id=(
                     SELECT head_rev_id FROM note_heads WHERE note_id<>collab_sessions.note_id LIMIT 1)",
@@ -267,13 +311,41 @@ impl HistoryCase {
     fn postgres(self, spool: &mut Vec<u8>, carrier: &[u8]) {
         use HistoryCase::*;
         use PostgresSpoolValue::{Bytes, Int, Null, Text};
-        if matches!(self, MissingTip | OccupiedNext) {
-            if self == MissingTip {
-                change_table(spool, "chat_entry_note_refs", Vec::clear);
-                change_table(spool, "chat_entries", Vec::clear);
+        match self {
+            MissingTip | OccupiedNext => {
+                if self == MissingTip {
+                    change_table(spool, "chat_entry_note_refs", Vec::clear);
+                    change_table(spool, "chat_entries", Vec::clear);
+                }
+                return change_table(spool, "chat_threads", |rows| rows[0][9] = Int(1));
             }
-            change_table(spool, "chat_threads", |rows| rows[0][9] = Int(1));
-            return;
+            LostTaint | ReplacedTaint | AddedTaint => {
+                let head = table_rows(spool, "chat_threads")[0][8].clone();
+                change_table(spool, "revisions", |rows| {
+                    let row = rows.iter_mut().find(|row| row[2] == head).unwrap();
+                    let Bytes(bytes) = &row[11] else {
+                        unreachable!()
+                    };
+                    row[11] = Bytes(with_secret_taint(bytes));
+                });
+                return change_table(spool, "chat_threads", |rows| {
+                    rows[0][11] = Int(self.live_mask())
+                });
+            }
+            EmptyActor => {
+                return change_table(spool, "note_heads", |rows| {
+                    rows[0][20] = Text(String::new())
+                });
+            }
+            EmptyCover | WrongCover => {
+                let cover = if self == EmptyCover {
+                    Text(String::new())
+                } else {
+                    table_rows(spool, "note_heads")[0][1].clone()
+                };
+                return change_table(spool, "folder_heads", |rows| rows[0][11] = cover);
+            }
+            _ => {}
         }
 
         // The renamed note has two revisions sharing one publication. A
@@ -398,6 +470,12 @@ pub(super) async fn check_chats_and_rooms(
     for case in [
         MissingTip,
         OccupiedNext,
+        LostTaint,
+        ReplacedTaint,
+        AddedTaint,
+        EmptyActor,
+        EmptyCover,
+        WrongCover,
         StaleCarrier,
         Fenced,
         FencedWithOwner,
@@ -425,7 +503,7 @@ pub(super) async fn check_chats_and_rooms(
             options,
         )
         .await;
-        if matches!(case, SharedSnapshot | Fenced) {
+        if matches!(case, SharedSnapshot | Fenced | AddedTaint) {
             checked.unwrap();
         } else {
             let reason = match (sqlite_scratch, case) {
@@ -451,7 +529,7 @@ pub(super) async fn reject_corrupt_schemas(
     scratch: &Path,
     target: &notarium_jobs::RestoreTarget,
 ) {
-    use PostgresSpoolValue::{Bytes, Int};
+    use PostgresSpoolValue::{Bytes, Int, Text};
     use notarium_jobs::{RestoreTarget, run_restore};
 
     let (options, keyring) = super::backup_parameters(target);
@@ -461,26 +539,52 @@ pub(super) async fn reject_corrupt_schemas(
     let mut hash = blake3::Hasher::new();
     hash.update(b"notarium-space-schema-v1:");
     hash.update(&malformed);
-    for (current, fingerprint) in [(1_i64, *hash.finalize().as_bytes()), (0, [0; 32])] {
+    // Redirect both sequences to a real edit with the SQL foreign keys
+    // intact. It belongs to another note for the current schema, and to
+    // the same note with the same schema ID for the historical one.
+    for (current, fingerprint) in [
+        (1_i64, Some(*hash.finalize().as_bytes())),
+        (0, Some([0; 32])),
+        (1, None),
+        (0, None),
+    ] {
         let archive = match target {
             RestoreTarget::Local { .. } => {
                 change_sqlite_archive(path, scratch, "canonical", |db| {
-                    assert_eq!(
-                    db.execute(
-                        "UPDATE space_field_schemas SET descriptor_fingerprint=?1,
-                         descriptor_msgpack=CASE WHEN is_current=1 THEN ?2 ELSE descriptor_msgpack END
-                         WHERE is_current=?3",
-                        rusqlite::params![fingerprint.as_slice(), malformed.as_slice(), current],
-                    ).unwrap(), 1
-                );
+                    let changed = if let Some(fingerprint) = fingerprint {
+                        db.execute(
+                            "UPDATE space_field_schemas SET descriptor_fingerprint=?1,
+                             descriptor_msgpack=CASE WHEN is_current=1 THEN ?2 ELSE descriptor_msgpack END
+                             WHERE is_current=?3",
+                            rusqlite::params![fingerprint.as_slice(), malformed.as_slice(), current],
+                        )
+                    } else {
+                        db.execute(
+                            "UPDATE space_field_schemas SET (created_seq,visibility_seq)=(
+                                SELECT updated_seq,updated_seq FROM note_heads WHERE slug='renamed-schema')
+                             WHERE is_current=?1",
+                            [current],
+                        )
+                    };
+                    assert_eq!(changed.unwrap(), 1);
                 })
             }
             RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
+                let edit = table_rows(spool, "note_heads")
+                    .into_iter()
+                    .find(|row| matches!(&row[3], Text(slug) if slug == "renamed-schema"))
+                    .unwrap();
                 change_table(spool, "space_field_schemas", |rows| {
                     let row = rows.iter_mut().find(|row| row[3] == Int(current)).unwrap();
-                    row[5] = Bytes(fingerprint.to_vec());
-                    if current == 1 {
-                        row[4] = Bytes(malformed.to_vec());
+                    if let Some(fingerprint) = fingerprint {
+                        row[5] = Bytes(fingerprint.to_vec());
+                        if current == 1 {
+                            row[4] = Bytes(malformed.to_vec());
+                        }
+                    } else {
+                        assert_eq!(edit[1] == row[2], current == 0);
+                        row[6] = edit[15].clone();
+                        row[7] = edit[15].clone();
                     }
                 });
             }),

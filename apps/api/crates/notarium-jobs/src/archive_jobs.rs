@@ -15,10 +15,7 @@ use notarium_core::{
         RevocationLease, SpaceContext,
     },
 };
-use tokio::{
-    io::{AsyncRead, AsyncWriteExt},
-    sync::Semaphore,
-};
+use tokio::{io::AsyncRead, sync::Semaphore};
 
 use crate::{
     ArchiveOperation, ArchiveRunner, ArchiveStorage, ImportLimits, JobExecution, JobWorkerConfig,
@@ -54,9 +51,7 @@ impl ArchiveJobs {
         import_limits: ImportLimits,
     ) -> Result<Self, PortError> {
         import_limits.check()?;
-        if store.installation_id() != &artifacts.installation
-            || !store.accepts_archive_namespace(artifacts.cloud_namespace())
-        {
+        if !artifacts.matches_store(&store) {
             return Err(invalid(ValidationReason::InvalidAuthority));
         }
         Ok(Self {
@@ -123,6 +118,7 @@ impl ArchiveJobs {
             for (cursor, descriptor) in expired {
                 after = Some(cursor);
                 let cleanup = async {
+                    let descriptor = descriptor?;
                     self.artifacts
                         .retire_export(&descriptor.object, shutdown)
                         .await?;
@@ -184,8 +180,12 @@ impl ArchiveJobs {
             }
             for scope in scopes {
                 after = Some(scope.space_id.clone());
+                let budget = command_budget(shutdown)?;
                 let sweep = async {
-                    let space = self.store.read_space(&scope.space_id).await?;
+                    let space = self
+                        .store
+                        .read_space_with_budget(&scope.space_id, &budget)
+                        .await?;
                     let mut next = None;
                     loop {
                         let page = self
@@ -275,7 +275,7 @@ impl ArchiveJobs {
             .await
     }
 
-    fn archive_request(ctx: &SpaceContext) -> Result<RequestDeadline, PortError> {
+    pub(crate) fn archive_request(ctx: &SpaceContext) -> Result<RequestDeadline, PortError> {
         // A confirmed step or an existing effect guard admits a specific
         // operation. A new archive request cannot inherit that admission.
         if ctx.confirmed_chat_step().is_some() || ctx.canonical_effect().is_some() {
@@ -343,7 +343,7 @@ impl ArchiveJobs {
         let ctx = job.authorize().await?;
         let root = self
             .store
-            .read_space(&ctx.scope().space_id)
+            .read_space_with_budget(&ctx.scope().space_id, &ctx.budget)
             .await?
             .root_folder_id;
         let scratch = self.artifacts.scratch()?;
@@ -453,17 +453,9 @@ impl ArchiveJobs {
         scratch: &crate::artifacts::ScratchDirectory,
         plan: &PinnedImportPlan,
     ) -> Result<PathBuf, PortError> {
-        let mut input = self
-            .artifacts
+        self.artifacts
             .materialize(&plan.object, scratch, "pinned.sqlite", job.cancellation())
             .await?;
-        if !self.artifacts.is_cloud() {
-            let mut output = tokio::fs::File::from_std(scratch.open_new("pinned.sqlite")?);
-            tokio::io::copy(&mut input, &mut output)
-                .await
-                .map_err(plan_io)?;
-            output.flush().await.map_err(plan_io)?;
-        }
         Ok(scratch.file("pinned.sqlite"))
     }
 
@@ -584,10 +576,6 @@ impl ArchiveOperation for ArchiveJobs {
             Ok(())
         })
     }
-}
-
-fn plan_io(error: std::io::Error) -> PortError {
-    codec::internal_not_committed("archive_plan_copy", error.kind().to_string())
 }
 
 fn invalid(reason: ValidationReason) -> PortError {

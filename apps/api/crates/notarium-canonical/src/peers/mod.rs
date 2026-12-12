@@ -14,6 +14,7 @@ pub(crate) use admission::list_fenced_collab_leases_tx;
 pub use admission::{
     ActiveRoomFacts, FencedCollabRecovery, NoteCollabAdmission, NoteCollabAdmissionMeta,
 };
+use archive_import::{ArchiveAdmission, check_admission};
 use fence::RoomTransition;
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -1458,7 +1459,7 @@ async fn visit_authorized_export_notes_tx(
     visit: impl FnMut(&BatchNoteHead, &str) -> Result<(), PortError> + Send,
 ) -> Result<(), PortError> {
     authorize_job_read_on_space(auth, space)?;
-    let (pending, _) = authorize_export_notes_tx(tx, space, auth, notes, visit).await?;
+    let (pending, _) = authorize_export_notes_tx(tx, space, auth, notes, None, visit).await?;
     if pending.will_taint() {
         pending.discard();
         return Err(DomainError::AccessDenied.into());
@@ -1472,20 +1473,32 @@ async fn authorize_export_notes_tx(
     space: &Space,
     auth: &EngineAuthContext,
     notes: &[NoteId],
+    admission: Option<&ArchiveAdmission>,
     mut visit: impl FnMut(&BatchNoteHead, &str) -> Result<(), PortError> + Send,
 ) -> Result<(notarium_core::auth::PendingTaint, i32), PortError> {
     if notes.is_empty() {
         return Ok((notarium_core::auth::PendingTaint::CLEAN, 0));
     }
-    if crate::runtime::are_any_notes_purge_fenced_tx(tx, &space.id, notes).await? {
-        return Err(DomainError::ResourceNotFound.into());
+    // Keep purge checks ahead of any per-note disclosure or visitor effects.
+    let page_size = if admission.is_some() {
+        200
+    } else {
+        notes.len()
+    };
+    for page in notes.chunks(page_size) {
+        check_admission(admission)?;
+        if crate::runtime::are_any_notes_purge_fenced_tx(tx, &space.id, page).await? {
+            return Err(DomainError::ResourceNotFound.into());
+        }
     }
     // Keep the visitor's unique NoteId order without retaining every selected
     // folder's ancestor chain and revision vector for the entire transaction.
+    check_admission(admission)?;
     let mut unique = notes.iter().collect::<BTreeSet<_>>().into_iter().cloned();
     let mut pending = notarium_core::auth::PendingTaint::CLEAN;
     let mut classes_mask = 0i32;
     loop {
+        check_admission(admission)?;
         let page: Vec<_> = unique.by_ref().take(200).collect();
         if page.is_empty() {
             break;
@@ -1542,6 +1555,7 @@ pub(crate) async fn authorize_job_replay_tx(
     job: Option<&JobId>,
     notes: &[NoteId],
     kind: Option<&ContentJobKind>,
+    admission: Option<&ArchiveAdmission>,
 ) -> Result<notarium_core::auth::PendingTaint, PortError> {
     authorize_job_write_on_space(auth, space, kind)?;
     let mut pending = notarium_core::auth::PendingTaint::CLEAN;
@@ -1554,7 +1568,7 @@ pub(crate) async fn authorize_job_replay_tx(
     }
     if !notes.is_empty() {
         let (export_taint, _) =
-            authorize_export_notes_tx(tx, space, auth, notes, |_, _| Ok(())).await?;
+            authorize_export_notes_tx(tx, space, auth, notes, admission, |_, _| Ok(())).await?;
         pending.merge(export_taint);
     }
     Ok(pending)
@@ -1583,16 +1597,20 @@ async fn create_job_impl(
     space_rec.scope.check(ctx.scope())?;
 
     let payload_wire = StoredJobPayloadV1::from(request.input);
-    let identity_payload = encode_job_payload(&payload_wire)?;
     let delegation = match &payload_wire {
         StoredJobPayloadV1::Import { .. }
         | StoredJobPayloadV1::Export { .. }
         | StoredJobPayloadV1::ExportSpace { .. } => JobDelegation::capture(ctx.auth(), ctx.scope()),
         _ => None,
     };
-    if registration.is_some() && delegation.is_none() {
+    // Only the registered path can create a job with executable authority.
+    // Low-level callers without credentials can still exercise the job port.
+    if registration.is_some() != delegation.is_some() {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
+    let admission = registration.map(|lease| ArchiveAdmission::new(lease, &ctx, deadline));
+    check_admission(admission.as_deref())?;
+    let identity_payload = encode_job_payload(&payload_wire)?;
     let delegated_bytes = if let Some(delegation) = delegation {
         let body = encode_job_payload(&DelegatedJobPayload {
             input: &payload_wire,
@@ -1610,17 +1628,16 @@ async fn create_job_impl(
         ContentJobKind::Export { notes, .. } => notes.as_slice(),
         _ => &[][..],
     };
+    // A receipt without delegation or a pinned source cannot satisfy enqueue.
+    let operation = if admission.is_some() {
+        "create_archive_job"
+    } else {
+        "create_job"
+    };
     let mut idemp =
-        derive_command_identity_spec(&ctx, &request.identity, "create_job", &identity_payload)
+        derive_command_identity_spec(&ctx, &request.identity, operation, &identity_payload)
             .for_job(ctx.auth(), None, export_notes, Some(input.clone()));
-    let attach_source = registration.is_some() && matches!(input, ContentJobKind::Import { .. });
-    if let Some(registration) = registration {
-        idemp.archive_admission = Some(archive_import::ArchiveAdmission::new(
-            registration,
-            &ctx,
-            deadline,
-        ));
-    }
+    idemp.archive_admission = admission.clone();
     let payload_bytes = delegated_bytes.unwrap_or(identity_payload);
 
     let scope = space_rec.scope.clone();
@@ -1649,6 +1666,7 @@ async fn create_job_impl(
                         &live_space.space,
                         &auth,
                         notes,
+                        admission.as_deref(),
                         |head, _| {
                             owner_notes.push(head.note_id.clone());
                             Ok(())
@@ -1666,6 +1684,7 @@ async fn create_job_impl(
                     required_classes_mask = ALL_DOC_CLASSES_MASK;
                 }
 
+                check_admission(admission.as_deref())?;
                 let seq = item_ctx.alloc_next_seq()?;
                 let job_id = new_job_id()?;
                 let rev_id = new_revision_id()?;
@@ -1694,23 +1713,6 @@ async fn create_job_impl(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| internal_not_committed("sqlite_create_job", err.to_string()))?;
-
-                        for chunk in owner_notes.chunks(200) {
-                            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
-                                "INSERT OR IGNORE INTO payload_owners (
-                                        space_id, payload_kind, payload_id, note_id
-                                     ) ",
-                            );
-                            qb.push_values(chunk, |mut b, nid| {
-                                b.push_bind(scope.space_id.as_str())
-                                    .push_bind("content_job")
-                                    .push_bind(job_id.as_str())
-                                    .push_bind(nid.as_str());
-                            });
-                            qb.build().execute(&mut **conn).await.map_err(|err| {
-                                internal_not_committed("sqlite_job_payload_owner", err.to_string())
-                            })?;
-                        }
                     }
                     BackendConn::Postgres(conn) => {
                         sqlx::query(
@@ -1731,31 +1733,22 @@ async fn create_job_impl(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| internal_not_committed("pg_create_job", err.to_string()))?;
-
-                        if !owner_notes.is_empty() {
-                            let note_ids: Vec<&str> =
-                                owner_notes.iter().map(NoteId::as_str).collect();
-                            sqlx::query(
-                                "INSERT INTO payload_owners (
-                                    space_id, payload_kind, payload_id, note_id
-                                 )
-                                 SELECT $1, 'content_job', $2, note_id
-                                 FROM UNNEST($3::text[]) AS note_id
-                                 ON CONFLICT DO NOTHING",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(job_id.as_str())
-                            .bind(&note_ids[..])
-                            .execute(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("pg_job_payload_owner", err.to_string())
-                            })?;
-                        }
                     }
                 }
 
-                if attach_source && let ContentJobKind::Import { artifact } = &input {
+                crate::writer::insert_job_owners_tx(
+                    tx,
+                    &scope.space_id,
+                    "content_job",
+                    job_id.as_str(),
+                    &owner_notes,
+                    admission.as_deref(),
+                )
+                .await?;
+                check_admission(admission.as_deref())?;
+                if admission.is_some()
+                    && let ContentJobKind::Import { artifact } = &input
+                {
                     let locator = archive_uploads::attach_archive_source_tx(
                         tx,
                         &scope,

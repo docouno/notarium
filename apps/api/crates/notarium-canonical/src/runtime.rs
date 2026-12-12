@@ -11,6 +11,7 @@ use std::{
 };
 
 use crate::dialect::postgres::{StorePgConnection, StorePgPool};
+use cap_fs_ext::MetadataExt;
 use notarium_core::{
     DomainError,
     auth::{Space, SpaceKind, SpaceLifecycle},
@@ -135,6 +136,7 @@ pub(crate) struct VisibilityCommitPause {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SqlDriverState {
     Sqlite {
+        root_identity: (u64, u64),
         writer: Arc<Mutex<Option<sqlx::SqliteConnection>>>,
         disclosures: disclosure::DisclosureLocks,
         fast_read_pool: crate::sqlite_fast::SqliteFastReadPool,
@@ -793,12 +795,19 @@ impl CanonicalRuntime {
                 read_pool_size,
                 ..
             } => {
+                let root = cap_std::fs::Dir::open_ambient_dir(
+                    data_root.root(),
+                    cap_std::ambient_authority(),
+                )
+                .and_then(|dir| dir.dir_metadata())
+                .map_err(|err| internal_not_committed("sqlite_root_identity", err.to_string()))?;
                 let (writer, fast_readers, read_pool, bootstrap) =
                     open_and_bootstrap_sqlite(data_root, &config.installation_id, *read_pool_size)
                         .await?;
                 let db_path = data_root.canonical();
                 (
                     SqlDriverState::Sqlite {
+                        root_identity: (root.dev(), root.ino()),
                         disclosures: Default::default(),
                         writer: Arc::new(Mutex::new(Some(writer))),
                         fast_read_pool: crate::sqlite_fast::SqliteFastReadPool::new(
@@ -1082,13 +1091,16 @@ impl CanonicalStore {
         matches!(self.inner.config.blobs, BlobBackendConfig::S3(_))
     }
 
+    /// Local archives belong to the SQLite owner's data root, even if CAS
+    /// uses a separate volume. Cloud workers share only the S3 namespace.
     pub fn accepts_archive_namespace(
         &self,
+        local_root: (u64, u64),
         archives: Option<&crate::blobs::s3::S3BlobStore>,
     ) -> bool {
-        match (&self.inner.blobs, archives) {
-            (BlobBackendDriver::Local(_), None) => true,
-            (BlobBackendDriver::S3(content), Some(archives)) => {
+        match (&self.inner.sql, &self.inner.blobs, archives) {
+            (SqlDriverState::Sqlite { root_identity, .. }, _, None) => *root_identity == local_root,
+            (_, BlobBackendDriver::S3(content), Some(archives)) => {
                 !content.overlaps_namespace(archives)
             }
             _ => false,

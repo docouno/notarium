@@ -336,6 +336,85 @@ async fn postgres_only_disarms_the_upload_selected_by_a_confirmed_commit() {
 }
 
 #[tokio::test]
+async fn s3_discard_and_digest_purge_reuse_the_same_part_marker_across_delete_failures() {
+    use notarium_canonical::blobs::s3::S3BlobStore;
+
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let s3 = fixtures.s3_config(
+        fixtures.fresh_s3_bucket("cas-shared-marker"),
+        S3BucketModePolicy::DetectFromBucket,
+    );
+    admin_ensure_bucket(&s3, Some("Enabled")).await.unwrap();
+    let audit = AuditingFaultS3Transport::new(ReqwestS3Transport::new(&s3).unwrap());
+    let origin = S3BlobStore::open(s3.clone(), Some(audit.clone()))
+        .await
+        .unwrap();
+    let config = fixtures.pg_s3_config(sample_installation_id(59), &schema, s3);
+    let (store, runtime) = CanonicalRuntime::open_with_s3_transport(config, Some(audit.clone()))
+        .await
+        .unwrap();
+    let (scope, epoch) = init_test_space(&store, 59).await;
+    let prepared = store.prepare_blob(b"two uploads, one digest").unwrap();
+    let stage = || store.stage_batch_blob_for_test(&scope, epoch, &prepared);
+    // Purge visits targets in publication order. Fail its first DELETE on
+    // the same part that the unused ticket's discard is trying to remove.
+    let mut tickets = [stage().await.unwrap(), stage().await.unwrap()];
+    tickets.sort_unstable_by(|a, b| a.publication_id().cmp(b.publication_id()));
+    let [unused, winner] = tickets;
+    let owner = NoteId::from_bytes([59; 16]);
+    bind(&store, &scope, epoch, &owner, winner).await;
+    store
+        .release_blob_owner_references(&scope, epoch, BlobOwnerKind::NoteRevision, owner.as_str())
+        .await
+        .unwrap();
+    let key = format!(
+        "spaces/{}/cas-v1/{}/0",
+        scope.space_id,
+        unused.publication_id()
+    );
+    let data = origin.list_exact_key_versions(&key).await.unwrap();
+    assert_eq!(data.len(), 1);
+    let discard = || store.drive_retirement_to_completion(&scope, epoch, unused.publication_id());
+    let digests = [prepared.digest()];
+    let purge =
+        || store.retire_zero_ref_digests(&scope, epoch, &digests, RetirementReason::Purge, None);
+    *audit.blocked_deletes.lock().unwrap() = Some(Vec::new());
+    for _ in 0..3 {
+        assert!(matches!(discard().await, Err(PortError::Unavailable(_))));
+        assert!(matches!(purge().await, Err(PortError::Unavailable(_))));
+    }
+    let versions = origin.list_exact_key_versions(&key).await.unwrap();
+    assert_eq!(versions.len(), 2);
+    let fence = versions.iter().find(|entry| entry.is_latest).unwrap();
+    assert_ne!(fence.version_id, data[0].version_id);
+
+    // A marker from another part cannot authorize deletion of this version.
+    *audit.version_read_fault.lock().unwrap() = Some((
+        fence.version_id.clone(),
+        VersionReadFault::MisplacedMarker(TerminalMarkerMeta {
+            space_id: scope.space_id.to_string(),
+            publication_id: unused.publication_id().to_owned(),
+            part_index: 1,
+            retirement_id: unused.publication_id().to_owned(),
+            reason: RetirementReason::Gc,
+        }),
+    ));
+    assert!(matches!(purge().await, Err(PortError::Internal(_))));
+    assert_eq!(
+        audit.blocked_deletes.lock().unwrap().take(),
+        Some(vec![data[0].version_id.clone(); 6])
+    );
+    purge().await.unwrap();
+    discard().await.unwrap();
+    let remaining = origin.list_exact_key_versions(&key).await.unwrap();
+    assert_eq!(remaining.as_slice(), std::slice::from_ref(fence));
+    drop(unused);
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
 async fn postgres_gc_owns_a_retirement_after_losing_the_commit_acknowledgement() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();

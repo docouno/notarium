@@ -235,6 +235,12 @@ impl RevocationLease for ArchiveAdmission {
     }
 }
 
+/// Cheap, local checks between pages. Settlement also consults live Control
+/// authority under the PostgreSQL transaction fence.
+pub(crate) fn check_admission(admission: Option<&ArchiveAdmission>) -> Result<(), PortError> {
+    admission.map_or(Ok(()), RevocationLease::check)
+}
+
 pub(crate) struct ArchiveCommitGuard {
     authority: Option<ArchiveCommitAuthority>,
     lease_until: i64,
