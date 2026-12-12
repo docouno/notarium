@@ -42,6 +42,11 @@ fields in `structuredContent`. The text contains the revision and cursor
 values needed for the next call and escapes untrusted control tags. Explicit
 role and skill activation preserves the selected instruction bodies.
 
+The detailed `get_note` response includes the first 1024 headings in
+`outline` and sets `outlineTruncated` to `true` if more headings follow.
+The complete Markdown remains available in `structuredContent.content`.
+Concise responses omit the outline and its flag.
+
 `create_note` creates missing intermediate folders atomically with the note in
 one canonical command (`create_note_at`), requires an unused destination and
 accepts the legacy optional `versionToken`. `create_notes` commits each item
@@ -201,7 +206,8 @@ The owner inspects and applies the proposal with current interactive authority
 through typed `ProposedDiffPreview` and `ConfirmedDiffOutcome` responses.
 Before offering an edit, the tool checks the resulting frontmatter against
 the same protected-field rules used for the write. New content must meet
-the [note title limit](syntax.md#note-titles). The preview skips unchanged
+the [note title limit](syntax.md#note-titles) and the
+[frontmatter limits](syntax.md#yaml-surgery). The preview skips unchanged
 prefixes and suffixes when locating changes. If the combined diff exceeds
 20 KiB, it reduces the context and the excerpts around individual edits.
 It shows both ends of a large replacement and marks omissions. A `\ Bare CR` marker
@@ -289,6 +295,11 @@ and retained entries keep their canonical `BranchEgressScope` and
 If a run stops between tool results, the next prompt replays only calls with
 recorded responses and includes unpaired tool output as labelled historical
 data. The full parent chain remains available through `read_chat`.
+
+Chats and Keepers stop loading role and skill documents as soon as the
+combined text alone exceeds the 8 MiB provider request limit. The final
+request must still fit after encoding and pass the model's token checks.
+
 Run rollback uses canonical mutation provenance to undo eligible note effects
 while preserving later manual edits. Retrying the same run and command key
 returns the original rollback receipt under current authorization. The writer checks every

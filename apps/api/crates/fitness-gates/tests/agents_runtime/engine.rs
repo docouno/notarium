@@ -75,6 +75,7 @@ impl SessionRevocationPort for TestRevocations {
 pub struct ProjectionFixtures {
     pub(super) real: OnceLock<super::real_reads::DerivedReads>,
     pub admitted_sql_effects: AtomicUsize,
+    pub(super) get_note_calls: AtomicUsize,
     seed: Mutex<Option<ProjectionFixture>>,
     directory: Mutex<BTreeMap<EffectiveReadId, NoteQuery>>,
     before_note_read: Mutex<Option<MutationPause>>,
@@ -915,6 +916,7 @@ impl NoteReadPort for TestEngine {
         let store = self.0.clone();
         let fixtures = Arc::clone(&self.1);
         Box::pin(async move {
+            fixtures.get_note_calls.fetch_add(1, Ordering::Relaxed);
             MutationPause::enter(&fixtures.before_note_read, ctx.budget.cancellation.clone()).await;
             if let Some(real) = fixtures.real.get() {
                 return real.notes.get_note(ctx, request).await;

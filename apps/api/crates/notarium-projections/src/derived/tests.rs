@@ -329,6 +329,77 @@ async fn test_notes_page_byte_budget(store: &DerivedStore) {
     }
 }
 
+async fn test_replay_link_page_byte_budget(store: &DerivedStore) {
+    let history = scope(0x93, 0x94);
+    let mut mutations = Vec::new();
+    // Two exact matches cannot share a page. The small first child fits
+    // beside the second exact match, but must never skip over it.
+    for (ordinal, directory, blocks) in [
+        (1, "move", 6),
+        (7, "move", 6),
+        (11, "move/a", 0),
+        (12, "move/b", 6),
+        (14, "move/c", 11),
+        (20, "move/d", 0),
+    ] {
+        let text = "界".repeat(blocks * 256 * 1024);
+        let (prefix, leaf) = if ordinal == 12 {
+            (format!("{directory}/{text}"), "target".to_owned())
+        } else {
+            (directory.to_owned(), format!("target{text}"))
+        };
+        mutations.push(DerivedMutation::UpsertLink(ProjectedLink {
+            space_id: history.space_id.clone(),
+            src_dense_id: 1,
+            link_ord: ordinal,
+            src_folder_id: root_folder(),
+            raw_target: format!("/{prefix}/{leaf}"),
+            target_kind_tag: 0,
+            dir_norm_prefix: prefix,
+            leaf_norm_key: leaf,
+            uses_relative_prefix: false,
+            resolved_dense_id: None,
+            resolved_tier: None,
+        }));
+    }
+    store
+        .apply(&SpaceApply {
+            expected: None,
+            watermark: water(&history, seq(1)),
+            mutations,
+        })
+        .await
+        .unwrap();
+
+    let space = &history.space_id;
+    let limit = PageLimit::new(200).unwrap();
+    for address in [
+        Some(LinkAddress::Prefix("move")),
+        Some(LinkAddress::Source(1)),
+        None,
+    ] {
+        let mut after = None;
+        for expected in [&[1u32][..], &[7, 11], &[12], &[14], &[20], &[]] {
+            let rows = match address {
+                Some(key) => store.link_page(space, key, after.as_ref(), limit).await,
+                None => {
+                    store
+                        .unresolved_or_alias_links_page(space, after.as_ref(), limit)
+                        .await
+                }
+            }
+            .unwrap();
+            let ids: Vec<_> = rows.iter().map(|row| row.link_ord).collect();
+            assert_eq!(ids, expected);
+            if ids == [14] {
+                assert_eq!(rows[0].leaf_norm_key.len(), 6 + 11 * 3 * 256 * 1024);
+                assert!(rows[0].raw_target.ends_with(&rows[0].leaf_norm_key));
+            }
+            after = rows.last().map(LinkPosition::from);
+        }
+    }
+}
+
 async fn test_long_lookup_keys(store: &DerivedStore) {
     // All keys share the same prefix, including the first 256 Unicode characters.
     // Random-looking components keep the path larger than a PostgreSQL index item.
@@ -969,6 +1040,7 @@ async fn sqlite_projection_state_and_short_reads() {
     test_trashed_and_active_folder_path_uniqueness(&store).await;
     test_long_lookup_keys(&store).await;
     test_notes_page_byte_budget(&store).await;
+    test_replay_link_page_byte_budget(&store).await;
     test_replay_publication(&store).await;
     test_short_reads(&store).await;
     let control = GenerationControl::open_sqlite(&scratch.data())
@@ -1052,6 +1124,7 @@ async fn postgres_projection_state_and_short_reads() {
     test_postgres_seed_batches(&store).await;
     test_long_lookup_keys(&store).await;
     test_notes_page_byte_budget(&store).await;
+    test_replay_link_page_byte_budget(&store).await;
     test_replay_publication(&store).await;
     test_short_reads(&store).await;
     let control = GenerationControl::open_postgres(pool.clone(), &prefix)

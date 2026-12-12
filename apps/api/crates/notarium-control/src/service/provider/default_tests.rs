@@ -95,7 +95,7 @@ async fn switch_default(pg: bool) {
             })),
         )
     });
-    let setup = Setup::new(
+    let mut setup = Setup::new(
         pg,
         "search_default",
         ProviderWireKind::OpenaiCompatible,
@@ -189,9 +189,10 @@ async fn switch_default(pg: bool) {
             .other
             .set_preference(setup.ctx.clone(), pref(b.clone(), 46, same.revision))
             .await
-            .unwrap();
+            .unwrap()
+            .revision
     };
-    let (active, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let (active, revision) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(active, switch)
     })
     .await
@@ -228,6 +229,23 @@ async fn switch_default(pg: bool) {
             .is_ok()
     );
     assert_eq!(seen.load(Ordering::SeqCst), 2);
+
+    // Updating the account default must leave an interrupted activation resumable.
+    let control = setup.provider.control_service();
+    let (management, activation) = Box::pin(
+        setup
+            .fixture
+            .interrupt_personal_activation(&control, &setup.ctx),
+    )
+    .await;
+    setup
+        .other
+        .set_preference(setup.ctx.clone(), pref(a, 51, revision))
+        .await
+        .unwrap();
+    Box::pin(control.change_space_lifecycle(management, activation))
+        .await
+        .unwrap();
     setup.close().await;
 }
 

@@ -899,6 +899,171 @@ fn scheduler_context() -> MaintenanceContext {
 }
 
 #[tokio::test]
+async fn sqlite_keeper_stops_reading_oversized_abilities() {
+    let _fixture = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(oversized_abilities(false)).await;
+}
+
+#[tokio::test]
+async fn postgres_keeper_stops_reading_oversized_abilities() {
+    let _fixture = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(oversized_abilities(true)).await;
+}
+
+async fn oversized_abilities(postgres: bool) {
+    use notarium_agents::mcp::runtime_abilities;
+    use notarium_control::service::provider::MAX_COMPLETION_WIRE_BYTES;
+    use notarium_core::{error::ValidationReason, model::NoteRef};
+
+    let fixture = RuntimeFixture::open_named(postgres, "keeper_abilities").await;
+    let scope = fixture.personal_scope().await;
+    let space = scope.scope().space_id.clone();
+    let owner = scope.auth().principal().clone();
+    // Any two complete carriers exceed the wire budget. The third body must
+    // stay unread regardless of the order of the approved skills.
+    let body = "x".repeat(MAX_COMPLETION_WIRE_BYTES / 2);
+    for (tag, slug, fields) in [
+        (11, "first", "kind: skill"),
+        (12, "second", "kind: skill"),
+        (13, "review", "kind: role\nskills: [first, second]"),
+    ] {
+        fixture
+            .canonical
+            .create_note_at(
+                scope.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: scope.scope().clone(),
+                        actor: owner.clone(),
+                        key: CommandKey::from_bytes([tag; 16]),
+                        hash: ContentDigest::from_bytes([tag; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNoteAt {
+                        note: NoteId::from_bytes([tag; 16]),
+                        destination: NoteDestination::EnsureSuffix {
+                            base: None,
+                            suffix: ".abilities".into(),
+                        },
+                        slug: slug.into(),
+                        class: DocClass::Skill,
+                        carrier: format!("---\n{fields}\n---\n{body}"),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let approval = fixture
+        .control
+        .schedule_ability_candidate(
+            fixture.human.clone(),
+            ScheduleAbilitySelection {
+                space: space.clone(),
+                project: None,
+                role: AbilityIdentity::Note {
+                    note: NoteRef {
+                        space_id: space.clone(),
+                        note_id: NoteId::from_bytes([13; 16]),
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(approval.approved_skills.len(), 2);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = loopback_provider(&fixture, &fixture.human, &listener, 20, false).await;
+    approve_disclosure(
+        &fixture,
+        &fixture.human,
+        &local,
+        22,
+        ProviderAttachmentTarget::Personal {
+            owner,
+            space: space.clone(),
+        },
+        [DocClass::Skill].into(),
+    )
+    .await;
+    let slot = Timestamp::parse("2026-12-01T12:00:00Z").unwrap();
+    fixture
+        .storage
+        .clock
+        .0
+        .store(slot.unix_seconds() * 1000, Ordering::SeqCst);
+    let schedule = create(
+        &fixture,
+        30,
+        CreateSchedule {
+            id: ScheduleId::from_bytes([30; 16]),
+            definition: ScheduleDefinition {
+                space,
+                project: None,
+                title: "Large role".into(),
+                init_prompt: "Review.".into(),
+                cron: "0 * * * * * *".into(),
+                timezone: "UTC".into(),
+                approved_role: approval.approved_role.clone(),
+                limits: RunLimits::default(),
+            },
+            approved_skills: approval.approved_skills.clone(),
+            next_slot: slot,
+            paused: false,
+        },
+    )
+    .await;
+    let ScheduleClaim::Claimed { context, .. } = fixture
+        .control
+        .claim_schedule(
+            scheduler_context(),
+            ClaimSchedule {
+                schedule: schedule.id,
+                slot,
+                current_role: schedule.definition.approved_role,
+                expected: schedule.revision,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected an approved Keeper claim");
+    };
+    let selection = local
+        .provider
+        .select_provider(
+            (*context).clone(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: Some(local.resource.id.clone()),
+                model: Some(local.model.clone()),
+                project: None,
+            },
+        )
+        .await
+        .unwrap();
+    let reads = &fixture.projections.get_note_calls;
+    let before = reads.load(Ordering::Relaxed);
+    let result = runtime_abilities::keeper(
+        &local.registry,
+        &context,
+        &selection,
+        &approval.approved_role,
+        &approval.approved_skills,
+    )
+    .await;
+    let loaded = reads.load(Ordering::Relaxed) - before;
+    drop(local);
+    fixture.close().await;
+    assert_eq!(loaded, 2);
+    assert_eq!(
+        result.err(),
+        Some(DomainError::validation(ValidationReason::TokenBudgetExceeded).into())
+    );
+}
+
+#[tokio::test]
 async fn sqlite_keeper_tick_skips_repeated_schedule() {
     let _fixture = support::AUTH_TEST_LOCK.lock().await;
     Box::pin(repeated_schedule(false)).await;

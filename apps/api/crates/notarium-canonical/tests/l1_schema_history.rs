@@ -1236,6 +1236,22 @@ async fn check_title_byte_limit(store: &CanonicalStore) {
         },
     };
 
+    // A compact header can still expand to thousands of nested mappings.
+    let fields = |tail: &str| {
+        format!(
+            "---\nitems: [{}{}]\n---\n# Short\n",
+            "{x: 1},".repeat(2729),
+            tail
+        )
+    };
+    let too_many = fields("{x: 1}");
+    let rejected = store
+        .create_note(ctx.clone(), create(8, 4, too_many.clone()))
+        .await;
+    assert_validation_err(&rejected, ValidationReason::BudgetExceeded);
+    let rejected = store.edit_note(ctx.clone(), replace(9, too_many)).await;
+    assert_validation_err(&rejected, ValidationReason::BudgetExceeded);
+
     // The title is measured in UTF-8 bytes after choosing its source.
     let rejected_edit = store
         .edit_note(ctx.clone(), replace(2, format!("# {over}\n")))
@@ -1285,6 +1301,15 @@ async fn check_title_byte_limit(store: &CanonicalStore) {
         .create_note(ctx.clone(), create(7, 3, no_heading.into()))
         .await
         .unwrap();
+    // Root, key and list, 2729 triples and two scalar values make 8192.
+    let header = fields("a, b");
+    store
+        .create_note(ctx.clone(), create(10, 4, header.clone()))
+        .await
+        .unwrap();
+    let saved = store.get_note(ctx.clone(), latest(4)).await.unwrap();
+    assert!(saved.document.explicit_read(ctx.auth()).unwrap() == header);
+
     let untitled = store.get_note(ctx, latest(3)).await.unwrap();
     assert_eq!(untitled.provenance.unwrap().title, "title-3");
 }

@@ -12,7 +12,7 @@ use std::{
     ops::Range,
 };
 
-use notarium_core::span::ByteSpan;
+use notarium_core::{document::MAX_NOTE_TITLE_BYTES, span::ByteSpan};
 use notarium_syntax::markdown;
 use yrs::{ID, block::ClientID};
 
@@ -262,7 +262,6 @@ pub(super) struct BodyIndex {
     // one byte, so deletions can only make this bound more conservative.
     pub(super) max_utf8_bytes: usize,
     guarded: bool,
-    title_has_bracket: bool,
     pub(super) oversized_h1: bool,
     deleted_anchors: HashMap<ID, Gap>,
     deleted_order: VecDeque<ID>,
@@ -305,9 +304,7 @@ impl BodyIndex {
             let span = ByteSpan::new(0, body.len()).map_err(|_| Reject::InvalidBodyContent)?;
             let analysis = markdown::analyze(body, span).map_err(|_| Reject::InvalidBodyContent)?;
             result.oversized_h1 = markdown::note_title(None, &analysis.headings).is_err();
-            let (lines, title_has_bracket) = plain_lines(body, &analysis);
-            result.title_has_bracket = title_has_bracket;
-            lines
+            plain_lines(body, &analysis)
         } else {
             vec![]
         };
@@ -413,9 +410,7 @@ impl BodyIndex {
         };
         let plain = self.guarded;
         if plain {
-            if !text.chars().all(prose_inner)
-                || (self.title_has_bracket && text.contains('['))
-                || !self.prose_gap(left, right, text.chars().next()?)
+            if !text.chars().all(prose_inner) || !self.prose_gap(left, right, text.chars().next()?)
             {
                 return None;
             }
@@ -788,14 +783,22 @@ fn iter_lines(body: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     })
 }
 
-fn plain_lines(body: &str, analysis: &markdown::MarkdownAnalysis) -> (Vec<Range<usize>>, bool) {
+fn plain_lines(body: &str, analysis: &markdown::MarkdownAnalysis) -> Vec<Range<usize>> {
     let title = analysis
         .headings
         .iter()
         .find(|heading| heading.level == 1)
         .map(|heading| heading.heading_span);
-    // A reference definition outside the H1 can change its rendered text.
-    let references = title.is_some_and(|span| body[span.start()..span.end()].contains('['));
+    // Reference expansion is budgeted over the entire input. Even deleting
+    // ordinary prose can turn a link in the title back into literal text.
+    // Short headings always fit. Only label text contributes, never a link
+    // destination. Even an entity yielding two UTF-8 scalars uses at most
+    // eight output bytes per source byte.
+    if title.is_some_and(|span| {
+        span.len() > MAX_NOTE_TITLE_BYTES / 8 && body[span.start()..span.end()].contains('[')
+    }) {
+        return Vec::new();
+    }
     let mut visible = analysis.text_ranges.iter().peekable();
     let mut fences = analysis.fences.iter().peekable();
     let mut result = Vec::new();
@@ -834,7 +837,6 @@ fn plain_lines(body: &str, analysis: &markdown::MarkdownAnalysis) -> (Vec<Range<
         if in_fence
             || source.contains(['`', '~', '|', '<'])
             || source.contains("]:")
-            || (references && source.contains('['))
             || stripped.starts_with('[')
             || is_setext_or_rule_candidate(source)
         {
@@ -861,5 +863,5 @@ fn plain_lines(body: &str, analysis: &markdown::MarkdownAnalysis) -> (Vec<Range<
         }
     }
     flush_chunk(&mut chunk_candidates, &mut chunk_safe, &mut result);
-    (result, references)
+    result
 }

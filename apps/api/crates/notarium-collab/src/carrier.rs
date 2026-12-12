@@ -167,6 +167,7 @@ pub(crate) struct RoomCarrierState {
     pub(crate) last_writer_auth: Option<EngineAuthContext>,
     pub(crate) last_writer_peer: Option<u64>,
     base_header: HeaderAnalysis,
+    pub(crate) base_fields_fit: bool,
     // Peer overrides cannot change the protected title key. Check it once
     // per carrier, even for an older header that exceeds the write limit.
     pub(crate) has_header_title: DomainResult<bool>,
@@ -191,6 +192,8 @@ impl RoomCarrierState {
                 last_writer_auth: None,
                 last_writer_peer: None,
                 has_header_title: has_header_title(&base_header),
+                base_fields_fit: frontmatter::validate_field_budget(base_header.fields.as_ref())
+                    .is_ok(),
                 base_header,
             },
             body,
@@ -255,6 +258,7 @@ impl RoomCarrierState {
         self.carrier_blob_blake3 = digest;
         self.header_source = extract_header_source(carrier, &header.carrier);
         self.has_header_title = has_header_title(&header);
+        self.base_fields_fit = frontmatter::validate_field_budget(header.fields.as_ref()).is_ok();
         self.base_header = header;
         self.fm_writable = writable;
         self.applied_fm = applied_fm;
@@ -291,7 +295,7 @@ impl RoomCarrierState {
         }
         let edits = self.delta_edits(current_fm)?;
         if edits.is_empty() {
-            return Ok(());
+            return frontmatter::validate_field_budget(self.base_header.fields.as_ref());
         }
         frontmatter::patch_frontmatter(self.field_source(), DocClass::UserDoc, &edits)?;
         Ok(())

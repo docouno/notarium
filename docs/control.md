@@ -244,12 +244,14 @@ command and its pending revocation acknowledgement, without requiring current
 membership or authorizing a new mutation. Changed payload, revision or history
 cannot reuse that command key; another actor cannot retrieve its receipt.
 
-Archive and reactivation apply only to shared Spaces (`Personal` Spaces cannot
-be archived); they commit a closing fence and revoke event first, wait for
-revocation ACK, perform the idempotent canonical lifecycle change, then publish the
-final admission state. Failures retain the fence. Explicit owner management
-admission can inspect the history of an archived Space and request reactivation;
-its context has no content read/write classes while the Space is inactive.
+Shared Spaces can be archived and reactivated. Personal Spaces accept only
+the Active state. Control commits a closing fence and revocation event, waits
+for acknowledgement, performs the idempotent canonical lifecycle change and
+publishes the final admission state. Failures retain the fence. The transition
+reserves its admission revision until recovery. Changes to an account's
+embedding preference or an attached context set invalidate only active Spaces.
+An owner can inspect an archived Space's history and request reactivation.
+That management context has no content read or write access while inactive.
 
 Authority mutations commit their durable SQL state and `revocation_events`
 outbox row atomically (issuing `pg_notify('notarium_revocations', ...)` inside

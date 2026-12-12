@@ -180,8 +180,7 @@ impl ControlService {
     ) -> Result<ControlRevision, PortError> {
         for (space, writable) in spaces {
             if *writable {
-                let row = super::spaces::admission(tx, space, false).await?;
-                execute!(tx,"UPDATE space_admission SET revision=$1 WHERE space_id=$2","UPDATE v1_control.space_admission SET revision=$1 WHERE space_id=$2";next(row.revision)?,space.as_str())?;
+                super::spaces::invalidate_active_space(tx, space).await?;
             }
         }
         bump_owner(tx, owner).await

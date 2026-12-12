@@ -11,7 +11,7 @@ use super::{
     CandidateLookupKey, DerivedStore, ProjectedCluster, ProjectedLink, ProjectedNoteAlias,
     invalid_row, not_ready,
     read::{assert_cut, watermark},
-    sql::{Kind, SqlColumn, SqlRecord, value},
+    sql::{Kind, SqlColumn, SqlRecord, SqlValue, value},
 };
 use crate::links::{
     AliasKey, CandidatePosition, CandidateQuery, NoteAliasPosition, ResolutionIndex,
@@ -177,6 +177,8 @@ impl ResolutionIndex for DerivedStore {
             .await
     }
 }
+
+const LINK_PAGE_BYTES: u64 = super::MAX_STAGE_BYTES as u64;
 
 #[derive(Clone, Copy)]
 pub(crate) enum LinkAddress<'a> {
@@ -374,6 +376,48 @@ impl DerivedStore {
             .await
     }
 
+    // Probe only sizes, then read the same ordered keyset in this snapshot.
+    // Exact paths and descendants share one budget. Only the first link of
+    // the whole page may exceed it, so even a large target makes progress.
+    async fn replay_links(
+        &self,
+        filter: String,
+        mut params: Vec<SqlValue>,
+        limit: u16,
+        mut remaining: u64,
+    ) -> Result<(Vec<ProjectedLink>, u64), PortError> {
+        self.database
+            .read(move |mut tx| {
+                Box::pin(async move {
+                    let source = format!("FROM projected_note_links {filter} LIMIT ?");
+                    let sizes = format!(
+                        "SELECT CAST(160 + octet_length(raw_target) + octet_length(dir_norm_prefix)
+                            + octet_length(leaf_norm_key) AS BIGINT) {source}"
+                    );
+                    let mut probe = params.clone();
+                    probe.push(value(&limit));
+                    let mut count = 0u16;
+                    for mut row in tx.select(&sizes, probe, &[Kind::Integer]).await? {
+                        let size = u64::read(row.pop().ok_or_else(invalid_row)?)?;
+                        if size > remaining && remaining < LINK_PAGE_BYTES {
+                            // Do not skip a pending exact match to fit a smaller child.
+                            remaining = 0;
+                            break;
+                        }
+                        remaining = remaining.saturating_sub(size);
+                        count += 1;
+                    }
+                    if count == 0 {
+                        return Ok((Vec::new(), remaining));
+                    }
+                    let sql = format!("SELECT {} {source}", ProjectedLink::columns());
+                    params.push(value(&count));
+                    Ok((tx.records(&sql, params).await?, remaining))
+                })
+            })
+            .await
+    }
+
     pub(crate) async fn link_page(
         &self,
         space: &SpaceId,
@@ -409,9 +453,10 @@ impl DerivedStore {
             filter.push_str(" AND (src_dense_id, link_ord) > (?, ?)");
             params.extend([value(&after.source), value(&after.ordinal)]);
         }
-        filter.push_str(" ORDER BY src_dense_id, link_ord LIMIT ?");
-        params.push(value(&i64::from(limit.get())));
-        let rows = self.select_current(filter, params).await?;
+        filter.push_str(" ORDER BY src_dense_id, link_ord");
+        let (rows, _) = self
+            .replay_links(filter, params, limit.get(), LINK_PAGE_BYTES)
+            .await?;
         #[cfg(test)]
         if matches!(address, LinkAddress::Leaf(_) | LinkAddress::Target(_)) {
             self.reverse_link_reads
@@ -437,9 +482,11 @@ impl DerivedStore {
             filter.push_str(" AND (src_dense_id, link_ord) > (?, ?)");
             params.extend([value(&after.source), value(&after.ordinal)]);
         }
-        filter.push_str(" ORDER BY src_dense_id, link_ord LIMIT ?");
-        params.push(value(&i64::from(limit.get())));
-        self.select_current(filter, params).await
+        filter.push_str(" ORDER BY src_dense_id, link_ord");
+        let (rows, _) = self
+            .replay_links(filter, params, limit.get(), LINK_PAGE_BYTES)
+            .await?;
+        Ok(rows)
     }
 
     async fn prefix_link_page(
@@ -450,6 +497,7 @@ impl DerivedStore {
         limit: PageLimit,
     ) -> Result<Vec<ProjectedLink>, PortError> {
         let mut rows = Vec::new();
+        let mut bytes = LINK_PAGE_BYTES;
         if !prefix.is_empty() && after.is_none_or(|after| after.prefix == prefix) {
             let mut filter = String::from("WHERE space_id = ? AND dir_norm_prefix = ?");
             let mut params = vec![value(space), value(&prefix.to_owned())];
@@ -458,10 +506,11 @@ impl DerivedStore {
                 filter.push_str(" AND (src_dense_id, link_ord) > (?, ?)");
                 params.extend([value(&after.source), value(&after.ordinal)]);
             }
-            filter.push_str(" ORDER BY src_dense_id, link_ord LIMIT ?");
-            params.push(value(&limit.get()));
-            rows = self.select_current(filter, params).await?;
-            if rows.len() == usize::from(limit.get()) {
+            filter.push_str(" ORDER BY src_dense_id, link_ord");
+            (rows, bytes) = self
+                .replay_links(filter, params, limit.get(), bytes)
+                .await?;
+            if bytes == 0 || rows.len() == usize::from(limit.get()) {
                 return Ok(rows);
             }
         }
@@ -511,12 +560,10 @@ impl DerivedStore {
             };
             params.extend([value(&key), value(&after.source), value(&after.ordinal)]);
         }
-        filter.push_str(&format!(
-            " ORDER BY {directory}, src_dense_id, link_ord LIMIT ?"
-        ));
-        let remaining = usize::from(limit.get()) - rows.len();
-        params.push(value(&(remaining as u16)));
-        rows.extend(self.select_current::<ProjectedLink>(filter, params).await?);
+        filter.push_str(&format!(" ORDER BY {directory}, src_dense_id, link_ord"));
+        let remaining = limit.get() - rows.len() as u16;
+        let (children, _) = self.replay_links(filter, params, remaining, bytes).await?;
+        rows.extend(children);
         Ok(rows)
     }
 

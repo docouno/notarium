@@ -60,6 +60,14 @@ Header offsets never index `Y.Text`.
 
 ## YAML surgery
 
+Creating or editing a note checks two independent limits on structured
+frontmatter. The YAML source can occupy up to 1 MiB. The resulting tree can
+contain up to 8192 nodes, counting every key, scalar and collection, including
+the root mapping. For example, `items: [a, b]` has five nodes. Exceeding the
+node limit returns `BudgetExceeded` and leaves the note unchanged. Reading an
+existing revision preserves all fields. This limit does not apply to a
+`nota` block in the body.
+
 The scanner tracks actual tokens, comments, root shape and paired punctuation.
 Semantic YAML validation does not supply slicing offsets. Existing scalar edits
 replace only their value tokens; an explicitly replaced collection may change

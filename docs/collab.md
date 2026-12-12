@@ -122,7 +122,10 @@ under the active lease and published to live state before the durable ACK.
 Before the log append, the room checks that the projected Markdown fits
 the 64 MiB uncompressed blob limit, including pending fields and generated
 view IDs. The selected [note title](syntax.md#note-titles) must also fit
-64 KiB before the room accepts a peer edit.
+64 KiB before the room accepts a peer edit. The room validates the
+[resulting frontmatter](syntax.md#yaml-surgery) with pending field edits
+included. A reference in the first H1 can depend on the length of the
+document, so edits elsewhere can also require the room to recheck the title.
 Local edits update a conservative byte count. The room checks
 the exact projection when that count cannot establish that the update fits.
 An oversized update leaves the earlier accepted updates intact.

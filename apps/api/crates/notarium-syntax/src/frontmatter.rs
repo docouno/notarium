@@ -443,6 +443,30 @@ fn cst(source: &str) -> DomainResult<MappingCst> {
     })
 }
 
+/// Bound the decoded shape of newly authored metadata separately from
+/// the YAML byte limit. Historical reads still return the complete mapping.
+pub fn validate_field_budget(fields: Option<&BTreeMap<String, YamlValue>>) -> DomainResult<()> {
+    const MAX_FIELD_NODES: usize = 8192;
+
+    // The parser already bounds depth and source bytes. Include each key,
+    // scalar and collection, including the root mapping itself.
+    fn mapping_nodes(fields: &BTreeMap<String, YamlValue>) -> usize {
+        1 + fields.len() + fields.values().map(nodes).sum::<usize>()
+    }
+    fn nodes(value: &YamlValue) -> usize {
+        match value {
+            YamlValue::Mapping(fields) => mapping_nodes(fields),
+            YamlValue::Sequence(items) => 1 + items.iter().map(nodes).sum::<usize>(),
+            _ => 1,
+        }
+    }
+
+    if fields.is_some_and(|fields| mapping_nodes(fields) > MAX_FIELD_NODES) {
+        return Err(failure(ValidationReason::BudgetExceeded));
+    }
+    Ok(())
+}
+
 pub fn analyze(source: &str, expected: DocClass) -> DomainResult<HeaderAnalysis> {
     crate::unicode::validate_content(source)?;
     analyze_scanned(source, expected, Carrier::scan(source)?)
@@ -1013,6 +1037,10 @@ pub fn patch_frontmatter(
     let after = analyze(&changed, expected)?;
     if !after.writable || !after.carrier.body.is_empty() {
         return Err(failure(ValidationReason::FmNotWritable));
+    }
+    // Empty plans also probe the writability of a header before a repair.
+    if !edits.is_empty() {
+        validate_field_budget(after.fields.as_ref())?;
     }
     // Header edits keep their absolute byte and UTF-16 offsets. The already
     // validated body (including any encrypted payload) is untouched.

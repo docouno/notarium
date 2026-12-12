@@ -692,8 +692,10 @@ impl<'a> LinkStage<'a> {
                 .store
                 .link_page(&self.scope.space_id, address, after.as_ref(), page())
                 .await?;
-            let count = links.len();
-            after = links.last().map(LinkPosition::from);
+            let Some(last) = links.last() else {
+                return Ok(());
+            };
+            after = Some(LinkPosition::from(last));
             let mut previous = None;
             for old in links {
                 if self
@@ -742,9 +744,6 @@ impl<'a> LinkStage<'a> {
                     sink.push(vec![mutation]).await?;
                 }
             }
-            if count < usize::from(PAGE) {
-                return Ok(());
-            }
         }
     }
 
@@ -790,7 +789,7 @@ impl<'a> LinkStage<'a> {
                         page(),
                     )
                     .await?;
-                old_done = rows.len() < usize::from(PAGE);
+                old_done = rows.is_empty();
                 old_after = rows.last().map(LinkPosition::from);
                 old = rows.into();
             }

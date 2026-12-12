@@ -669,6 +669,66 @@ async fn replay_keeps_forward_link_receipt(
 }
 
 #[tokio::test]
+async fn sqlite_get_note_outline_limit() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_get_note_outline_limit(false).await;
+}
+
+#[tokio::test]
+async fn postgres_get_note_outline_limit() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_get_note_outline_limit(true).await;
+}
+
+async fn exercise_get_note_outline_limit(pg: bool) {
+    let fixture = RuntimeFixture::open_named(pg, "get_note_outline").await;
+    let space = fixture.personal_scope().await;
+    let note = append_note(&fixture, &space, 1).await;
+    let account = &fixture.human;
+    let prefix = format!("{}## Last included\n", "#\n".repeat(1023));
+    for (key, suffix) in [(2, ""), (4, "# Beyond the outline\nTrailing prose.\n")] {
+        let body = format!("{prefix}{suffix}");
+        call(
+            &fixture,
+            account,
+            key,
+            "edit_note",
+            json!({"ref": note, "operation": "replace", "content": body}),
+        )
+        .await
+        .unwrap();
+        let result = call(&fixture, account, key + 1, "get_note", json!({"ref": note}))
+            .await
+            .unwrap();
+        let payload = result.structured_content;
+        assert_eq!(payload["content"], body);
+        let outline = payload["outline"].as_array().unwrap();
+        assert_eq!(outline.len(), 1024);
+        assert_eq!(outline[0], json!({"level": 1, "title": ""}));
+        assert_eq!(outline[1023], json!({"level": 2, "title": "Last included"}));
+        if suffix.is_empty() {
+            assert!(payload.get("outlineTruncated").is_none());
+        } else {
+            assert_eq!(payload["outlineTruncated"], true);
+            assert!(result.content[0].text.contains("Trailing prose."));
+        }
+    }
+    let concise = call(
+        &fixture,
+        account,
+        6,
+        "get_note",
+        json!({"ref": note, "responseFormat": "concise"}),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert!(concise.get("outline").is_none());
+    assert!(concise.get("outlineTruncated").is_none());
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn sqlite_session_relative_folder_mutations_target_the_listed_folder() {
     let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_session_relative_folder_mutations_target_the_listed_folder(false).await;

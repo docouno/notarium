@@ -299,6 +299,7 @@ impl EditInput {
         let old_header = &original[..carrier.body.start()];
         let new_header = &changed[..after.body.start()];
         let header = frontmatter::analyze_edit(old_header, new_header, class, false)?;
+        frontmatter::validate_field_budget(header.fields.as_ref())?;
         // A leading LF can change a closing CR into CRLF. Unless the
         // room projects that separator itself, it needs a writable base
         // and a writable result even when the YAML fields are unchanged.
@@ -1005,6 +1006,22 @@ mod tests {
             ])
         );
         assert!(!fields.contains_key("old"));
+    }
+
+    #[test]
+    fn proposal_field_budget_checks_a_new_raw_header() {
+        let route = note_route();
+        let body = format!("---\nitems: [{}]\n---\nBody", "a,".repeat(8190));
+        let input: EditInput = decode(json!({
+            "ref": route.note, "operation": "replace", "content": body,
+        }))
+        .unwrap();
+        input.validate().unwrap();
+        assert!(matches!(
+            input.plan("Draft", DocClass::UserDoc, &route, &BTreeMap::new()),
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ));
     }
 
     #[test]

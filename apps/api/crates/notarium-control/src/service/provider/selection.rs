@@ -260,19 +260,13 @@ impl SearchDefaultWitness {
         if !changed {
             return Ok(None);
         }
-        let row = super::super::spaces::admission(tx, &self.space.id, true).await?;
-        let revision = super::super::authority::next(row.revision)?;
-        execute!(
-            tx,
-            "UPDATE space_admission SET revision=$1 WHERE space_id=$2",
-            "UPDATE v1_control.space_admission SET revision=$1 WHERE space_id=$2";
-            revision,
-            self.space.id.as_str()
-        )?;
-        Ok(Some((
-            RevocationSelector::SearchEmbeddingDefault(self.space.id),
-            revision,
-        )))
+        let revision = super::super::spaces::invalidate_active_space(tx, &self.space.id).await?;
+        Ok(revision.map(|revision| {
+            (
+                RevocationSelector::SearchEmbeddingDefault(self.space.id),
+                revision,
+            )
+        }))
     }
 
     /// A disabled owner cannot introduce their resource into a new Space.

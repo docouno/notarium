@@ -15,6 +15,7 @@ use notarium_syntax::{frontmatter, markdown, nota};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
+const MAX_OUTLINE_HEADINGS: usize = 1024;
 const MAX_VIEW_ROWS: usize = 50;
 const MAX_VIEW_QUERIES: usize = 50;
 const MAX_LINK_NODES: usize = 128;
@@ -166,10 +167,14 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
         }
         display_body.push_str(&carrier[offset..header.carrier.body.end()]);
         if let Some(head) = head {
+            if markdown.headings.len() > MAX_OUTLINE_HEADINGS {
+                payload["outlineTruncated"] = Value::Bool(true);
+            }
             payload["outline"] = Value::Array(
                 markdown
                     .headings
                     .into_iter()
+                    .take(MAX_OUTLINE_HEADINGS)
                     .map(|heading| {
                         json!({
                             "level": heading.level, "title": heading.title,

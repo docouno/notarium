@@ -92,6 +92,28 @@ pub(super) async fn admission(
     };
     row.ok_or(DomainError::ResourceNotFound.into())
 }
+
+/// A lifecycle transition already invalidates every space-scoped observation.
+/// Its pending receipt must still match the reserved revision on recovery.
+pub(super) async fn invalidate_active_space(
+    tx: &mut Transaction,
+    space: &SpaceId,
+) -> Result<Option<i64>, PortError> {
+    let current = admission(tx, space, true).await?;
+    if current.state != "active" {
+        return Ok(None);
+    }
+    let revision = next(current.revision)?;
+    execute!(
+        tx,
+        "UPDATE space_admission SET revision=$1 WHERE space_id=$2",
+        "UPDATE v1_control.space_admission SET revision=$1 WHERE space_id=$2";
+        revision,
+        space.as_str()
+    )?;
+    Ok(Some(revision))
+}
+
 pub(super) async fn require_owner_read(
     tx: &mut Transaction,
     auth: &EngineAuthContext,

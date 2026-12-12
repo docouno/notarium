@@ -198,6 +198,9 @@ During a cold build, note and alias pages have byte budgets in addition to
 row limits. A single oversized record can advance the cursor. The projector
 stages each card before preparing the next one and flushes link keys by
 size. Checkpoint construction also reads note pages by size.
+During replay and purge recovery, the projector measures link rows before
+reading their targets. A page can hold 16 MiB or one larger row. The next
+page starts after the last returned link, even when the page is short.
 
 A folder move updates matching path references and keeps the unqualified
 title candidates. For a subtree moving between active ancestors, the projector

@@ -419,7 +419,9 @@ impl TwinDoc {
         let frame = update::inspect_peer(bytes, carrier.fm_writable)?;
         let input_bytes = bytes.len();
         let reserved = self.client_ids();
-        let local = (!force_structural)
+        // An older oversized header needs a field correction. In that case
+        // even a prose edit must validate the current pending overrides.
+        let local = (!force_structural && carrier.base_fields_fit)
             .then(|| self.local_edit(&frame, &reserved))
             .flatten();
         let mut evidence = local

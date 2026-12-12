@@ -707,6 +707,9 @@ async fn exercise_shared_consumer(
         1
     );
     let other_scope_before = scope_revision(service, &other_ctx, &ContextScope::Personal).await;
+    // The consumer's pending activation owns its revision until recovery.
+    let (management, activation) =
+        Box::pin(fixture.interrupt_personal_activation(service, &other_ctx)).await;
     service
         .delete_context_set(
             ctx.clone(),
@@ -718,6 +721,9 @@ async fn exercise_shared_consumer(
                 },
             },
         )
+        .await
+        .unwrap();
+    Box::pin(service.change_space_lifecycle(management, activation))
         .await
         .unwrap();
     assert!(

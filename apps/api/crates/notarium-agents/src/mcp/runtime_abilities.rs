@@ -2,6 +2,7 @@
 //! while preserving canonical provenance and egress fences through dispatch.
 use std::collections::{BTreeMap, BTreeSet};
 
+use notarium_control::service::provider::MAX_COMPLETION_WIRE_BYTES;
 use notarium_core::{
     DomainError,
     auth::{PrincipalKind, SpaceLifecycle},
@@ -389,12 +390,20 @@ impl<'a> Reader<'a> {
         omit_hidden_skills: bool,
     ) -> Result<RuntimeAbilities, PortError> {
         let mut result = RuntimeAbilities::default();
+        let mut remaining = MAX_COMPLETION_WIRE_BYTES;
         let mut secondary = BTreeMap::<SpaceId, ProviderSelection>::new();
         for (index, summary) in std::iter::once(role).chain(skills).enumerate() {
             let omit_hidden = omit_hidden_skills && index > 0;
             let loaded = self.load_one(&summary, &mut secondary, omit_hidden).await;
             match loaded {
-                Ok(Some(part)) => result.parts.push(part),
+                Ok(Some(part)) => {
+                    // Escaping and framing can only add bytes. Stop before
+                    // loading more documents once even the raw parts cannot fit.
+                    remaining = remaining
+                        .checked_sub(part.text().len())
+                        .ok_or_else(|| invalid(ValidationReason::TokenBudgetExceeded))?;
+                    result.parts.push(part);
+                }
                 Ok(None) => (),
                 Err(error) if omit_hidden && corpus::hidden(&error) => (),
                 Err(error) => return Err(error),

@@ -992,6 +992,55 @@ impl Fixture {
             .await?,
         ))
     }
+    /// Leave the catalog committed and the admission awaiting its receipt.
+    #[allow(
+        dead_code,
+        reason = "only context and provider tests interrupt activation"
+    )]
+    pub async fn interrupt_personal_activation(
+        &mut self,
+        service: &ControlService,
+        account: &AccountContext,
+    ) -> (SpaceContext, SpaceLifecycleChange) {
+        let personal = service
+            .list_spaces(account.clone(), ControlPageRequest::new(10, None).unwrap())
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|item| item.space.kind == SpaceKind::Personal)
+            .unwrap();
+        let ctx = SpaceContext::new(account.auth().clone(), personal.history, budget()).unwrap();
+        let id = personal.space.id.as_str();
+        let sql = "SELECT revision FROM space_admission WHERE space_id=$1";
+        let revision: i64 = match &mut self.observer {
+            Observer::Sqlite(c) => sqlx::query_scalar(sql).bind(id).fetch_one(c).await.unwrap(),
+            Observer::Postgres(c) => sqlx::query_scalar(sql).bind(id).fetch_one(c).await.unwrap(),
+        };
+        let request = SpaceLifecycleChange {
+            command: CommandKey::from_bytes([254; 16]),
+            lifecycle: SpaceLifecycle::Active,
+            expected: ControlRevision::new(revision as u64).unwrap(),
+        };
+        self.catalog
+            .fail_after_lifecycle
+            .store(true, Ordering::SeqCst);
+        let result = service
+            .change_space_lifecycle(ctx.clone(), request.clone())
+            .await;
+        self.catalog
+            .fail_after_lifecycle
+            .store(false, Ordering::SeqCst);
+        assert!(result.is_err());
+        assert_eq!(
+            self.observer
+                .count("SELECT COUNT(*) FROM space_admission WHERE state='closing'")
+                .await,
+            1
+        );
+        (ctx, request)
+    }
+
     pub async fn close(mut self) {
         self.store.close().await;
         self.observer.close().await;

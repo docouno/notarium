@@ -672,16 +672,17 @@ fn unified_preview_from_plan(
         true
     };
 
-    // Retry a full display with smaller windows if any hunk runs out of space.
+    // Try all hunks together before clipping any context or changed bytes.
     // Count each region only once: a large untouched line may span the document.
     let mut measurements = Vec::new();
-    let mut limit = LARGE_REGION_THRESHOLD;
+    let mut limit = PREVIEW_CAP_BYTES;
     loop {
+        let full = limit == PREVIEW_CAP_BYTES;
         let mut output = String::from("--- current\n+++ proposed\n");
         let mut truncated = false;
         let mut line_delta: isize = 0;
         let mut complete = 0;
-        let context_limit = MAX_CONTEXT_LINE_BYTES.min(limit / 8);
+        let context_limit = (!full).then_some(MAX_CONTEXT_LINE_BYTES.min(limit / 8));
         'hunks: for (index, hunk) in hunks.iter().enumerate() {
             let region_start = if hunk.edit_start < total_lines {
                 saved_lines[&hunk.edit_start].0
@@ -745,10 +746,16 @@ fn unified_preview_from_plan(
                 measurements.push((new_bytes, new_region_lines, last_byte));
             }
             let (new_bytes, new_region_lines, last_byte) = measurements[index];
-            let (radius, per_splice) = if limit == LARGE_REGION_THRESHOLD
-                && old_region.len().max(new_bytes) <= LARGE_REGION_THRESHOLD
+            // The complete diff needs at least the raw bytes of both sides.
+            // Reject an oversized region before copying it into the snippet.
+            if full && old_region.len() + new_bytes > PREVIEW_CAP_BYTES - output.len() {
+                break 'hunks;
+            }
+            let (radius, per_splice) = if full
+                || (limit == LARGE_REGION_THRESHOLD
+                    && old_region.len().max(new_bytes) <= LARGE_REGION_THRESHOLD)
             {
-                (LARGE_REGION_THRESHOLD, PREVIEW_CAP_BYTES)
+                (limit, PREVIEW_CAP_BYTES)
             } else {
                 (INLINE_WINDOW_BYTES.min(limit / 4), limit)
             };
@@ -769,7 +776,7 @@ fn unified_preview_from_plan(
                     &mut output,
                     ' ',
                     &before[ls..le],
-                    Some(context_limit),
+                    context_limit,
                     &mut truncated,
                 ) {
                     break 'hunks;
@@ -807,7 +814,11 @@ fn unified_preview_from_plan(
                         } else {
                             active_edits[edit.replacement].2
                         };
-                        truncated |= append_splice(&mut snippet, text, per_splice);
+                        if full {
+                            snippet.push_str(text);
+                        } else {
+                            truncated |= append_splice(&mut snippet, text, per_splice);
+                        }
                         cursor = edit.end;
                     }
                     snippet.push_str(&before[last.end..win_end]);
@@ -850,7 +861,7 @@ fn unified_preview_from_plan(
                     &mut output,
                     ' ',
                     &before[ls..le],
-                    Some(context_limit),
+                    context_limit,
                     &mut truncated,
                 ) {
                     break 'hunks;
@@ -865,7 +876,7 @@ fn unified_preview_from_plan(
                 truncated,
             });
         }
-        limit /= 2;
+        limit = (limit / 2).min(LARGE_REGION_THRESHOLD);
     }
 }
 
@@ -901,6 +912,70 @@ fn preview_replace(before: &str, after: &str) -> UnifiedPreview {
 
 #[cfg(test)]
 #[test]
+fn preview_full_new_fields_share_one_header_insertion() {
+    let route = preview_note_route();
+    let before = "Draft\n";
+    let input: EditInput = decode(json!({
+        "ref": route.note,
+        "fields": { "a": "A".repeat(5000), "b": "release", "c": "C".repeat(5000) },
+    }))
+    .unwrap();
+    input.validate().unwrap();
+    let plan = input
+        .plan(before, DocClass::UserDoc, &route, &BTreeMap::new())
+        .unwrap();
+    let after = notarium_syntax::patch::apply(before, &plan).unwrap();
+    let preview = unified_preview_from_plan(before, &plan).unwrap();
+    assert!(preview.diff.contains("\n+\"b\": \"release\"\n"));
+    assert!(!preview.truncated);
+    let added = preview
+        .diff
+        .lines()
+        .skip(2)
+        .filter_map(|line| line.strip_prefix('+'));
+    assert!(added.eq(after.strip_suffix(before).unwrap().lines()));
+}
+
+#[cfg(test)]
+#[test]
+fn preview_full_replacement_keeps_the_middle_change() {
+    let gap = "x".repeat(4500);
+    let before = format!("A\n{gap}\nOLD\n{gap}\nEND\n");
+    let after = format!("B\n{gap}\nNEW\n{gap}\nFIN\n");
+    let preview = preview_replace(&before, &after);
+    assert!(preview.diff.contains("\n-OLD\n"));
+    assert!(preview.diff.contains("\n+NEW\n"));
+    assert!(!preview.truncated);
+    assert_eq!(
+        preview.diff,
+        format!(
+            "--- current\n+++ proposed\n@@ -1,5 +1,5 @@\n-A\n-{gap}\n-OLD\n-{gap}\n-END\n\
+             +B\n+{gap}\n+NEW\n+{gap}\n+FIN\n"
+        )
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn preview_full_context_at_the_display_limit() {
+    let header = "--- current\n+++ proposed\n@@ -1,2 +1,2 @@\n ";
+    let changes = "\n-OLD\n+NEW\n";
+    let width = 20 * 1024 - header.len() - changes.len();
+    let render =
+        |prefix: &str| preview_replace(&format!("{prefix}\nOLD\n"), &format!("{prefix}\nNEW\n"));
+    let prefix = "x".repeat(width);
+    let exact = render(&prefix);
+    assert!(!exact.truncated);
+    assert_eq!(exact.diff, format!("{header}{prefix}{changes}"));
+
+    let over = render(&format!("{prefix}x"));
+    assert!(over.truncated);
+    assert!(over.diff.len() <= 20 * 1024);
+    assert!(over.diff.ends_with(changes));
+}
+
+#[cfg(test)]
+#[test]
 fn preview_distinguishes_bare_cr_from_lf() {
     let marker = "\\ Bare CR\n";
     for prefix in [String::new(), "x".repeat(9000)] {
@@ -932,7 +1007,7 @@ fn preview_distinguishes_bare_cr_from_lf() {
 #[cfg(test)]
 #[test]
 fn preview_shows_both_ends_of_a_large_splice() {
-    for gap in ["x".repeat(9000), "界".repeat(30_000), "\r".repeat(9000)] {
+    for gap in ["x".repeat(12_000), "界".repeat(30_000), "\r".repeat(9000)] {
         let rendered = preview_replace(&format!("a\r{gap}OLD\n"), &format!("a\n{gap}NEW\n"));
         assert!(rendered.truncated);
         assert!(rendered.diff.len() <= 20 * 1024);
@@ -945,7 +1020,7 @@ fn preview_shows_both_ends_of_a_large_splice() {
 #[cfg(test)]
 #[test]
 fn preview_large_body_replacement_shows_the_changed_text() {
-    let prefix = "x".repeat(9000);
+    let prefix = "x".repeat(12_000);
     let tail = preview_replace(&format!("{prefix}OLD\n"), &format!("{prefix}NEW\n"));
     assert!(tail.diff.contains("OLD\n+..."));
     assert!(tail.diff.ends_with("NEW\n"));
@@ -978,7 +1053,7 @@ fn preview_large_body_replacement_shows_the_changed_text() {
 #[test]
 fn preview_large_body_replacement_with_new_frontmatter_matches_the_plan() {
     let route = preview_note_route();
-    let before = format!("OLD\n{}", "x".repeat(9000));
+    let before = format!("OLD\n{}", "x".repeat(24_000));
     let input: EditInput = decode(json!({
         "ref": route.note, "fields": { "status": "done" },
         "operation": "replace", "content": "short",
@@ -1056,7 +1131,7 @@ fn preview_grouped_changes_keep_each_splice_when_clipped() {
 fn preview_large_windows_compose_nearby_edits_and_keep_utf8_context() {
     use notarium_core::{patch::CarrierEditOrigin, span::ByteSpan};
 
-    let before = format!("OLD_A🎯OLD_B{}OLD_COLD_D\r\n", "界".repeat(3000));
+    let before = format!("OLD_A🎯OLD_B{}OLD_COLD_D\r\n", "界".repeat(4000));
     let edits = [
         ("OLD_A", "first"),
         ("OLD_B", "second"),
@@ -1154,8 +1229,8 @@ fn preview_keeps_changed_lines_and_final_newline_semantics() {
 
     // A real EOF is significant even when the start of the line is elided.
     for (old, new, marker_after) in [("OLD", "OLD\n", '-'), ("OLD\n", "OLD", '+')] {
-        let source = format!("{}{old}", "x".repeat(9000));
-        let plan = plan_for(&source, vec![(9000, source.len(), new)]);
+        let source = format!("{}{old}", "x".repeat(12_000));
+        let plan = plan_for(&source, vec![(12_000, source.len(), new)]);
         let preview = unified_preview_from_plan(&source, &plan).unwrap();
         assert!(preview.truncated);
         let previous = preview

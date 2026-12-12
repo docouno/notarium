@@ -397,6 +397,7 @@ fn analyze_carrier_metadata(
             .collect();
         (header.fields, diags, md.headings)
     };
+    notarium_syntax::frontmatter::validate_field_budget(raw_fields.as_ref())?;
     // Encrypted carriers have no parsed fields or headings and use their slug.
     let title = notarium_syntax::markdown::note_title(raw_fields.as_ref(), &headings)?
         .unwrap_or(slug)

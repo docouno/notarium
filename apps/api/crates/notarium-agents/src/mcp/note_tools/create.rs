@@ -1269,6 +1269,21 @@ mod tests {
     }
 
     #[test]
+    fn proposal_field_budget_includes_the_generated_title() {
+        let check = |count| {
+            let body = format!("---\nitems: [{}]\n---\n# Short", "a,".repeat(count));
+            let args = json!({ "project": "team/docs", "body": body });
+            proposal::validate_create_input(crate::mcp::ToolName::CreateNote, &args)
+        };
+        assert!(!check(8187).unwrap());
+        assert!(matches!(
+            check(8188),
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ));
+    }
+
+    #[test]
     fn proposal_title_limit_checks_the_generated_create_title() {
         use crate::mcp::ToolName;
 
