@@ -558,6 +558,7 @@ fn view_error_status(error: &PortError) -> Option<&'static str> {
         | ValidationReason::ProtectedField
         | ValidationReason::InvalidPathComponent
         | ValidationReason::FilenameTooLong
+        | ValidationReason::TitleTooLong
         | ValidationReason::DisallowedCodePoint
         | ValidationReason::ForbiddenKey
         | ValidationReason::InvalidYaml

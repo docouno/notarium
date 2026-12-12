@@ -233,10 +233,6 @@ fn ceil_preview_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
-fn count_lines(text: &str) -> usize {
-    notarium_syntax::lines::with_endings_spans(text).count()
-}
-
 /// Render a multi-hunk unified diff directly from `ByteSpan` edits without
 /// cloning the full target document or building an `O(lines)` index. Bounds
 /// unchanged context lines and huge single-line edits so changed bytes remain
@@ -253,7 +249,7 @@ fn unified_preview_from_plan(
     const MAX_CONTEXT_LINE_BYTES: usize = 512;
     const LARGE_REGION_THRESHOLD: usize = 8 * 1024;
     const INLINE_WINDOW_BYTES: usize = 128;
-    const MAX_SPLICE_BYTES: usize = 4096;
+    const MIN_SPLICE_BYTES: usize = 32;
     const NO_NEWLINE_MARKER: &str = "\n\\ No newline at end of file\n";
     const BARE_CR_MARKER: &str = "\n\\ Bare CR\n";
 
@@ -285,10 +281,10 @@ fn unified_preview_from_plan(
             .count()
     }
 
-    fn append_splice(snippet: &mut String, text: &str, budget: usize) {
+    fn append_splice(snippet: &mut String, text: &str, budget: usize) -> bool {
         if text.len() <= budget && display_size(text) <= budget {
             snippet.push_str(text);
-            return;
+            return false;
         }
         // A single replacement may change both ends of a long passage.
         let head = edge_bytes(text.bytes(), budget / 2);
@@ -296,6 +292,7 @@ fn unified_preview_from_plan(
         snippet.push_str(&text[..floor_preview_boundary(text, head)]);
         snippet.push_str("...");
         snippet.push_str(&text[ceil_preview_boundary(text, text.len() - tail)..]);
+        true
     }
 
     let active_edits: Vec<(usize, usize, &str)> = plan
@@ -624,10 +621,6 @@ fn unified_preview_from_plan(
         }
     }
 
-    let mut output = String::from("--- current\n+++ proposed\n");
-    let mut truncated = false;
-    let mut line_delta: isize = 0;
-
     let push_raw = |out: &mut String, piece: &str, truncated: &mut bool| -> bool {
         if out.len().saturating_add(piece.len()) <= PREVIEW_CAP_BYTES {
             out.push_str(piece);
@@ -679,149 +672,86 @@ fn unified_preview_from_plan(
         true
     };
 
-    'hunks: for hunk in hunks {
-        let region_start = if hunk.edit_start < total_lines {
-            saved_lines[&hunk.edit_start].0
-        } else {
-            before.len()
-        };
-        let region_end = if hunk.edit_end == hunk.edit_start {
-            region_start
-        } else {
-            saved_lines[&(hunk.edit_end - 1)].1
-        };
-        let old_region = &before[region_start..region_end];
-        let old_region_lines = hunk.edit_end - hunk.edit_start;
-        let pre_count = hunk.edit_start - hunk.ctx_start;
-        let post_count = hunk.ctx_end - hunk.edit_end;
-
-        let estimated_new_bytes = {
-            let mut size = old_region.len();
-            for &edit_idx in &hunk.edits {
-                let edit = &mapped[edit_idx];
-                let repl = active_edits[edit.replacement].2;
-                size = size
-                    .saturating_sub(edit.end - edit.start)
-                    .saturating_add(repl.len());
-            }
-            size
-        };
-
-        let full_region = if old_region.len() <= LARGE_REGION_THRESHOLD
-            && estimated_new_bytes <= LARGE_REGION_THRESHOLD
-        {
-            let mut new_region = String::with_capacity(estimated_new_bytes);
-            let mut cursor = region_start;
-            for &edit_idx in &hunk.edits {
-                let edit = &mapped[edit_idx];
-                let repl = active_edits[edit.replacement].2;
-                new_region.push_str(&before[cursor..edit.start]);
-                new_region.push_str(repl);
-                cursor = edit.end;
-            }
-            new_region.push_str(&before[cursor..region_end]);
-            (display_size(old_region) + display_size(&new_region) <= 2 * LARGE_REGION_THRESHOLD)
-                .then_some(new_region)
-        } else {
-            None
-        };
-        if let Some(new_region) = full_region {
-            let new_region_lines = count_lines(&new_region);
-            let old_count = pre_count + old_region_lines + post_count;
-            let new_count = pre_count + new_region_lines + post_count;
-            let old_line = hunk.ctx_start + usize::from(old_count > 0);
-            let new_base = (hunk.ctx_start as isize + line_delta).max(0) as usize;
-            let new_line = new_base + usize::from(new_count > 0);
-            line_delta += new_region_lines as isize - old_region_lines as isize;
-
-            let header = format!("@@ -{old_line},{old_count} +{new_line},{new_count} @@\n");
-            if !push_raw(&mut output, &header, &mut truncated) {
-                break 'hunks;
-            }
-            for idx in hunk.ctx_start..hunk.edit_start {
-                let (ls, le) = saved_lines[&idx];
-                if !push_diff_line(
-                    &mut output,
-                    ' ',
-                    &before[ls..le],
-                    Some(MAX_CONTEXT_LINE_BYTES),
-                    &mut truncated,
-                ) {
-                    break 'hunks;
-                }
-            }
-            for (ls, le) in notarium_syntax::lines::with_endings_spans(old_region) {
-                if !push_diff_line(&mut output, '-', &old_region[ls..le], None, &mut truncated) {
-                    break 'hunks;
-                }
-            }
-            for (ls, le) in notarium_syntax::lines::with_endings_spans(&new_region) {
-                if !push_diff_line(&mut output, '+', &new_region[ls..le], None, &mut truncated) {
-                    break 'hunks;
-                }
-            }
-            for idx in hunk.edit_end..hunk.ctx_end {
-                let (ls, le) = saved_lines[&idx];
-                if !push_diff_line(
-                    &mut output,
-                    ' ',
-                    &before[ls..le],
-                    Some(MAX_CONTEXT_LINE_BYTES),
-                    &mut truncated,
-                ) {
-                    break 'hunks;
-                }
-            }
-        } else {
-            // Large edited region (for example, a long single line with a localized
-            // replacement): window directly around each edited ByteSpan without
-            // allocating a full copy of the untouched prefix/suffix.
-            truncated = true;
-            let mut new_breaks = 0usize;
-            let mut cursor = region_start;
-            let mut prev_was_cr = false;
-            let mut last_byte: Option<u8> = None;
-            let mut non_empty = false;
-            let mut feed_piece = |piece: &str| {
-                if piece.is_empty() {
-                    return;
-                }
-                non_empty = true;
-                for &b in piece.as_bytes() {
-                    match b {
-                        b'\n' => {
-                            if !prev_was_cr {
-                                new_breaks += 1;
-                            }
-                            prev_was_cr = false;
-                        }
-                        b'\r' => {
-                            new_breaks += 1;
-                            prev_was_cr = true;
-                        }
-                        _ => {
-                            prev_was_cr = false;
-                        }
-                    }
-                    last_byte = Some(b);
-                }
-            };
-            for &edit_idx in &hunk.edits {
-                let edit = &mapped[edit_idx];
-                let repl = active_edits[edit.replacement].2;
-                feed_piece(&before[cursor..edit.start]);
-                feed_piece(repl);
-                cursor = edit.end;
-            }
-            feed_piece(&before[cursor..region_end]);
-            let new_region_lines = if !non_empty {
-                0
-            } else if matches!(last_byte, Some(b'\n' | b'\r')) {
-                new_breaks
+    // Retry a full display with smaller windows if any hunk runs out of space.
+    // Count each region only once: a large untouched line may span the document.
+    let mut measurements = Vec::new();
+    let mut limit = LARGE_REGION_THRESHOLD;
+    loop {
+        let mut output = String::from("--- current\n+++ proposed\n");
+        let mut truncated = false;
+        let mut line_delta: isize = 0;
+        let mut complete = 0;
+        let context_limit = MAX_CONTEXT_LINE_BYTES.min(limit / 8);
+        'hunks: for (index, hunk) in hunks.iter().enumerate() {
+            let region_start = if hunk.edit_start < total_lines {
+                saved_lines[&hunk.edit_start].0
             } else {
-                new_breaks + 1
+                before.len()
             };
-
+            let region_end = if hunk.edit_end == hunk.edit_start {
+                region_start
+            } else {
+                saved_lines[&(hunk.edit_end - 1)].1
+            };
+            let old_region = &before[region_start..region_end];
+            let old_region_lines = hunk.edit_end - hunk.edit_start;
+            let pre_count = hunk.edit_start - hunk.ctx_start;
+            let post_count = hunk.ctx_end - hunk.edit_end;
+            if index == measurements.len() {
+                let mut new_breaks = 0usize;
+                let mut cursor = region_start;
+                let mut prev_was_cr = false;
+                let mut last_byte: Option<u8> = None;
+                let mut new_bytes = 0;
+                let mut feed_piece = |piece: &str| {
+                    if piece.is_empty() {
+                        return;
+                    }
+                    new_bytes += piece.len();
+                    for &b in piece.as_bytes() {
+                        match b {
+                            b'\n' => {
+                                if !prev_was_cr {
+                                    new_breaks += 1;
+                                }
+                                prev_was_cr = false;
+                            }
+                            b'\r' => {
+                                new_breaks += 1;
+                                prev_was_cr = true;
+                            }
+                            _ => {
+                                prev_was_cr = false;
+                            }
+                        }
+                        last_byte = Some(b);
+                    }
+                };
+                for &edit_idx in &hunk.edits {
+                    let edit = &mapped[edit_idx];
+                    let repl = active_edits[edit.replacement].2;
+                    feed_piece(&before[cursor..edit.start]);
+                    feed_piece(repl);
+                    cursor = edit.end;
+                }
+                feed_piece(&before[cursor..region_end]);
+                let new_region_lines = if new_bytes == 0 {
+                    0
+                } else if matches!(last_byte, Some(b'\n' | b'\r')) {
+                    new_breaks
+                } else {
+                    new_breaks + 1
+                };
+                measurements.push((new_bytes, new_region_lines, last_byte));
+            }
+            let (new_bytes, new_region_lines, last_byte) = measurements[index];
+            let (radius, per_splice) = if limit == LARGE_REGION_THRESHOLD
+                && old_region.len().max(new_bytes) <= LARGE_REGION_THRESHOLD
+            {
+                (LARGE_REGION_THRESHOLD, PREVIEW_CAP_BYTES)
+            } else {
+                (INLINE_WINDOW_BYTES.min(limit / 4), limit)
+            };
             let old_count = pre_count + old_region_lines + post_count;
             let new_count = pre_count + new_region_lines + post_count;
             let old_line = hunk.ctx_start + usize::from(old_count > 0);
@@ -839,7 +769,7 @@ fn unified_preview_from_plan(
                     &mut output,
                     ' ',
                     &before[ls..le],
-                    Some(MAX_CONTEXT_LINE_BYTES),
+                    Some(context_limit),
                     &mut truncated,
                 ) {
                     break 'hunks;
@@ -848,28 +778,26 @@ fn unified_preview_from_plan(
             // Combine overlapping context windows. Each side must include all edits
             // in the window, or a neighbor's deleted text can appear as an addition.
             let mut snippet = String::new();
-            for group in hunk.edits.chunk_by(|&left, &right| {
-                mapped[right].start - mapped[left].end <= 2 * INLINE_WINDOW_BYTES
-            }) {
+            for group in hunk
+                .edits
+                .chunk_by(|&left, &right| mapped[right].start - mapped[left].end <= 2 * radius)
+            {
                 let first = &mapped[group[0]];
                 let last = &mapped[group[group.len() - 1]];
-                let win_start =
-                    ceil_preview_boundary(before, first.start.saturating_sub(INLINE_WINDOW_BYTES))
-                        .max(region_start);
-                let win_end = floor_preview_boundary(
-                    before,
-                    last.end.saturating_add(INLINE_WINDOW_BYTES).min(region_end),
-                );
+                let win_start = ceil_preview_boundary(before, first.start.saturating_sub(radius))
+                    .max(region_start);
+                let win_end =
+                    floor_preview_boundary(before, last.end.saturating_add(radius).min(region_end));
                 for marker in ['-', '+'] {
                     snippet.clear();
                     if win_start > region_start {
+                        truncated = true;
                         snippet.push_str("...");
                     }
                     let mut cursor = win_start;
                     for &edit_idx in group {
-                        // A chain of nearby edits can span the whole document.
-                        if snippet.len() >= LARGE_REGION_THRESHOLD {
-                            snippet.push_str("...");
+                        // An oversized fragment already forces a retry at the output cap.
+                        if snippet.len() >= PREVIEW_CAP_BYTES {
                             break;
                         }
                         let edit = &mapped[edit_idx];
@@ -879,12 +807,12 @@ fn unified_preview_from_plan(
                         } else {
                             active_edits[edit.replacement].2
                         };
-                        let room = LARGE_REGION_THRESHOLD.saturating_sub(snippet.len());
-                        append_splice(&mut snippet, text, room.min(MAX_SPLICE_BYTES));
+                        truncated |= append_splice(&mut snippet, text, per_splice);
                         cursor = edit.end;
                     }
                     snippet.push_str(&before[last.end..win_end]);
                     if win_end < region_end {
+                        truncated = true;
                         snippet.push_str("...");
                     }
                     if snippet.is_empty() {
@@ -922,20 +850,23 @@ fn unified_preview_from_plan(
                     &mut output,
                     ' ',
                     &before[ls..le],
-                    Some(MAX_CONTEXT_LINE_BYTES),
+                    Some(context_limit),
                     &mut truncated,
                 ) {
                     break 'hunks;
                 }
             }
+            complete += 1;
         }
+        if complete == hunks.len() || limit <= MIN_SPLICE_BYTES {
+            debug_assert!(output.len() <= PREVIEW_CAP_BYTES);
+            return Some(UnifiedPreview {
+                diff: output,
+                truncated,
+            });
+        }
+        limit /= 2;
     }
-
-    debug_assert!(output.len() <= PREVIEW_CAP_BYTES);
-    Some(UnifiedPreview {
-        diff: output,
-        truncated,
-    })
 }
 
 #[cfg(test)]
@@ -1067,6 +998,57 @@ fn preview_large_body_replacement_with_new_frontmatter_matches_the_plan() {
         .skip(2)
         .filter_map(|line| line.strip_prefix('+'));
     assert!(added.eq(after.lines()), "{}", preview.diff);
+}
+
+#[cfg(test)]
+fn preview_field_and_body_changes(width: usize, gap: &str) -> UnifiedPreview {
+    let route = preview_note_route();
+    let a = "A".repeat(width);
+    let b = "B".repeat(width);
+    let c = "C".repeat(width);
+    let d = "D".repeat(width);
+    let before = format!("---\na: {a}\nb: {b}\n---\n{gap}OLD\n");
+    let after = format!("---\na: {c}\nb: {d}\n---\n{gap}NEW\n");
+    let input: EditInput = decode(json!({
+        "ref": route.note, "fields": { "a": c, "b": d },
+        "operation": "replace", "content": format!("{gap}NEW\n"),
+    }))
+    .unwrap();
+    input.validate().unwrap();
+    let plan = input
+        .plan(&before, DocClass::UserDoc, &route, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(
+        notarium_syntax::patch::apply(&before, &plan).unwrap(),
+        after
+    );
+    unified_preview_from_plan(&before, &plan).unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn preview_grouped_changes_use_the_available_budget() {
+    let result = preview_field_and_body_changes(4110, "");
+    assert!(!result.truncated);
+    assert_eq!(result.diff.len(), 16_526);
+    assert!(result.diff.contains("\n----\n-OLD\n+a: "));
+    assert!(result.diff.ends_with("\n+---\n+NEW\n"));
+}
+
+#[cfg(test)]
+#[test]
+fn preview_grouped_changes_keep_each_splice_when_clipped() {
+    // Same window, separate windows on one long line, and separate hunks.
+    for gap in [String::new(), "界".repeat(9000), "context\r\n".repeat(10)] {
+        let result = preview_field_and_body_changes(16_384, &gap);
+        assert!(result.truncated);
+        assert!(result.diff.len() <= 20 * 1024);
+        for ch in ['A', 'B', 'C', 'D'] {
+            assert!(result.diff.contains(&format!("{ch}...{ch}")));
+        }
+        assert!(result.diff.contains("OLD\n"));
+        assert!(result.diff.ends_with("NEW\n"));
+    }
 }
 
 #[cfg(test)]

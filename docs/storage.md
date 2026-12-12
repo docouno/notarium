@@ -242,10 +242,11 @@ rule under their writer savepoints.
 - **Immutable revisions and command-end cuts:** `revisions` stores complete
   immutable MessagePack metadata snapshots (`RevisionMetadataEnvelope`) for
   notes, folders, schemas, view rank overlays and chat threads.
-  Revision metadata has a 128 MiB limit on both write and read. A heading can
-  span the full 64 MiB document. The remaining budget covers raw and evaluated
-  fields, identity data and the rollback timestamp. Other MessagePack messages
-  keep the 4 MiB default or their own smaller limits.
+  Revision metadata has a 128 MiB limit on both write and read. This fits
+  historical titles as large as the 64 MiB document, raw and evaluated fields,
+  identity data and the rollback timestamp. Creating or editing content
+  enforces the [64 KiB note title limit](syntax.md#note-titles) separately.
+  Other MessagePack messages keep the 4 MiB default or their own smaller limits.
   Every row written by an atomic command shares `visibility_seq` equal
   to that command's `CommandSeqRange::end()`. Historical reads select
   `visibility_seq <= cutoff` via `(space_id, entity_type, entity_key, visibility_seq DESC)`

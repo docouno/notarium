@@ -167,6 +167,9 @@ pub(crate) struct RoomCarrierState {
     pub(crate) last_writer_auth: Option<EngineAuthContext>,
     pub(crate) last_writer_peer: Option<u64>,
     base_header: HeaderAnalysis,
+    // Peer overrides cannot change the protected title key. Check it once
+    // per carrier, even for an older header that exceeds the write limit.
+    pub(crate) has_header_title: DomainResult<bool>,
 }
 
 impl RoomCarrierState {
@@ -187,6 +190,7 @@ impl RoomCarrierState {
                 applied_fm: BTreeMap::new(),
                 last_writer_auth: None,
                 last_writer_peer: None,
+                has_header_title: has_header_title(&base_header),
                 base_header,
             },
             body,
@@ -250,6 +254,7 @@ impl RoomCarrierState {
         self.carrier_rev_id = revision;
         self.carrier_blob_blake3 = digest;
         self.header_source = extract_header_source(carrier, &header.carrier);
+        self.has_header_title = has_header_title(&header);
         self.base_header = header;
         self.fm_writable = writable;
         self.applied_fm = applied_fm;
@@ -357,6 +362,10 @@ fn extract_header_source(source: &str, carrier: &Carrier) -> String {
         None => "",
     };
     format!("{}x{body_eol}", &source[..carrier.body.start()])
+}
+
+fn has_header_title(header: &HeaderAnalysis) -> DomainResult<bool> {
+    markdown::note_title(header.fields.as_ref(), &[]).map(|title| title.is_some())
 }
 
 fn analyze_base(source: &str, digest: ContentDigest) -> DomainResult<(HeaderAnalysis, bool)> {

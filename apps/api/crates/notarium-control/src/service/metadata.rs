@@ -343,21 +343,25 @@ impl ControlService {
     pub(super) async fn catalog_visible_notes_batch(
         &self,
         ctx: &AccountContext,
-        notes: Vec<NoteRef>,
+        mut notes: Vec<NoteRef>,
     ) -> Result<std::collections::BTreeSet<NoteRef>, PortError> {
-        let requested: std::collections::BTreeSet<NoteRef> = notes
-            .into_iter()
-            .filter(|note| ctx.auth().spaces().contains_key(&note.space_id))
-            .collect();
-        if requested.is_empty() {
-            return Ok(std::collections::BTreeSet::new());
-        }
-        let visible = self
-            .catalog
-            .visible_notes_batch(ctx.clone(), requested.iter().cloned().collect())
-            .await?;
-        if !visible.is_subset(&requested) {
-            return Err(invalid(ValidationReason::InvalidState));
+        let budget = OperationBudget::new(ctx.budget.clone());
+        notes.retain(|note| ctx.auth().spaces().contains_key(&note.space_id));
+        notes.sort_unstable();
+        notes.dedup();
+        let mut visible = std::collections::BTreeSet::new();
+        for batch in notes.chunks(MAX_CATALOG_VISIBILITY_BATCH) {
+            budget.check(CommitEffect::NotCommitted)?;
+            let mut current = ctx.clone();
+            current.budget.remaining = budget.remaining_now();
+            let found = self
+                .catalog
+                .visible_notes_batch(current, batch.to_vec())
+                .await?;
+            if found.iter().any(|note| batch.binary_search(note).is_err()) {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            visible.extend(found);
         }
         Ok(visible)
     }

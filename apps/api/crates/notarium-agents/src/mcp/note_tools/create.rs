@@ -1269,6 +1269,31 @@ mod tests {
     }
 
     #[test]
+    fn proposal_title_limit_checks_the_generated_create_title() {
+        use crate::mcp::ToolName;
+
+        let check = |body: &str| {
+            let args = json!({ "project": "team/docs", "body": body });
+            proposal::validate_create_input(ToolName::CreateNote, &args)
+        };
+        let exact = "é".repeat(32 * 1024);
+        let long = format!("{exact}x");
+        assert!(!check(&format!("# {exact}")).unwrap());
+        assert!(!check(&format!("---\ntitle: Short\n---\n# {long}")).unwrap());
+        for body in [
+            format!("# {long}"),
+            format!("---\ntitle: {long}\n---\n# Short"),
+            long,
+        ] {
+            assert!(matches!(
+                check(&body),
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if json!(diagnostic.reason) == "title_too_long"
+            ));
+        }
+    }
+
+    #[test]
     fn batch_operational_error_preserves_variants_and_unknown_retry_advice() {
         let label = "notarium.test.batch-op.v1";
 

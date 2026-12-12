@@ -40,9 +40,17 @@ async fn account(service: &ControlService, token: &str) -> AccountContext {
     )
 }
 fn note(fixture: &Fixture, space: &Space, id: u8, project: Option<FolderId>) -> NoteRef {
+    note_with_id(fixture, space, NoteId::from_bytes([id; 16]), project)
+}
+fn note_with_id(
+    fixture: &Fixture,
+    space: &Space,
+    note_id: NoteId,
+    project: Option<FolderId>,
+) -> NoteRef {
     let reference = NoteRef {
         space_id: space.id.clone(),
-        note_id: NoteId::from_bytes([id; 16]),
+        note_id,
     };
     fixture.catalog.note_entries.lock().unwrap().insert(
         (space.id.clone(), reference.note_id.clone()),
@@ -1449,4 +1457,113 @@ async fn sqlite_context_references_and_pagination() {
 #[tokio::test]
 async fn postgres_context_references_and_pagination() {
     Box::pin(exercise(true)).await;
+}
+
+async fn context_set_visibility_batches(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let fixture = Fixture::new(pg, "context_visibility").await;
+    let service = fixture
+        .service(AuthenticationMode::TrustedNone {
+            owner: PrincipalId::from_bytes([1; 16]),
+        })
+        .await
+        .unwrap();
+    let bootstrap = service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "owner".into(),
+                email: None,
+                display_name: "Owner".into(),
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+    let perimeter = PerimeterAttestation::attest_checked().with_human_management();
+    let auth = service.trusted_none(perimeter, budget()).await.unwrap();
+    let ctx = AccountContext::new(auth, budget());
+    let home = bootstrap.account.personal_space.unwrap();
+    let space = fixture
+        .catalog
+        .space(budget(), home.clone())
+        .await
+        .unwrap()
+        .space;
+    let mut sets = Vec::new();
+    for key in 1..=11 {
+        // Reverse the note ID ranges so the first set spans both catalog batches.
+        let notes = (0..200)
+            .map(|index| {
+                let mut bytes = [12 - key; 16];
+                bytes[15] = index;
+                note_with_id(&fixture, &space, NoteId::from_bytes(bytes), None)
+            })
+            .collect();
+        let saved = service
+            .put_context_set(
+                ctx.clone(),
+                AccountMutation {
+                    identity: identity(&service, &ctx, key).await,
+                    input: PutContextSet {
+                        id: ContextSetId::from_bytes([key; 16]),
+                        home: home.clone(),
+                        name: format!("Set {key}"),
+                        notes,
+                        expected: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        sets.push(saved.value);
+    }
+    let hidden = sets[0].notes.pop().unwrap();
+    fixture
+        .catalog
+        .note_entries
+        .lock()
+        .unwrap()
+        .remove(&(hidden.space_id, hidden.note_id));
+    let first = service
+        .list_context_sets(
+            ctx.clone(),
+            home.clone(),
+            ControlPageRequest::new(1, None).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].id, sets[0].id);
+    assert_eq!(first.items[0].notes, sets[0].notes);
+    assert_eq!(first.items[0].unavailable, 1);
+    assert!(first.continuation.is_some());
+    let rest = service
+        .list_context_sets(
+            ctx,
+            home,
+            ControlPageRequest::new(10, first.continuation).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(rest.continuation.is_none());
+    assert_eq!(rest.items.len(), 10);
+    for (actual, expected) in rest.items.iter().zip(&sets[1..]) {
+        assert_eq!(actual.id, expected.id);
+        assert_eq!(actual.notes, expected.notes);
+        assert_eq!(actual.unavailable, 0);
+    }
+    drop(service);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_context_set_visibility_batches() {
+    Box::pin(context_set_visibility_batches(false)).await;
+}
+
+#[tokio::test]
+async fn postgres_context_set_visibility_batches() {
+    Box::pin(context_set_visibility_batches(true)).await;
 }

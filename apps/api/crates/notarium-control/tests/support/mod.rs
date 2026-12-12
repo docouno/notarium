@@ -6,7 +6,7 @@ use notarium_core::{
     DomainError,
     auth::*,
     epoch::*,
-    error::{CommitEffect, OperationalFailure, PortError, RetryAdvice},
+    error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::*,
     model::*,
     ports::{control::*, *},
@@ -472,6 +472,10 @@ impl ControlCatalogPort for Catalog {
         notes: Vec<NoteRef>,
     ) -> PortFuture<'_, std::collections::BTreeSet<NoteRef>> {
         Box::pin(async move {
+            // Mirror the production catalog's visibility request limit.
+            if notes.len() > MAX_CATALOG_VISIBILITY_BATCH {
+                return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+            }
             let entries = self.note_entries.lock().unwrap();
             let mut out = std::collections::BTreeSet::new();
             for note in notes {

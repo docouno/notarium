@@ -20,15 +20,7 @@ WHERE source.restored_from_rev_id IS NULL AND source.agent_run_id IS NULL
 LIMIT 1";
 
 pub(crate) fn fixed_note_id(target: &MemoryTarget, category: &str) -> Result<NoteId, PortError> {
-    if category.is_empty()
-        || category.len() > 64
-        || !category.as_bytes()[0].is_ascii_lowercase()
-        || !category
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
-    }
+    notarium_core::model::validate_memory_category(category)?;
     let bytes = match target {
         MemoryTarget::User { owner } => {
             crate::codec::encode_msgpack(&("account-memory-v1", owner, category))?
@@ -70,7 +62,25 @@ pub(super) async fn personal_space(
 }
 
 pub(crate) fn initial_carrier(category: &str) -> String {
-    format!("---\nclass: agent-memory\ntitle: {category}\n---\n")
+    // Category slugs cannot contain quotes, but can be YAML booleans or null.
+    format!("---\nclass: agent-memory\ntitle: '{category}'\n---\n")
+}
+
+#[test]
+fn memory_category_is_always_a_string_title() {
+    use notarium_core::value::YamlValue;
+
+    for category in ["true", "false", "null", "notes-1"] {
+        let header = notarium_syntax::frontmatter::analyze(
+            &initial_carrier(category),
+            DocClass::AgentMemory,
+        )
+        .unwrap();
+        assert_eq!(
+            header.fields.unwrap()["title"],
+            YamlValue::String(category.into())
+        );
+    }
 }
 
 /// Resolve the exact stable slot under a current Space snapshot. The same

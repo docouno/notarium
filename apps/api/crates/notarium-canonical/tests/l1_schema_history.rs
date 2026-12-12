@@ -1174,6 +1174,143 @@ async fn l1_long_incompressible_title_fold_succeeds_in_sqlite_and_postgres_v9_in
     }
 }
 
+async fn check_title_byte_limit(store: &CanonicalStore) {
+    use notarium_core::{
+        classes::DocClass,
+        ids::{CommandKey, ContentDigest},
+        patch::CarrierEditOrigin,
+        ports::{CreateNote, EditNote, GetNote, Mutation, NoteWritePort, Preconditions},
+        receipt::{CausalBasis, CommandIdentity},
+        span::ByteSpan,
+    };
+
+    const LIMIT: usize = 64 * 1024;
+    let (scope, _, owner, ctx) = l1_seed_space(store, 42).await;
+    let identity = |key| CommandIdentity {
+        scope: scope.clone(),
+        actor: owner.clone(),
+        key: CommandKey::from_bytes([key; 16]),
+        hash: ContentDigest::from_bytes([key; 32]),
+    };
+    let create = |key, id, carrier| Mutation {
+        identity: identity(key),
+        preconditions: Preconditions::default(),
+        input: CreateNote {
+            note: sample_note_id(id),
+            parent: None,
+            slug: format!("title-{id}"),
+            class: DocClass::UserDoc,
+            carrier,
+            folder_page: false,
+        },
+    };
+    let latest = |id| GetNote {
+        note: sample_note_id(id),
+        revision: None,
+        causal: CausalBasis::Exact(Default::default()),
+    };
+
+    let below = "a".repeat(LIMIT - 1);
+    let exact = "я".repeat(LIMIT / 2);
+    let over = format!("{exact}!");
+    let original = format!("# {below}\n\n# {over}\n");
+    let created = store
+        .create_note(ctx.clone(), create(1, 1, original.clone()))
+        .await
+        .unwrap();
+    let span = ByteSpan::checked(&original, 0, original.len()).unwrap();
+    let replace = |key, carrier| Mutation {
+        identity: identity(key),
+        preconditions: Preconditions {
+            revision: Some(created.value.revision.clone()),
+            ..Preconditions::default()
+        },
+        input: EditNote {
+            note: sample_note_id(1),
+            plan: notarium_syntax::patch::plan(
+                &original,
+                span,
+                vec![(CarrierEditOrigin::Body, span, carrier)],
+            )
+            .unwrap(),
+        },
+    };
+
+    // The title is measured in UTF-8 bytes after choosing its source.
+    let rejected_edit = store
+        .edit_note(ctx.clone(), replace(2, format!("# {over}\n")))
+        .await;
+    let oversized_yaml = format!("---\ntitle: '{over}'\n---\n# Short\n");
+    let rejected_create = store
+        .create_note(ctx.clone(), create(3, 2, oversized_yaml))
+        .await;
+    assert_validation_err(&rejected_edit, ValidationReason::TitleTooLong);
+    assert_validation_err(&rejected_create, ValidationReason::TitleTooLong);
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        created.receipt.seq()
+    );
+    assert!(matches!(
+        store.get_note(ctx.clone(), latest(2)).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    let unchanged = store.get_note(ctx.clone(), latest(1)).await.unwrap();
+    assert_eq!(unchanged.document.revision(), &created.value.revision);
+    assert!(unchanged.document.explicit_read(ctx.auth()).unwrap() == original);
+    assert!(unchanged.provenance.unwrap().title == below);
+
+    store
+        .edit_note(ctx.clone(), replace(4, format!("# {exact}\n")))
+        .await
+        .unwrap();
+    let edited = store.get_note(ctx.clone(), latest(1)).await.unwrap();
+    assert!(edited.provenance.unwrap().title == exact);
+
+    // Reuse the rejected note ID and slug. Whitespace around a valid title
+    // and a longer H1 in the body must both survive the write unchanged.
+    let padded = format!("---\ntitle: ' {exact} '\n---\n# {over}\n");
+    store
+        .create_note(ctx.clone(), create(5, 2, padded.clone()))
+        .await
+        .unwrap();
+    let saved = store.get_note(ctx.clone(), latest(2)).await.unwrap();
+    assert!(saved.provenance.unwrap().title == exact);
+    assert!(saved.document.explicit_read(ctx.auth()).unwrap() == padded);
+
+    let blank = format!("---\ntitle: '  '\n---\n# {over}\n");
+    let fallback = store.create_note(ctx.clone(), create(6, 3, blank)).await;
+    assert_validation_err(&fallback, ValidationReason::TitleTooLong);
+    let no_heading = "---\ntitle: '  '\n---\nBody\n";
+    store
+        .create_note(ctx.clone(), create(7, 3, no_heading.into()))
+        .await
+        .unwrap();
+    let untitled = store.get_note(ctx, latest(3)).await.unwrap();
+    assert_eq!(untitled.provenance.unwrap().title, "title-3");
+}
+
+#[tokio::test]
+async fn sqlite_title_byte_limit_on_create_and_replace() {
+    let temp = TempDataRoot::new("title-byte-limit");
+    let cfg = CanonicalConfig::local_default(sample_installation_id(42), temp.data_root());
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    check_title_byte_limit(&store).await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_title_byte_limit_on_create_and_replace() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(43), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    check_title_byte_limit(&store).await;
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
 #[tokio::test]
 async fn canonical_open_rejects_hybrid_storage_profiles() {
     use notarium_canonical::{

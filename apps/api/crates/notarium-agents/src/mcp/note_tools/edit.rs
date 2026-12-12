@@ -298,17 +298,20 @@ impl EditInput {
         // original document and replacement text have already been validated.
         let old_header = &original[..carrier.body.start()];
         let new_header = &changed[..after.body.start()];
-        if old_header != new_header {
-            frontmatter::analyze_edit(old_header, new_header, class, false)?;
-            // A leading LF can change a closing CR into CRLF. Unless the
-            // room projects that separator itself, it needs a writable base
-            // and a writable result even when the YAML fields are unchanged.
-            if !live::is_room_separator_extension(original, &changed, &carrier, &after) {
-                frontmatter::patch_frontmatter(old_header, class, &[])?;
-                frontmatter::patch_frontmatter(new_header, class, &[])?;
-            }
+        let header = frontmatter::analyze_edit(old_header, new_header, class, false)?;
+        // A leading LF can change a closing CR into CRLF. Unless the
+        // room projects that separator itself, it needs a writable base
+        // and a writable result even when the YAML fields are unchanged.
+        if old_header != new_header
+            && !live::is_room_separator_extension(original, &changed, &carrier, &after)
+        {
+            frontmatter::patch_frontmatter(old_header, class, &[])?;
+            frontmatter::patch_frontmatter(new_header, class, &[])?;
         }
-        if nota_fences(original, carrier.body)? != nota_fences(&changed, after.body)? {
+        let original_fences = nota_fences(original, markdown::analyze(original, carrier.body)?)?;
+        let updated = markdown::analyze(&changed, after.body)?;
+        markdown::note_title(header.fields.as_ref(), &updated.headings)?;
+        if original_fences != nota_fences(&changed, updated)? {
             return Err(invalid(ValidationReason::InvalidView));
         }
         // The room applies header and body splices separately. A leading BOM,
@@ -420,8 +423,10 @@ fn body_edits(
 
 // The span starts at the opening marker. Changing indentation before it can
 // change the logical YAML even when the bytes inside the span stay identical.
-fn nota_fences(source: &str, body: ByteSpan) -> Result<Vec<(&str, String, bool)>, PortError> {
-    let markdown = markdown::analyze(source, body)?;
+fn nota_fences(
+    source: &str,
+    markdown: markdown::MarkdownAnalysis,
+) -> Result<Vec<(&str, String, bool)>, PortError> {
     markdown
         .fences
         .into_iter()
@@ -776,9 +781,10 @@ mod tests {
             ]))
         );
         let original_body = Carrier::scan(&source).unwrap().body;
+        let original = markdown::analyze(&source, original_body).unwrap();
         assert_eq!(
-            nota_fences(&changed, body).unwrap()[1],
-            nota_fences(&source, original_body).unwrap()[1]
+            nota_fences(&changed, markdown).unwrap()[1],
+            nota_fences(&source, original).unwrap()[1]
         );
     }
 
@@ -790,8 +796,10 @@ mod tests {
         let indented = format!("  {source}");
         let original_body = Carrier::scan(&source).unwrap().body;
         let changed_body = Carrier::scan(&indented).unwrap().body;
-        let original = nota_fences(&source, original_body).unwrap();
-        let changed = nota_fences(&indented, changed_body).unwrap();
+        let original = markdown::analyze(&source, original_body).unwrap();
+        let changed = markdown::analyze(&indented, changed_body).unwrap();
+        let original = nota_fences(&source, original).unwrap();
+        let changed = nota_fences(&indented, changed).unwrap();
         assert_eq!(original[0].0, changed[0].0);
         assert!(original[0].1.contains("source:\n  scope: project"));
         assert!(changed[0].1.contains("source:\nscope: project"));
@@ -997,6 +1005,47 @@ mod tests {
             ])
         );
         assert!(!fields.contains_key("old"));
+    }
+
+    #[test]
+    fn proposal_title_limit_checks_the_effective_title_after_all_edits() {
+        let route = note_route();
+        let plan = |source: &str, mut args: Value| {
+            args["ref"] = json!(route.note);
+            let input: EditInput = decode(args).unwrap();
+            input.validate().unwrap();
+            input.plan(source, DocClass::UserDoc, &route, &BTreeMap::new())
+        };
+        let exact = "é".repeat(32 * 1024);
+        let long = format!("{exact}x");
+        let body = format!("Intro\n\n# {long}");
+        let source = format!("---\ntitle: Short\n---\n{body}");
+        let replace = |text: &str| json!({ "operation": "replace", "content": text });
+        let accepted = format!("# {exact}\n\n# {long}\n\n## {long}");
+        let edit = plan("Draft", replace(&accepted)).unwrap();
+        assert_eq!(patch::apply("Draft", &edit).unwrap(), accepted);
+        let mut combined = replace(&body);
+        combined["fields"] = json!({ "title": "Short" });
+        let edit = plan("Draft", combined).unwrap();
+        assert!(patch::apply("Draft", &edit).unwrap().ends_with(&body));
+        plan(
+            &source,
+            json!({ "fields": { "title": format!(" {exact} ") } }),
+        )
+        .unwrap();
+
+        for (original, args) in [
+            ("Draft", replace(&body)),
+            ("Draft", json!({ "fields": { "title": long } })),
+            (source.as_str(), json!({ "fields": { "title": null } })),
+            (source.as_str(), json!({ "fields": { "title": " " } })),
+        ] {
+            assert!(matches!(
+                plan(original, args),
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if json!(diagnostic.reason) == "title_too_long"
+            ));
+        }
     }
 
     #[test]

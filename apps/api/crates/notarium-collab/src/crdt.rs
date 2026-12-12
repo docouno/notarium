@@ -373,11 +373,16 @@ impl TwinDoc {
 
     // Only the final staged projection can be acknowledged. Include pending
     // fields, Markdown framing and any IDs assigned by this peer update.
-    fn check_staged_size(
+    fn check_staged_document(
         &mut self,
         carrier: &RoomCarrierState,
         limit: usize,
     ) -> Result<(), Reject> {
+        match carrier.has_header_title {
+            Err(_) => return Err(Reject::InvalidFrontmatterValue),
+            Ok(false) if self.body.oversized_h1 => return Err(Reject::InvalidBodyContent),
+            _ => {}
+        }
         if carrier.max_projected_bytes(self.body.max_utf8_bytes) <= limit {
             return Ok(());
         }
@@ -441,7 +446,7 @@ impl TwinDoc {
                 local_units += inserted_len as usize;
             }
             self.body.apply(edit);
-            self.check_staged_size(carrier, limit)?;
+            self.check_staged_document(carrier, limit)?;
             guard_work!(wal_copy_bytes += bytes.len());
             log_guard(
                 GuardPath::Ordinary,
@@ -519,7 +524,7 @@ impl TwinDoc {
             self.topology.apply_resolved(&encoded, &encoded_evidence)?;
             applied
         };
-        self.check_staged_size(carrier, limit)?;
+        self.check_staged_document(carrier, limit)?;
         log_guard(
             GuardPath::Structural,
             input_bytes,

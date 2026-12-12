@@ -985,6 +985,9 @@ pub(super) fn validated_title(value: &str) -> Result<String, PortError> {
     if title.is_empty() || title.chars().any(char::is_control) {
         return Err(invalid(ValidationReason::InvalidQuery));
     }
+    if title.len() > notarium_core::document::MAX_NOTE_TITLE_BYTES {
+        return Err(invalid(ValidationReason::TitleTooLong));
+    }
     Ok(title.to_owned())
 }
 

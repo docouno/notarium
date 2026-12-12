@@ -22,8 +22,8 @@ use notarium_syntax::unicode::lookup_key;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const MAX_MSGPACK_DECODE_BYTES: usize = 4 * 1024 * 1024;
-// A revision may include a heading spanning the entire carrier. Allow as
-// much space again for named raw and evaluated fields, identity and clocks.
+// Historical metadata can hold a full-carrier heading plus raw and evaluated
+// fields, identity and clocks. New writes validate the title separately.
 // Other MessagePack payloads retain their smaller, independent limits.
 const MAX_REVISION_METADATA_BYTES: usize = 2 * notarium_core::document::MAX_BLOB_BYTES;
 pub const EFFECT_PAYLOAD_BUDGET_BYTES: usize = 64 * 1024;

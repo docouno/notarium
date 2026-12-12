@@ -933,6 +933,7 @@ async fn check_seed_page_budget(store: &CanonicalStore) {
         true,
     ));
     let human = SpaceContext::new(auth, scope.clone(), projection.budget.clone()).unwrap();
+    // Use synthetic historical rows above the title limit for new documents.
     // Two multibyte headings fit the cap by character count but exceed it
     // in bytes. An oversized heading must advance alone, including at a cut
     // that predates the moves.

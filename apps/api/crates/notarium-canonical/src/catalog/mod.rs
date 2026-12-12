@@ -606,8 +606,7 @@ impl ControlCatalogPort for CanonicalStore {
         folders: Vec<FolderRef>,
     ) -> PortFuture<'_, std::collections::BTreeSet<FolderRef>> {
         Box::pin(async move {
-            const MAX_CATALOG_BATCH: usize = 2048;
-            if folders.len() > MAX_CATALOG_BATCH {
+            if folders.len() > MAX_CATALOG_VISIBILITY_BATCH {
                 return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
             }
             let mut by_space: std::collections::BTreeMap<SpaceId, Vec<FolderId>> =
@@ -833,8 +832,7 @@ impl ControlCatalogPort for CanonicalStore {
         notes: Vec<NoteRef>,
     ) -> PortFuture<'_, std::collections::BTreeSet<NoteRef>> {
         Box::pin(async move {
-            const MAX_CATALOG_BATCH: usize = 2048;
-            if notes.len() > MAX_CATALOG_BATCH {
+            if notes.len() > MAX_CATALOG_VISIBILITY_BATCH {
                 return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
             }
             let mut by_space: std::collections::BTreeMap<SpaceId, Vec<NoteId>> =

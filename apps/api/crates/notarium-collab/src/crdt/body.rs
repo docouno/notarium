@@ -261,7 +261,9 @@ pub(super) struct BodyIndex {
     // Exact after rebuild. Each locally deleted UTF-16 unit frees at least
     // one byte, so deletions can only make this bound more conservative.
     pub(super) max_utf8_bytes: usize,
-    fences: usize,
+    guarded: bool,
+    title_has_bracket: bool,
+    pub(super) oversized_h1: bool,
     deleted_anchors: HashMap<ID, Gap>,
     deleted_order: VecDeque<ID>,
 }
@@ -291,20 +293,23 @@ pub(super) struct Removal {
 impl BodyIndex {
     pub(super) fn rebuild(body: &str, ordered: &[(ID, &str)]) -> Result<Self, Reject> {
         guard_work!(whole_body_passes += 1, body_input_bytes += body.len());
-        let fences = body
-            .as_bytes()
-            .iter()
-            .filter(|b| matches!(b, b'`' | b'~'))
-            .count();
-        let plain = if fences == 0 {
-            vec![]
-        } else {
-            plain_lines(body)?
-        };
+        // ATX and Setext H1s require a literal '#' or '=' respectively.
+        // Reuse the fence proof and its parse when either can be present.
         let mut result = Self {
             max_utf8_bytes: body.len(),
-            fences,
+            guarded: body.contains(structural_marker),
             ..Self::default()
+        };
+        let plain = if result.guarded {
+            guard_work!(whole_body_passes += 2, body_input_bytes += body.len() * 2);
+            let span = ByteSpan::new(0, body.len()).map_err(|_| Reject::InvalidBodyContent)?;
+            let analysis = markdown::analyze(body, span).map_err(|_| Reject::InvalidBodyContent)?;
+            result.oversized_h1 = markdown::note_title(None, &analysis.headings).is_err();
+            let (lines, title_has_bracket) = plain_lines(body, &analysis);
+            result.title_has_bracket = title_has_bracket;
+            lines
+        } else {
+            vec![]
         };
         let mut offset = 0;
         let mut line = 0;
@@ -406,13 +411,15 @@ impl BodyIndex {
             }
             (left, right)
         };
-        let plain = self.fences != 0;
+        let plain = self.guarded;
         if plain {
-            if !text.chars().all(prose_inner) || !self.prose_gap(left, right, text.chars().next()?)
+            if !text.chars().all(prose_inner)
+                || (self.title_has_bracket && text.contains('['))
+                || !self.prose_gap(left, right, text.chars().next()?)
             {
                 return None;
             }
-        } else if text.contains(['`', '~']) {
+        } else if text.contains(structural_marker) {
             return None;
         }
         let units = NibbleBuf::from_str(text);
@@ -447,7 +454,7 @@ impl BodyIndex {
         while clock < end {
             let current = ID::new(id.client, clock);
             let run = self.run(current)?;
-            if self.fences != 0 && !run.plain {
+            if self.guarded && !run.plain {
                 return None;
             }
             let step_end = run.end().min(end);
@@ -456,7 +463,7 @@ impl BodyIndex {
             }
             clock = step_end;
         }
-        if self.fences != 0
+        if self.guarded
             && !left.is_some_and(|id| self.is_plain(id))
             && !right.is_some_and(|id| {
                 self.is_plain(id) && self.unit_class(id).is_some_and(UnitClass::can_start_line)
@@ -706,8 +713,12 @@ fn page(id: ID) -> Page {
     (id.client, id.clock / PAGE_UNITS)
 }
 
+fn structural_marker(ch: char) -> bool {
+    matches!(ch, '`' | '~' | '#' | '=')
+}
+
 fn prose_inner(ch: char) -> bool {
-    !matches!(ch, '\r' | '\n' | '`' | '~' | '|' | '<')
+    !structural_marker(ch) && !matches!(ch, '\r' | '\n' | '|' | '<')
 }
 
 fn prose_start(ch: char) -> bool {
@@ -777,10 +788,14 @@ fn iter_lines(body: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     })
 }
 
-fn plain_lines(body: &str) -> Result<Vec<Range<usize>>, Reject> {
-    guard_work!(whole_body_passes += 2, body_input_bytes += body.len() * 2);
-    let span = ByteSpan::new(0, body.len()).map_err(|_| Reject::InvalidBodyContent)?;
-    let analysis = markdown::analyze(body, span).map_err(|_| Reject::InvalidBodyContent)?;
+fn plain_lines(body: &str, analysis: &markdown::MarkdownAnalysis) -> (Vec<Range<usize>>, bool) {
+    let title = analysis
+        .headings
+        .iter()
+        .find(|heading| heading.level == 1)
+        .map(|heading| heading.heading_span);
+    // A reference definition outside the H1 can change its rendered text.
+    let references = title.is_some_and(|span| body[span.start()..span.end()].contains('['));
     let mut visible = analysis.text_ranges.iter().peekable();
     let mut fences = analysis.fences.iter().peekable();
     let mut result = Vec::new();
@@ -819,6 +834,7 @@ fn plain_lines(body: &str) -> Result<Vec<Range<usize>>, Reject> {
         if in_fence
             || source.contains(['`', '~', '|', '<'])
             || source.contains("]:")
+            || (references && source.contains('['))
             || stripped.starts_with('[')
             || is_setext_or_rule_candidate(source)
         {
@@ -826,7 +842,9 @@ fn plain_lines(body: &str) -> Result<Vec<Range<usize>>, Reject> {
             chunk_candidates.clear();
             continue;
         }
-        if !chunk_safe {
+        // Keep every physical line of the first H1 out of the local
+        // proof, including multi-line Setext headings inside containers.
+        if !chunk_safe || title.is_some_and(|span| span.start() < end && span.end() > start) {
             continue;
         }
         if let Some(first_text) = visible
@@ -843,5 +861,5 @@ fn plain_lines(body: &str) -> Result<Vec<Range<usize>>, Reject> {
         }
     }
     flush_chunk(&mut chunk_candidates, &mut chunk_safe, &mut result);
-    Ok(result)
+    (result, references)
 }

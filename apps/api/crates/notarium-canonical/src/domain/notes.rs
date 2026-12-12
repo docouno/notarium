@@ -51,9 +51,9 @@ use crate::{
         active_note_sibling_exists_tx, build_resource_facts_tx, check_collab_only_preconditions_tx,
         check_collab_preconditions_tx, derive_command_identity_spec,
         enforce_abilities_folder_note_cap_tx, extract_agent_run_from_auth, extract_note_preview,
-        extract_note_title, insert_note_alias_tx, is_note_room_active_tx,
-        load_current_space_schema_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx,
-        load_note_head_row_tx, note_rank_version_digest, schema_descriptor_bytes_and_fingerprint,
+        insert_note_alias_tx, is_note_room_active_tx, load_current_space_schema_tx,
+        load_folder_ancestry_tx, load_note_head_row_opt_tx, load_note_head_row_tx,
+        note_rank_version_digest, schema_descriptor_bytes_and_fingerprint,
         upsert_agent_run_head_tx, validate_mutation_identity,
     },
     runtime::{
@@ -397,12 +397,11 @@ fn analyze_carrier_metadata(
             .collect();
         (header.fields, diags, md.headings)
     };
-    let title = extract_note_title(carrier, slug, class, raw_fields.as_ref(), &headings);
-    let title_fold = if class == DocClass::EncryptedNote {
-        normalize_title_key(slug)
-    } else {
-        normalize_title_key(&title)
-    };
+    // Encrypted carriers have no parsed fields or headings and use their slug.
+    let title = notarium_syntax::markdown::note_title(raw_fields.as_ref(), &headings)?
+        .unwrap_or(slug)
+        .to_owned();
+    let title_fold = normalize_title_key(&title);
     let prepared_blob = prepared()?;
     Ok(PreparedCarrierInfo {
         raw_fields,

@@ -5,6 +5,7 @@ use notarium_core::{
     error::ValidationReason,
     patch::{CarrierEditOrigin, CarrierPatchPlan},
     span::ByteSpan,
+    value::YamlValue,
 };
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::collections::BTreeMap;
@@ -36,6 +37,29 @@ impl MarkdownAnalysis {
         (heading.level == 1 && heading.containers.is_empty() && prefix.trim().is_empty())
             .then_some(heading)
     }
+}
+
+/// Select the title stored in note metadata. Missing or blank titles fall
+/// back to the portable slug. Other headings remain ordinary document text.
+pub fn note_title<'a>(
+    fields: Option<&'a BTreeMap<String, YamlValue>>,
+    headings: &'a [Heading],
+) -> DomainResult<Option<&'a str>> {
+    let explicit = match fields.and_then(|fields| fields.get("title")) {
+        Some(YamlValue::String(value)) => Some(value.trim()).filter(|s| !s.is_empty()),
+        _ => None,
+    };
+    let title = explicit.or_else(|| {
+        headings
+            .iter()
+            .find(|heading| heading.level == 1)
+            .map(|heading| heading.title.trim())
+            .filter(|s| !s.is_empty())
+    });
+    if title.is_some_and(|s| s.len() > MAX_NOTE_TITLE_BYTES) {
+        return Err(DomainError::validation(ValidationReason::TitleTooLong));
+    }
+    Ok(title)
 }
 
 pub fn analyze(source: &str, body: ByteSpan) -> DomainResult<MarkdownAnalysis> {
@@ -342,4 +366,28 @@ fn is_setext(source: &str, heading: &Heading) -> bool {
     let hashes = line.bytes().take_while(|b| *b == b'#').count();
     !(1..=6).contains(&hashes)
         || !line[hashes..].starts_with([' ', '\t', '\r', '\n']) && hashes != line.len()
+}
+
+#[cfg(test)]
+#[test]
+fn note_title_limits_only_the_selected_text() {
+    let at_limit = "界".repeat(MAX_NOTE_TITLE_BYTES / 3) + "a";
+    let over = format!("{at_limit}b");
+    let check = |source: &str| {
+        let header =
+            crate::frontmatter::analyze(source, notarium_core::classes::DocClass::UserDoc)?;
+        let md = analyze(source, header.carrier.body)?;
+        note_title(header.fields.as_ref(), &md.headings).map(|_| ())
+    };
+    let error = Err(DomainError::validation(ValidationReason::TitleTooLong));
+    assert_eq!(check(&format!("# **{at_limit}**\n")), Ok(()));
+    assert_eq!(
+        check(&format!("---\ntitle: '  {at_limit}  '\n---\n# {over}")),
+        Ok(())
+    );
+    assert_eq!(check(&format!("---\ntitle: {over}\n---\n# first")), error);
+    assert_eq!(check(&format!("---\ntitle: ' '\n---\n{over}\n===")), error);
+    assert_eq!(check(&format!("## short\n# {over}")), error);
+    assert_eq!(check(&format!("# first\n# {over}")), Ok(()));
+    assert_eq!(check(&over), Ok(()));
 }

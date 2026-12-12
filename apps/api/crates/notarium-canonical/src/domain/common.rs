@@ -20,7 +20,7 @@ use notarium_core::{
     },
     query::FieldSchema,
     receipt::{CommandIdentity, MutationReceiptToken},
-    value::{Timestamp, YamlValue},
+    value::Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -3265,34 +3265,6 @@ async fn load_space_schema_tx(
         descriptor_fingerprint: ContentDigest::from_bytes(arr),
         fields,
     }))
-}
-
-pub(crate) fn extract_note_title(
-    carrier: &str,
-    slug: &str,
-    class: DocClass,
-    raw_fields: Option<&BTreeMap<String, YamlValue>>,
-    headings: &[notarium_core::document::Heading],
-) -> String {
-    if class == DocClass::EncryptedNote {
-        return slug.to_owned();
-    }
-    if let Some(fields) = raw_fields
-        && let Some(YamlValue::String(s)) = fields.get("title")
-    {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
-    }
-    if let Some(h1) = headings.iter().find(|h| h.level == 1) {
-        let trimmed = h1.title.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
-    }
-    let _ = carrier;
-    slug.to_owned()
 }
 
 pub(crate) fn extract_note_preview(carrier: &str, class: DocClass) -> String {

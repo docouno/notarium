@@ -61,6 +61,7 @@ pub enum ValidationReason {
     BudgetExceeded,
     GenerationMismatch,
     ScopeMismatch,
+    TitleTooLong,
 }
 
 /// Structured positions are facts, never source snippets or parser messages.

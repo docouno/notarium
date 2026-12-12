@@ -8,6 +8,18 @@ Patch application checks the final size against the 64 MiB uncompressed
 blob limit before allocating the output. Section and view edits also
 budget repeated quote and list prefixes before expanding them.
 
+## Note titles
+
+On creation or content edits, the selected note title may occupy up to
+64 KiB in UTF-8 after trimming whitespace. A nonblank string in the YAML
+`title` field takes precedence over the first level-one Markdown heading.
+If neither provides a title, the filename stem supplies it. Other headings
+remain part of the document and do not count toward the title limit.
+
+An oversized title returns `TitleTooLong` before the write commits. To keep a
+long heading in the body, set a shorter explicit `title`. Existing revisions
+retain the complete stored title.
+
 ## Units, origins and live editing
 
 Half-open byte spans and UTF-16 spans have checked bounds. Byte boundaries must

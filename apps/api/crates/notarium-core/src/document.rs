@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum uncompressed size of one canonical blob, including a complete note.
 pub const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
+/// UTF-8 bytes in the selected, trimmed title of a newly authored note revision.
+pub const MAX_NOTE_TITLE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContainerKind {

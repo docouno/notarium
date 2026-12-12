@@ -3560,9 +3560,10 @@ async fn postgres_rollback_batches_large_metadata_and_keeps_slug_swaps_atomic() 
     let mut notes = [sample_note_id(47), sample_note_id(48)];
     notes.sort();
     let [a, b] = notes;
-    // Each restore sends the heading as title, folded title and revision metadata.
-    // Two such rows exceed the 1 MiB batch target. Both reference the same blob.
-    let heading = "x".repeat(192 * 1024);
+    // Each revision stores the raw and evaluated summary. With the title at
+    // its limit, each restore fits the 1 MiB batch target but the pair does not.
+    let heading = "x".repeat(64 * 1024);
+    let summary = "y".repeat(384 * 1024);
     for (note, slug) in [(&a, "alpha"), (&b, "beta")] {
         store
             .create_note(
@@ -3575,7 +3576,7 @@ async fn postgres_rollback_batches_large_metadata_and_keeps_slug_swaps_atomic() 
                         parent: None,
                         slug: slug.into(),
                         class: DocClass::UserDoc,
-                        carrier: format!("# {heading}\n"),
+                        carrier: format!("---\nsummary: {summary}\n---\n# {heading}\n"),
                         folder_page: false,
                     },
                 ),
@@ -3656,6 +3657,10 @@ async fn postgres_rollback_batches_large_metadata_and_keeps_slug_swaps_atomic() 
         let meta = note_metadata_at(&store, &scope, restored, &committed.receipt).await;
         assert_eq!(meta.slug, slug);
         assert!(meta.title == heading);
+        assert!(matches!(
+            meta.raw_fields.unwrap().get("summary"),
+            Some(YamlValue::String(value)) if value == &summary
+        ));
     }
     let counts: (i64, i64, i64, bool) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM rollback_writes WHERE target = 'revisions'),

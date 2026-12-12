@@ -270,6 +270,9 @@ pub enum ScheduleAbilityPin {
     ProjectUnavailable(Box<dyn ScheduleAbilityLease>),
 }
 
+/// Maximum number of references per note or folder visibility request.
+pub const MAX_CATALOG_VISIBILITY_BATCH: usize = 2048;
+
 /// Cross-owner writes are idempotent on the supplied identity and exact payload.
 pub trait ControlCatalogPort: Send + Sync {
     fn disclosure(

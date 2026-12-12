@@ -121,7 +121,9 @@ Each peer update is validated in staging, committed to `collab_update_log`
 under the active lease and published to live state before the durable ACK.
 Before the log append, the room checks that the projected Markdown fits
 the 64 MiB uncompressed blob limit, including pending fields and generated
-view IDs. Local edits update a conservative byte count. The room checks
+view IDs. The selected [note title](syntax.md#note-titles) must also fit
+64 KiB before the room accepts a peer edit.
+Local edits update a conservative byte count. The room checks
 the exact projection when that count cannot establish that the update fits.
 An oversized update leaves the earlier accepted updates intact.
 The writer checks each author's current session registration after waiting

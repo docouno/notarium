@@ -200,9 +200,11 @@ applying the write.
 The owner inspects and applies the proposal with current interactive authority
 through typed `ProposedDiffPreview` and `ConfirmedDiffOutcome` responses.
 Before offering an edit, the tool checks the resulting frontmatter against
-the same protected-field rules used for the write. The preview locates each
-edit by skipping the unchanged prefix and suffix. For a large replacement
-it shows both ends of the change and marks omissions. A `\ Bare CR` marker
+the same protected-field rules used for the write. New content must meet
+the [note title limit](syntax.md#note-titles). The preview skips unchanged
+prefixes and suffixes when locating changes. If the combined diff exceeds
+20 KiB, it reduces the context and the excerpts around individual edits.
+It shows both ends of a large replacement and marks omissions. A `\ Bare CR` marker
 distinguishes a lone carriage return from a newline.
 
 Confirmation applies the original plan and checks the current room
