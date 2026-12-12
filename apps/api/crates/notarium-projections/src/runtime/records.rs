@@ -16,7 +16,7 @@ use notarium_core::{
 };
 use notarium_syntax::{
     extract::{ExtractedDocDelta, extract},
-    frontmatter,
+    markdown::card_preview,
     unicode::lookup_key,
 };
 
@@ -196,11 +196,7 @@ pub(super) fn project_note(
         else {
             return Err(DomainError::validation(ValidationReason::ClassMismatch).into());
         };
-        let body = frontmatter::analyze(source, m.doc_class)?
-            .carrier
-            .body
-            .slice(source)?;
-        let preview = body.trim().chars().take(320).collect();
+        let preview = card_preview(source)?;
         (
             extracted.views,
             extracted

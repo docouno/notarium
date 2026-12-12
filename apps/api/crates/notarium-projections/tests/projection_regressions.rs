@@ -3038,6 +3038,18 @@ async fn structural_card_budget_counts_visible_repeats_at_current_lagging_and_re
     ));
     let reader = SpaceContext::new(auth, scope.clone(), budget()).unwrap();
 
+    let body = format!("# Visible\nBody **in Markdown**\n{}", "界".repeat(320));
+    let visible_note = create_note(
+        &store,
+        &owner,
+        Some(project.clone()),
+        "visible",
+        DocClass::UserDoc,
+        format!("---\ntitle: Label\n---\n\n{body}\n"),
+    )
+    .await;
+    let expected_preview: String = body.chars().take(320).collect();
+    let missing = NoteId::from_bytes(rand16());
     // A heading predating the write limit fits once but takes 150 MiB in 200 cards.
     let note = NoteId::from_bytes(rand16());
     let title = "x".repeat(768 * 1024);
@@ -3080,6 +3092,21 @@ async fn structural_card_budget_counts_visible_repeats_at_current_lagging_and_re
             .unwrap_or_else(|error| panic!("{phase}: hidden slots failed: {error:?}"));
         assert_eq!(hidden.len(), 200, "{phase}");
         assert!(hidden.iter().all(Option::is_none), "{phase}");
+        // An oversized hidden neighbor must not change the visible card.
+        for neighbor in [&missing, &note] {
+            let mut ids = vec![neighbor.clone(); 200];
+            ids[0] = visible_note.note.clone();
+            let mixed = engine
+                .hydrate(reader.clone(), cut.clone(), ids)
+                .await
+                .unwrap();
+            assert_eq!(mixed.len(), 200);
+            let card = mixed[0].as_ref().unwrap();
+            assert_eq!(card.title, "Label", "{phase}");
+            assert_eq!(card.path, "project/visible.md", "{phase}");
+            assert_eq!(card.preview, expected_preview, "{phase}");
+            assert!(mixed[1..].iter().all(Option::is_none), "{phase}");
+        }
         let visible = engine
             .hydrate(owner.clone(), cut.clone(), vec![note.clone(); 200])
             .await;

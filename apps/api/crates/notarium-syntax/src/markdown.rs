@@ -39,6 +39,13 @@ impl MarkdownAnalysis {
     }
 }
 
+/// Structural cards show the same Markdown excerpt from the index or a
+/// retained revision. The caller has already admitted a plain document.
+pub fn card_preview(source: &str) -> DomainResult<String> {
+    let body = Carrier::scan(source)?.body.slice(source)?;
+    Ok(body.trim().chars().take(320).collect())
+}
+
 /// Select the title stored in note metadata. Missing or blank titles fall
 /// back to the portable slug. Other headings remain ordinary document text.
 pub fn note_title<'a>(

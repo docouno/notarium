@@ -123,6 +123,8 @@ paths and previews share 128 MiB. Visible cards count at each requested
 position. Missing and hidden cards leave empty slots. When the estimate
 for loading a page from the index exceeds the budget, the reader checks
 visibility at the same cut in Canonical before charging the result.
+Both paths use the first 320 Unicode scalar values of the trimmed Markdown
+body for the card preview, preserving internal line breaks and markup.
 Exceeding a budget returns `BudgetExceeded` without a partial result.
 
 The Rust `ChatThread`, `ProjectionChatHead` and `ChatBacklink` types

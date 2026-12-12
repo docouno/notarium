@@ -28,7 +28,7 @@ use notarium_core::{
     span::ByteSpan,
     value::YamlValue,
 };
-use notarium_syntax::frontmatter::FieldEdit;
+use notarium_syntax::{frontmatter::FieldEdit, markdown::card_preview};
 
 use crate::{
     CanonicalStore,
@@ -51,11 +51,11 @@ use crate::{
         StoredCommittedSchemaRevV1, StoredExternalObsOutcomeV1, UpdateSpaceSchema,
         active_note_sibling_exists_tx, build_resource_facts_tx, check_collab_only_preconditions_tx,
         check_collab_preconditions_tx, derive_command_identity_spec,
-        enforce_abilities_folder_note_cap_tx, extract_agent_run_from_auth, extract_note_preview,
-        insert_note_alias_tx, is_note_room_active_tx, load_current_space_schema_tx,
-        load_folder_ancestry_tx, load_note_head_row_opt_tx, load_note_head_row_tx,
-        note_rank_version_digest, schema_descriptor_bytes_and_fingerprint,
-        upsert_agent_run_head_tx, validate_mutation_identity,
+        enforce_abilities_folder_note_cap_tx, extract_agent_run_from_auth, insert_note_alias_tx,
+        is_note_room_active_tx, load_current_space_schema_tx, load_folder_ancestry_tx,
+        load_note_head_row_opt_tx, load_note_head_row_tx, note_rank_version_digest,
+        schema_descriptor_bytes_and_fingerprint, upsert_agent_run_head_tx,
+        validate_mutation_identity,
     },
     runtime::{
         insert_revision_row, is_note_purge_fenced_tx, load_space_record,
@@ -8821,7 +8821,6 @@ pub(crate) async fn hydrate_cards_impl(
                                 title,
                                 path,
                                 digest,
-                                doc_class: nm.doc_class,
                                 byte_size: nm.byte_size,
                             },
                         )));
@@ -8882,16 +8881,15 @@ pub(crate) async fn hydrate_cards_impl(
             let Ok(carrier) = String::from_utf8(raw_bytes) else {
                 return Ok(None);
             };
-            let doc_class = plan.doc_class;
             let preview = if carrier.len() > PREVIEW_ASYNC_THRESHOLD_BYTES {
-                tokio::task::spawn_blocking(move || extract_note_preview(&carrier, doc_class))
+                tokio::task::spawn_blocking(move || card_preview(&carrier))
                     .await
                     .map_err(|err| {
                         internal_not_committed("hydrate_card_preview_join", err.to_string())
                     })?
             } else {
-                extract_note_preview(&carrier, doc_class)
-            };
+                card_preview(&carrier)
+            }?;
             Ok(Some((nid, plan, preview)))
         }
     }))
@@ -9033,7 +9031,6 @@ struct SearchMetadataPlan {
     title: Arc<String>,
     path: String,
     digest: ContentDigest,
-    doc_class: DocClass,
     byte_size: u64,
 }
 
