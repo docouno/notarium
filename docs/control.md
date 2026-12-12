@@ -214,6 +214,10 @@ with at most 200 rows and 8 MiB of encoded target rows.
 
 ## Space coordination and revocation
 
+A new shared Space requires a minted v1 Space ID. The catalog uses the ID as
+its slug and compares slugs without case distinctions. Control validates the
+ID before staging a new operation. Import and replay preserve legacy IDs.
+
 Account/personal-Space and shared-Space creation first commit a pending operation
 and membership, then call the idempotent canonical catalog outside SQL, and finally
 activate admission. Pending Spaces cannot appear in authentication grants. A

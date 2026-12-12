@@ -404,7 +404,9 @@ impl ControlService {
             if let Some(replay)=command.replay::<CreatedSpace>(tx.inner_mut()).await? {return Ok(replay);}
             expect_revision(&actor,command.identity.expected)?;
             let now=self.clock.now_ms()?;
-            let space=request.input.id.clone();
+            // Legacy IDs retain their spelling on replay. A new Space uses
+            // its ID as a case-folded catalog slug, so require a minted v1 ID.
+            let space=SpaceId::parse_v1(request.input.id.as_str())?;
             let operation=stage_space(tx.inner_mut(),command.identity.clone(),request.input,now).await?;
             let revision=next(actor.revision)?;
             execute!(tx.inner_mut(),"UPDATE users SET revision=$1 WHERE user_id=$2","UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&actor.user_id)?;
