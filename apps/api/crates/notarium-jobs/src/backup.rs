@@ -1,7 +1,7 @@
 use std::{
     fs::{File, OpenOptions},
     future::Future,
-    io::{BufWriter, Seek, SeekFrom, Write},
+    io::{BufReader, BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -17,7 +17,10 @@ use notarium_canonical::{
     },
     codec,
 };
-use notarium_control::backup::ControlBackup;
+use notarium_control::{
+    backup::{ControlBackup, SpoolReader},
+    store::TargetRecord,
+};
 use notarium_core::{
     DomainError,
     error::{BudgetKind, PortError, ValidationReason},
@@ -35,7 +38,8 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 use crate::{
     backup_format::{
         CANONICAL, CAS_DATA, CAS_INDEX, CAS_INDEX_MAGIC, CONTROL, CasRecord, MANIFEST, Manifest,
-        Payload, WorkDirectory, check_history_count, copy_hash, invalid, io_error, measure_file,
+        Payload, WorkDirectory, authenticated_payload, check_history_count, copy_hash, invalid,
+        io_error, measure_file,
     },
     db_integrity::chat::{ChatCheck, SqliteChatChecks},
     export::{LimitedFile, zip_error},
@@ -205,7 +209,7 @@ async fn run_backup_inner(
     )?;
     deadline.check(&ctx.budget.cancellation)?;
     ctx.budget.remaining = deadline.remaining();
-    let mut pair = capture_pair(ctx.clone(), canonical, control).await?;
+    let mut pair = capture_pair(ctx.clone(), canonical, control, true).await?;
     let mut budget = ctx.budget;
     budget.remaining = deadline.remaining();
     let archive = async {
@@ -305,6 +309,7 @@ pub(crate) async fn capture_pair(
     mut ctx: MaintenanceContext,
     canonical: &CanonicalStore,
     control: &ControlBackup,
+    for_archive: bool,
 ) -> Result<Pair, PortError> {
     let started = Instant::now();
     check_cancelled(&ctx.budget.cancellation)?;
@@ -349,8 +354,11 @@ pub(crate) async fn capture_pair(
         let cancellation = ctx.budget.cancellation.clone();
         workers
             .spawn(move || {
-                let control_file = open_temporary_spool(&control_spool, &cancellation)?;
-                let canonical_file = open_temporary_spool(&canonical_spool, &cancellation)?;
+                // Live fsck checks operations against the decoded databases itself.
+                let histories =
+                    for_archive.then_some(canonical_spool.receipt().witness.histories.as_slice());
+                let control_file = open_temporary_spool(&control_spool, histories, &cancellation)?;
+                let canonical_file = open_temporary_spool(&canonical_spool, None, &cancellation)?;
                 Ok((
                     control_file,
                     canonical_file,
@@ -389,6 +397,7 @@ pub(crate) async fn capture_pair(
 
 fn open_temporary_spool(
     spool: &TemporaryBackupSpool,
+    control_histories: Option<&[ChangeCursor]>,
     cancellation: &Cancellation,
 ) -> Result<File, PortError> {
     check_cancelled(cancellation)?;
@@ -402,12 +411,35 @@ fn open_temporary_spool(
     }
     let mut file = File::open(spool.path()).map_err(io_error)?;
     let metadata = file.metadata().map_err(io_error)?;
-    if !metadata.is_file()
-        || metadata.len() != receipt.bytes
-        || measure_file(&mut file, receipt.bytes, cancellation)? != expected
-    {
+    if !metadata.is_file() || metadata.len() != receipt.bytes {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
+    if let (BackupArtifactKind::PostgresSpoolV1, Some(histories)) =
+        (receipt.kind, control_histories)
+    {
+        // Check Control receipts in the same pass that authenticates the spool.
+        let input = authenticated_payload(BufReader::new(&mut file), expected);
+        let mut reader = SpoolReader::open(input)?;
+        while let Some(row) = reader.next_record()? {
+            check_cancelled(cancellation)?;
+            if matches!(row, TargetRecord::ControlOperations { .. }) {
+                row.verify_backup_operation(histories)?;
+            }
+        }
+    } else {
+        if measure_file(&mut file, receipt.bytes, cancellation)? != expected {
+            return Err(invalid(ValidationReason::InvalidDigest));
+        }
+        if let Some(histories) = control_histories {
+            with_database(
+                file.try_clone().map_err(io_error)?,
+                receipt.bytes,
+                cancellation,
+                |db| crate::fsck::verify_sqlite_operations(db, histories, cancellation),
+            )?;
+        }
+    }
+    file.rewind().map_err(io_error)?;
     Ok(file)
 }
 
@@ -647,7 +679,7 @@ fn snapshot_references(
     // Live fsck has already checked these rows. For a new archive, check
     // restore's increments and compare each Space to the pinned cut in order.
     let mut expected = receipt.witness.histories.iter();
-    let mut check_cut = |cut: ChangeCursor| {
+    let mut check_cut = |cut: ChangeCursor, _epoch: i64| {
         if expected.next() != Some(&cut) {
             return Err(invalid(ValidationReason::InvalidState));
         }

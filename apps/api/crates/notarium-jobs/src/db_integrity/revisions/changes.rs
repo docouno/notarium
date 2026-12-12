@@ -1,8 +1,11 @@
 //! Every command occupies its whole range in the journal and owns at most one effect.
 use super::*;
 use notarium_canonical::{
-    EFFECT_CODEC_V1, EffectBodyV1, EffectEnvelopeV1, changes::decode_change_event,
+    EFFECT_CODEC_V1, EffectBodyV1, EffectEnvelopeV1,
+    changes::decode_change_event,
+    peers::{MAX_JOB_WIRE_BYTES, verify_retained_job_payload},
 };
+use notarium_core::ids::JobId;
 
 pub(super) struct EffectSource {
     first: i64,
@@ -43,7 +46,51 @@ fn sqlite_text<'r>(row: &'r rusqlite::Row<'_>, column: usize) -> Result<&'r str,
         .map_err(|_| invalid_history())
 }
 
+// Job visibility resolves the retained input even for terminal jobs. Restore
+// clears artifact pointers, results and claim ownership before publication.
+fn check_job(id: &str, kind: &str, erased: bool, wire: Option<&[u8]>) -> Result<(), PortError> {
+    JobId::parse(id).map_err(|_| invalid_history())?;
+    verify_retained_job_payload(kind, erased, wire, |body| shape::check("content_job", body))
+}
+
+fn sqlite_jobs(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
+    // Keep a missing blob distinct from an old export omitted by the size
+    // projection. SQLite CHECK constraints alone do not ensure integer storage.
+    let mut jobs = db
+        .prepare(
+            "SELECT job_id,job_kind,payload_erased_by_purge,
+           CASE WHEN payload_erased_by_purge=0 AND typeof(payload_msgpack)='blob'
+             AND length(payload_msgpack)<=?1 THEN payload_msgpack END,
+           (payload_erased_by_purge=0 AND typeof(payload_msgpack)<>'blob')
+           OR typeof(required_classes_mask)<>'integer' OR typeof(lease_epoch)<>'integer'
+           OR typeof(attempts)<>'integer' OR typeof(completed_units)<>'integer'
+           OR typeof(total_units) NOT IN ('integer','null') OR typeof(created_seq)<>'integer'
+         FROM content_jobs",
+        )
+        .map_err(sql_error)?;
+    let mut rows = jobs.query([MAX_JOB_WIRE_BYTES as i64]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        check_cancelled(cancellation)?;
+        if row.get::<_, bool>(4).map_err(sql_error)? {
+            return Err(invalid_history());
+        }
+        let wire = match row.get_ref(3).map_err(sql_error)? {
+            ValueRef::Null => None,
+            ValueRef::Blob(bytes) => Some(bytes),
+            _ => return Err(invalid_history()),
+        };
+        check_job(
+            sqlite_text(row, 0)?,
+            sqlite_text(row, 1)?,
+            row.get::<_, i64>(2).map_err(sql_error)? != 0,
+            wire,
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
+    sqlite_jobs(db, cancellation)?;
     // Walk back from every nonzero Space tip. The predecessor is either in
     // this command or exactly the end of the preceding one. Both lookups
     // use unique keys, even for large or overlapping command ranges.
@@ -201,6 +248,15 @@ impl Partition<'_> {
         let (command, first, last, payload, flags) = match table {
             "change_commands" => (2, 3, 4, 6, PRESENT | EXACT),
             "change_log" => (3, 4, 5, 12, REQUIRED),
+            "content_jobs" => {
+                let id = string(&row[1])?;
+                if self.includes(&key(&[string(&row[0])?, id])) {
+                    let erased = int(&row[4])? != 0;
+                    let wire = if erased { None } else { Some(bytes(&row[3])?) };
+                    check_job(id, string(&row[2])?, erased, wire)?;
+                }
+                return Ok(());
+            }
             "change_payloads" => {
                 let space = string(&row[0])?;
                 let id = key(&[space, string(&row[1])?]);
@@ -287,7 +343,7 @@ mod tests {
         ChangedNoteSummaryV1, build_effect_payload_draft, writer::ChangePayloadDraft,
     };
     use notarium_core::{
-        ids::{ContentDigest, HistoryIncarnation, JobId, SpaceId, SpaceSeq},
+        ids::{ContentDigest, HistoryIncarnation, SpaceId, SpaceSeq},
         model::HistoryScope,
         ports::CommandSeqRange,
     };
@@ -380,6 +436,110 @@ mod tests {
         )
         .unwrap();
         check().unwrap();
+    }
+
+    #[test]
+    fn sqlite_and_spool_check_retained_job_inputs_before_restore() {
+        use PostgresSpoolValue::{Bytes, Int, Null, Text};
+        use notarium_canonical::codec::{MAX_MSGPACK_DECODE_BYTES, encode_msgpack};
+        use serde_json::json;
+
+        let db = trusted(true).unwrap();
+        db.execute_batch(
+            "INSERT INTO spaces VALUES ('legacySp0001',zeroblob(16),'root','s','s','shared','owner','active',1,1,0,'{}',0,0);
+             INSERT INTO change_commands SELECT space_id,history_incarnation,'a',1,1,'create_job',NULL,0 FROM spaces;
+             INSERT INTO change_log SELECT space_id,1,history_incarnation,'a',1,1,'job','legacyItem01',
+               'create','legacyRev001','active',NULL,NULL,0 FROM spaces;",
+        ).unwrap();
+        let verify = |kind: &str, erased: bool, wire: Option<&[u8]>, valid: bool| {
+            // Neither invalid result bytes nor stale artifact pointers survive restore.
+            db.execute(
+                "INSERT OR REPLACE INTO content_jobs
+                 (space_id,job_id,job_kind,payload_msgpack,payload_erased_by_purge,state,
+                  lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq)
+                 VALUES ('legacySp0001','legacyItem01',?1,?2,?3,'succeeded',1,'stale',x'C1',1,1)",
+                params![kind, wire, erased],
+            )
+            .unwrap();
+            let cancellation = Cancellation::default();
+            db.pragma_update(None, "query_only", true).unwrap();
+            assert_eq!(sqlite(&db, &cancellation).is_ok(), valid, "SQLite {kind}");
+            db.pragma_update(None, "query_only", false).unwrap();
+            let row = [
+                Text("legacySp0001".into()),
+                Text("legacyItem01".into()),
+                Text(kind.into()),
+                wire.map_or(Null, |v| Bytes(v.to_vec())),
+                Int(i64::from(erased)),
+                Int(0),
+                Text("succeeded".into()),
+                Null,
+                Int(1),
+                Null,
+                Int(1),
+                Int(0),
+                Null,
+                Text("stale".into()),
+                Bytes(vec![0xc1]),
+                Null,
+                Int(1),
+                Int(1),
+                Null,
+            ];
+            let checked = Relations(BTreeMap::new()).verify(&cancellation, |keys| {
+                keys.check_change("content_jobs", &row)
+            });
+            assert_eq!(checked.is_ok(), valid, "spool {kind}");
+        };
+        let input = json!({"kind":"import","data":{"artifact":"legacyUpload"}});
+        let plain = encode_msgpack(&input).unwrap();
+        let invalid_id = encode_msgpack(&json!({"kind":"import","data":{"artifact":"?"}})).unwrap();
+        verify("import", false, Some(&plain), true);
+        verify("import", false, None, false);
+        verify("import", false, Some(&[0xc1]), false);
+        verify("import", false, Some(&invalid_id), false);
+        verify("import", true, None, false);
+        verify("export", false, Some(&plain), false);
+        verify("export", false, None, false);
+        verify("export", true, None, true);
+
+        let mut delegated = b"NJ2\0".to_vec();
+        delegated.extend(encode_msgpack(&json!({
+            "input": input,
+            "delegation": {
+                "scope": {"space_id":"legacySp0001","incarnation":HistoryIncarnation::from_bytes([0;16])},
+                "principal":"legacyUser01","grant":"legacyGrnt01","role":"Owner",
+                "credential":{"kind":"trusted_none"},"read_classes":[],"write_classes":[]
+            }
+        })).unwrap());
+        verify("import", false, Some(&delegated), true);
+        delegated.pop();
+        verify("import", false, Some(&delegated), false);
+
+        // A valid historical selection can contain more nodes than a revision.
+        #[derive(serde::Serialize)]
+        #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+        enum LegacyJob {
+            Export {
+                notes: Vec<&'static str>,
+                encrypted: bool,
+            },
+        }
+        let selection = |len| {
+            encode_msgpack(&LegacyJob::Export {
+                notes: vec!["legacyNote01"; len],
+                encrypted: false,
+            })
+            .unwrap()
+        };
+        let count = MAX_MSGPACK_DECODE_BYTES / 13;
+        let large = selection(count - 10);
+        assert!(large.len() <= MAX_MSGPACK_DECODE_BYTES);
+        verify("export", false, Some(&large), true);
+        let oversized = selection(count);
+        assert!(oversized.len() > MAX_JOB_WIRE_BYTES);
+        verify("export", false, Some(&oversized), true);
+        verify("import", false, Some(&oversized), false);
     }
 
     #[test]

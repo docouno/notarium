@@ -182,8 +182,8 @@ struct DelegatedJobPayload<T = StoredJobPayloadV1> {
     delegation: JobDelegation,
 }
 
-// The historical framing tag precedes the bounded MessagePack body.
-const MAX_JOB_WIRE_BYTES: usize = MAX_MSGPACK_DECODE_BYTES + DELEGATED_PAYLOAD_TAG.len();
+/// SQL read limit including the historical tag before the bounded MessagePack body.
+pub const MAX_JOB_WIRE_BYTES: usize = MAX_MSGPACK_DECODE_BYTES + DELEGATED_PAYLOAD_TAG.len();
 
 fn encode_job_payload(value: &impl Serialize) -> Result<Vec<u8>, PortError> {
     crate::codec::encode_msgpack_bounded::<MAX_MSGPACK_DECODE_BYTES>(value, "encode_job_payload")?
@@ -1343,6 +1343,29 @@ fn oversized_export(kind: &str, erased: i64, payload: Option<&[u8]>) -> bool {
                 .len()
                 > MAX_MSGPACK_DECODE_BYTES
         })
+}
+
+/// Check the retained input using the change reader's decoder. The caller
+/// checks the MessagePack shape before deserialization. An unerased row may
+/// omit the wire bytes only if the stored blob exceeds MAX_JOB_WIRE_BYTES.
+pub fn verify_retained_job_payload(
+    kind: &str,
+    erased: bool,
+    payload: Option<&[u8]>,
+    check_body: impl FnOnce(&[u8]) -> Result<(), PortError>,
+) -> Result<(), PortError> {
+    let invalid = || DomainError::validation(ValidationReason::InvalidArchive);
+    if erased {
+        sanitize_erased_job_kind(kind).map_err(|_| invalid())?;
+    } else if !oversized_export(kind, 0, payload) {
+        let wire = payload.ok_or_else(invalid)?;
+        check_body(wire.strip_prefix(DELEGATED_PAYLOAD_TAG).unwrap_or(wire))?;
+        let (input, _) = decode_job_payload(wire).map_err(|_| invalid())?;
+        if job_kind_to_db(&input.into()) != kind {
+            return Err(invalid().into());
+        }
+    }
+    Ok(())
 }
 
 async fn load_job_row_opt_tx(

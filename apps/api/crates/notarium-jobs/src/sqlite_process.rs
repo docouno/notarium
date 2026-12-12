@@ -30,7 +30,7 @@ use crate::{
 };
 
 pub const SQLITE_VERIFIER_ARGUMENT: &str = "--internal-verify-sqlite-archive";
-const HELLO: &[u8] = b"NOTARIUM_SQLITE_VERIFY_2\n";
+const HELLO: &[u8] = b"NOTARIUM_SQLITE_VERIFY_3\n";
 const MAX_READ: usize = 128 * 1024;
 const DEFAULT_HEAP_BYTES: u64 = 80 * 1024 * 1024;
 
@@ -404,7 +404,10 @@ mod tests {
         let report = Report::Verified {
             facts: SqliteFacts {
                 keys,
-                histories,
+                cuts: crate::fsck::SpaceCuts {
+                    epochs: vec![i64::MAX; histories.len()],
+                    histories,
+                },
                 revisions: u64::MAX,
             },
             peak: DEFAULT_HEAP_BYTES,
@@ -415,7 +418,8 @@ mod tests {
         let Report::Verified { facts, .. } = read_message(&mut &frame[..]).unwrap() else {
             panic!("verified report")
         };
-        assert_eq!(facts.histories.len(), MAX_BACKUP_SPACES);
+        assert_eq!(facts.cuts.histories.len(), MAX_BACKUP_SPACES);
+        assert_eq!(facts.cuts.epochs, vec![i64::MAX; MAX_BACKUP_SPACES]);
         assert_eq!(facts.revisions, u64::MAX);
         assert_eq!(facts.keys.len(), MAX_BACKUP_KEYS);
     }

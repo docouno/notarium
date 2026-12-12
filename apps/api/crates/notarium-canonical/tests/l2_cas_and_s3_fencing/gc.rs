@@ -232,7 +232,7 @@ async fn s3_confirmation_recovers_missing_put_versions_and_pins_the_held_read() 
         .await
         .unwrap();
     let hold = source.acquire_hold().await.unwrap();
-    *audit.version_read_fault.lock().unwrap() = Some((version, VersionReadFault::NotFound));
+    *audit.version_read_fault.lock().unwrap() = Some((version.clone(), VersionReadFault::NotFound));
     let (output, mut reader) = tokio::sync::mpsc::channel(1);
     let read = || store.stream_held_blob(&ctx.budget, &id, &scope, prepared.digest(), &output);
     assert!(read().await.is_err());
@@ -258,11 +258,12 @@ async fn s3_confirmation_recovers_missing_put_versions_and_pins_the_held_read() 
     drop(reused);
     assert_eq!(sweep().await.unwrap().quarantined, 1);
     mature(&store).await;
-    // The first HTTP 200 LIST ends before the versions. The same writer must
-    // finish the retirement without another sweep, lease takeover or restart.
+    // The first LIST ends early. The next attempt times out reading the data
+    // version. The same writer must finish without another sweep or restart.
     audit
         .truncate_next_versions_list
         .store(true, Ordering::SeqCst);
+    *audit.version_read_fault.lock().unwrap() = Some((version, VersionReadFault::Deadline));
     assert_eq!(sweep().await.unwrap().retirements, 1);
     tokio::time::timeout(Duration::from_secs(10), async {
         while !store.storage_cleanup_idle_for_test() {
@@ -272,6 +273,7 @@ async fn s3_confirmation_recovers_missing_put_versions_and_pins_the_held_read() 
     .await
     .unwrap();
     assert!(!audit.truncate_next_versions_list.load(Ordering::SeqCst));
+    assert!(audit.version_read_fault.lock().unwrap().is_none());
     assert!(
         store
             .blob_publication_physically_removed_for_test(
@@ -702,6 +704,111 @@ async fn postgres_gc_owns_a_retirement_after_losing_the_commit_acknowledgement()
     bind(&store, &scope, epoch, &NoteId::from_bytes([43; 16]), ticket).await;
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn local_gc_retries_sealed_and_immediate_retirements_after_reader_timeout() {
+    use notarium_core::{error::RetryAdvice, ids::BackupId, ports::BackupParticipantPort};
+
+    let root = TempDataRoot::new("gc-reader-timeout");
+    let mut config = CanonicalConfig::local_default(sample_installation_id(64), root.data_root());
+    let notarium_canonical::SqlBackendConfig::Sqlite { read_pool_size, .. } = &mut config.sql
+    else {
+        unreachable!();
+    };
+    *read_pool_size = 1;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let (scope, epoch) = init_test_space(&store, 64).await;
+    let swept = orphan(&store, &scope, epoch, 64).await.digest();
+    let swept_path = publication_path(&root, &store, &scope, swept).await;
+    mature(&store).await;
+    let immediate = orphan(&store, &scope, epoch, 65).await.digest();
+    let immediate_path = publication_path(&root, &store, &scope, immediate).await;
+    let ctx = maintenance_ctx(ServicePurpose::Backup);
+
+    // Take the only reader after candidate selection, before the writer seals the plan.
+    let writer = store.acquire_writer_safe_point().await.unwrap();
+    let (page, reader) = tokio::join!(
+        store.sweep_blob_gc(&ctx.budget, &scope, epoch, None),
+        async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                store.wait_for_writer_safe_point_block_for_test(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let reader = store.hold_sqlite_reader_for_test().await;
+            drop(writer);
+            reader
+        }
+    );
+    let page = page.unwrap();
+    assert!(page.failure.is_none());
+    assert_eq!((page.quarantined, page.retirements), (1, 1));
+    let observer = rusqlite::Connection::open(root.data_root().canonical()).unwrap();
+    let count = |sql: &str| {
+        observer
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while count("SELECT count(*) FROM blob_gc_retries WHERE backoff_ms>250") != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the sealed sweep must keep its retry after the reader deadline");
+    assert!(store.wal_telemetry().unwrap().timed_out_reads > 0);
+
+    // Immediate cleanup uses the same worker as chat redaction, without a sweep slot.
+    let error = store
+        .retire_zero_ref_digests(&scope, epoch, &[immediate], RetirementReason::Gc, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, PortError::DeadlineExceeded(f) if f.retry() == RetryAdvice::RetrySameCommand)
+    );
+    assert!(swept_path.is_file() && immediate_path.is_file());
+    assert_eq!(
+        count("SELECT count(*) FROM blob_retirements WHERE status='pending'"),
+        2
+    );
+    drop(reader);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !store.storage_cleanup_idle_for_test() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both retirements must finish on the same writer without another sweep");
+    assert_eq!(
+        store.get_space(&scope.space_id).await.unwrap().active_epoch,
+        epoch
+    );
+    assert!(!swept_path.exists() && !immediate_path.exists());
+    assert_eq!(count("SELECT count(*) FROM blob_gc_retries"), 0);
+    assert_eq!(
+        count("SELECT count(*) FROM blob_retirements WHERE status='completed'"),
+        2
+    );
+    let mut source = store
+        .prepare(
+            ctx,
+            BackupId::from_bytes([64; 16]),
+            store.default_backup_budget(),
+        )
+        .await
+        .unwrap();
+    source
+        .acquire_hold()
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+    source.abort().await.unwrap();
+    runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]

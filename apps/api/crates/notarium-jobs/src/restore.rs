@@ -15,7 +15,7 @@ use notarium_canonical::{
 use notarium_control::{
     backup::{BackupConfig, ControlBackup},
     keyring::{Keyring, KeyringLocation, verify_backup_keys},
-    store::{ControlStore, sqlite_migrations_applied},
+    store::ControlStore,
 };
 use notarium_core::{
     DomainError,
@@ -224,7 +224,7 @@ async fn restore_local(
             || journal.digest != digest
             || journal.installation != verified.report.installation
             || journal.external_keyring == keyring.is_provisioned()
-            || !same_cuts(&journal.histories, &verified.histories)
+            || !same_cuts(&journal.histories, &verified.cuts.histories)
             || !valid_stage(&journal.stage)
         {
             return Err(invalid(ValidationReason::InvalidDigest));
@@ -240,7 +240,7 @@ async fn restore_local(
         {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        let mut histories = verified.histories.clone();
+        let mut histories = verified.cuts.histories.clone();
         for cursor in &mut histories {
             cursor.scope.incarnation = HistoryIncarnation::from_bytes(codec::csprng_16()?);
         }
@@ -259,6 +259,8 @@ async fn restore_local(
         journal
     };
 
+    // same_cuts ties the journal to the ordered source rows, including on replay.
+    let epochs = verified.cuts.epochs.clone();
     let expected_revisions = verified.report.revisions;
     let expected_blobs = verified.report.blobs;
     let provisioned_keys = keyring.is_provisioned().then(|| {
@@ -268,11 +270,17 @@ async fn restore_local(
             .map(|key| format!("{}.json", key.key))
             .collect::<Vec<_>>()
     });
-    let recovery = if let Phase::Build { directory } = journal.phase {
+    let recovery = if let Phase::Build { .. } = journal.phase {
         check_cancelled(&ctx.budget.cancellation)?;
         require_empty_target(&root, journal.existing)?;
         let stage = DataRoot::new(parent.join(&journal.stage));
-        discard_interrupted_stage(stage.root(), directory)?;
+        discard_interrupted_stage(
+            stage.root(),
+            &journal,
+            provisioned_keys.as_deref(),
+            expected_blobs,
+            || deadline.check(&ctx.budget.cancellation),
+        )?;
         journal.phase = Phase::Build { directory: None };
         save_journal(&journal_path, &journal)?;
         private_dir(stage.root())?;
@@ -285,12 +293,13 @@ async fn restore_local(
         };
         save_journal(&journal_path, &journal)?;
         let work = stage.clone();
+        let generation = journal.stage.clone();
         let keys = keyring.clone();
         let budget = ctx.budget.clone();
         let worker_lock = lock.try_clone().map_err(io_error)?;
         crate::maintenance::read_source(&ctx.budget.cancellation, move || {
             let _lock = worker_lock;
-            materialize_local(&verified, &work, &keys, &budget)?;
+            materialize_local(&verified, &work, &generation, &keys, &budget)?;
             clear_operational_rows(&work, &verified.report.installation)
         })
         .await?;
@@ -301,7 +310,7 @@ async fn restore_local(
         }
         sync_dir(stage.root())?;
         if journal.existing.is_some() {
-            verify_installed(&stage, &journal, true)?;
+            verify_installed(&stage, &journal, &epochs, true)?;
         }
         journal.phase = Phase::Install {
             directory: identity,
@@ -366,12 +375,12 @@ async fn restore_local(
             })
             .await
         };
-        install_local(&parent, &root, &journal, recheck, || {
+        install_local(&parent, &root, &journal, &epochs, recheck, || {
             deadline.check(&ctx.budget.cancellation)
         })
         .await?;
     }
-    let manifest = verify_published(&root, &journal).map_err(after_local_publication)?;
+    let manifest = verify_published(&root, &journal, &epochs).map_err(after_local_publication)?;
     if journal.existing.is_some() {
         if journal.published_manifest.is_none() {
             journal.published_manifest = Some(manifest);
@@ -399,23 +408,27 @@ fn verify_revision_count(count: i64, expected: u64) -> Result<(), PortError> {
     Ok(())
 }
 
-fn discard_interrupted_stage(path: &Path, recorded: Option<Identity>) -> Result<(), PortError> {
+fn discard_interrupted_stage(
+    path: &Path,
+    journal: &Journal,
+    provisioned_keys: Option<&[String]>,
+    expected_blobs: u64,
+    check: impl Fn() -> Result<(), PortError>,
+) -> Result<(), PortError> {
+    let Phase::Build { directory } = journal.phase else {
+        return Err(invalid(ValidationReason::InvalidState));
+    };
     let (parent, name) = open_parent(path)?;
-    if let Some(actual) = directory_identity(path)? {
-        match recorded {
-            Some(expected) if actual == expected => {
-                let dir = parent.open_dir_nofollow(name).map_err(io_error)?;
-                let metadata = dir.dir_metadata().map_err(io_error)?;
-                if (metadata.dev(), metadata.ino()) != (expected.device, expected.inode) {
-                    return Err(invalid(ValidationReason::InvalidState));
-                }
-                dir.remove_open_dir_all().map_err(io_error)?;
+    if let Some(dir) = open_optional_dir(&parent, name)? {
+        if let Some(expected) = directory {
+            let metadata = dir.dir_metadata().map_err(io_error)?;
+            if (metadata.dev(), metadata.ino()) != (expected.device, expected.inode) {
+                return Err(invalid(ValidationReason::InvalidState));
             }
-            // An interruption before the first journal fsync can leave the
-            // newly created empty directory. No payload was admitted yet.
-            None => parent.remove_dir(name).map_err(io_error)?,
-            Some(_) => return Err(invalid(ValidationReason::InvalidState)),
+            layout::clear_build(&dir, journal, provisioned_keys, expected_blobs, check)?;
         }
+        // Before recording the directory, only an empty stage can be ours.
+        dir.remove_open_dir().map_err(io_error)?;
     }
     sync_dir(path.parent().expect("private stage has a parent"))?;
     Ok(())
@@ -424,6 +437,7 @@ fn discard_interrupted_stage(path: &Path, recorded: Option<Identity>) -> Result<
 fn materialize_local(
     archive: &VerifiedArchive,
     root: &DataRoot,
+    generation: &str,
     keyring: &RestoreKeyring,
     budget: &CallBudget,
 ) -> Result<(), PortError> {
@@ -460,12 +474,16 @@ fn materialize_local(
     tx.execute("DELETE FROM blob_parts", [])
         .map_err(sql_error)?;
     let (records, mut index) = archive.restore_index()?;
-    for _ in 0..records {
+    for ordinal in 0..records {
         check_cancelled(&budget.cancellation)?;
         let record = CasRecord::read(&mut index)?;
         // A missing pairing marker can be rebuilt from the live filenames.
         // Give the restored database its own set even for identical content.
-        let publication = codec::new_prefixed_hex_id("pub_")?;
+        let publication = layout::restored_publication(
+            generation,
+            record.space.as_str(),
+            u32::try_from(ordinal).map_err(|_| invalid(ValidationReason::BudgetExceeded))?,
+        );
         let blob = root.blob(&record.space, &publication);
         let parent = blob.parent().expect("generated CAS path has parent");
         fs::create_dir_all(parent).map_err(io_error)?;
@@ -807,7 +825,14 @@ fn verify_pending(
         .iter()
         .map(canary_identity)
         .eq(archive.keys.iter().map(canary_identity))
-        || facts.histories != histories
+        || facts.cuts.histories != histories
+        || facts.cuts.epochs.len() != archive.cuts.epochs.len()
+        || !archive
+            .cuts
+            .epochs
+            .iter()
+            .zip(&facts.cuts.epochs)
+            .all(|(&source, &actual)| rotated_epoch(source, actual, true))
     {
         return Err(invalid(ValidationReason::InvalidState));
     }
@@ -844,6 +869,7 @@ async fn install_local(
     parent: &Path,
     root: &DataRoot,
     journal: &Journal,
+    epochs: &[i64],
     recheck: impl AsyncFnOnce(DataRoot) -> Result<(), PortError>,
     before_publication: impl Fn() -> Result<(), PortError>,
 ) -> Result<(), PortError> {
@@ -909,7 +935,7 @@ async fn install_local(
         if regular_identity(&root.manifest())? != regular_identity(&stage.join(LOCAL_MANIFEST))? {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        verify_installed(root, journal, true)?;
+        verify_installed(root, journal, epochs, true)?;
         verify_guard(root, journal.digest)?;
         before_publication()?;
         fs::remove_file(root.restore_guard()).map_err(io_error)?;
@@ -923,7 +949,7 @@ async fn install_local(
         require_installed_components(&pending, journal)?;
         recheck(pending.clone()).await?;
         validate_components(root, &stage, journal)?;
-        verify_installed(&pending, journal, true)?;
+        verify_installed(&pending, journal, epochs, true)?;
         before_publication()?;
         rename_noreplace(&stage, root.root())?;
     }
@@ -952,7 +978,11 @@ fn require_installed_components(root: &DataRoot, journal: &Journal) -> Result<()
 // Both the whole-directory rename and removal of the guard can precede a crash.
 // The live tree may have advanced, but its components must still belong to this
 // installation before we discard the journal.
-fn verify_published(root: &DataRoot, journal: &Journal) -> Result<Identity, PortError> {
+fn verify_published(
+    root: &DataRoot,
+    journal: &Journal,
+    epochs: &[i64],
+) -> Result<Identity, PortError> {
     require_installed_components(root, journal)?;
     let manifest = regular_identity(&root.manifest())?
         .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
@@ -960,7 +990,7 @@ fn verify_published(root: &DataRoot, journal: &Journal) -> Result<Identity, Port
     {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    verify_installed(root, journal, false)?;
+    verify_installed(root, journal, epochs, false)?;
     Ok(manifest)
 }
 
@@ -1127,6 +1157,7 @@ fn verify_manifest(root: &DataRoot, installation: &InstallationId) -> Result<(),
 fn verify_installed(
     root: &DataRoot,
     journal: &Journal,
+    epochs: &[i64],
     require_cut: bool,
 ) -> Result<(), PortError> {
     verify_manifest(root, &journal.installation)?;
@@ -1138,26 +1169,38 @@ fn verify_installed(
         .map_err(io_error)?;
     verify_local_pairing(&blobs, &canonical, &journal.installation)?;
     verify_sqlite_control_epoch(&control, &journal.installation)?;
-    if !sqlite_migrations_applied(&control).map_err(sql_error)? {
+    crate::db_integrity::check_sqlite_canonical(&canonical)?;
+    crate::db_integrity::check_sqlite_control(&control)?;
+    if epochs.len() != journal.histories.len() {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    for cursor in &journal.histories {
-        let (history, seq): (Vec<u8>, i64) = canonical
-            .query_row(
-                "SELECT history_incarnation,last_seq FROM spaces WHERE space_id=?1",
-                [cursor.scope.space_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+    let mut read = canonical
+        .prepare("SELECT history_incarnation,last_seq,active_epoch FROM spaces WHERE space_id=?1")
+        .map_err(sql_error)?;
+    for (cursor, &source) in journal.histories.iter().zip(epochs) {
+        let (history, seq, epoch): (Vec<u8>, i64, i64) = read
+            .query_row([cursor.scope.space_id.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .map_err(sql_error)?;
         let cutoff = cursor.after.get() as i64;
         if history != cursor.scope.incarnation.as_bytes()
             || seq < cutoff
             || (require_cut && seq != cutoff)
+            || !rotated_epoch(source, epoch, require_cut)
         {
             return Err(invalid(ValidationReason::HistoryIncarnationMismatch));
         }
     }
     Ok(())
+}
+
+// Rotation advances every writer exactly once. After publication another
+// legitimate owner may already have taken over with a higher epoch.
+fn rotated_epoch(source: i64, actual: i64, require_cut: bool) -> bool {
+    source
+        .checked_add(1)
+        .is_some_and(|next| actual == next || (!require_cut && actual > next))
 }
 
 fn same_cuts(proposed: &[ChangeCursor], source: &[ChangeCursor]) -> bool {
@@ -1363,6 +1406,103 @@ pub use cloud::CloudRestoreTarget;
 #[cfg(test)]
 mod journal_tests {
     use super::*;
+
+    #[test]
+    fn interrupted_build_preserves_unexpected_entries_before_retry() {
+        use notarium_core::{
+            ids::{SpaceId, SpaceSeq},
+            model::HistoryScope,
+        };
+
+        let name = codec::new_prefixed_hex_id(".notarium-restore-generation-").unwrap();
+        let stage = DataRoot::new(std::env::temp_dir().join(&name));
+        private_dir(stage.root()).unwrap();
+        let space = SpaceId::from_bytes([1; 16]);
+        let journal = Journal {
+            version: 1,
+            installation: InstallationId::from_bytes([2; 16]),
+            digest: ContentDigest::from_bytes([3; 32]),
+            existing: None,
+            external_keyring: false,
+            histories: vec![ChangeCursor {
+                scope: HistoryScope {
+                    space_id: space.clone(),
+                    incarnation: HistoryIncarnation::from_bytes([4; 16]),
+                },
+                after: SpaceSeq::new(1).unwrap(),
+            }],
+            stage: name,
+            phase: Phase::Build {
+                directory: directory_identity(stage.root()).unwrap(),
+            },
+            published_manifest: None,
+        };
+        let blob = stage.blob(
+            &space,
+            &layout::restored_publication(&journal.stage, space.as_str(), 0),
+        );
+        let shard = blob.parent().unwrap();
+        let keys = ["first.json".to_owned(), "second.json".to_owned()];
+        let files = stage.keyring().join("keys");
+        let spool = stage.staging().join("backups");
+        let temporary = stage.root().join("blobs/.staging");
+        for dir in [shard, &files, &spool, &temporary] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::create_dir(stage.root().join("v1")).unwrap();
+        fs::write(stage.canonical(), b"partial").unwrap();
+        fs::write(stage.root().join("v1/canonical.sqlite-journal"), b"").unwrap();
+        fs::write(&blob, b"frame").unwrap();
+        let nonce = codec::new_prefixed_hex_id("pairing_s_").unwrap();
+        fs::write(temporary.join(format!("{nonce}_0.tmp")), b"partial").unwrap();
+        fs::write(files.join(&keys[0]), b"partial").unwrap();
+        let retry = || discard_interrupted_stage(stage.root(), &journal, Some(&keys), 1, || Ok(()));
+        for path in [
+            stage.root().join("operator.txt"),
+            stage.root().join("v1/operator.txt"),
+            stage.root().join("v1/control.sqlite.write.lock"),
+            spool.join("operator.txt"),
+            files.join("foreign.json"),
+            temporary.join("foreign.tmp"),
+            shard.join("foreign.zst"),
+        ] {
+            fs::write(&path, b"preserve").unwrap();
+            assert_eq!(retry(), Err(invalid(ValidationReason::InvalidState)));
+            assert_eq!(fs::read(&path).unwrap(), b"preserve");
+            assert_eq!(fs::read(stage.canonical()).unwrap(), b"partial");
+            assert_eq!(fs::read(&blob).unwrap(), b"frame");
+            fs::remove_file(path).unwrap();
+        }
+        let foreign = stage
+            .root()
+            .join("blobs")
+            .join(SpaceId::from_bytes([9; 16]).as_str());
+        fs::create_dir(&foreign).unwrap();
+        assert!(retry().is_err());
+        fs::remove_dir(foreign).unwrap();
+        // A syntactically valid publication belonging to a different
+        // generation must survive even when the expected count matches.
+        let other = stage.blob(
+            &space,
+            &layout::restored_publication("other", space.as_str(), 0),
+        );
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::rename(&blob, &other).unwrap();
+        assert!(retry().is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"frame");
+        fs::rename(&other, &blob).unwrap();
+        fs::hard_link(stage.canonical(), stage.control()).unwrap();
+        assert!(retry().is_err());
+        fs::remove_file(stage.control()).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("canonical.sqlite", stage.control()).unwrap();
+            assert!(retry().is_err());
+            fs::remove_file(stage.control()).unwrap();
+        }
+        retry().unwrap();
+        assert!(!stage.root().exists());
+    }
 
     #[test]
     fn publication_cleanup_probes_references_by_space_and_digest() {

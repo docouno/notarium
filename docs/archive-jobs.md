@@ -58,7 +58,9 @@ folder pages (`index.md`), structural `.abilities/` directories and Skill carrie
 It rejects non-Markdown files such as exported chat transcripts before
 applying the note size limit or decoding the file. A carrier can have
 up to 4,096 internal link candidates. Exceeding that limit fails the whole
-preflight. For links within the archive, the importer checks the target folder
+preflight. The byte limits apply independently to the original files and
+the final files after link replacement. Link and file order do not affect
+the available budget. For links within the archive, the importer checks the target folder
 for a filename, title and authored slug in that order. Unqualified links can
 then match globally by the same keys or an authored alias. A tie at the first
 matching level fails preflight. Links starting with `//` or a URI scheme
@@ -98,7 +100,9 @@ reference while leaving the upload available through its retention window.
 Unsealed uploads become eligible for cleanup at their request deadline
 or when their Space history changes. Waiting for the writer consumes part
 of the original request budget. Cleanup scans bounded pages and
-rechecks eligible generations before taking ownership. Local replay verifies
+rechecks eligible generations before taking ownership. PostgreSQL cleanup
+skips Spaces with an ongoing write and checks the latest committed lease
+before retiring a plan or export. Local replay verifies
 and copies the sealed plan into private scratch in one pass, checking for
 cancellation every 128 KiB.
 
@@ -218,7 +222,8 @@ visits the pending retirements in bounded pages across Spaces. Startup and
 lease recovery resume sealed work. Local files belong to immutable publication
 IDs. Reusing the same content digest after retirement creates a new file.
 An outstanding installation backup can read a retiring publication until the
-hold is released.
+hold is released. If the internal read deadline expires during physical
+cleanup, the worker retries the recorded deletion with backoff.
 
 ## Backup, verification and restore
 
@@ -231,7 +236,8 @@ hold is released.
   `db/control`, `db/canonical`,
   `cas/index` and `cas/data`. Keep the external keyring separately. The archive
   contains encrypted canary witnesses and credential envelopes. Before publishing,
-  backup checks that retained CAS counts match actual owners and that the decoded
+  backup checks Control creation receipts against the captured canonical
+histories. It verifies that retained CAS counts match actual owners and that the decoded
   CAS fits the verifier's total size budget. Control snapshots preserve the
   Control schema's index-key budget. Canonical snapshots verify logical
   constraints, and PostgreSQL enforces physical index limits on the hidden
@@ -340,7 +346,10 @@ within the backup deadline for active canonical writes. Both writers remain
 available during this wait. Sustained write traffic falls through to ordinary
 safe-point acquisition after the wait budget expires.
 
-Restore assigns a new incarnation to every Space at its captured cutoff.
+Restore assigns a new incarnation to every Space at its captured cutoff
+and advances its writer epoch exactly once. Recovery checks the epoch against
+the source archive before publication. After publication it accepts later
+epochs from subsequent writer changes.
 Clients with a cursor from the old history must re-seed. Control validates
 the supplied cut and rebinds creation receipts without storing client cursor
 rows. Verification compares creation receipts with the corresponding
@@ -351,13 +360,16 @@ A restart with the same archive and target can recover the pending generation.
 Before publishing an interrupted installation, restore rechecks the target
 databases, keys and CAS, even after an interruption between loading Control
 and loading Canonical. Local restore assigns fresh publication IDs and updates
-all references, pairing each database with its own blob directory. It checks
+all references, pairing each database with its own blob directory. Each
+restored ID binds the record position to the Space and the new generation.
+This lets cleanup recognize its files even if the database transaction
+was interrupted. Restore checks
 the staged components and exact installation manifest before publication.
 Unexpected files inside the pending generation stop publication. Recovery
 leaves those files and the journal in place. If a journal remains after
 the root was published, recovery checks the identities of the installed
 components and the identity, epoch and readiness of both databases. Both
-backends verify the Canonical schema and Control migration records. New
+backends verify the Canonical catalog, schema version and Control migration records. New
 files and writes from normal use may remain in place.
 In Cloud, normal schema bootstrap
 and restore coordinate through a PostgreSQL advisory lock. Opening a restored

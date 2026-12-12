@@ -497,7 +497,12 @@ impl CanonicalStore {
                     files = entries.len(),
                     "captured archive export manifest"
                 );
-                let order = validated_export_order(&entries, &ctx.budget.cancellation).await?;
+                let order = validated_export_order(
+                    &entries,
+                    &ctx.budget.cancellation,
+                    MAX_EXPORT_METADATA_BYTES,
+                )
+                .await?;
                 let mut entries = entries.into_iter().map(Some).collect::<Vec<_>>();
                 let entries = order
                     .into_iter()
@@ -1756,13 +1761,14 @@ fn charge_metadata(remaining: &mut usize, bytes: usize) -> Result<(), PortError>
 async fn validated_export_order(
     entries: &[ExportEntry],
     cancellation: &notarium_core::ports::Cancellation,
+    metadata_limit: usize,
 ) -> Result<Vec<usize>, PortError> {
     if entries.len() > MAX_EXPORT_ITEMS as usize {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
     // Include synthetic chat and schema paths in the final accounting.
-    let mut remaining = MAX_EXPORT_METADATA_BYTES;
-    let mut normalized = MAX_EXPORT_METADATA_BYTES;
+    let mut remaining = metadata_limit;
+    let mut normalized = metadata_limit;
     let mut files = BTreeMap::new();
     let mut directories = BTreeMap::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -1787,7 +1793,9 @@ async fn validated_export_order(
             PortableFilename::parse(component)?;
         }
         let key = lookup_key(&entry.path);
-        charge_path(&mut normalized, &key)?;
+        // The ZIP length field only stores the original spelling. Folded
+        // keys can expand and share a separate in-memory byte budget.
+        charge_metadata(&mut normalized, key.len())?;
         if directories.contains_key(&key) {
             return Err(invalid(ValidationReason::ArchivePathConflict));
         }
@@ -1807,7 +1815,7 @@ async fn validated_export_order(
             if files.contains_key(prefix) {
                 return Err(invalid(ValidationReason::ArchivePathConflict));
             }
-            charge_path(&mut normalized, prefix)?;
+            charge_metadata(&mut normalized, prefix.len())?;
             directories.insert(prefix.to_owned(), path);
         }
         if files.insert(key, index).is_some() {
@@ -1856,7 +1864,39 @@ mod tests {
         super::charge_path(&mut remaining, "é.md").unwrap();
         assert!(super::charge_path(&mut remaining, "a").is_err());
         let mut remaining = super::MAX_EXPORT_METADATA_BYTES;
+        super::charge_path(&mut remaining, &"a".repeat(65_535)).unwrap();
         assert!(super::charge_path(&mut remaining, &"a".repeat(65_536)).is_err());
+    }
+
+    #[tokio::test]
+    async fn folded_export_keys_can_exceed_the_zip_name_field_within_their_budget() {
+        use super::{
+            ContentDigest, DomainError, ExportData, ExportEntry, PortError, ValidationReason,
+        };
+
+        let folder = format!("{}/", "İ".repeat(125));
+        let path = format!("{}x.md", folder.repeat(180));
+        let key = super::lookup_key(&path);
+        assert_eq!(path.len(), 45_184);
+        assert_eq!(key.len(), 67_684);
+        let bytes = key.len() + key.match_indices('/').map(|(end, _)| end).sum::<usize>();
+        assert!(bytes < super::MAX_EXPORT_METADATA_BYTES);
+        let entries = [ExportEntry {
+            path,
+            data: ExportData::Blob(ContentDigest::from_bytes([0; 32])),
+        }];
+        let cancellation = notarium_core::ports::Cancellation::default();
+        assert_eq!(
+            super::validated_export_order(&entries, &cancellation, bytes)
+                .await
+                .unwrap(),
+            [0]
+        );
+        assert!(matches!(
+            super::validated_export_order(&entries, &cancellation, bytes - 1).await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ));
     }
 
     #[tokio::test]
@@ -1877,8 +1917,11 @@ mod tests {
             entry("Common/Shared-b.md"),
         ];
         let cancellation = notarium_core::ports::Cancellation::default();
+        let limit = super::MAX_EXPORT_METADATA_BYTES;
         assert_eq!(
-            validated_export_order(&paths, &cancellation).await.unwrap(),
+            validated_export_order(&paths, &cancellation, limit)
+                .await
+                .unwrap(),
             [3, 1, 0, 2]
         );
         for conflicting in [
@@ -1888,17 +1931,21 @@ mod tests {
         ] {
             paths.push(entry(conflicting));
             assert!(matches!(
-                validated_export_order(&paths, &cancellation).await,
+                validated_export_order(&paths, &cancellation, limit).await,
                 Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                     if diagnostic.reason == ValidationReason::ArchivePathConflict
             ));
             paths.pop();
         }
         let paths = [entry("Å.md"), entry("å.md-b.md"), entry("A\u{30a}.md/x.md")];
-        assert!(validated_export_order(&paths, &cancellation).await.is_err());
+        assert!(
+            validated_export_order(&paths, &cancellation, limit)
+                .await
+                .is_err()
+        );
         cancellation.cancel();
         assert!(
-            validated_export_order(&paths[..1], &cancellation)
+            validated_export_order(&paths[..1], &cancellation, limit)
                 .await
                 .is_err()
         );

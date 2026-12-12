@@ -48,6 +48,7 @@ use crate::support::{
 #[derive(Debug)]
 enum VersionReadFault {
     NotFound,
+    Deadline,
     MisplacedMarker(TerminalMarkerMeta),
     Pause(oneshot::Sender<()>, oneshot::Receiver<()>),
 }
@@ -168,6 +169,12 @@ impl S3Transport for AuditingFaultS3Transport {
                     req.query.iter().any(|(k, v)| k == "versionId" && v == vid)
                 });
                 match fault {
+                    Some((_, VersionReadFault::Deadline)) => {
+                        return Err(notarium_canonical::codec::deadline_not_committed(
+                            "version_read_deadline",
+                            "simulated version read timeout",
+                        ));
+                    }
                     Some((_, VersionReadFault::NotFound)) => {
                         return Ok(S3RawResponse {
                             status: 404,

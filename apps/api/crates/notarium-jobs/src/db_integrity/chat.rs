@@ -1,15 +1,50 @@
-//! A digest can be shared by ordinary text, a structured reply and non-chat
-//! owners. Verify the strongest requirement against the pinned bytes once.
+//! Validate run recovery, pending inputs and shared chat bodies.
 
 use notarium_canonical::chats::verify_chat_body;
 use notarium_core::{
     error::{PortError, ValidationReason},
+    ids::{AgentRunId, PendingInputId, PrincipalId, ThreadEntrySeq},
     ports::ChatInputBody,
 };
 use rusqlite::{Connection, Statement};
 
 use crate::{backup_format::invalid, sqlite_range::sql_error};
 
+// A claim is set and cleared atomically. A previous writer's claim remains
+// recoverable, but a future epoch can block takeover even after rotation.
+pub(super) fn active_run(
+    run: Option<&str>,
+    epoch: Option<i64>,
+    generation: Option<&str>,
+    space_epoch: i64,
+) -> Result<(), PortError> {
+    match (run, epoch, generation) {
+        (None, None, None) => Ok(()),
+        (Some(id), Some(epoch), Some(generation))
+            if (0..=space_epoch).contains(&epoch) && !generation.is_empty() =>
+        {
+            AgentRunId::parse(id).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+            Ok(())
+        }
+        _ => Err(invalid(ValidationReason::InvalidArchive)),
+    }
+}
+
+// Handoff can leave inputs from a previous run in the current queue.
+pub(super) fn pending_input(id: &str, author: &str, leaf: i64, run: &str) -> Result<(), PortError> {
+    let malformed = |_| invalid(ValidationReason::InvalidArchive);
+    PendingInputId::parse(id).map_err(malformed)?;
+    PrincipalId::parse(author).map_err(malformed)?;
+    AgentRunId::parse(run).map_err(malformed)?;
+    ThreadEntrySeq::new(
+        u64::try_from(leaf).map_err(|_| invalid(ValidationReason::InvalidArchive))?,
+    )
+    .map_err(malformed)?;
+    Ok(())
+}
+
+// A digest can be shared by ordinary text, a structured reply and non-chat
+// owners. Verify the strongest requirement against the pinned bytes once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub(crate) enum ChatCheck {

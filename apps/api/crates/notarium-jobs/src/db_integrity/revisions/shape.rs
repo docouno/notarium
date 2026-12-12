@@ -35,9 +35,16 @@ pub(super) fn check(kind: &str, raw: &[u8]) -> Result<(), PortError> {
     if raw.len() > limit {
         return Err(exhausted());
     }
+    // A selected export can fill the body with 12-byte legacy NoteIds,
+    // one string marker apiece. Leave room for the envelope and delegation.
+    let max_nodes = if kind == "content_job" {
+        MAX_MSGPACK_DECODE_BYTES / 13 + 128
+    } else {
+        MAX_NODES
+    };
     let mut scan = Scan {
         bytes: raw,
-        nodes_left: MAX_NODES - 1, // The envelope itself is one node.
+        nodes_left: max_nodes - 1, // The envelope itself is one node.
         schema_left: MAX_MSGPACK_DECODE_BYTES,
     };
     // A smaller envelope cannot exhaust either the node or scalar budget.

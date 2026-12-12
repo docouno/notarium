@@ -13,6 +13,7 @@ use notarium_core::{
     ids::{AgentRunId, CommandKey, NoteId, PrincipalId, RevisionId},
     model::Lifecycle,
 };
+use notarium_syntax::unicode::PortableFilename;
 
 fn invalid_history() -> PortError {
     invalid(ValidationReason::InvalidArchive)
@@ -102,8 +103,9 @@ impl FolderFields<'_> {
         Ok(())
     }
 
-    fn witness(&self, rev: &str, parent: &str) -> Key {
+    fn witness(&self, rev: &str, parent: &str, visibility_seq: i64) -> Key {
         let mut hash = blake3::Hasher::new();
+        scalar(&mut hash, b'i', &visibility_seq.to_be_bytes());
         for field in [
             rev,
             parent,
@@ -130,7 +132,9 @@ impl FolderFields<'_> {
 fn head_witness(rev: &str, visibility_seq: i64, value: &RevisionMetadataPayload) -> Key {
     let parent = head_link(value).unwrap_or("");
     match value {
-        RevisionMetadataPayload::Folder(f) => FolderFields::from(f).witness(rev, parent),
+        RevisionMetadataPayload::Folder(f) => {
+            FolderFields::from(f).witness(rev, parent, visibility_seq)
+        }
         RevisionMetadataPayload::Note(n) => key(&[
             rev,
             parent,
@@ -150,8 +154,9 @@ fn head_witness(rev: &str, visibility_seq: i64, value: &RevisionMetadataPayload)
             t.owner_id.as_str(),
             &t.head_leaf_seq.get().to_string(),
             &t.title,
+            &visibility_seq.to_string(),
         ]),
-        _ => key(&[rev, parent]),
+        _ => key(&[rev, parent, &visibility_seq.to_string()]),
     }
 }
 
@@ -188,14 +193,20 @@ fn timestamp(sec: i64, nsec: i64) -> Result<(), PortError> {
     Ok(())
 }
 
+// The parent and the two skip pointers exist exactly when the branch
+// reaches their distance. A fork can start another root at any entry seq.
+pub(super) fn ancestor_depths(depth: i64) -> Result<[Option<i64>; 3], PortError> {
+    let depth = u32::try_from(depth).map_err(|_| invalid_history())?;
+    Ok([1, 16, 256].map(|distance| depth.checked_sub(distance).map(i64::from)))
+}
+
 // The projection reads the entry's own revision. The branch reader also
-// decodes the author, optional run, tool key and depth, even without links.
+// decodes the author, optional run and tool key, even without links.
 pub(super) fn chat_entry(
     rev: &str,
     author: &str,
     run: Option<&str>,
     tool: Option<&str>,
-    depth: i64,
     tainted: bool,
     live_mask: i64,
 ) -> Result<(), PortError> {
@@ -203,7 +214,6 @@ pub(super) fn chat_entry(
     if let Some(id) = tool {
         CommandKey::parse(id).map_err(|_| invalid_history())?;
     }
-    u32::try_from(depth).map_err(|_| invalid_history())?;
     check_taint(live_mask, 0, tainted)
 }
 
@@ -248,8 +258,10 @@ fn note_lookup_keys(
             && title.is_empty()
             && title_fold.is_empty()
     } else {
-        // Historical titles and their keys can exceed the current write limit.
+        // Every current slug must fit with the Markdown extension, including
+        // folder covers. Historical titles can exceed the current write limit.
         normalize_slug_key(slug).map_err(|_| invalid_history())? == slug_fold
+            && PortableFilename::note_slug(slug).is_ok()
             && normalize_title_key(title) == title_fold
     };
     if !valid {
@@ -561,9 +573,11 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
          UNION ALL SELECT space_id,'note',note_id,head_rev_id,parent_folder_id,doc_class,n.lifecycle_state,byte_size,visibility_mask,n.slug,n.slug_fold,
                 created_seq,updated_seq,last_seq,n.title,NULL,NULL FROM note_heads n JOIN spaces USING(space_id)
          UNION ALL SELECT space_id,'thread',thread_id,head_rev_id,project_folder_id,kind,t.owner_id,head_leaf_seq,active_run_id,t.title,NULL,
-                created_seq,updated_seq,last_seq,NULL,NULL,NULL FROM chat_threads t JOIN spaces USING(space_id)
-         UNION ALL SELECT space_id,'rank',view_note_id||':'||view_key||':'||target_note_id,rank_rev_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM view_rank_overlays
-         UNION ALL SELECT space_id,'agent_run',run_id,run_revision,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM agent_run_heads",
+                created_seq,updated_seq,last_seq,active_run_epoch,active_run_generation,active_epoch FROM chat_threads t JOIN spaces USING(space_id)
+         UNION ALL SELECT space_id,'rank',view_note_id||':'||view_key||':'||target_note_id,rank_rev_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
+                NULL,updated_seq,NULL,NULL,NULL,NULL FROM view_rank_overlays
+         UNION ALL SELECT space_id,'agent_run',run_id,run_revision,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
+                NULL,last_seq,NULL,NULL,NULL,NULL FROM agent_run_heads",
     ).map_err(sql_error)?;
     let mut latest = db
         .prepare(
@@ -601,7 +615,13 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         let expected: String = row.get(3).map_err(sql_error)?;
         let optional = |index: usize| sqlite_optional_text(row.get_ref(index).map_err(sql_error)?);
         if kind == "thread" {
-            stored_ids(&expected, text(6)?, optional(8)?, None)?;
+            stored_ids(&expected, text(6)?, None, None)?;
+            chat::active_run(
+                optional(8)?,
+                row.get(14).map_err(sql_error)?,
+                optional(15)?,
+                row.get(16).map_err(sql_error)?,
+            )?;
         }
         let link: Option<String> = row.get(4).map_err(sql_error)?;
         let mut versions = latest
@@ -625,7 +645,11 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
             current.get::<_, i64>(2).map_err(sql_error)?,
             current.get::<_, i64>(3).map_err(sql_error)?,
         );
-        if rev != expected || head_link(&payload) != link.as_deref() {
+        // A command can publish several effects at the same visibility sequence.
+        if rev != expected
+            || head_link(&payload) != link.as_deref()
+            || row.get::<_, i64>(12).map_err(sql_error)? != order.0
+        {
             return Err(invalid_history());
         }
         match payload {
@@ -645,10 +669,8 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 }
                 fields.check_paths(optional(14)?)?;
             }
-            // A command can publish several effects at the same visibility sequence.
             RevisionMetadataPayload::Note(n)
-                if row.get::<_, i64>(12).map_err(sql_error)? != order.0
-                    || text(5)? != doc_class_to_db(n.doc_class)
+                if text(5)? != doc_class_to_db(n.doc_class)
                     || text(6)? != lifecycle_to_db(n.lifecycle)
                     || u64::try_from(row.get::<_, i64>(7).map_err(sql_error)?).ok()
                         != Some(n.byte_size)
@@ -742,6 +764,7 @@ fn sequence_key(space: &str, sequence: i64) -> Key {
 
 #[derive(Default)]
 struct ThreadEntries {
+    pending: u8,
     missing_tip: i64,
     next: i64,
     largest: i64,
@@ -771,6 +794,7 @@ enum ChatEvent {
 #[derive(Default)]
 struct SpaceCut {
     incarnation: [u8; 16],
+    active_epoch: i64,
     last_seq: i64,
     logged: i64,
     command_end: i64,
@@ -855,6 +879,7 @@ impl Partition<'_> {
                             incarnation: bytes(&row[1])?
                                 .try_into()
                                 .map_err(|_| invalid_history())?,
+                            active_epoch: int(&row[8])?,
                             last_seq: int(&row[9])?,
                             ..SpaceCut::default()
                         },
@@ -897,6 +922,18 @@ impl Partition<'_> {
         match table {
             "folder_heads" | "note_heads" | "chat_threads" => {
                 head_sequence(int(&row[column - 1])?, sequence)?;
+                if table == "chat_threads" {
+                    let epoch = match &row[18] {
+                        PostgresSpoolValue::Null => None,
+                        value => Some(int(value)?),
+                    };
+                    chat::active_run(
+                        optional(&row[10])?,
+                        epoch,
+                        optional(&row[19])?,
+                        cut.active_epoch,
+                    )?;
+                }
             }
             "change_log" => {
                 changes::check_event(row)?;
@@ -914,6 +951,35 @@ impl Partition<'_> {
         Ok(())
     }
 
+    // Match each edge in its target's partition. Any number of forks can
+    // share one parent without retaining the thread's tree in memory.
+    fn chat_branch(
+        &mut self,
+        space: &str,
+        thread: &str,
+        seq: i64,
+        row: &[PostgresSpoolValue],
+    ) -> Result<(), PortError> {
+        let depth = int(&row[14])?;
+        let mut record = |entry: i64, depth: i64, flag| {
+            self.domain_key(
+                "chat_depth",
+                &[space, thread, &entry.to_string()],
+                &depth.to_be_bytes(),
+                flag,
+            );
+        };
+        record(seq, depth, PRESENT);
+        for (index, expected) in [3, 15, 16].into_iter().zip(ancestor_depths(depth)?) {
+            match (&row[index], expected) {
+                (PostgresSpoolValue::Int(entry), Some(depth)) => record(*entry, depth, REQUIRED),
+                (PostgresSpoolValue::Null, None) => {}
+                _ => return Err(invalid_history()),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn history_row(
         &mut self,
         table: &str,
@@ -924,6 +990,27 @@ impl Partition<'_> {
         }
         self.check_cut(table, row)?;
         self.check_change(table, row)?;
+        if table == "chat_pending_inputs" && string(&row[10])? == "pending" {
+            let id = key(&[string(&row[0])?, "thread", string(&row[1])?]);
+            if self.includes(&id) {
+                let thread = self
+                    .history
+                    .threads
+                    .get_mut(&id)
+                    .ok_or_else(invalid_history)?;
+                if thread.pending >= PENDING_CHAT_QUEUE_LIMIT {
+                    return Err(invalid_history());
+                }
+                thread.pending += 1;
+                chat::pending_input(
+                    string(&row[2])?,
+                    string(&row[4])?,
+                    int(&row[7])?,
+                    string(&row[8])?,
+                )?;
+            }
+            return Ok(None);
+        }
         if table == "space_field_schemas" {
             let id = sequence_key(string(&row[0])?, int(&row[6])?);
             if self.includes(&id) {
@@ -1007,6 +1094,7 @@ impl Partition<'_> {
             let rev = string(&row[4])?;
             let id = key(&[space, "thread", owner]);
             let seq = int(&row[2])?;
+            self.chat_branch(space, owner, seq, row)?;
             let created = int(&row[17])?;
             let event = sequence_key(space, created);
             if self.includes(&event) {
@@ -1033,7 +1121,6 @@ impl Partition<'_> {
                     string(&row[7])?,
                     optional(&row[8])?,
                     optional(&row[6])?,
-                    int(&row[14])?,
                     int(&row[12])? != 0,
                     thread.live_mask,
                 )?;
@@ -1189,7 +1276,7 @@ impl Partition<'_> {
         let id = key(&[space, kind, &owner]);
         if self.includes(&id) {
             if table == "chat_threads" {
-                stored_ids(rev, string(&row[4])?, optional(&row[10])?, None)?;
+                stored_ids(rev, string(&row[4])?, None, None)?;
                 let thread = self
                     .history
                     .threads
@@ -1242,7 +1329,7 @@ impl Partition<'_> {
                         write_locked: optional(&row[12])?.is_some(),
                     };
                     fields.check_paths(optional(&row[9])?)?;
-                    fields.witness(rev, parent)
+                    fields.witness(rev, parent, int(&row[17])?)
                 }
                 "note_heads" => key(&[
                     rev,
@@ -1263,8 +1350,11 @@ impl Partition<'_> {
                     string(&row[4])?,
                     &int(&row[7])?.to_string(),
                     string(&row[6])?,
+                    &int(&row[13])?.to_string(),
                 ]),
-                _ => key(&[rev, parent]),
+                "view_rank_overlays" => key(&[rev, parent, &int(&row[11])?.to_string()]),
+                "agent_run_heads" => key(&[rev, parent, &int(&row[4])?.to_string()]),
+                _ => return Err(invalid_history()),
             });
             state.root = kind == "folder" && link.is_none();
         }
@@ -1300,6 +1390,93 @@ impl Partition<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_depths_follow_branch_links_in_sqlite_and_partitioned_spools() {
+        use PostgresSpoolValue::{Int, Null};
+
+        let db = trusted(true).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        // A chain through depth 256, a fork at depth 15 and another root.
+        db.execute_batch(
+            "INSERT INTO chat_threads
+                (space_id,history_incarnation,thread_id,kind,owner_id,title,head_leaf_seq,
+                 head_rev_id,next_entry_seq,ext_space_tainted_mask,created_seq,updated_seq,
+                 created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec)
+             VALUES ('s',zeroblob(16),'t','personal','a','Chat',259,'r259',260,0,1,260,0,0,0,0);
+             WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<257)
+             INSERT INTO chat_entries
+                (space_id,thread_id,entry_seq,parent_seq,revision_id,kind,author_id,inline_text,
+                 referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,
+                 anc_16_seq,anc_256_seq,created_space_seq)
+             SELECT 's','t',i,nullif(i-1,0),'legacyEntry1','human','legacyActor1','text','[]',0,1,
+                    i-1,CASE WHEN i>16 THEN i-16 END,CASE WHEN i>256 THEN i-256 END,i+1 FROM seq
+             UNION ALL SELECT 's','t',258,16,'legacyEntry1','human','legacyActor1','text','[]',0,1,16,1,NULL,259
+             UNION ALL SELECT 's','t',259,NULL,'legacyEntry1','human','legacyActor1','text','[]',0,1,0,NULL,NULL,260;
+             INSERT INTO revisions
+                (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
+                 metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
+             SELECT 's',zeroblob(16),'r'||entry_seq,'thread','t',created_space_seq,created_space_seq,
+                    x'00','a',0,0 FROM chat_entries;
+             INSERT INTO change_commands
+             SELECT 's',zeroblob(16),'c'||space_seq,space_seq,space_seq,'append_chat',NULL,0 FROM revisions;
+             INSERT INTO change_log
+             SELECT 's',space_seq,zeroblob(16),'c'||space_seq,space_seq,space_seq,'thread','t','edit',
+                    rev_id,'active',NULL,NULL,0 FROM revisions;",
+        )
+        .unwrap();
+        let check = |valid, case: &str| {
+            let cancellation = Cancellation::default();
+            let local = check_sqlite_chat_entries(&db, &cancellation);
+            assert_eq!(local.is_ok(), valid, "SQLite {case}: {local:?}");
+            let spool = Relations(BTreeMap::new()).verify(&cancellation, |keys| {
+                if keys.bits == 0 {
+                    keys.full = true;
+                    return Ok(());
+                }
+                // Feed the same links in reverse order to the logical spool check.
+                let mut entries = db
+                    .prepare("SELECT * FROM chat_entries ORDER BY entry_seq DESC")
+                    .unwrap();
+                let mut rows = entries.query([]).unwrap();
+                while let Some(entry) = rows.next().unwrap() {
+                    let mut row = vec![Null; 17];
+                    for index in [3, 14, 15, 16] {
+                        row[index] = entry
+                            .get::<_, Option<i64>>(index)
+                            .unwrap()
+                            .map_or(Null, Int);
+                    }
+                    keys.chat_branch("s", "t", entry.get(2).unwrap(), &row)?;
+                }
+                Ok(())
+            });
+            assert_eq!(spool.is_ok(), valid, "PostgreSQL {case}");
+        };
+        check(true, "valid branches");
+        for change in [
+            "branch_depth=15 WHERE entry_seq=1",
+            "branch_depth=15 WHERE entry_seq=259",
+            "parent_seq=1 WHERE entry_seq=259",
+            "branch_depth=17 WHERE entry_seq=258",
+            "parent_seq=15 WHERE entry_seq=258",
+            "anc_16_seq=1 WHERE entry_seq=16",
+            "anc_16_seq=NULL WHERE entry_seq=258",
+            "anc_16_seq=2 WHERE entry_seq=258",
+            "anc_256_seq=NULL WHERE entry_seq=257",
+            "anc_256_seq=2 WHERE entry_seq=257",
+        ] {
+            db.execute_batch("SAVEPOINT change_link").unwrap();
+            assert_eq!(
+                db.execute(&format!("UPDATE chat_entries SET {change}"), [])
+                    .unwrap(),
+                1
+            );
+            check(false, change);
+            db.execute_batch("ROLLBACK TO change_link; RELEASE change_link")
+                .unwrap();
+        }
+    }
 
     #[test]
     fn note_lookup_keys_follow_the_writer_for_historical_titles() {
@@ -1381,11 +1558,12 @@ mod tests {
         let mut fields = FolderFields::from(&revision);
         fields.check_paths(Some("lab")).unwrap();
         assert!(fields.check_paths(Some("research")).is_err());
-        let original = fields.witness("revision", "parent");
+        let original = fields.witness("revision", "parent", 7);
+        assert_ne!(original, fields.witness("revision", "parent", 6));
         fields.description = Some("");
-        assert_ne!(original, fields.witness("revision", "parent"));
+        assert_ne!(original, fields.witness("revision", "parent", 7));
         fields.description = None;
         fields.write_locked = false;
-        assert_ne!(original, fields.witness("revision", "parent"));
+        assert_ne!(original, fields.witness("revision", "parent", 7));
     }
 }

@@ -198,6 +198,7 @@ fn index_zip(
     )?;
     let tx = plan.transaction().map_err(plan_error)?;
     let mut expanded = 0_u64;
+    let mut encrypted_bytes = 0_u64;
     let mut remaining_entries = limits.entries;
     let metadata = zip.metadata();
     for index in 0..metadata.len() {
@@ -259,7 +260,7 @@ fn index_zip(
             let carrier = read_carrier(&mut reader, stored_expanded, allowed, cancellation)?;
             expanded += stored_expanded;
             if let Some(slug) = slug {
-                insert_note(
+                let class = insert_note(
                     &tx,
                     index,
                     name,
@@ -268,11 +269,14 @@ fn index_zip(
                     carrier,
                     &mut remaining_entries,
                 )?;
+                if class == DocClass::EncryptedNote {
+                    encrypted_bytes += stored_expanded;
+                }
             }
             Ok(())
         })?;
     }
-    rebind_links(&tx, expanded, limits, cancellation)?;
+    rebind_links(&tx, encrypted_bytes, limits, cancellation)?;
     tx.execute(
         "INSERT INTO plan_order(ordinal, key) SELECT row_number() OVER (ORDER BY key), key FROM entries",
         [],
@@ -433,7 +437,7 @@ fn insert_note(
     slug: &str,
     carrier: String,
     remaining_entries: &mut usize,
-) -> Result<(), PortError> {
+) -> Result<DocClass, PortError> {
     PortableFilename::note_slug(slug)?;
     let class = frontmatter::declared_class(&carrier)?;
     if class == DocClass::Skill {
@@ -488,7 +492,7 @@ fn insert_note(
                 .map_err(plan_error)?;
         }
     }
-    Ok(())
+    Ok(class)
 }
 
 fn use_entry(remaining: &mut usize) -> Result<(), PortError> {
@@ -529,10 +533,12 @@ fn read_carrier(
 
 fn rebind_links(
     tx: &Transaction<'_>,
-    mut expanded: u64,
+    encrypted_bytes: u64,
     limits: ImportLimits,
     cancellation: &Cancellation,
 ) -> Result<(), PreflightError> {
+    // Only encrypted carriers have a known final size before rebinding.
+    let mut remaining = limits.expanded_bytes - encrypted_bytes;
     let mut next = tx
         .prepare(
             "SELECT key, path, parent, carrier FROM entries
@@ -557,9 +563,12 @@ fn rebind_links(
             let header = notarium_syntax::carrier::Carrier::scan(&carrier)?;
             let parsed = markdown::analyze(&carrier, header.body)?;
             let links = extract::import_wikilinks(&carrier, &parsed)?;
-            let mut output = None::<String>;
+            let limit = limits.carrier_bytes.min(remaining) as usize;
+            // Keep at most one edit per bounded link candidate. Charge only the
+            // resolved prefix, since a later replacement can shrink the suffix.
+            let mut edits = Vec::new();
             let mut copied = 0;
-            let mut final_len = carrier.len();
+            let mut final_len = 0;
             for link in links {
                 check_cancelled(cancellation)?;
                 let WikiTargetKind::NamePath {
@@ -581,21 +590,27 @@ fn rebind_links(
                 let target = inside.split_once('|').map_or(inside, |(target, _)| target);
                 let start = link.span.start() + 2 + (target.len() - target.trim_start().len());
                 let end = start + target.trim().len();
-                final_len = final_len - (end - start) + id.len();
-                if final_len as u64 > limits.carrier_bytes {
+                let prefix = &carrier[copied..start];
+                final_len += prefix.len() + id.len();
+                if final_len > limit {
                     return Err(invalid(ValidationReason::BudgetExceeded));
                 }
-                let output = output.get_or_insert_with(|| String::with_capacity(carrier.len()));
-                output.push_str(&carrier[copied..start]);
-                output.push_str(&id);
+                edits.push((prefix, id));
                 copied = end;
             }
-            if let Some(mut output) = output {
-                output.push_str(&carrier[copied..]);
-                expanded = expanded - carrier.len() as u64 + output.len() as u64;
-                if expanded > limits.expanded_bytes {
-                    return Err(invalid(ValidationReason::BudgetExceeded));
+            let tail = &carrier[copied..];
+            final_len += tail.len();
+            if final_len > limit {
+                return Err(invalid(ValidationReason::BudgetExceeded));
+            }
+            remaining -= final_len as u64;
+            if !edits.is_empty() {
+                let mut output = String::with_capacity(final_len);
+                for (prefix, id) in edits {
+                    output.push_str(prefix);
+                    output.push_str(&id);
                 }
+                output.push_str(tail);
                 let digest = notarium_syntax::content_digest(&output);
                 tx.execute(
                     "UPDATE entries SET carrier=?1, final_digest=?2 WHERE key=?3",
@@ -1121,6 +1136,65 @@ mod tests {
     }
 
     #[test]
+    fn link_and_file_order_do_not_change_rebinding_limits() {
+        fn check(entries: &[(&str, &str)], limits: ImportLimits, expected: Result<i64, &str>) {
+            let scratch = Scratch::new();
+            let plan = scratch.0.join("plan.sqlite");
+            let result = prepare_with_limits(zip(entries), &plan, limits);
+            let expected_bytes = match expected {
+                Ok(bytes) => {
+                    result.unwrap();
+                    bytes
+                }
+                Err(path) => {
+                    let failure = result.unwrap_err();
+                    assert_eq!(failure.error, invalid(ValidationReason::BudgetExceeded));
+                    assert_eq!(failure.path.as_deref(), Some(path));
+                    0
+                }
+            };
+            let db = Connection::open_with_flags(plan, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let bytes: i64 = db
+                .query_row(
+                    "SELECT coalesce(sum(length(CAST(carrier AS BLOB))), 0) FROM entries",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(bytes, expected_bytes);
+        }
+
+        // A 35-byte ID grows one link by 34 bytes and shrinks the other
+        // by 34 or 33. The input always fits, the output can be one byte over.
+        for (len, over) in [(69, false), (68, true)] {
+            let long = "B".repeat(len);
+            let path = format!("{long}.md");
+            let link = format!("[[{long}]]");
+            let a = ("A.md", "# Alpha\n");
+            let b = (path.as_str(), "# Bravo\n");
+            for (first, second) in [("[[A]]", link.as_str()), (link.as_str(), "[[A]]")] {
+                let together = format!("{first} {second}");
+                check(
+                    &[a, b, ("X.md", &together)],
+                    ImportLimits {
+                        carrier_bytes: together.len() as u64,
+                        ..ImportLimits::default()
+                    },
+                    if over { Err("X.md") } else { Ok(95) },
+                );
+                check(
+                    &[a, b, ("X.md", first), ("Y.md", second)],
+                    ImportLimits {
+                        expanded_bytes: (a.1.len() + b.1.len() + first.len() + second.len()) as u64,
+                        ..ImportLimits::default()
+                    },
+                    if over { Err("Y.md") } else { Ok(94) },
+                );
+            }
+        }
+    }
+
+    #[test]
     fn encrypted_notes_keep_their_paths_and_bytes_without_binding_links() {
         let scratch = Scratch::new();
         let armor = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
@@ -1154,6 +1228,24 @@ mod tests {
                     note("From").carrier,
                     format!("[[{id}]] [[{id}|read]] [[Private]] [[Secret]] [[Hidden]]")
                 );
+                let total = notes
+                    .iter()
+                    .map(|row| row.note.carrier.len() as u64)
+                    .sum::<u64>();
+                let retry = |expanded_bytes| {
+                    prepare_with_limits(
+                        zip(&entries),
+                        &scratch.0.join(format!("limit-{expanded_bytes}.sqlite")),
+                        ImportLimits {
+                            expanded_bytes,
+                            ..ImportLimits::default()
+                        },
+                    )
+                };
+                retry(total).unwrap();
+                let failure = retry(total - 1).unwrap_err();
+                assert_eq!(failure.error, invalid(ValidationReason::BudgetExceeded));
+                assert_eq!(failure.path.as_deref(), Some("Other.md"));
             } else {
                 assert_eq!(note("From").carrier, links);
             }

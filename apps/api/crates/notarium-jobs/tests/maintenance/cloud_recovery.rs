@@ -205,6 +205,30 @@ pub(super) async fn exercise(
         .await
         .unwrap();
     assert_eq!(pending(&mut db, true).await, histories);
+    // Keeping the rotated cursor but changing only its writer epoch must
+    // neither publish the installation nor apply the rotation a second time.
+    let adjust = "UPDATE v1_canonical.spaces SET active_epoch=active_epoch+$1 WHERE space_id=$2";
+    for delta in [-1_i64, 1] {
+        let space = histories[0].scope.space_id.as_str();
+        assert_eq!(
+            sqlx::query(adjust)
+                .bind(delta)
+                .bind(space)
+                .execute(&mut db)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        assert!(retry().await.is_err());
+        assert_eq!(pending(&mut db, true).await, histories);
+        sqlx::query(adjust)
+            .bind(-delta)
+            .bind(space)
+            .execute(&mut db)
+            .await
+            .unwrap();
+    }
     // A previously copied message may still have the right CAS digest but
     // an incompatible decoder selected by the pending database.
     let model = ability_history::ModelFixture::Postgres(&target.database);
@@ -297,6 +321,34 @@ pub(super) async fn exercise(
     db.close().await.unwrap();
 }
 
+// Keep testing restore with a well-framed but unpaired Control spool even
+// though the paired backup coordinator now refuses to publish such a ZIP.
+async fn replace_control_spool(path: &Path, backup: &ControlBackup) -> ArchiveInput {
+    let limits = backup.default_budget();
+    let mut prepared = backup
+        .prepare(
+            authority(ServicePurpose::Backup),
+            BackupId::from_bytes(codec::ordered_id_16().unwrap()),
+            limits,
+        )
+        .await
+        .unwrap();
+    let hold = prepared.acquire_hold().await.unwrap();
+    let mut pause = prepared.pause_writes().await.unwrap();
+    let mut cut = pause.open_cut().await.unwrap();
+    pause.resume().await.unwrap();
+    let spool = cut
+        .spool_temporary(limits, Cancellation::default())
+        .await
+        .unwrap();
+    cut.close().await.unwrap();
+    hold.release().await.unwrap();
+    ArchiveInput::new(repackage_database(path, "control", |payload| {
+        *payload = fs::read(spool.path()).unwrap();
+    }))
+    .unwrap()
+}
+
 async fn reject_invalid_receipts(
     db: &mut PgConnection,
     source: &CloudRestoreTarget,
@@ -335,6 +387,17 @@ async fn reject_invalid_receipts(
     let mut target = source.clone();
     target.database = empty_database.clone();
     target.object_store.application_prefix = "reject-receipts".into();
+    let target = RestoreTarget::Cloud(Box::new(target));
+    let archive = scratch.join("receipts.zip");
+    run_backup(
+        authority(ServicePurpose::Backup),
+        &store,
+        &backup,
+        &archive,
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
     let mut fresh = PgConnection::connect_with(&build_pg_connect_options(empty_database))
         .await
         .unwrap();
@@ -349,7 +412,7 @@ async fn reject_invalid_receipts(
             .unwrap();
         assert_eq!(changed.rows_affected(), 1);
         let path = scratch.join(codec::new_prefixed_hex_id("invalid-receipt-").unwrap());
-        run_backup(
+        let error = run_backup(
             authority(ServicePurpose::Backup),
             &store,
             &backup,
@@ -357,11 +420,17 @@ async fn reject_invalid_receipts(
             BackupOptions::default(),
         )
         .await
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == reason),
+            "unexpected backup receipt error {error:?}",
+        );
+        assert!(!path.exists());
         let error = run_restore(
             authority(ServicePurpose::Restore),
-            open(&path),
-            RestoreTarget::Cloud(Box::new(target.clone())),
+            replace_control_spool(&archive, &backup).await,
+            target.clone(),
             BackupOptions::default(),
         )
         .await
@@ -383,6 +452,18 @@ async fn reject_invalid_receipts(
         .await
         .unwrap();
     fresh.close().await.unwrap();
+    let restored = run_restore(
+        authority(ServicePurpose::Restore),
+        open(&archive),
+        target.clone(),
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    Box::pin(check_restored_backup_pair(
+        &backup, &restored, target, scratch,
+    ))
+    .await;
     drop(backup);
     control.close().await;
     runtime.shutdown().await.unwrap();

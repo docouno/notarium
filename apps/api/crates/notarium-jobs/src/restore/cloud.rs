@@ -36,11 +36,11 @@ use notarium_core::{
 use sqlx::{Connection, PgConnection, Postgres, Transaction};
 use tokio::sync::mpsc;
 
-use super::{RestoreReport, same_cuts, verify_revision_count};
+use super::{RestoreReport, rotated_epoch, same_cuts, verify_revision_count};
 use crate::{
     BackupOptions,
     backup_format::{CasRecord, authenticated_payload, invalid, io_error},
-    fsck::{FsckInput, VerifiedArchive, run_fsck},
+    fsck::{FsckInput, SpaceCuts, VerifiedArchive, run_fsck},
     import::check_cancelled,
     maintenance::{MaintenanceDeadline, read_source},
 };
@@ -167,7 +167,10 @@ async fn restore_inner(
             return Err(invalid(ValidationReason::InvalidState));
         }
     } else {
-        verify_restored(&mut database, &gate, false).await?;
+        verify_restored(&mut database, &gate, &archive.cuts.epochs, false).await?;
+        // A ready replay bypasses runtime bootstrap, including its catalog check.
+        notarium_canonical::schema::verify_postgres_catalog(&mut database, CLOUD_CANONICAL_SCHEMA)
+            .await?;
     }
     Ok(RestoreReport {
         installation: gate.installation,
@@ -214,7 +217,7 @@ async fn open_gate(
         if install != installation.as_str()
             || saved != digest.as_bytes()
             || target != location.as_bytes()
-            || !same_cuts(&histories, &archive.histories)
+            || !same_cuts(&histories, &archive.cuts.histories)
             || !matches!(phase.as_str(), "reserving" | "loading" | "ready")
             || (phase == "ready" && !canonical_loaded)
             || namespace_owner.len() != 16
@@ -247,7 +250,7 @@ async fn open_gate(
     }
     require_empty_prefix(s3, prefix).await?;
     let namespace_owner = codec::csprng_16()?.to_vec();
-    let mut histories = archive.histories.clone();
+    let mut histories = archive.cuts.histories.clone();
     for cursor in &mut histories {
         cursor.scope.incarnation = HistoryIncarnation::from_bytes(codec::csprng_16()?);
     }
@@ -435,7 +438,7 @@ async fn restore_canonical_rows(
         &mut tx,
     )
     .await?;
-    if witness.installation != gate.installation || witness.histories != archive.histories {
+    if witness.installation != gate.installation || witness.histories != archive.cuts.histories {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
     sqlx::raw_sql(
@@ -626,15 +629,23 @@ async fn rotate(
     };
     let (store, runtime) = CanonicalRuntime::open_for_restore(config, &ctx.authority).await?;
     let result = async {
-        let current = read_histories(conn).await?;
-        if current != gate.histories {
-            if current != archive.histories {
+        let current = read_histories(conn, None).await?;
+        if !matches_restored(&current, gate, &archive.cuts.epochs, true) {
+            if current.histories != archive.cuts.histories || current.epochs != archive.cuts.epochs
+            {
                 return Err(invalid(ValidationReason::HistoryIncarnationMismatch));
             }
             let rotated = store
                 .restore_cursors(ctx.clone(), gate.histories.clone())
                 .await;
-            if rotated.is_err() && read_histories(conn).await? != gate.histories {
+            if rotated.is_err()
+                && !matches_restored(
+                    &read_histories(conn, None).await?,
+                    gate,
+                    &archive.cuts.epochs,
+                    true,
+                )
+            {
                 rotated?;
             }
         }
@@ -691,55 +702,62 @@ async fn rotate(
     let shutdown = runtime.shutdown().await;
     result?;
     shutdown?;
-    verify_restored(conn, gate, true).await
+    verify_restored(conn, gate, &archive.cuts.epochs, true).await
 }
 
-async fn read_histories(conn: &mut PgConnection) -> Result<Vec<ChangeCursor>, PortError> {
-    let rows: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT space_id,history_incarnation,last_seq FROM v1_canonical.spaces ORDER BY space_id COLLATE \"C\"",
-    ).fetch_all(conn).await.map_err(pg_error)?;
-    rows.into_iter()
-        .map(|(space, history, last)| {
-            Ok(ChangeCursor {
-                scope: notarium_core::model::HistoryScope {
-                    space_id: notarium_core::ids::SpaceId::parse(&space)?,
-                    incarnation: HistoryIncarnation::from_bytes(
-                        history
-                            .try_into()
-                            .map_err(|_| invalid(ValidationReason::InvalidState))?,
-                    ),
-                },
-                after: notarium_core::ids::SpaceSeq::new(
-                    u64::try_from(last).map_err(|_| invalid(ValidationReason::InvalidState))?,
-                )?,
+async fn read_histories(
+    conn: &mut PgConnection,
+    published: Option<&[ChangeCursor]>,
+) -> Result<SpaceCuts, PortError> {
+    // Only the archived Spaces are relevant once new Spaces can be created.
+    let ids = published.map(|saved| {
+        saved
+            .iter()
+            .map(|c| c.scope.space_id.as_str())
+            .collect::<Vec<_>>()
+    });
+    let rows = sqlx::query_as::<_, (String, Vec<u8>, i64, i64)>(
+        r#"SELECT space_id,history_incarnation,last_seq,active_epoch FROM v1_canonical.spaces
+        WHERE $1::text[] IS NULL OR space_id=ANY($1) ORDER BY space_id COLLATE "C" LIMIT $2"#,
+    )
+    .bind(ids)
+    .bind(notarium_core::ports::MAX_BACKUP_SPACES as i64 + 1)
+    .fetch_all(conn)
+    .await
+    .map_err(pg_error)?;
+    let mut actual = SpaceCuts::default();
+    for (space, history, last, epoch) in rows {
+        actual.push(crate::fsck::cursor(&space, &history, last)?, epoch)?;
+    }
+    Ok(actual)
+}
+
+fn matches_restored(actual: &SpaceCuts, gate: &Gate, epochs: &[i64], require_cut: bool) -> bool {
+    let count = gate.histories.len();
+    actual.histories.len() == count
+        && epochs.len() == count
+        && actual.epochs.len() == count
+        && gate
+            .histories
+            .iter()
+            .zip(&actual.histories)
+            .enumerate()
+            .all(|(i, (saved, current))| {
+                current.scope == saved.scope
+                    && (current.after == saved.after
+                        || (!require_cut && current.after > saved.after))
+                    && rotated_epoch(epochs[i], actual.epochs[i], require_cut)
             })
-        })
-        .collect()
 }
 
 async fn verify_restored(
     conn: &mut PgConnection,
     gate: &Gate,
+    epochs: &[i64],
     require_cut: bool,
 ) -> Result<(), PortError> {
-    let actual = read_histories(conn).await?;
-    let matches = if require_cut {
-        actual == gate.histories
-    } else {
-        gate.histories.iter().all(|saved| {
-            actual
-                .binary_search_by(|current| {
-                    current
-                        .scope
-                        .space_id
-                        .as_str()
-                        .cmp(saved.scope.space_id.as_str())
-                })
-                .ok()
-                .is_some_and(|i| actual[i].scope == saved.scope && actual[i].after >= saved.after)
-        })
-    };
-    if !matches {
+    let actual = read_histories(conn, (!require_cut).then_some(gate.histories.as_slice())).await?;
+    if !matches_restored(&actual, gate, epochs, require_cut) {
         return Err(invalid(ValidationReason::HistoryIncarnationMismatch));
     }
     verify_witnesses(conn, gate).await

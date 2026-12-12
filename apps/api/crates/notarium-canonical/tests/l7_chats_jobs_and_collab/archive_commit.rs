@@ -52,14 +52,14 @@ impl RevocationLease for LiveRegistration {
     }
 }
 
-async fn archive_space(store: &CanonicalStore) -> (PrincipalId, HistoryScope) {
-    let owner = sample_principal_id(239);
+async fn archive_space(store: &CanonicalStore, seed: u8) -> (PrincipalId, HistoryScope) {
+    let owner = sample_principal_id(seed);
     let scope = store
         .create_space(CreateSpaceSpec {
-            space_id: sample_space_id(239),
-            incarnation: sample_incarnation(239),
-            root_folder_id: sample_folder_id(239),
-            slug: "original-lease".into(),
+            space_id: sample_space_id(seed),
+            incarnation: sample_incarnation(seed),
+            root_folder_id: sample_folder_id(seed),
+            slug: format!("original-lease-{seed}"),
             kind: SpaceKind::Personal,
             owner: owner.clone(),
             // A new Space can start at zero even though the first job
@@ -86,7 +86,7 @@ async fn unsealed_source_deadline_includes_the_writer_wait() {
     let pg = fixtures.open_pg_s3_config(installation, &schema).await;
     for (config, cloud) in [(sqlite, false), (pg, true)] {
         let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
-        let (owner, scope) = archive_space(&store).await;
+        let (owner, scope) = archive_space(&store, 239).await;
         let namespace = ContentDigest::from_bytes([41; 32]);
         let id = ArtifactId::from_bytes([41; 16]);
         let ctx = owner_ctx(&scope, owner);
@@ -178,6 +178,150 @@ async fn unsealed_source_deadline_includes_the_writer_wait() {
     fixtures.drop_pg_schema(&schema).await;
 }
 
+#[tokio::test]
+async fn archive_cleanup_preserves_a_renewed_upload_and_reclaims_its_neighbor() {
+    use notarium_canonical::peers::{
+        archive_export::{ExportPublication, StoredExport},
+        archive_import::ArchiveObject,
+    };
+    use sqlx::{AssertSqlSafe, Connection};
+
+    let fixtures = StorageTestFixtures::load_required();
+    let local = TempDataRoot::new("archive-cleanup-renewal");
+    let schema = fixtures.fresh_pg_schema();
+    let installation = sample_installation_id(242);
+    let sqlite = CanonicalConfig::local_default(installation.clone(), local.data_root());
+    let pg = fixtures.open_pg_s3_config(installation, &schema).await;
+    for (config, cloud) in [(sqlite, false), (pg, true)] {
+        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+        let namespace = ContentDigest::from_bytes([44; 32]);
+        let reserve = async |seed| {
+            let (owner, scope) = archive_space(&store, seed).await;
+            let ctx = owner_ctx(&scope, owner.clone());
+            store
+                .create_job(
+                    ctx.clone(),
+                    next_mutation(
+                        &scope,
+                        &owner,
+                        ContentJobKind::ExportSpace { encrypted: false },
+                    ),
+                )
+                .await
+                .unwrap();
+            let claim = store
+                .claim_next_job(&make_budget(), &scope, "worker", Duration::from_secs(60))
+                .await
+                .unwrap()
+                .unwrap();
+            let id = ArtifactId::from_bytes([seed; 16]);
+            store
+                .reserve_archive_upload(
+                    &ctx,
+                    &claim,
+                    id.clone(),
+                    ArchiveObjectKind::Export,
+                    1,
+                    namespace,
+                )
+                .await
+                .unwrap();
+            (scope, claim, id)
+        };
+        let (scope, claim, id) = reserve(1).await;
+        let (other, _, abandoned) = reserve(2).await;
+        let sweep = async || {
+            let mut budget = make_budget();
+            budget.remaining = Duration::from_secs(2);
+            let page = store
+                .take_abandoned_archive_uploads(&budget, namespace, None)
+                .await
+                .unwrap();
+            assert!(page.failure.is_none() && page.next.is_none());
+            assert_eq!(page.uploads.len(), 1);
+            assert_eq!(page.uploads[0].id, abandoned);
+        };
+        if cloud {
+            let mut db = fixtures.open_raw_pg().await;
+            sqlx::query(AssertSqlSafe(format!("SET search_path TO \"{schema}\"")))
+                .execute(&mut db)
+                .await
+                .unwrap();
+            // Reproduce the two versions visible during heartbeat commit
+            // without racing a wall clock. Only the writer sees the renewal.
+            sqlx::query("UPDATE content_jobs SET lease_until_ms=0")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            let mut heartbeat = db.begin().await.unwrap();
+            sqlx::query("SELECT 1 FROM spaces WHERE space_id=$1 FOR NO KEY UPDATE")
+                .bind(scope.space_id.as_str())
+                .fetch_one(&mut *heartbeat)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE content_jobs SET lease_until_ms=$1 WHERE space_id=$2 AND job_id=$3 RETURNING 1")
+                .bind(claim.lease_until_ms)
+                .bind(scope.space_id.as_str())
+                .bind(claim.job.id.as_str())
+                .fetch_one(&mut *heartbeat)
+                .await
+                .unwrap();
+            sweep().await;
+            heartbeat.commit().await.unwrap();
+        } else {
+            sqlx::query("UPDATE content_jobs SET lease_until_ms=0 WHERE space_id=$1")
+                .bind(other.space_id.as_str())
+                .execute(&mut local.open_raw_sqlite().await)
+                .await
+                .unwrap();
+            store
+                .heartbeat_archive_job(
+                    &make_budget(),
+                    &scope,
+                    &claim,
+                    Duration::from_secs(60),
+                    (0, None),
+                    ArchiveCommitAuthority::new(Box::new(LiveRegistration)),
+                )
+                .await
+                .unwrap();
+        }
+        // The retiring neighbor can be replayed. The renewed upload can still publish.
+        sweep().await;
+        let object = ArchiveObject {
+            installation: store.installation_id().clone(),
+            namespace,
+            scope: scope.clone(),
+            id: id.clone(),
+            kind: ArchiveObjectKind::Export,
+            digest: ContentDigest::from_bytes([45; 32]),
+            bytes: 1,
+            segments: Vec::new(),
+        };
+        let completed = store
+            .complete_archive_job(
+                &make_budget(),
+                &scope,
+                &claim,
+                JobCompletionOutcome::Exported(ExportPublication {
+                    descriptor: StoredExport {
+                        object,
+                        chat_taint_mask: 0,
+                    },
+                    cut: store.read_space(&scope.space_id).await.unwrap().last_seq,
+                    privacy_generation: 0,
+                    files: 1,
+                }),
+                ArchiveCommitAuthority::new(Box::new(LiveRegistration)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(completed.value.artifacts, [id]);
+        runtime.shutdown().await.unwrap();
+    }
+    fixtures.drop_pg_schema(&schema).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_commit_rechecks_the_original_lease_at_admission() {
     let fixtures = StorageTestFixtures::load_required();
@@ -193,7 +337,7 @@ async fn archive_commit_rechecks_the_original_lease_at_admission() {
             "SQLite"
         };
         let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
-        let (owner, scope) = archive_space(&store).await;
+        let (owner, scope) = archive_space(&store, 239).await;
         let ctx = || owner_ctx(&scope, owner.clone());
         let namespace = ContentDigest::from_bytes([42; 32]);
         let expired = ArtifactId::from_bytes([17; 16]);
@@ -648,7 +792,7 @@ async fn archive_cleanup_continues_across_unreadable_registry_keys() {
     let pg = fixtures.open_pg_s3_config(installation, &schema).await;
     for (config, cloud) in [(sqlite, false), (pg, true)] {
         let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
-        let (owner, scope) = archive_space(&store).await;
+        let (owner, scope) = archive_space(&store, 239).await;
         let job = store
             .create_job(
                 owner_ctx(&scope, owner.clone()),

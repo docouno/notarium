@@ -30,8 +30,8 @@ use crate::{
     codec::{
         NoteRevisionMetadata, RevisionMetadataEnvelope, RevisionMetadataPayload, doc_class_to_db,
         encode_timestamp_parts, internal_not_committed, new_prefixed_hex_id, new_revision_id,
-        normalize_slug_key, normalize_title_key, now_unix_ms, now_utc_timestamp,
-        unavailable_retryable, unknown_commit_outcome,
+        normalize_title_key, now_unix_ms, now_utc_timestamp, unavailable_retryable,
+        unknown_commit_outcome,
     },
     domain::common::{
         StoredCommittedMintAndPurgeV1, StoredCommittedNoteRevV1, active_note_sibling_exists_tx,
@@ -709,7 +709,7 @@ pub(crate) async fn mint_and_purge_impl(
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
     if let Some(explicit_slug) = &request.input.new_slug {
-        let _ = normalize_slug_key(explicit_slug)?;
+        super::folder_cover::validate_new_slug(explicit_slug, false)?;
     }
     // Validate the age armor and prepare the blob under the same deadline as
     // other note writes. The writer resolves an inherited slug from the old head.
@@ -973,12 +973,7 @@ pub(crate) async fn mint_and_purge_impl(
                     .new_slug
                     .clone()
                     .unwrap_or_else(|| old_head.slug.clone());
-                let succ_slug_fold = normalize_slug_key(&succ_slug)?;
-                if succ_slug_fold == super::folder_cover::SLUG {
-                    return Err(
-                        DomainError::validation(ValidationReason::InvalidPathComponent).into(),
-                    );
-                }
+                let succ_slug_fold = super::folder_cover::validate_new_slug(&succ_slug, false)?;
 
                 // Exclude `old_note` since it transitions to `'purged'` in this exact atomic transaction!
                 if active_note_sibling_exists_tx(

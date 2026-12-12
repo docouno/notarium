@@ -80,10 +80,6 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
     )
     .await
     .unwrap();
-    drop(backup);
-    control.close().await;
-    runtime.shutdown().await.unwrap();
-
     let receipt = |root: &DataRoot| -> String {
         rusqlite::Connection::open(root.control())
             .unwrap()
@@ -168,7 +164,22 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
         let resumed = restore(open(&archive), &root, keyring).await.unwrap();
         assert_eq!(resumed.histories, report.histories);
         assert_eq!(receipt(&root), rotated);
+        if !existing {
+            Box::pin(check_restored_backup_pair(
+                &backup,
+                &resumed,
+                RestoreTarget::Local {
+                    root,
+                    keyring: RestoreKeyring::External(source.keyring()),
+                },
+                &scratch.0,
+            ))
+            .await;
+        }
     }
+    drop(backup);
+    control.close().await;
+    runtime.shutdown().await.unwrap();
 }
 
 pub(super) async fn resumed_model_bodies(
@@ -315,6 +326,28 @@ pub(super) async fn interrupted_install(
         fs::rename(&missing, file).unwrap();
     }
 
+    // A pending generation must have rotated its writer exactly once,
+    // even if the new history and every visible sequence are correct.
+    let adjust_epoch = |delta: i64| {
+        assert_eq!(
+            rusqlite::Connection::open(data.canonical())
+                .unwrap()
+                .execute(
+                    "UPDATE spaces SET active_epoch=active_epoch+?1 WHERE space_id=?2",
+                    (delta, space.as_str())
+                )
+                .unwrap(),
+            1
+        );
+    };
+    for delta in [-1, 1] {
+        adjust_epoch(delta);
+        assert!(retry().await.is_err());
+        assert!(journal.exists());
+        assert!(!root.manifest().exists());
+        adjust_epoch(-delta);
+    }
+
     // Neither SQL length may drift from the restored frame, even when both
     // rows agree with each other. Keep the file and all ownership intact.
     let adjust_sizes = |publication_delta: i64, catalog_delta: i64| {
@@ -438,7 +471,21 @@ pub(super) async fn interrupted_install(
     let other = InstallationId::from_bytes([27; 16]);
     let canonical = root.canonical();
     let control = root.control();
+    let pristine = fs::read(&canonical).unwrap();
+    rusqlite::Connection::open(&canonical)
+        .unwrap()
+        .execute_batch("DROP INDEX idx_folder_heads_parent_lifecycle")
+        .unwrap();
+    assert!(
+        matches!(retry().await, Err(PortError::Unavailable(failure)) if failure.effect() == CommitEffect::Unknown)
+    );
+    assert_eq!(fs::read(&journal).unwrap(), published);
+    fs::write(&canonical, pristine).unwrap();
     for (database, change) in [
+        (
+            &canonical,
+            format!("UPDATE spaces SET active_epoch=active_epoch-1 WHERE space_id='{space}'"),
+        ),
         (
             &canonical,
             format!("UPDATE schema_meta SET installation_id='{other}'"),

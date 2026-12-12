@@ -1517,6 +1517,70 @@ async fn capture_verified_archive(
     verified
 }
 
+async fn check_restored_backup_pair(
+    source_control: &ControlBackup,
+    restored: &notarium_jobs::RestoreReport,
+    target: RestoreTarget,
+    scratch: &Path,
+) {
+    use notarium_control::store::PostgresConfig;
+    use notarium_core::{
+        DomainError,
+        error::{PortError, ValidationReason},
+    };
+
+    let (options, keyring) = backup_parameters(&target);
+    let (control, root) = match &target {
+        RestoreTarget::Local { root, .. } => (ControlStore::sqlite(root).await.unwrap(), root),
+        RestoreTarget::Cloud(cloud) => {
+            let connection = notarium_canonical::build_pg_connect_options(&cloud.database);
+            let control = ControlStore::postgres(PostgresConfig::from_connect_options(connection))
+                .await
+                .unwrap();
+            (control, &cloud.scratch)
+        }
+    };
+    let keys = Keyring::open(
+        control.clone(),
+        KeyringLocation::External(keyring.to_owned()),
+        budget(),
+    )
+    .await
+    .unwrap();
+    let paired =
+        ControlBackup::new(control.clone(), keys, root.clone(), BackupConfig::default()).unwrap();
+    let config = restored_config(restored.installation.clone(), target.clone());
+    let (canonical, runtime) = CanonicalRuntime::open(config).await.unwrap();
+
+    // Both installations are healthy and share an ID. Only the restored
+    // Control receipts refer to the current Canonical histories.
+    let path = scratch.join("after-restore.zip");
+    let error = run_backup(
+        authority(ServicePurpose::Backup),
+        &canonical,
+        source_control,
+        &path,
+        options,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch),
+        "unexpected mixed backup error {error:?}"
+    );
+    assert!(!path.exists());
+    let verified = Box::pin(capture_verified_archive(
+        &canonical, &paired, &path, &target,
+    ))
+    .await;
+    assert_eq!(verified.installation, restored.installation);
+    assert_eq!(verified.spaces, restored.histories.len());
+    drop(paired);
+    control.close().await;
+    runtime.shutdown().await.unwrap();
+}
+
 async fn open_checkpoint_with_update(
     canonical: &CanonicalStore,
     scope: &HistoryScope,
@@ -1822,6 +1886,8 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     ability_target.database = codec::new_prefixed_hex_id("jobs_ability_").unwrap();
     let mut recovery_target = target.clone();
     recovery_target.database = codec::new_prefixed_hex_id("jobs_recovery_").unwrap();
+    let mut receipt_target = target.clone();
+    receipt_target.database = codec::new_prefixed_hex_id("jobs_receipts_").unwrap();
     for database in [
         &source.database,
         &checkpoint_target.database,
@@ -1829,6 +1895,7 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         &competing.database,
         &ability_target.database,
         &recovery_target.database,
+        &receipt_target.database,
     ] {
         QueryBuilder::<Postgres>::new("CREATE DATABASE ")
             .push(database)
@@ -2187,7 +2254,7 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
             &restored_store,
             &target_backup,
             &scratch.0,
-            &ability_target,
+            &receipt_target,
             CloudRestoreTarget {
                 database: recovery_target.clone(),
                 object_store: fixture.s3("recovery-target", bucket.clone()),
@@ -2320,6 +2387,7 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         &competing.database,
         &ability_target.database,
         &recovery_target.database,
+        &receipt_target.database,
     ] {
         QueryBuilder::<Postgres>::new("DROP DATABASE ")
             .push(database)
@@ -2384,6 +2452,44 @@ async fn check_ready_cloud_witnesses(
         .await
         .unwrap();
     }
+    // Schema metadata can be intact when a required physical index is missing.
+    sqlx::query(
+        "ALTER INDEX v1_canonical.idx_folder_heads_parent_lifecycle RENAME TO displaced_index",
+    )
+    .execute(&mut *db)
+    .await
+    .unwrap();
+    assert!(retry().await.is_err());
+    sqlx::query(
+        "ALTER INDEX v1_canonical.displaced_index RENAME TO idx_folder_heads_parent_lifecycle",
+    )
+    .execute(&mut *db)
+    .await
+    .unwrap();
+
+    let space = restored.histories[0].scope.space_id.as_str();
+    let adjust = "UPDATE v1_canonical.spaces SET active_epoch=active_epoch+$1 WHERE space_id=$2";
+    // The test already advanced the lease once after the restore. Rewind
+    // both the later takeover and the restore to reach the original epoch.
+    assert_eq!(
+        sqlx::query(adjust)
+            .bind(-2_i64)
+            .bind(space)
+            .execute(&mut *db)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    assert!(retry().await.is_err());
+    // Reinstate the later legitimate takeover for the successful replay.
+    sqlx::query(adjust)
+        .bind(2_i64)
+        .bind(space)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+
     // A replay must not bootstrap a missing ledger.
     sqlx::query("ALTER TABLE v1_control._sqlx_migrations RENAME TO displaced_ledger")
         .execute(&mut *db)

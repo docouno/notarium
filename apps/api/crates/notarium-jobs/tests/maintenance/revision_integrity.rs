@@ -182,17 +182,22 @@ enum HistoryCase {
     LostEntryTaint,
     BodyFormat(&'static str),
     FolderLifecycle,
+    FolderCutoff,
+    ThreadCutoff,
     ModelBlobFormat,
     PlainBlob(i64),
     NoteCutoff,
     NoteTitle,
     NoteTitleKey,
+    NoteSlug(usize),
     MissingPayloadOwner,
     MissingPayload,
     MissingEvent,
     UnlinkedEvent,
     EventEntity,
     EventRevision,
+    JobInputMissing,
+    JobInputMalformed,
     BinaryTitle,
     TitleMismatch,
     RoomEpoch(i64),
@@ -234,6 +239,15 @@ fn with_secret_taint(bytes: &[u8]) -> Vec<u8> {
     envelope.encode().unwrap()
 }
 
+// Keep the head, folded key and selected revision in agreement so the
+// only difference at the boundary is the final Markdown filename.
+fn with_note_slug(bytes: &[u8], slug: &str) -> Vec<u8> {
+    change_note_metadata(bytes, |note| {
+        slug.clone_into(&mut note.slug);
+        slug.clone_into(&mut note.slug_fold);
+    })
+}
+
 impl HistoryCase {
     fn live_mask(self) -> i64 {
         i64::from(match self {
@@ -264,6 +278,10 @@ impl HistoryCase {
     fn sqlite(self, db: &rusqlite::Connection, carrier: &[u8]) {
         use HistoryCase::*;
         match self {
+            JobInputMissing | JobInputMalformed => {
+                let wire=(self==JobInputMalformed).then_some(vec![0xc1u8]);
+                assert_eq!(db.execute("UPDATE content_jobs SET payload_msgpack=?1 WHERE job_kind='import' AND payload_erased_by_purge=0",[wire]).unwrap(),1);
+            }
             MissingTip => db.execute_batch(
                 "DELETE FROM chat_entry_note_refs; DELETE FROM chat_entries;
                  UPDATE chat_threads SET next_entry_seq=1;",
@@ -334,6 +352,22 @@ impl HistoryCase {
                 WHERE slug='renamed-schema'",[]).unwrap(),1),
             NoteTitleKey => assert_eq!(db.execute("UPDATE note_heads SET title_fold='other'
                 WHERE slug='renamed-schema' AND title_fold<>'other'",[]).unwrap(),1),
+            NoteSlug(size) => {
+                let slug = "x".repeat(size);
+                let (rev, bytes): (String, Vec<u8>) = db.query_row(
+                    "SELECT r.rev_id,r.metadata_msgpack FROM note_heads n
+                     JOIN revisions r ON r.space_id=n.space_id AND r.rev_id=n.head_rev_id
+                     WHERE n.slug='restored'", [], |row| Ok((row.get(0)?, row.get(1)?)),
+                ).unwrap();
+                assert_eq!(db.execute(
+                    "UPDATE note_heads SET slug=?1,slug_fold=?1 WHERE head_rev_id=?2",
+                    [&slug, &rev],
+                ).unwrap(), 1);
+                assert_eq!(db.execute(
+                    "UPDATE revisions SET metadata_msgpack=?1 WHERE rev_id=?2",
+                    rusqlite::params![with_note_slug(&bytes, &slug), rev],
+                ).unwrap(), 1);
+            }
             MissingPayloadOwner => {
                 let mut data=db.prepare("SELECT space_id,payload_id,effect_msgpack FROM change_payloads
                     WHERE codec='effect_v1' AND erased_by_purge=0").unwrap();
@@ -362,6 +396,15 @@ impl HistoryCase {
             FolderLifecycle => assert!(db.execute(
                 "UPDATE folder_heads SET lifecycle_state='trashed' WHERE is_root=0 AND lifecycle_state='active'", [],
             ).unwrap() > 0),
+            FolderCutoff => assert_eq!(db.execute(
+                "UPDATE folder_heads SET updated_seq=created_seq
+                 WHERE slug='.abilities' AND created_seq=rev_seq AND created_seq<updated_seq", [],
+            ).unwrap(), 1),
+            ThreadCutoff => assert_eq!(db.execute(
+                "UPDATE chat_threads SET updated_seq=updated_seq+1 WHERE head_rev_id=(
+                    SELECT head_rev_id FROM chat_threads JOIN spaces USING(space_id)
+                    WHERE updated_seq<last_seq LIMIT 1)", [],
+            ).unwrap(), 1),
             BinaryTitle => assert_eq!(db.execute(
                 "UPDATE chat_threads SET title=CAST(title AS BLOB)", [],
             ).unwrap(), 1),
@@ -485,6 +528,20 @@ impl HistoryCase {
             change_table(spool, table, |rows| rows[0][index] = value);
         }
         match self {
+            JobInputMissing | JobInputMalformed => {
+                return change_table(spool, "content_jobs", |rows| {
+                    let job = rows
+                        .iter_mut()
+                        .find(|r| matches!(&r[2],Text(kind) if kind=="import"))
+                        .unwrap();
+                    assert_eq!(job[4], Int(0));
+                    job[3] = if self == JobInputMissing {
+                        Null
+                    } else {
+                        Bytes(vec![0xc1])
+                    };
+                });
+            }
             MissingTip | OccupiedNext => {
                 if self == MissingTip {
                     change_table(spool, "chat_entry_note_refs", Vec::clear);
@@ -622,6 +679,21 @@ impl HistoryCase {
                     }
                 });
             }
+            NoteSlug(size) => {
+                let slug = "x".repeat(size);
+                let rev = table_rows(spool, "note_heads")[0][8].clone();
+                change_table(spool, "note_heads", |rows| {
+                    rows[0][3] = Text(slug.clone());
+                    rows[0][4] = Text(slug.clone());
+                });
+                return change_table(spool, "revisions", |rows| {
+                    let row = rows.iter_mut().find(|row| row[2] == rev).unwrap();
+                    let Bytes(bytes) = &row[11] else {
+                        unreachable!()
+                    };
+                    row[11] = Bytes(with_note_slug(bytes, &slug));
+                });
+            }
             MissingPayloadOwner => {
                 let (space, id, note) = table_rows(spool, "change_payloads")
                     .into_iter()
@@ -681,6 +753,29 @@ impl HistoryCase {
                     let child = rows.iter_mut().find(|r| matches!(r[3], Int(0))).unwrap();
                     assert!(matches!(&child[13], Text(state) if state=="active"));
                     child[13] = Text("trashed".into());
+                });
+            }
+            FolderCutoff => {
+                return change_table(spool, "folder_heads", |rows| {
+                    let folder = rows
+                        .iter_mut()
+                        .find(|r| matches!(&r[4], Text(slug) if slug==".abilities"))
+                        .unwrap();
+                    assert_eq!(folder[14], folder[16]);
+                    assert_ne!(folder[16], folder[17]);
+                    folder[17] = folder[16].clone();
+                });
+            }
+            ThreadCutoff => {
+                let spaces = table_rows(spool, "spaces");
+                return change_table(spool, "chat_threads", |rows| {
+                    let thread = &mut rows[0];
+                    let space = spaces.iter().find(|s| s[0] == thread[0]).unwrap();
+                    let (Int(updated), Int(last)) = (&mut thread[13], &space[9]) else {
+                        unreachable!()
+                    };
+                    assert!(*updated < *last);
+                    *updated += 1;
                 });
             }
             BinaryTitle => unreachable!("PostgreSQL requires a text title"),
@@ -881,6 +976,7 @@ pub(super) async fn check_chats_and_rooms(
         EmptyId("note_heads", "last_actor_id"),
         EmptyId("note_heads", "settlement_successor_id"),
         EmptyId("chat_threads", "active_run_id"),
+        NoteSlug(252),
         InvalidHeadTime("created_at_sec"),
         InvalidHeadTime("updated_at_sec"),
         FutureSequence("note_heads", "created_seq"),
@@ -909,7 +1005,12 @@ pub(super) async fn check_chats_and_rooms(
         .await;
         if matches!(
             case,
-            SharedSnapshot | Fenced | AddedTaint | RoomEpoch(_) | PrivacyGeneration(_)
+            SharedSnapshot
+                | Fenced
+                | AddedTaint
+                | RoomEpoch(_)
+                | PrivacyGeneration(_)
+                | NoteSlug(252)
         ) {
             checked.unwrap();
         } else {
@@ -959,6 +1060,7 @@ pub(super) async fn check_chats_and_rooms(
         BodyFormat("model"),
         BinaryTitle,
         TitleMismatch,
+        NoteSlug(253),
         RoomEpoch(i64::MAX),
         PrivacyGeneration(i64::MAX),
         EmptyId("chat_entries", "revision_id"),
@@ -1062,9 +1164,14 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
     )
     .await;
 
-    // This cut includes the non-root folder created for the skill carriers.
+    // The writer created .abilities and its first skill in one command.
+    // The folder's own sequence precedes the shared visibility boundary.
+    // Later schema commands also leave room to advance just a thread's
+    // updated_seq without exceeding the Space cut or losing any entry.
     for case in [
         HistoryCase::FolderLifecycle,
+        HistoryCase::FolderCutoff,
+        HistoryCase::ThreadCutoff,
         HistoryCase::ModelBlobFormat,
         HistoryCase::NoteCutoff,
         HistoryCase::NoteTitle,
@@ -1072,6 +1179,8 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
         HistoryCase::MissingPayloadOwner,
         HistoryCase::EventEntity,
         HistoryCase::EventRevision,
+        HistoryCase::JobInputMissing,
+        HistoryCase::JobInputMalformed,
         HistoryCase::MissingPayload,
         HistoryCase::MissingEvent,
         HistoryCase::UnlinkedEvent,

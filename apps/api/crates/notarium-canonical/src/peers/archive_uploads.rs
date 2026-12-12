@@ -286,6 +286,29 @@ impl CanonicalStore {
         let uploads = self
             .with_cleanup_tx(budget, deadline, move |tx| {
                 Box::pin(async move {
+                    if let BackendConn::Postgres(conn) = tx {
+                        // Heartbeats lock the Space without touching archive_uploads.
+                        // Lock candidate Spaces in a separate statement so the
+                        // READ COMMITTED update sees any renewal that won first.
+                        let spaces: Vec<_> = eligible
+                            .iter()
+                            .map(|(_, upload)| upload.scope.space_id.as_str())
+                            .collect();
+                        let locked: Vec<String> = sqlx::query_scalar(
+                            "SELECT space_id FROM spaces WHERE space_id = ANY($1)
+                             ORDER BY space_id FOR NO KEY UPDATE SKIP LOCKED",
+                        )
+                        .bind(&spaces)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(sql_error)?;
+                        if locked.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        eligible.retain(|(_, upload)| {
+                            locked.iter().any(|id| id == upload.scope.space_id.as_str())
+                        });
+                    }
                     let now = job_clock_ms(tx).await?;
                     let take = format!(
                         "UPDATE archive_uploads AS a SET state='retiring'

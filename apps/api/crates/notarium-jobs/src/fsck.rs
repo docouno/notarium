@@ -100,7 +100,7 @@ pub(crate) struct VerifiedArchive {
     pub(crate) manifest: Manifest,
     spans: [EntrySpan; 5],
     pub(crate) report: FsckReport,
-    pub(crate) histories: Vec<ChangeCursor>,
+    pub(crate) cuts: SpaceCuts,
     pub(crate) keys: Vec<KeyCanary>,
 }
 
@@ -276,7 +276,7 @@ pub(crate) fn verify_archive(
         installation: manifest.installation.clone(),
         backend: manifest.backend,
         archive_digest: Some(archive_digest),
-        spaces: databases.histories.len(),
+        spaces: databases.cuts.histories.len(),
         revisions: databases.revisions,
         blobs,
         raw_blob_bytes,
@@ -288,13 +288,31 @@ pub(crate) fn verify_archive(
         manifest,
         spans,
         report,
-        histories: databases.histories,
+        cuts: databases.cuts,
         keys: databases.keys,
     })
 }
 
+// Both sources enumerate Spaces in the same order as the backup witness.
+// Keep the epoch alongside each cursor only inside the verifier. A new
+// restore always derives its expected epochs from the authenticated source.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+pub(crate) struct SpaceCuts {
+    pub(crate) histories: Vec<ChangeCursor>,
+    pub(crate) epochs: Vec<i64>,
+}
+
+impl SpaceCuts {
+    pub(crate) fn push(&mut self, cut: ChangeCursor, epoch: i64) -> Result<(), PortError> {
+        check_history_count(self.histories.len() + 1)?;
+        self.histories.push(cut);
+        self.epochs.push(epoch);
+        Ok(())
+    }
+}
+
 struct Databases {
-    histories: Vec<ChangeCursor>,
+    cuts: SpaceCuts,
     revisions: u64,
     keys: Vec<KeyCanary>,
     native_peak: Option<u64>,
@@ -313,7 +331,7 @@ fn verify_databases(
         return Err(invalid(ValidationReason::InvalidDigest));
     }
     let mut native_peak = None;
-    let (keys, histories, revisions) = match manifest.backend {
+    let (keys, cuts, revisions) = match manifest.backend {
         BackupArtifactKind::SqliteSnapshotV1 => {
             let (facts, peak) = crate::sqlite_process::verify_sqlite(
                 &options.sqlite_verifier,
@@ -326,19 +344,19 @@ fn verify_databases(
             native_peak = Some(peak);
             (
                 verify_backup_keys(keyring, facts.keys, budget.clone())?,
-                facts.histories,
+                facts.cuts,
                 facts.revisions,
             )
         }
         BackupArtifactKind::PostgresSpoolV1 => {
-            let (histories, revisions) =
+            let (cuts, revisions) =
                 verify_canonical_spool(canonical, manifest, budget, options, cas)?;
-            let keys = verify_control_spool(control, manifest, keyring, budget, &histories)?;
-            (keys, histories, revisions)
+            let keys = verify_control_spool(control, manifest, keyring, budget, &cuts.histories)?;
+            (keys, cuts, revisions)
         }
     };
     Ok(Databases {
-        histories,
+        cuts,
         revisions,
         keys,
         native_peak,
@@ -351,7 +369,7 @@ const MAX_BACKUP_KEY_FIELDS_BYTES: usize = MAX_BACKUP_KEYS * 256;
 #[derive(serde::Deserialize, serde::Serialize)]
 pub(crate) struct SqliteFacts {
     pub(crate) keys: Vec<BackupKeyRow>,
-    pub(crate) histories: Vec<ChangeCursor>,
+    pub(crate) cuts: SpaceCuts,
     pub(crate) revisions: u64,
 }
 
@@ -435,7 +453,7 @@ pub(crate) fn inspect_sqlite(
     cancellation: &notarium_core::ports::Cancellation,
     index: Option<&mut CasIndex>,
 ) -> Result<SqliteFacts, PortError> {
-    let (histories, revisions) =
+    let (cuts, revisions) =
         with_database(canonical, manifest.canonical.bytes, cancellation, |db| {
             // Reject replacement views before querying any archive-owned object.
             check_sqlite_canonical(db)?;
@@ -443,17 +461,14 @@ pub(crate) fn inspect_sqlite(
             check_integrity(db)?;
             let archive = index.is_some();
             let revisions = verify_sqlite_references(db, index, archive, cancellation)?;
-            let mut history = Vec::new();
-            verify_sqlite_spaces(db, archive, |cut| {
-                history.push(cut);
-                check_history_count(history.len())
-            })?;
-            Ok((history, revisions))
+            let mut cuts = SpaceCuts::default();
+            verify_sqlite_spaces(db, archive, |cut, epoch| cuts.push(cut, epoch))?;
+            Ok((cuts, revisions))
         })?;
     let keys = with_database(control, manifest.control.bytes, cancellation, |db| {
         check_sqlite_control(db)?;
         check_integrity(db)?;
-        verify_sqlite_operations(db, &histories, cancellation)?;
+        verify_sqlite_operations(db, &cuts.histories, cancellation)?;
         verify_sqlite_control_epoch(db, &manifest.installation)?;
         let mut controls = db
             .prepare(
@@ -482,7 +497,7 @@ pub(crate) fn inspect_sqlite(
     })?;
     Ok(SqliteFacts {
         keys,
-        histories,
+        cuts,
         revisions,
     })
 }
@@ -490,7 +505,7 @@ pub(crate) fn inspect_sqlite(
 pub(crate) fn verify_sqlite_spaces(
     db: &Connection,
     require_rotation: bool,
-    mut observe: impl FnMut(ChangeCursor) -> Result<(), PortError>,
+    mut observe: impl FnMut(ChangeCursor, i64) -> Result<(), PortError>,
 ) -> Result<(), PortError> {
     let mut query = db
         .prepare(
@@ -513,17 +528,18 @@ pub(crate) fn verify_sqlite_spaces(
         };
         // The canonical reader decodes the slug as UTF-8 even during rotation.
         text(8)?;
+        let epoch = row.get(5).map_err(sql_error)?;
         check_space_record(
             text(3)?,
             text(4)?,
-            row.get(5).map_err(sql_error)?,
+            epoch,
             row.get(6).map_err(sql_error)?,
             row.get(7).map_err(sql_error)?,
             require_rotation,
         )?;
         let incarnation: Vec<u8> = row.get(1).map_err(sql_error)?;
         let seq: i64 = row.get(2).map_err(sql_error)?;
-        observe(cursor(text(0)?, &incarnation, seq)?)?;
+        observe(cursor(text(0)?, &incarnation, seq)?, epoch)?;
     }
     Ok(())
 }
@@ -772,7 +788,7 @@ pub(crate) fn verify_postgres_space_row(
     table: &str,
     row: &[PostgresSpoolValue],
     require_rotation: bool,
-    observe: impl FnOnce(ChangeCursor) -> Result<(), PortError>,
+    observe: impl FnOnce(ChangeCursor, i64) -> Result<(), PortError>,
 ) -> Result<(), PortError> {
     use PostgresSpoolValue::{Bytes, Int, Text};
     match (table, row) {
@@ -796,7 +812,7 @@ pub(crate) fn verify_postgres_space_row(
             ],
         ) => {
             check_space_record(root, owner, *epoch, *sec, *nsec, require_rotation)?;
-            observe(cursor(id, history, *seq)?)
+            observe(cursor(id, history, *seq)?, *epoch)
         }
         ("archive_privacy", [_, Int(generation)]) => {
             check_rotation_counter(*generation, require_rotation)
@@ -814,9 +830,9 @@ fn verify_canonical_spool(
     budget: &CallBudget,
     options: &BackupOptions,
     mut index: Option<&mut CasIndex>,
-) -> Result<(Vec<ChangeCursor>, u64), PortError> {
+) -> Result<(SpaceCuts, u64), PortError> {
     use PostgresSpoolValue::{Bytes, Int, Text};
-    let mut histories = Vec::new();
+    let mut cuts = SpaceCuts::default();
     let mut revisions = 0;
     let mut schema_version = 0;
     let mut ordinal = 0;
@@ -862,9 +878,8 @@ fn verify_canonical_spool(
                         ordinal += 1;
                     }
                 }
-                _ => verify_postgres_space_row(table.name, row, index.is_some(), |cut| {
-                    histories.push(cut);
-                    check_history_count(histories.len())
+                _ => verify_postgres_space_row(table.name, row, index.is_some(), |cut, epoch| {
+                    cuts.push(cut, epoch)
                 })?,
             }
             Ok(())
@@ -875,7 +890,7 @@ fn verify_canonical_spool(
         || schema_version != witness.schema_version
         || witness.installation != manifest.installation
         || !witness.canaries.is_empty()
-        || histories != witness.histories
+        || cuts.histories != witness.histories
         || index.as_ref().is_some_and(|index| index.count != ordinal)
     {
         return Err(invalid(ValidationReason::InvalidState));
@@ -921,7 +936,7 @@ fn verify_canonical_spool(
             index.verify_chat(&record, chat, &budget.cancellation)?;
         }
     }
-    Ok((histories, revisions))
+    Ok((cuts, revisions))
 }
 
 fn note_archived_parts(
@@ -1157,7 +1172,7 @@ pub(crate) fn verify_frame(
     chat.verify(&body)
 }
 
-fn cursor(space: &str, history: &[u8], seq: i64) -> Result<ChangeCursor, PortError> {
+pub(crate) fn cursor(space: &str, history: &[u8], seq: i64) -> Result<ChangeCursor, PortError> {
     Ok(ChangeCursor {
         scope: HistoryScope {
             space_id: SpaceId::parse(space)?,
@@ -1188,6 +1203,7 @@ async fn verify_live(
         },
         canonical,
         control,
+        false,
     )
     .await?;
     let installation = pair.canonical_spool.receipt().witness.installation.clone();
@@ -1221,7 +1237,7 @@ async fn verify_live(
             installation,
             backend,
             archive_digest: None,
-            spaces: databases.histories.len(),
+            spaces: databases.cuts.histories.len(),
             revisions: databases.revisions,
             blobs,
             raw_blob_bytes,

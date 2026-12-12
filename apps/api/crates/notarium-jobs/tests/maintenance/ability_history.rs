@@ -337,6 +337,34 @@ pub(super) async fn round_trip(
     if matches!(&target, RestoreTarget::Local { .. }) {
         Box::pin(paired_load::sample_model_bodies(store, scope, owner)).await;
     }
+    // A terminal import still appears on a change page after rotation.
+    let ctx = auth(scope, owner);
+    let import = store
+        .create_job(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                ContentJobKind::Import {
+                    artifact: ArtifactId::from_bytes([26; 16]),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    store
+        .cancel_job(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                CancelJob {
+                    job: import.id,
+                    expected_lease: import.lease,
+                },
+            ),
+        )
+        .await
+        .unwrap();
     let schema = Box::pin(install_schemas(store, &auth(scope, owner))).await;
     let path = scratch.join("ability-history.zip");
     let cleared = scratch.join("cleared.zip");

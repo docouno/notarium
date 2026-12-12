@@ -1,5 +1,5 @@
 use super::*;
-use notarium_core::error::RetryAdvice;
+use notarium_core::error::{CommitEffect, OperationalFailure, RetryAdvice};
 use tokio::sync::{oneshot, watch};
 
 type Key = (HistoryScope, LeaseEpoch, String);
@@ -162,6 +162,14 @@ impl crate::CanonicalStore {
     }
 
     #[cfg(feature = "test-support")]
+    pub async fn hold_sqlite_reader_for_test(&self) -> impl Drop {
+        let crate::runtime::SqlDriverState::Sqlite { read_pool, .. } = &self.inner.sql else {
+            panic!("expected SQLite");
+        };
+        read_pool.acquire().await.expect("reserve SQLite reader")
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn storage_cleanup_idle_for_test(&self) -> bool {
         self.inner
             .backup_cleanups
@@ -191,6 +199,22 @@ impl Work {
             .await
         {
             Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(()),
+            // This attempt has its own read deadline. Both worker paths can
+            // resume the sealed targets by ID under their existing backoff.
+            Err(PortError::DeadlineExceeded(failure))
+                if failure.effect() == CommitEffect::NotCommitted
+                    && failure.retry() == RetryAdvice::Never =>
+            {
+                Err(PortError::DeadlineExceeded(
+                    OperationalFailure::new(
+                        failure.diagnostic_ref(),
+                        failure.effect(),
+                        RetryAdvice::RetrySameCommand,
+                        true,
+                    )
+                    .expect("retirement retries use a durable ID"),
+                ))
+            }
             result => result,
         }
     }
