@@ -543,10 +543,11 @@ async fn s3_discard_and_digest_purge_reuse_the_same_part_marker_across_delete_fa
 
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();
-    let s3 = fixtures.s3_config(
+    let mut s3 = fixtures.s3_config(
         fixtures.fresh_s3_bucket("cas-shared-marker"),
         S3BucketModePolicy::DetectFromBucket,
     );
+    s3.application_prefix = "R&D Lab".into();
     admin_ensure_bucket(&s3, Some("Enabled")).await.unwrap();
     let audit = AuditingFaultS3Transport::new(ReqwestS3Transport::new(&s3).unwrap());
     let origin = S3BlobStore::open(s3.clone(), Some(audit.clone()))
@@ -571,7 +572,8 @@ async fn s3_discard_and_digest_purge_reuse_the_same_part_marker_across_delete_fa
         .await
         .unwrap();
     let key = format!(
-        "spaces/{}/cas-v1/{}/0",
+        "{}spaces/{}/cas-v1/{}/0",
+        origin.application_prefix(),
         scope.space_id,
         unused.publication_id()
     );

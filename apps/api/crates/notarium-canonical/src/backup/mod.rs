@@ -1,5 +1,5 @@
 mod materialize;
-pub use materialize::import_postgres_spool;
+pub use materialize::{import_postgres_spool, read_archive_source};
 mod ownership;
 mod phase;
 mod restore;

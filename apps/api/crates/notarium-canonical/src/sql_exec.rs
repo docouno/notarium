@@ -58,9 +58,17 @@ impl<'c> WriteTransaction<'c> {
                 .await
                 .map(Self::Sqlite)
                 .map_err(|e| internal_not_committed("sqlite_begin_write", e.to_string())),
-            BackendConn::Postgres(conn) => conn.begin_with(
-                "BEGIN; SET LOCAL client_connection_check_interval='20ms'; SELECT pg_advisory_xact_lock_shared(hashtextextended(current_schema(), 7311229))"
-            ).await.map(Self::Postgres).map_err(|e| internal_not_committed("pg_begin_write", e.to_string())),
+            // Privacy checks after taking a Space lock must see commits made
+            // since the initial schema lock query, even on REPEATABLE READ sessions.
+            BackendConn::Postgres(conn) => conn
+                .begin_with(
+                    "BEGIN ISOLATION LEVEL READ COMMITTED; \
+                     SET LOCAL client_connection_check_interval='20ms'; \
+                     SELECT pg_advisory_xact_lock_shared(hashtextextended(current_schema(), 7311229))",
+                )
+                .await
+                .map(Self::Postgres)
+                .map_err(|e| internal_not_committed("pg_begin_write", e.to_string())),
         }
     }
 
@@ -211,5 +219,47 @@ impl BackendConn<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
+#[tokio::test]
+async fn postgres_transactions_override_isolation_without_changing_session_defaults() {
+    async fn check(conn: &mut BackendConn<'_>, isolation: &str, read_only: bool) {
+        let BackendConn::Postgres(pg) = conn else {
+            unreachable!()
+        };
+        let (level, ro): (String, bool) = sqlx::query_as(
+            "SELECT current_setting('transaction_isolation'), \
+                    current_setting('transaction_read_only')::boolean",
+        )
+        .fetch_one(&mut **pg)
+        .await
+        .unwrap();
+        assert_eq!((level.as_str(), ro), (isolation, read_only));
+    }
+
+    let mut pg = support::StorageTestFixtures::load_required()
+        .open_raw_pg()
+        .await;
+    for default in ["read committed", "repeatable read"] {
+        sqlx::query("SELECT set_config('default_transaction_isolation', $1, false)")
+            .bind(default)
+            .execute(&mut pg)
+            .await
+            .unwrap();
+        let mut conn = BackendConn::Postgres(&mut pg);
+        let mut write = WriteTransaction::begin(&mut conn).await.unwrap();
+        check(&mut write.conn(), "read committed", false).await;
+        write.commit().await.unwrap();
+
+        conn.begin_read(None).await.unwrap();
+        check(&mut conn, "repeatable read", true).await;
+        conn.commit_read().await.unwrap();
+        check(&mut conn, default, false).await;
     }
 }

@@ -33,6 +33,8 @@ use notarium_jobs::{
 mod ability_history;
 #[path = "maintenance/admission.rs"]
 mod admission;
+#[path = "maintenance/backup_rotation.rs"]
+mod backup_rotation;
 #[path = "maintenance/cloud_recovery.rs"]
 mod cloud_recovery;
 #[path = "maintenance/cloud_takeover.rs"]
@@ -44,6 +46,8 @@ mod local_recovery;
 mod paired_load;
 #[path = "maintenance/revision_integrity.rs"]
 mod revision_integrity;
+#[path = "maintenance/source_isolation.rs"]
+mod source_isolation;
 
 struct Scratch(PathBuf);
 
@@ -657,13 +661,7 @@ async fn paired_archive_completes_with_a_single_caller_blocking_thread() {
         .await
         .unwrap()
         .scope;
-    Box::pin(check_initial_cut(
-        &canonical,
-        &binding,
-        &root,
-        sqlite_backup_options(),
-    ))
-    .await;
+    Box::pin(backup_rotation::check(&canonical, &binding, &root, None, 0)).await;
     for ordinal in 0..20 {
         let mut key = [0; 16];
         key[0] = 0xf4;
@@ -692,6 +690,10 @@ async fn paired_archive_completes_with_a_single_caller_blocking_thread() {
             .await
             .unwrap();
     }
+    Box::pin(backup_rotation::check(
+        &canonical, &binding, &root, None, 20,
+    ))
+    .await;
     let archive = scratch.0.join("single-blocking-thread.zip");
     let caller = std::thread::spawn({
         let store = canonical.clone();
@@ -770,24 +772,6 @@ async fn paired_archive_completes_with_a_single_caller_blocking_thread() {
     drop(binding);
     control.close().await;
     runtime.shutdown().await.unwrap();
-}
-
-// A freshly created Space has a root revision and no change command.
-async fn check_initial_cut(
-    canonical: &CanonicalStore,
-    control: &ControlBackup,
-    root: &DataRoot,
-    options: BackupOptions,
-) {
-    let report = run_fsck(
-        authority(ServicePurpose::Fsck),
-        FsckInput::Live { canonical, control },
-        &root.keyring(),
-        options,
-    )
-    .await
-    .unwrap();
-    assert_eq!((report.spaces, report.revisions, report.blobs), (1, 1, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1357,6 +1341,11 @@ async fn reject_corrupt_sqlite_archives(scratch: &Scratch, root: &DataRoot, dest
     for (database, corruption) in [
         ("canonical", "UPDATE schema_meta SET schema_version=2"),
         ("canonical", "UPDATE schema_meta SET manifest_checksum=zeroblob(32)"),
+        // SQLite accepts these storage classes even with an intact schema.
+        ("canonical", "UPDATE schema_meta SET initialized_at_nsec=1.5"),
+        ("canonical", "UPDATE schema_meta SET initialized_at_sec=x'00'"),
+        ("canonical", "UPDATE schema_meta SET updated_at_nsec=1.5"),
+        ("canonical", "UPDATE schema_meta SET updated_at_sec=x'00'"),
         ("canonical", "DELETE FROM change_commands WHERE last_seq=(SELECT last_seq FROM spaces)"),
         ("canonical", "UPDATE change_commands SET history_incarnation=zeroblob(16)"),
         // A valid command still ends the cut. The extra command would collide
@@ -1912,11 +1901,12 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         .await
         .unwrap()
         .scope;
-    Box::pin(check_initial_cut(
+    Box::pin(backup_rotation::check(
         &store,
         &adapter,
         &root,
-        BackupOptions::default(),
+        Some(&mut src_sql),
+        0,
     ))
     .await;
     let carrier = format!(
@@ -1947,6 +1937,14 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         )
         .await
         .unwrap();
+    Box::pin(backup_rotation::check(
+        &store,
+        &adapter,
+        &root,
+        Some(&mut src_sql),
+        1,
+    ))
+    .await;
     let chat = Box::pin(paired_load::sample_chat(
         &store,
         &scope,

@@ -1,10 +1,56 @@
 use super::{BackupWitness, DecodedPostgresSpoolV1, PostgresSpoolValue, verified_spool_tables};
-use crate::codec::internal_not_committed;
+use crate::codec::{cancelled_not_committed, internal_not_committed};
 use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
+    ports::Cancellation,
 };
 use sqlx::{Acquire, Postgres, QueryBuilder, Transaction};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+
+static SOURCE_WORKERS: Semaphore = Semaphore::const_new(2);
+
+/// Run a synchronous archive read outside the runtime that closes backup cuts.
+/// A blocked source keeps one of the two shared slots until it actually returns,
+/// even if its caller cancels or drops the future. Do not nest source reads.
+pub async fn read_archive_source<T: Send + 'static>(
+    cancellation: &Cancellation,
+    work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
+) -> Result<T, PortError> {
+    let cancelled =
+        || cancelled_not_committed("read_archive_source", "archive source read cancelled");
+    let read = async {
+        let permit = SOURCE_WORKERS
+            .acquire()
+            .await
+            .expect("source worker limit is never closed");
+        let (reply, result) = oneshot::channel();
+        let worker_cancel = cancellation.clone();
+        std::thread::Builder::new()
+            .name("notarium-archive-source".into())
+            .spawn(move || {
+                let _permit = permit;
+                if reply.is_closed() {
+                    return;
+                }
+                let outcome = if worker_cancel.is_cancelled() {
+                    Err(cancelled())
+                } else {
+                    work()
+                };
+                let _ = reply.send(outcome);
+            })
+            .map_err(|err| internal_not_committed("spawn_archive_source", err.to_string()))?;
+        result
+            .await
+            .map_err(|err| internal_not_committed("read_archive_source", err.to_string()))?
+    };
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(cancelled()),
+        result = read => result,
+    }
+}
 
 /// Materialize a validated archive inside the coordinator's unpublished target
 /// transaction. Decode one bounded row at a time and keep SQL identifiers tied
@@ -13,21 +59,20 @@ pub async fn import_postgres_spool(
     input: impl std::io::Read + Send + 'static,
     bytes: u64,
     row_limit: u64,
-    cancellation: notarium_core::ports::Cancellation,
+    cancellation: Cancellation,
     target: &mut Transaction<'_, Postgres>,
 ) -> Result<BackupWitness, PortError> {
     use crate::schema::manifest::TableSpec;
-    use tokio::sync::mpsc;
     enum Event {
         Row(TableSpec, Vec<PostgresSpoolValue>),
         Slice(u64, Vec<u8>),
     }
     let (sender, mut rows) = mpsc::channel::<Event>(1);
     let parser_cancel = cancellation.clone();
-    let parser = tokio::task::spawn_blocking(move || {
+    let parser = read_archive_source(&cancellation, move || {
         let check = || {
             if parser_cancel.is_cancelled() || sender.is_closed() {
-                return Err(crate::codec::cancelled_not_committed(
+                return Err(cancelled_not_committed(
                     "pg_spool_import",
                     "restore cancelled",
                 ));
@@ -35,9 +80,9 @@ pub async fn import_postgres_spool(
             Ok(())
         };
         let send = |event| {
-            sender.blocking_send(event).map_err(|_| {
-                crate::codec::cancelled_not_committed("pg_spool_import", "restore receiver closed")
-            })
+            sender
+                .blocking_send(event)
+                .map_err(|_| cancelled_not_committed("pg_spool_import", "restore receiver closed"))
         };
         super::read_postgres_spool(
             input,
@@ -146,16 +191,12 @@ pub async fn import_postgres_spool(
     };
     tokio::select! {
         biased;
-        () = cancellation.cancelled() => Err(crate::codec::cancelled_not_committed(
+        () = cancellation.cancelled() => Err(cancelled_not_committed(
             "pg_spool_import",
             "restore cancelled",
         )),
-        result = async {
-            insert_rows.await?;
-            parser.await.map_err(|err| {
-                internal_not_committed("pg_restore_spool_worker", err.to_string())
-            })?
-        } => result,
+        result = async { tokio::try_join!(parser, insert_rows) } =>
+            result.map(|(witness, ())| witness),
     }
 }
 

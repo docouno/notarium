@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -7,6 +7,7 @@ use notarium_canonical::{
     CanonicalStore,
     backup::{PostgresSpoolValue, scan_postgres_spool_v1_with_checkpoints, verify_schema_witness},
     blobs::{MAX_BLOB_DECODE_BYTES, MAX_LOCAL_COMPRESSED_READ_BYTES, valid_publication},
+    chats::verify_chat_body,
 };
 use notarium_control::{
     backup::{ControlBackup, SpoolReader},
@@ -19,8 +20,8 @@ use notarium_core::{
     ids::{ContentDigest, HistoryIncarnation, InstallationId, SpaceId, SpaceSeq},
     model::HistoryScope,
     ports::{
-        BackupArtifactKind, CallBudget, KeyCanary, MAX_BACKUP_KEYS, MaintenanceContext,
-        ServiceAuthority, ServicePurpose,
+        BackupArtifactKind, CallBudget, Cancellation, ChatInputBody, KeyCanary, MAX_BACKUP_KEYS,
+        MaintenanceContext, ServiceAuthority, ServicePurpose,
     },
     receipt::ChangeCursor,
 };
@@ -251,9 +252,8 @@ pub(crate) fn verify_archive(
             .view(spans[index].offset, spans[index].len)
             .map_err(io_error)
     };
-    let mut index = CasIndex::open(view(3)?, manifest.index.bytes)?;
-    let data = view(4)?;
-    let (blobs, raw_blob_bytes) = check_index_and_data(&mut index, data.clone(), budget, &options)?;
+    let mut index = CasIndex::open(view(3)?, manifest.index.bytes, view(4)?)?;
+    let (blobs, raw_blob_bytes) = check_index_and_data(&mut index, budget, &options)?;
     let databases = verify_databases(
         view(1)?,
         view(2)?,
@@ -261,7 +261,7 @@ pub(crate) fn verify_archive(
         keyring,
         budget,
         &options,
-        Some((&mut index, &data)),
+        Some(&mut index),
     )?;
     let mut whole = source.clone();
     let archive_digest = copy_hash(
@@ -306,7 +306,7 @@ fn verify_databases(
     keyring: &Path,
     budget: &CallBudget,
     options: &BackupOptions,
-    cas: Option<(&mut CasIndex, &ArchiveRange)>,
+    cas: Option<&mut CasIndex>,
 ) -> Result<Databases, PortError> {
     if control.len() != manifest.control.bytes || canonical.len() != manifest.canonical.bytes {
         return Err(invalid(ValidationReason::InvalidDigest));
@@ -319,7 +319,7 @@ fn verify_databases(
                 manifest,
                 control,
                 canonical,
-                cas.as_ref().map(|(index, _)| &**index),
+                cas.as_deref(),
                 &budget.cancellation,
             )?;
             native_peak = Some(peak);
@@ -354,6 +354,79 @@ pub(crate) struct SqliteFacts {
     pub(crate) revisions: u64,
 }
 
+fn check_sqlite_epoch(
+    row: &rusqlite::Row<'_>,
+    installation: &InstallationId,
+) -> Result<(), PortError> {
+    use rusqlite::types::ValueRef;
+    if row.get_ref(0).map_err(sql_error)? != ValueRef::Text(installation.as_str().as_bytes())
+        || row.get::<_, i64>(1).map_err(sql_error)? != i64::from(SUPPORTED_V1_EPOCH)
+        || row.get_ref(2).map_err(sql_error)? != ValueRef::Text(b"ready")
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_sqlite_control_epoch(
+    db: &Connection,
+    installation: &InstallationId,
+) -> Result<(), PortError> {
+    let mut query = db
+        .prepare(
+            "SELECT installation_id,epoch_version,state FROM v1_storage_epoch WHERE singleton=1",
+        )
+        .map_err(sql_error)?;
+    let mut rows = query.query([]).map_err(sql_error)?;
+    let row = rows
+        .next()
+        .map_err(sql_error)?
+        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+    check_sqlite_epoch(row, installation)
+}
+
+pub(crate) fn verify_sqlite_canonical_epoch(
+    db: &Connection,
+    installation: &InstallationId,
+) -> Result<notarium_canonical::schema::LocalCasPairingIdentity, PortError> {
+    let mut query = db
+        .prepare(
+            "SELECT installation_id,epoch_version,migration_state,schema_version,manifest_checksum,
+                initialized_at_sec,initialized_at_nsec,updated_at_sec,updated_at_nsec
+         FROM schema_meta WHERE singleton_id=1",
+        )
+        .map_err(sql_error)?;
+    let mut rows = query.query([]).map_err(sql_error)?;
+    let row = rows
+        .next()
+        .map_err(sql_error)?
+        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+    check_sqlite_epoch(row, installation)?;
+    let checksum = row
+        .get_ref(4)
+        .map_err(sql_error)?
+        .as_blob()
+        .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+    verify_schema_witness(row.get(3).map_err(sql_error)?, checksum)?;
+    // Both timestamps are replaced during restore. Decode them before the
+    // journal pins an archive, including the identity used to pair the CAS.
+    let timestamp = |index: usize| {
+        notarium_canonical::codec::decode_timestamp_parts(
+            row.get(index).map_err(sql_error)?,
+            row.get(index + 1).map_err(sql_error)?,
+        )
+        .map_err(|_| invalid(ValidationReason::InvalidArchive))
+    };
+    let initialized = timestamp(5)?;
+    timestamp(7)?;
+    Ok(notarium_canonical::schema::LocalCasPairingIdentity {
+        version: 1,
+        installation_id: installation.as_str().to_owned(),
+        initialized_at_sec: initialized.unix_seconds(),
+        initialized_at_nsec: i64::from(initialized.nanosecond()),
+    })
+}
+
 pub(crate) fn inspect_sqlite(
     control: ArchiveRange,
     canonical: ArchiveRange,
@@ -361,87 +434,26 @@ pub(crate) fn inspect_sqlite(
     cancellation: &notarium_core::ports::Cancellation,
     index: Option<&mut CasIndex>,
 ) -> Result<SqliteFacts, PortError> {
-    let (histories, revisions) = with_database(
-        canonical,
-        manifest.canonical.bytes,
-        cancellation,
-        |db| {
+    let (histories, revisions) =
+        with_database(canonical, manifest.canonical.bytes, cancellation, |db| {
             // Reject replacement views before querying any archive-owned object.
             check_sqlite_canonical(db)?;
-            let (install, epoch, version, checksum, state): (String, i64, u32, Vec<u8>, String) = db.query_row(
-            "SELECT installation_id,epoch_version,schema_version,manifest_checksum,migration_state
-             FROM schema_meta WHERE singleton_id=1",
-            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
-        ).map_err(sql_error)?;
-            verify_schema_witness(version, &checksum)?;
-            if install != manifest.installation.as_str()
-                || epoch != i64::from(SUPPORTED_V1_EPOCH)
-                || state != "ready"
-            {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
+            verify_sqlite_canonical_epoch(db, &manifest.installation)?;
             check_integrity(db)?;
             let archive = index.is_some();
-            let revisions = verify_sqlite_references(db, index, cancellation)?;
-            let mut query = db
-            .prepare(
-                "SELECT s.space_id,s.history_incarnation,s.last_seq,s.root_folder_id,s.owner_id,
-                        s.active_epoch,s.created_at_sec,s.created_at_nsec,s.slug,
-                        s.last_seq=0 OR EXISTS (
-                          SELECT 1 FROM change_commands c WHERE c.space_id=s.space_id
-                            AND c.history_incarnation=s.history_incarnation AND c.last_seq=s.last_seq),
-                        p.generation
-                 FROM spaces s LEFT JOIN archive_privacy p ON p.space_id=s.space_id
-                 ORDER BY s.space_id",
-            )
-            .map_err(sql_error)?;
-            let mut rows = query.query([]).map_err(sql_error)?;
+            let revisions = verify_sqlite_references(db, index, archive, cancellation)?;
             let mut history = Vec::new();
-            while let Some(row) = rows.next().map_err(sql_error)? {
-                if !row.get::<_, bool>(9).map_err(sql_error)? {
-                    return Err(invalid(ValidationReason::InvalidArchive));
-                }
-                if let Some(generation) = row.get(10).map_err(sql_error)? {
-                    check_rotation_counter(generation, archive)?;
-                }
-                let text = |i: usize| {
-                    row.get_ref(i)
-                        .map_err(sql_error)?
-                        .as_str()
-                        .map_err(|_| invalid(ValidationReason::InvalidArchive))
-                };
-                // The canonical reader decodes the slug as UTF-8 even during rotation.
-                text(8)?;
-                check_space_record(
-                    text(3)?,
-                    text(4)?,
-                    row.get(5).map_err(sql_error)?,
-                    row.get(6).map_err(sql_error)?,
-                    row.get(7).map_err(sql_error)?,
-                    archive,
-                )?;
-                let incarnation: Vec<u8> = row.get(1).map_err(sql_error)?;
-                let seq: i64 = row.get(2).map_err(sql_error)?;
-                history.push(cursor(text(0)?, &incarnation, seq)?);
-                check_history_count(history.len())?;
-            }
+            verify_sqlite_spaces(db, archive, |cut| {
+                history.push(cut);
+                check_history_count(history.len())
+            })?;
             Ok((history, revisions))
-        },
-    )?;
+        })?;
     let keys = with_database(control, manifest.control.bytes, cancellation, |db| {
         check_sqlite_control(db)?;
         check_integrity(db)?;
         verify_sqlite_operations(db, &histories, cancellation)?;
-        let (install, epoch, state): (String, i64, String) = db.query_row(
-            "SELECT installation_id,epoch_version,state FROM v1_storage_epoch WHERE singleton=1",
-            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-        ).map_err(sql_error)?;
-        if install != manifest.installation.as_str()
-            || epoch != i64::from(SUPPORTED_V1_EPOCH)
-            || state != "ready"
-        {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
+        verify_sqlite_control_epoch(db, &manifest.installation)?;
         let mut controls = db
             .prepare(
                 "SELECT key_id,key_hash,generation,state,canary FROM secret_keyring
@@ -472,6 +484,47 @@ pub(crate) fn inspect_sqlite(
         histories,
         revisions,
     })
+}
+
+pub(crate) fn verify_sqlite_spaces(
+    db: &Connection,
+    require_rotation: bool,
+    mut observe: impl FnMut(ChangeCursor) -> Result<(), PortError>,
+) -> Result<(), PortError> {
+    let mut query = db
+        .prepare(
+            "SELECT s.space_id,s.history_incarnation,s.last_seq,s.root_folder_id,s.owner_id,
+                    s.active_epoch,s.created_at_sec,s.created_at_nsec,s.slug,p.generation
+             FROM spaces s LEFT JOIN archive_privacy p ON p.space_id=s.space_id
+             ORDER BY s.space_id",
+        )
+        .map_err(sql_error)?;
+    let mut rows = query.query([]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        if let Some(generation) = row.get(9).map_err(sql_error)? {
+            check_rotation_counter(generation, require_rotation)?;
+        }
+        let text = |i: usize| {
+            row.get_ref(i)
+                .map_err(sql_error)?
+                .as_str()
+                .map_err(|_| invalid(ValidationReason::InvalidArchive))
+        };
+        // The canonical reader decodes the slug as UTF-8 even during rotation.
+        text(8)?;
+        check_space_record(
+            text(3)?,
+            text(4)?,
+            row.get(5).map_err(sql_error)?,
+            row.get(6).map_err(sql_error)?,
+            row.get(7).map_err(sql_error)?,
+            require_rotation,
+        )?;
+        let incarnation: Vec<u8> = row.get(1).map_err(sql_error)?;
+        let seq: i64 = row.get(2).map_err(sql_error)?;
+        observe(cursor(text(0)?, &incarnation, seq)?)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_sqlite_operations(
@@ -545,6 +598,7 @@ pub(crate) fn check_local_publication_id(publication: &str) -> Result<(), PortEr
 pub(crate) fn verify_sqlite_references(
     db: &Connection,
     mut index: Option<&mut CasIndex>,
+    require_rotation: bool,
     cancellation: &notarium_core::ports::Cancellation,
 ) -> Result<u64, PortError> {
     let missing_root: bool = db
@@ -562,7 +616,7 @@ pub(crate) fn verify_sqlite_references(
     if missing_root {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    let revisions = check_sqlite_blob_owners(db, index.is_some(), cancellation)?;
+    let revisions = check_sqlite_blob_owners(db, require_rotation, cancellation)?;
     let lost: bool = db.query_row(
         "SELECT EXISTS (SELECT 1 FROM blob_references r
             LEFT JOIN blob_catalog c ON c.space_id=r.space_id AND c.content_blake3=r.content_blake3
@@ -577,13 +631,22 @@ pub(crate) fn verify_sqlite_references(
     if lost {
         return Err(invalid(ValidationReason::InvalidState));
     }
+    // The catalog has one row per digest. Probe its verified owners in place
+    // so shared turns are decoded once without sorting or buffering chat rows.
     let mut query = db.prepare(
         "SELECT c.space_id,c.content_blake3,c.raw_size,c.ref_count,
             (SELECT count(*) FROM blob_references r WHERE r.space_id=c.space_id AND r.content_blake3=c.content_blake3),
-            c.current_publication_id
+            c.current_publication_id,
+            CASE WHEN ?1 THEN EXISTS (
+              SELECT 1 FROM blob_references r INDEXED BY idx_blob_references_digest
+              CROSS JOIN chat_entries e
+              WHERE r.space_id=c.space_id AND r.content_blake3=c.content_blake3 AND r.owner_kind='chat_entry'
+                AND e.space_id=r.space_id AND e.thread_id=substr(r.owner_id,1,instr(r.owner_id,':')-1)
+                AND e.entry_seq=CAST(substr(r.owner_id,instr(r.owner_id,':')+1) AS INTEGER)
+                AND e.body_format=1) END
          FROM blob_catalog c ORDER BY c.space_id,c.content_blake3",
     ).map_err(sql_error)?;
-    let mut rows = query.query([]).map_err(sql_error)?;
+    let mut rows = query.query([index.is_some()]).map_err(sql_error)?;
     let mut ordinal = 0;
     while let Some(row) = rows.next().map_err(sql_error)? {
         let ref_count: i64 = row.get(3).map_err(sql_error)?;
@@ -600,7 +663,10 @@ pub(crate) fn verify_sqlite_references(
             let id: String = row.get(0).map_err(sql_error)?;
             let raw: i64 = row.get(2).map_err(sql_error)?;
             let hash: Vec<u8> = row.get(1).map_err(sql_error)?;
-            index.expect(ordinal, &id, &hash, raw)?;
+            let record = index.expect(ordinal, &id, &hash, raw)?;
+            if row.get::<_, bool>(6).map_err(sql_error)? {
+                index.verify_model_turn(&record, cancellation)?;
+            }
             ordinal += 1;
         }
     }
@@ -709,15 +775,55 @@ pub(crate) fn canary_identity(key: &KeyCanary) -> (&str, u64, bool, ContentDiges
     )
 }
 
+pub(crate) fn verify_postgres_space_row(
+    table: &str,
+    row: &[PostgresSpoolValue],
+    require_rotation: bool,
+    observe: impl FnOnce(ChangeCursor) -> Result<(), PortError>,
+) -> Result<(), PortError> {
+    use PostgresSpoolValue::{Bytes, Int, Text};
+    match (table, row) {
+        (
+            "spaces",
+            [
+                Text(id),
+                Bytes(history),
+                Text(root),
+                _,
+                _,
+                _,
+                Text(owner),
+                _,
+                Int(epoch),
+                Int(seq),
+                _,
+                _,
+                Int(sec),
+                Int(nsec),
+            ],
+        ) => {
+            check_space_record(root, owner, *epoch, *sec, *nsec, require_rotation)?;
+            observe(cursor(id, history, *seq)?)
+        }
+        ("archive_privacy", [_, Int(generation)]) => {
+            check_rotation_counter(*generation, require_rotation)
+        }
+        ("collab_sessions", [_, _, Int(lease), _, _, _, Text(state), ..]) => {
+            check_rotation_counter(*lease, require_rotation && state == "active")
+        }
+        _ => Ok(()),
+    }
+}
+
 fn verify_canonical_spool(
     canonical: ArchiveRange,
     manifest: &Manifest,
     budget: &CallBudget,
     options: &BackupOptions,
-    cas: Option<(&mut CasIndex, &ArchiveRange)>,
+    mut index: Option<&mut CasIndex>,
 ) -> Result<(Vec<ChangeCursor>, u64), PortError> {
     use PostgresSpoolValue::{Bytes, Int, Text};
-    let (mut index, data) = cas.unzip();
+    let mut checked_turns = Vec::new();
     let mut histories = Vec::new();
     let mut revisions = 0;
     let mut schema_version = 0;
@@ -755,36 +861,17 @@ fn verify_canonical_spool(
                         .map_err(|_| invalid(ValidationReason::InvalidState))?;
                     verify_schema_witness(schema_version, checksum)?;
                 }
-                (
-                    "spaces",
-                    [
-                        Text(id),
-                        Bytes(history),
-                        Text(root),
-                        _,
-                        _,
-                        _,
-                        Text(owner),
-                        _,
-                        Int(epoch),
-                        Int(seq),
-                        _,
-                        _,
-                        Int(sec),
-                        Int(nsec),
-                    ],
-                ) => {
-                    check_space_record(root, owner, *epoch, *sec, *nsec, index.is_some())?;
-                    histories.push(cursor(id, history, *seq)?);
-                    check_history_count(histories.len())?;
-                }
-                ("archive_privacy", [_, Int(generation)]) => {
-                    check_rotation_counter(*generation, index.is_some())?;
-                }
-                ("collab_sessions", [_, _, Int(lease), _, _, _, Text(state), ..]) => {
-                    check_rotation_counter(*lease, index.is_some() && state == "active")?;
-                }
                 ("revisions", _) => revisions += 1,
+                ("chat_entries", [Text(space), ..]) if matches!(row[21], Int(1)) => {
+                    if let (Bytes(hash), Some(index)) = (&row[10], index.as_deref_mut()) {
+                        index.verify_spooled_turn(
+                            space,
+                            hash,
+                            &mut checked_turns,
+                            &budget.cancellation,
+                        )?;
+                    }
+                }
                 ("blob_catalog", [Text(space), Bytes(digest), Int(raw), _, Int(refs), ..]) => {
                     if *refs > 0
                         && let Some(index) = index.as_deref_mut()
@@ -793,12 +880,16 @@ fn verify_canonical_spool(
                         ordinal += 1;
                     }
                 }
-                _ => {}
+                _ => verify_postgres_space_row(table.name, row, index.is_some(), |cut| {
+                    histories.push(cut);
+                    check_history_count(histories.len())
+                })?,
             }
             Ok(())
         },
         |_, _| check_cancelled(&budget.cancellation),
     )?;
+    drop(checked_turns);
     if schema_version == 0
         || schema_version != witness.schema_version
         || witness.installation != manifest.installation
@@ -827,15 +918,13 @@ fn verify_canonical_spool(
                         Text(publication),
                         ..,
                     ],
-                    Some((index, data)),
-                ) = (table.name, row, index.as_deref_mut().zip(data))
+                    Some(index),
+                ) = (table.name, row, index.as_deref_mut())
                     && *refs > 0
                     && keys.includes_publication(space, publication)
                 {
-                    let ordinal = index
-                        .find(space, hash)?
-                        .ok_or_else(|| invalid(ValidationReason::InvalidDigest))?;
-                    note_archived_parts(keys, data, index.read(ordinal)?, publication, budget)?;
+                    let (_, record) = index.find(space, hash)?;
+                    note_archived_parts(keys, &index.data, record, publication, budget)?;
                 }
                 checks.check(table, row, Some(keys))?;
                 keys.canonical(table, row)
@@ -886,33 +975,42 @@ fn note_archived_parts(
 }
 
 pub(crate) struct CasIndex {
+    records: ArchiveRange,
     data: ArchiveRange,
     pub(crate) count: u64,
 }
 
 impl CasIndex {
-    pub(crate) fn open(mut data: ArchiveRange, bytes: u64) -> Result<Self, PortError> {
-        if bytes != data.len() {
+    pub(crate) fn open(
+        mut records: ArchiveRange,
+        bytes: u64,
+        data: ArchiveRange,
+    ) -> Result<Self, PortError> {
+        if bytes != records.len() {
             return Err(invalid(ValidationReason::InvalidArchive));
         }
-        let count = read_index_header(&mut data, bytes)?;
-        Ok(Self { data, count })
+        let count = read_index_header(&mut records, bytes)?;
+        Ok(Self {
+            records,
+            data,
+            count,
+        })
     }
 
-    pub(crate) fn source(&self) -> ArchiveRange {
-        self.data.clone()
+    pub(crate) fn sources(&self) -> (ArchiveRange, ArchiveRange) {
+        (self.records.clone(), self.data.clone())
     }
 
     pub(crate) fn read(&mut self, ordinal: u64) -> Result<CasRecord, PortError> {
         if ordinal >= self.count {
             return Err(invalid(ValidationReason::InvalidDigest));
         }
-        self.data
+        self.records
             .seek(SeekFrom::Start(
                 CAS_HEADER_BYTES + ordinal * CAS_RECORD_BYTES,
             ))
             .map_err(io_error)?;
-        CasRecord::read(&mut self.data)
+        CasRecord::read(&mut self.records)
     }
 
     fn expect(
@@ -921,7 +1019,7 @@ impl CasIndex {
         space: &str,
         hash: &[u8],
         raw: i64,
-    ) -> Result<(), PortError> {
+    ) -> Result<CasRecord, PortError> {
         let found = self.read(ordinal)?;
         if found.space.as_str() != space
             || found.digest.as_bytes() != hash
@@ -929,10 +1027,10 @@ impl CasIndex {
         {
             return Err(invalid(ValidationReason::InvalidDigest));
         }
-        Ok(())
+        Ok(found)
     }
 
-    fn find(&mut self, space: &str, hash: &[u8]) -> Result<Option<u64>, PortError> {
+    fn find(&mut self, space: &str, hash: &[u8]) -> Result<(u64, CasRecord), PortError> {
         let mut low = 0;
         let mut high = self.count;
         while low < high {
@@ -941,11 +1039,56 @@ impl CasIndex {
             let key = (row.space.as_str(), row.digest.as_bytes().as_slice());
             match key.cmp(&(space, hash)) {
                 std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Equal => return Ok(Some(mid)),
+                std::cmp::Ordering::Equal => return Ok((mid, row)),
                 std::cmp::Ordering::Greater => high = mid,
             }
         }
-        Ok(None)
+        Err(invalid(ValidationReason::InvalidDigest))
+    }
+
+    // Only the first PostgreSQL scan decodes turns. The spool is ordered by
+    // thread, so track one bit per CAS record (at most 2,500,000 bytes).
+    fn verify_spooled_turn(
+        &mut self,
+        space: &str,
+        hash: &[u8],
+        checked: &mut Vec<u8>,
+        cancellation: &Cancellation,
+    ) -> Result<(), PortError> {
+        let (position, record) = self.find(space, hash)?;
+        if checked.is_empty() {
+            if self.count > BackupOptions::default().max_index_records {
+                return Err(invalid(ValidationReason::BudgetExceeded));
+            }
+            *checked = vec![0; self.count.div_ceil(8) as usize];
+        }
+        let byte = &mut checked[(position / 8) as usize];
+        let mask = 1 << (position % 8);
+        if *byte & mask == 0 {
+            self.verify_model_turn(&record, cancellation)?;
+            *byte |= mask;
+        }
+        Ok(())
+    }
+
+    fn verify_model_turn(
+        &self,
+        record: &CasRecord,
+        cancellation: &Cancellation,
+    ) -> Result<(), PortError> {
+        if record.raw > ChatInputBody::MAX_ENTRY_BYTES as u64 {
+            return Err(invalid(ValidationReason::BudgetExceeded));
+        }
+        let slice = self
+            .data
+            .view(record.offset, record.compressed)
+            .map_err(io_error)?;
+        let mut body = Vec::with_capacity(record.raw as usize);
+        verify_frame(slice, record, &mut body, cancellation)?;
+        let text =
+            std::str::from_utf8(&body).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+        verify_chat_body(1, "model", Some(text))
+            .map_err(|_| invalid(ValidationReason::InvalidArchive))
     }
 }
 
@@ -966,7 +1109,6 @@ fn read_index_header(input: &mut impl Read, bytes: u64) -> Result<u64, PortError
 
 fn check_index_and_data(
     index: &mut CasIndex,
-    data: ArchiveRange,
     budget: &CallBudget,
     options: &BackupOptions,
 ) -> Result<(u64, u64), PortError> {
@@ -997,14 +1139,15 @@ fn check_index_and_data(
             .checked_add(record.raw)
             .filter(|size| *size <= crate::backup_format::raw_cas_limit(options.max_archive_bytes))
             .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
-        let slice = data
+        let slice = index
+            .data
             .view(record.offset, record.compressed)
             .map_err(io_error)?;
-        verify_frame(slice, &record, budget)?;
+        verify_frame(slice, &record, &mut io::sink(), &budget.cancellation)?;
         offset += record.compressed;
         previous = Some(key);
     }
-    if offset != data.len() {
+    if offset != index.data.len() {
         return Err(invalid(ValidationReason::InvalidArchive));
     }
     Ok((index.count, total_raw))
@@ -1013,18 +1156,14 @@ fn check_index_and_data(
 fn verify_frame(
     input: impl Read + Seek,
     record: &CasRecord,
-    budget: &CallBudget,
+    output: &mut impl Write,
+    cancellation: &Cancellation,
 ) -> Result<(), PortError> {
     let mut decoder = zstd::stream::read::Decoder::new(input)
         .map_err(io_error)?
         .single_frame();
     decoder.window_log_max(23).map_err(io_error)?;
-    let raw = copy_hash(
-        &mut decoder,
-        &mut io::sink(),
-        record.raw,
-        &budget.cancellation,
-    )?;
+    let raw = copy_hash(&mut decoder, output, record.raw, cancellation)?;
     let mut source = decoder.finish();
     if raw.bytes != record.raw
         || raw.digest != record.digest
@@ -1154,6 +1293,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_spooled_turn_is_bounded_and_decoded_once() {
+        let mut body = br#"{"text":"reply","tool_calls":[]}"#.to_vec();
+        body.resize(ChatInputBody::MAX_ENTRY_BYTES, b' ');
+        let compressed = zstd::stream::encode_all(body.as_slice(), 3).unwrap();
+        let record = CasRecord {
+            space: SpaceId::from_bytes([1; 16]),
+            digest: ContentDigest::from_bytes(*blake3::hash(&body).as_bytes()),
+            offset: 0,
+            compressed: compressed.len() as u64,
+            raw: body.len() as u64,
+        };
+        let mut bytes = CAS_INDEX_MAGIC.to_vec();
+        bytes.extend_from_slice(&1_u64.to_be_bytes());
+        record.write(&mut bytes).unwrap();
+        let records = ArchiveInput::new(io::Cursor::new(bytes)).unwrap().source;
+        let stop_data = Cancellation::default();
+        let data = ArchiveInput::new(io::Cursor::new(compressed))
+            .unwrap()
+            .source
+            .with_cancellation(stop_data.clone());
+        let mut index = CasIndex::open(records, CAS_HEADER_BYTES + CAS_RECORD_BYTES, data).unwrap();
+        let mut checked = Vec::new();
+        let mut check = || {
+            index.verify_spooled_turn(
+                record.space.as_str(),
+                record.digest.as_bytes(),
+                &mut checked,
+                &Cancellation::default(),
+            )
+        };
+        check().unwrap();
+        stop_data.cancel();
+        check().unwrap();
+        assert_eq!(checked.len(), 1);
+        let oversized = CasRecord {
+            raw: record.raw + 1,
+            ..record
+        };
+        assert_eq!(
+            index.verify_model_turn(&oversized, &Cancellation::default()),
+            Err(invalid(ValidationReason::BudgetExceeded))
+        );
+    }
+
+    #[test]
     fn cas_index_rejects_unreadable_sizes_before_decoding() {
         let budget = CallBudget {
             request: notarium_core::ids::RequestId::from_bytes([1; 16]),
@@ -1176,10 +1360,11 @@ mod tests {
             .write(&mut bytes)
             .unwrap();
             let source = ArchiveInput::new(io::Cursor::new(bytes)).unwrap().source;
-            let mut index = CasIndex::open(source, CAS_HEADER_BYTES + CAS_RECORD_BYTES).unwrap();
             let data = ArchiveInput::new(io::Cursor::new([0_u8])).unwrap().source;
+            let mut index =
+                CasIndex::open(source, CAS_HEADER_BYTES + CAS_RECORD_BYTES, data).unwrap();
             assert_eq!(
-                check_index_and_data(&mut index, data, &budget, &BackupOptions::default()),
+                check_index_and_data(&mut index, &budget, &BackupOptions::default()),
                 Err(invalid(ValidationReason::BudgetExceeded))
             );
         }
@@ -1223,6 +1408,6 @@ mod tests {
             .unwrap(),
             0,
         );
-        assert!(verify_sqlite_references(&db, None, &Default::default()).is_err());
+        assert!(verify_sqlite_references(&db, None, false, &Default::default()).is_err());
     }
 }

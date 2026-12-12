@@ -1339,6 +1339,14 @@ impl S3BlobStore {
                         "IsTruncated=true without NextKeyMarker",
                     )
                 })?;
+                if key_marker.as_ref() == Some(&next_km)
+                    && version_id_marker == page.next_version_id_marker
+                {
+                    return Err(internal_not_committed(
+                        "s3_list_versions_repeated_marker",
+                        "ListObjectVersions repeated its continuation markers",
+                    ));
+                }
                 key_marker = Some(next_km);
                 version_id_marker = page.next_version_id_marker;
             } else {
@@ -1564,107 +1572,87 @@ struct ParsedVersionsPage {
 }
 
 fn parse_list_object_versions_xml(xml: &str) -> Result<ParsedVersionsPage, PortError> {
+    let invalid = || internal_not_committed("s3_versions_xml_parse", "invalid ListVersionsResult");
+    let parse_bool = |field: Option<String>| {
+        field
+            .and_then(|s| s.trim().parse::<bool>().ok())
+            .ok_or_else(invalid)
+    };
     let mut reader = Reader::from_str(xml);
-    let mut stack: Vec<Vec<u8>> = Vec::new();
-
-    let mut is_truncated = false;
+    reader.config_mut().expand_empty_elements = true;
+    let mut started = false;
+    let mut complete = false;
+    let mut is_truncated = None;
     let mut next_key_marker = None;
     let mut next_version_id_marker = None;
     let mut entries = Vec::new();
-
-    let mut cur_is_del_marker = false;
-    let mut cur_key: Option<String> = None;
-    let mut cur_vid: Option<String> = None;
-    let mut cur_latest = false;
+    let mut in_entry = false;
+    let mut key = None;
+    let mut version_id = None;
+    let mut latest = None;
 
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                let name = local_tag_name(e.name().as_ref()).to_vec();
-                if name == b"Version" {
-                    cur_is_del_marker = false;
-                    cur_key = None;
-                    cur_vid = None;
-                    cur_latest = false;
-                } else if name == b"DeleteMarker" {
-                    cur_is_del_marker = true;
-                    cur_key = None;
-                    cur_vid = None;
-                    cur_latest = false;
+        match reader.read_event().map_err(|_| invalid())? {
+            Event::Start(e) if !started => {
+                if local_tag_name(e.name().as_ref()) != b"ListVersionsResult" {
+                    return Err(invalid());
                 }
-                stack.push(name);
+                started = true;
             }
-            Ok(Event::End(e)) => {
-                let raw_name = e.name();
-                let name = local_tag_name(raw_name.as_ref());
-                if name == b"Version" || name == b"DeleteMarker" {
-                    let key = cur_key.take().ok_or_else(|| {
-                        internal_not_committed("s3_versions_xml_missing_key", "entry missing Key")
-                    })?;
-                    let version_id = cur_vid.take().filter(|v| !v.is_empty()).ok_or_else(|| {
-                        internal_not_committed(
-                            "s3_versions_xml_missing_id",
-                            "entry missing VersionId",
-                        )
-                    })?;
-                    entries.push(S3ObjectVersionEntry {
-                        key,
-                        version_id,
-                        is_latest: cur_latest,
-                        is_delete_marker: cur_is_del_marker,
-                    });
-                }
-                stack.pop();
-            }
-            Ok(Event::Text(e)) => {
-                let decoded = e
-                    .decode()
-                    .map_err(|err| internal_not_committed("s3_versions_decode", err.to_string()))?;
-                let val = quick_xml::escape::unescape(&decoded)
-                    .map_err(|err| internal_not_committed("s3_versions_unescape", err.to_string()))?
-                    .into_owned();
-                let len = stack.len();
-                if len >= 2 {
-                    let parent = stack[len - 2].as_slice();
-                    let leaf = stack[len - 1].as_slice();
-                    if parent == b"ListVersionsResult" {
-                        match leaf {
-                            b"IsTruncated" => {
-                                is_truncated = val.trim().eq_ignore_ascii_case("true");
-                            }
-                            b"NextKeyMarker" if !val.is_empty() => {
-                                next_key_marker = Some(val);
-                            }
-                            b"NextVersionIdMarker" if !val.is_empty() => {
-                                next_version_id_marker = Some(val);
-                            }
-                            _ => {}
-                        }
-                    } else if parent == b"Version" || parent == b"DeleteMarker" {
-                        match leaf {
-                            b"Key" => cur_key = Some(val),
-                            b"VersionId" => cur_vid = Some(val.trim().to_owned()),
-                            b"IsLatest" => cur_latest = val.trim().eq_ignore_ascii_case("true"),
-                            _ => {}
-                        }
+            Event::Start(e) if !complete => {
+                let tag = e.name();
+                let field = match (in_entry, local_tag_name(tag.as_ref())) {
+                    (false, b"Version" | b"DeleteMarker") => {
+                        in_entry = true;
+                        continue;
                     }
+                    (false, b"IsTruncated") => &mut is_truncated,
+                    (false, b"NextKeyMarker") => &mut next_key_marker,
+                    (false, b"NextVersionIdMarker") => &mut next_version_id_marker,
+                    (true, b"Key") => &mut key,
+                    (true, b"VersionId") => &mut version_id,
+                    (true, b"IsLatest") => &mut latest,
+                    _ => {
+                        reader.read_to_end(tag).map_err(|_| invalid())?;
+                        continue;
+                    }
+                };
+                // A reference such as &amp; splits a scalar into multiple events.
+                // Decode the complete value once, preserving spaces in opaque keys and IDs.
+                let raw = reader.read_text(tag).map_err(|_| invalid())?;
+                if field.is_some() || raw.contains('<') {
+                    return Err(invalid());
                 }
+                *field = Some(
+                    quick_xml::escape::unescape(&raw)
+                        .map_err(|_| invalid())?
+                        .into_owned(),
+                );
             }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(err) => {
-                return Err(internal_not_committed(
-                    "s3_versions_xml_parse",
-                    err.to_string(),
-                ));
+            Event::End(e) if in_entry => {
+                entries.push(S3ObjectVersionEntry {
+                    key: key.take().filter(|s| !s.is_empty()).ok_or_else(invalid)?,
+                    version_id: version_id
+                        .take()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(invalid)?,
+                    is_latest: parse_bool(latest.take())?,
+                    is_delete_marker: local_tag_name(e.name().as_ref()) == b"DeleteMarker",
+                });
+                in_entry = false;
             }
+            Event::End(_) => complete = true,
+            Event::Text(e) if e.iter().all(u8::is_ascii_whitespace) => {}
+            Event::Decl(_) | Event::Comment(_) | Event::PI(_) => {}
+            Event::Eof if complete => break,
+            _ => return Err(invalid()),
         }
     }
 
     Ok(ParsedVersionsPage {
-        is_truncated,
-        next_key_marker,
-        next_version_id_marker,
+        is_truncated: parse_bool(is_truncated)?,
+        next_key_marker: next_key_marker.filter(|s| !s.is_empty()),
+        next_version_id_marker: next_version_id_marker.filter(|s| !s.is_empty()),
         entries,
     })
 }
@@ -2109,31 +2097,58 @@ mod tests {
         let list_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
         <ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
             <IsTruncated>true</IsTruncated>
-            <NextKeyMarker>spaces/sp_1/cas-v1/pub_1/0</NextKeyMarker>
-            <NextVersionIdMarker>v1</NextVersionIdMarker>
+            <NextKeyMarker> R&amp;D/spaces/sp_1/cas-v1/pub_1/0 </NextKeyMarker>
+            <NextVersionIdMarker>v &amp; 1</NextVersionIdMarker>
             <Version>
-                <Key>spaces/sp_1/cas-v1/pub_1/0</Key>
+                <Key> R&amp;D/spaces/sp_1/cas-v1/pub_1/0 </Key>
                 <VersionId>v2</VersionId>
                 <IsLatest>true</IsLatest>
+                <Owner><ID>unrelated</ID></Owner>
             </Version>
-            <Version>
-                <Key>spaces/sp_1/cas-v1/pub_1/0</Key>
-                <VersionId>v1</VersionId>
+            <DeleteMarker>
+                <Key> R&#38;D/spaces/sp_1/cas-v1/pub_1/0 </Key>
+                <VersionId>v &#x26; 1</VersionId>
                 <IsLatest>false</IsLatest>
-            </Version>
+            </DeleteMarker>
         </ListVersionsResult>"#;
         let parsed = parse_list_object_versions_xml(list_xml).unwrap();
         assert!(parsed.is_truncated);
-        assert_eq!(
-            parsed.next_key_marker.as_deref(),
-            Some("spaces/sp_1/cas-v1/pub_1/0")
-        );
-        assert_eq!(parsed.next_version_id_marker.as_deref(), Some("v1"));
+        let key = " R&D/spaces/sp_1/cas-v1/pub_1/0 ";
+        assert_eq!(parsed.next_key_marker.as_deref(), Some(key));
+        assert_eq!(parsed.next_version_id_marker.as_deref(), Some("v & 1"));
         assert_eq!(parsed.entries.len(), 2);
+        assert!(parsed.entries.iter().all(|entry| entry.key == key));
         assert!(parsed.entries[0].is_latest);
+        assert!(!parsed.entries[0].is_delete_marker);
         assert_eq!(parsed.entries[0].version_id, "v2");
         assert!(!parsed.entries[1].is_latest);
-        assert_eq!(parsed.entries[1].version_id, "v1");
+        assert!(parsed.entries[1].is_delete_marker);
+        assert_eq!(parsed.entries[1].version_id, "v & 1");
+    }
+
+    #[test]
+    fn list_versions_requires_a_complete_page_even_when_no_versions_match() {
+        let empty = "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>";
+        assert!(
+            parse_list_object_versions_xml(empty)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        for invalid in [
+            "",
+            "<Error/>",
+            "<ListVersionsResult/>",
+            "<ListVersionsResult><IsTruncated>false</IsTruncated>",
+            "<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>R&amp;D",
+            "<ListVersionsResult><IsTruncated>no</IsTruncated></ListVersionsResult>",
+            "<ListVersionsResult><IsTruncated>false</IsTruncated><Version/></ListVersionsResult>",
+        ] {
+            assert!(
+                parse_list_object_versions_xml(invalid).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[tokio::test]

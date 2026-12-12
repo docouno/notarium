@@ -1756,8 +1756,38 @@ mod tests {
                 )?;
                 keys.history_row(
                     "change_commands",
-                    &[space.clone(), Bytes(vec![1; 16]), Null, Int(6), Int(7)],
+                    &[
+                        space.clone(),
+                        Bytes(vec![1; 16]),
+                        Text("cmd".into()),
+                        Int(1),
+                        Int(7),
+                        Text("bulk".into()),
+                        Null,
+                        Int(0),
+                    ],
                 )?;
+                for seq in 1..=7 {
+                    keys.history_row(
+                        "change_log",
+                        &[
+                            space.clone(),
+                            Int(seq),
+                            Bytes(vec![1; 16]),
+                            Text("cmd".into()),
+                            Int(1),
+                            Int(7),
+                            Text("note".into()),
+                            note.clone(),
+                            Text("edit".into()),
+                            Text("rev".into()),
+                            Text("active".into()),
+                            Null,
+                            Null,
+                            Int(0),
+                        ],
+                    )?;
+                }
                 keys.history_row(
                     "collab_sessions",
                     &[

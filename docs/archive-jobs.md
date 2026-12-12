@@ -164,6 +164,10 @@ into the reader's branch. Both
 credentials share one revocation registration. At handoff inside the canonical
 privacy fence, the reader checks that registration, then compares the earliest
 credential expiry with the Control clock.
+PostgreSQL write transactions use explicit `READ COMMITTED` isolation.
+After acquiring the shared Space lock, the reader observes commits that
+completed while it was waiting for admission, even on a connection whose
+default isolation is `REPEATABLE READ`.
 The reader checks the ZIP's remaining lifetime against the database clock and
 enforces that deadline when it hands off the bytes.
 A successful enqueue into a reserved transport slot is the receipt for that
@@ -178,7 +182,10 @@ requires owner-only permissions. Cloud uses private, create-only object generati
 and saves exact S3 version IDs when versioning is enabled. After enabling
 versioning, reads and cleanup address older segments by the explicit S3 null
 version. A missing historical version during cleanup requires confirmation
-from a fresh listing. Configure an archive bucket or prefix disjoint from content CAS. Each Cloud worker uses its own
+from a fresh listing. Cleanup of an unsealed upload must see its current
+retirement marker in a complete version listing before closing the journal.
+Configure an archive bucket or prefix disjoint from content CAS.
+Each Cloud worker uses its own
 local scratch directory. No client supplies bucket names or object keys.
 
 ## CAS maintenance
@@ -238,13 +245,20 @@ hold is released.
   Each retained revision must decode as its declared entity and owner within
   the Space's captured history and sequence ceiling. The verifier checks
   timestamps and revision pointers for folders, notes and threads, including
-  Skill notes. Each chat entry must resolve to the thread event and revision
-  that supply its timestamp at export. Inline bodies must decode in the
-  selected format. A folder's lifecycle must agree with its revision.
+  Skill notes. A retained note's title and update sequence must match
+  its current revision and visibility cutoff. A folder's lifecycle must
+  agree with its revision. Each chat entry must resolve to the thread event
+  and revision that supply its timestamp at export. Structured model replies
+  must decode in the selected format whether stored inline or in CAS.
+  Verification reads one such CAS message at a time (up to 256 KiB)
+  and decodes each distinct structured body once. When a PostgreSQL
+  spool includes these messages, the first pass uses one bit per CAS
+  record (up to 2,500,000 bytes) to track the bodies already decoded.
   It checks the current chat tip and allocation sequence across branches,
   active room carriers and the owners of retained collaboration snapshots.
   An archive must leave room to advance active room leases and privacy
-  generations on restore. A fenced room must have no live owner.
+  generations on restore. Backup checks this requirement before publishing
+  the archive. A fenced room must have no live owner.
   A purged note cannot retain a
   content revision. Space field descriptors must decode and match both the
   canonical encoding and the stored fingerprint. Each schema must reference
@@ -252,6 +266,9 @@ hold is released.
   installation and clear events. Head timestamps and creation sequences must
   be readable at the cut. Thread heads retain the accumulated taint of
   their entries. A nonzero Space cutoff must end on a recorded command.
+  The change log must cover every sequence through that cutoff and match
+  the command ranges. Referenced effects must exist, including the markers
+  left by a purge.
   Before decoding, both backends limit ordinary revision metadata to 131,072
   MessagePack nodes and 144 nested containers. Map keys and values count
   separately. In a tagged note, generated entries for missing fields and
@@ -307,7 +324,10 @@ digest check, CAS scanning and packing, and live verification use owned native
 workers. The scanner and writer can run together even when the caller's
 blocking pool is occupied. On cancellation the coordinator drops its channels
 before releasing the holds. Each worker retains its capacity and temporary
-files until its work returns.
+files until its work returns. External archive reads use a separate
+bounded set of threads. A cancelled call can return while its source is
+blocked. That source keeps its slot until the read exits, leaving the
+runtime's blocking pool available for snapshot cleanup.
 Before requesting either writer pause, the coordinator can wait up to 20 ms
 within the backup deadline for active canonical writes. Both writers remain
 available during this wait. Sustained write traffic falls through to ordinary
@@ -329,7 +349,8 @@ the staged components and exact installation manifest before publication.
 Unexpected files inside the pending generation stop publication. Recovery
 leaves those files and the journal in place. If a journal remains after
 the root was published, recovery checks the identities of the installed
-components while allowing new files from normal use.
+components and the identity, epoch and readiness of both databases. New
+files and writes from normal use may remain in place.
 In Cloud, normal schema bootstrap
 and restore coordinate through a PostgreSQL advisory lock. Opening a restored
 database requires both schemas to belong to the ready installation.

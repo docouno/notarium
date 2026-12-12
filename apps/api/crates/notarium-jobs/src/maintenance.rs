@@ -1,92 +1,16 @@
-use std::{
-    future::Future,
-    io::{self, Read},
-};
+use std::future::Future;
 
+pub(crate) use notarium_canonical::backup::read_archive_source as read_source;
 use notarium_canonical::codec;
 use notarium_core::{
     error::{CommitEffect, PortError, ValidationReason},
     ports::{Cancellation, MaintenanceContext},
 };
-use tokio::{
-    sync::{Semaphore, SemaphorePermit},
-    time::Instant,
-};
+use tokio::time::Instant;
 
 use crate::{backup_format::invalid, import::check_cancelled};
 
 struct CancelOnDrop(Cancellation);
-
-struct AbortQueuedRead(tokio::task::AbortHandle);
-
-impl Drop for AbortQueuedRead {
-    fn drop(&mut self) {
-        // An admitted native read still owns its input and permit until it returns.
-        self.0.abort();
-    }
-}
-
-// A caller-provided Read can stay inside blocking I/O after cancellation.
-// The worker retains its slot until that call actually returns.
-static SOURCE_WORKERS: Semaphore = Semaphore::const_new(2);
-
-async fn source_slot(cancellation: &Cancellation) -> Result<SemaphorePermit<'static>, PortError> {
-    tokio::select! {
-        biased;
-        () = cancellation.cancelled() => Err(source_cancelled()),
-        permit = SOURCE_WORKERS.acquire() => Ok(permit.expect("source worker limit is never closed")),
-    }
-}
-
-struct LimitedSource<R> {
-    reader: R,
-    _slot: SemaphorePermit<'static>,
-}
-
-impl<R: Read> Read for LimitedSource<R> {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        self.reader.read(output)
-    }
-}
-
-/// The downstream parser moves this reader into its own blocking worker.
-pub(crate) async fn limit_source<R: Read>(
-    cancellation: &Cancellation,
-    reader: R,
-) -> Result<impl Read + use<R>, PortError> {
-    Ok(LimitedSource {
-        reader,
-        _slot: source_slot(cancellation).await?,
-    })
-}
-
-pub(crate) async fn read_source<T: Send + 'static>(
-    cancellation: &Cancellation,
-    work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
-) -> Result<T, PortError> {
-    let permit = source_slot(cancellation).await?;
-    read_blocking(cancellation, permit, work).await
-}
-
-async fn read_blocking<T: Send + 'static>(
-    cancellation: &Cancellation,
-    permit: SemaphorePermit<'static>,
-    work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
-) -> Result<T, PortError> {
-    let worker_cancel = cancellation.clone();
-    let worker = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        check_cancelled(&worker_cancel)?;
-        work()
-    });
-    let _abort = AbortQueuedRead(worker.abort_handle());
-    wait_for_io(cancellation, async {
-        worker
-            .await
-            .map_err(|err| codec::internal_not_committed("read_archive_source", err.to_string()))?
-    })
-    .await
-}
 
 pub(crate) async fn wait_for_io<T>(
     cancellation: &Cancellation,
@@ -244,6 +168,15 @@ mod tests {
             .await;
             assert_eq!(result, outcome);
         }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_source_returns_an_internal_failure() {
+        let result = read_source::<()>(&Cancellation::default(), || panic!("source failed")).await;
+        assert!(matches!(
+            result,
+            Err(PortError::Internal(failure)) if failure.effect() == CommitEffect::NotCommitted
+        ));
     }
 
     #[tokio::test]

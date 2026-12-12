@@ -153,17 +153,11 @@ impl Pair {
         options: BackupOptions,
         cancellation: Cancellation,
         references: mpsc::Sender<(SpaceId, ContentDigest)>,
+        require_rotation: bool,
     ) -> Result<BackupWorker<()>, PortError> {
         let spool = self.canonical_spool.clone();
         self.workers.spawn(move || {
-            snapshot_references(
-                spool.path(),
-                spool.receipt().kind,
-                spool.receipt().bytes,
-                options,
-                references,
-                &cancellation,
-            )
+            snapshot_references(&spool, options, references, &cancellation, require_rotation)
         })
     }
 
@@ -526,7 +520,12 @@ async fn pack_cas(
     options: BackupOptions,
 ) -> Result<(Payload, Payload), PortError> {
     let (references, mut ref_rx) = mpsc::channel(16);
-    let reader = pair.scan_references(options.clone(), budget.cancellation.clone(), references)?;
+    let reader = pair.scan_references(
+        options.clone(),
+        budget.cancellation.clone(),
+        references,
+        true,
+    )?;
     let (cas_tx, cas_rx) = mpsc::channel(1);
     let writer = pair.workers.spawn({
         let files = work.clone();
@@ -585,7 +584,12 @@ pub(crate) async fn verify_live_cas(
     options: BackupOptions,
 ) -> Result<(u64, u64), PortError> {
     let (references, mut rx) = mpsc::channel(16);
-    let reader = pair.scan_references(options.clone(), budget.cancellation.clone(), references)?;
+    let reader = pair.scan_references(
+        options.clone(),
+        budget.cancellation.clone(),
+        references,
+        false,
+    )?;
     let history = &pair.canonical_spool.receipt().witness.histories;
     let verify = async {
         let mut summary = (0_u64, 0_u64);
@@ -621,14 +625,25 @@ pub(crate) async fn verify_live_cas(
 }
 
 fn snapshot_references(
-    path: &Path,
-    kind: BackupArtifactKind,
-    bytes: u64,
+    spool: &TemporaryBackupSpool,
     options: BackupOptions,
     output: mpsc::Sender<(SpaceId, ContentDigest)>,
     cancellation: &Cancellation,
+    require_rotation: bool,
 ) -> Result<(), PortError> {
     check_cancelled(cancellation)?;
+    let path = spool.path();
+    let receipt = spool.receipt();
+    let bytes = receipt.bytes;
+    // Live fsck has already checked these rows. For a new archive, check
+    // restore's increments and compare each Space to the pinned cut in order.
+    let mut expected = receipt.witness.histories.iter();
+    let mut check_cut = |cut: ChangeCursor| {
+        if expected.next() != Some(&cut) {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        Ok(())
+    };
     let push = |space: &str, digest: &[u8]| -> Result<(), PortError> {
         check_cancelled(cancellation)?;
         let space = SpaceId::parse(space)?;
@@ -641,13 +656,17 @@ fn snapshot_references(
             .blocking_send((space, digest))
             .map_err(|_| invalid(ValidationReason::InvalidState))
     };
-    match kind {
+    match receipt.kind {
         BackupArtifactKind::SqliteSnapshotV1 => with_database(
             File::open(path).map_err(io_error)?,
             bytes,
             cancellation,
             |db| {
-                let verified = crate::fsck::verify_sqlite_references(db, None, cancellation);
+                if require_rotation {
+                    crate::fsck::verify_sqlite_spaces(db, true, &mut check_cut)?;
+                }
+                let verified =
+                    crate::fsck::verify_sqlite_references(db, None, require_rotation, cancellation);
                 check_cancelled(cancellation)?;
                 verified?;
                 let mut query = db
@@ -690,6 +709,14 @@ fn snapshot_references(
                 |table, row| {
                     check_cancelled(cancellation)?;
                     checks.check(table, row, None)?;
+                    if require_rotation {
+                        crate::fsck::verify_postgres_space_row(
+                            table.name,
+                            row,
+                            true,
+                            &mut check_cut,
+                        )?;
+                    }
                     if table.name == "blob_catalog" {
                         let [
                             PostgresSpoolValue::Text(space),
@@ -711,6 +738,9 @@ fn snapshot_references(
                 |_, _| check_cancelled(cancellation),
             )?;
         }
+    }
+    if require_rotation && expected.next().is_some() {
+        return Err(invalid(ValidationReason::InvalidState));
     }
     Ok(())
 }

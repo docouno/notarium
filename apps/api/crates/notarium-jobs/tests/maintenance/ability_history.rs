@@ -238,6 +238,7 @@ pub(super) async fn round_trip(
     let history = AbilityHistory::create(store, scope, owner).await;
     history.check(store, scope, owner).await;
     Box::pin(replace_cover(store, &auth(scope, owner))).await;
+    Box::pin(paired_load::sample_model_bodies(store, scope, owner)).await;
     let schema = Box::pin(install_schemas(store, &auth(scope, owner))).await;
     let path = scratch.join("ability-history.zip");
     Box::pin(capture_verified_archive(store, control, &path, &target)).await;

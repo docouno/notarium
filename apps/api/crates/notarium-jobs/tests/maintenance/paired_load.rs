@@ -271,6 +271,82 @@ pub(super) async fn sample_chat(
     }
 }
 
+// Both messages are stored in CAS. A NUL in a model reply selects the
+// structured format, whose JSON preserves it without embedding a SQL NUL.
+pub(super) async fn sample_model_bodies(
+    store: &CanonicalStore,
+    scope: &HistoryScope,
+    owner: &PrincipalId,
+) {
+    use notarium_core::auth::ChatAudience;
+    let mut target = write_target(store, scope.clone(), owner).await;
+    append_chat(store, owner, &mut target, Vec::new()).await;
+    let run = AgentRunId::from_bytes(codec::ordered_id_16().unwrap());
+    let ctx = auth(scope, owner);
+    let agent = ctx
+        .auth()
+        .for_agent_run(
+            run.clone(),
+            scope.space_id.clone(),
+            ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap();
+    let ctx = SpaceContext::new(agent, scope.clone(), budget()).unwrap();
+    assert_eq!(
+        store
+            .claim_active_run(
+                ctx.clone(),
+                ClaimChatRun {
+                    thread: target.thread.clone(),
+                    run: run.clone(),
+                    expected_leaf: target.leaf,
+                    previous_run: None,
+                }
+            )
+            .await
+            .unwrap(),
+        ClaimChatRunOutcome::Claimed,
+    );
+    for suffix in ["", "\0"] {
+        let reply = AppendChat {
+            thread: target.thread.clone(),
+            parent: target.leaf,
+            kind: ChatEntryKind::Model,
+            body: ChatInputBody::Text("x".repeat(40 * 1024) + suffix),
+            tool_calls: Vec::new(),
+            compacts_through: None,
+            egress_delta: None,
+            interruption: None,
+            proposed_diff: None,
+            proposed_effect: None,
+            referenced_notes: Vec::new(),
+            tainted: false,
+        };
+        let entry = store
+            .append_chat(ctx.clone(), command(scope, owner, reply))
+            .await
+            .unwrap()
+            .value;
+        assert!(matches!(entry.body, ChatBody::Blob(_)));
+        target.leaf = entry.seq;
+    }
+    assert_eq!(
+        store
+            .finish_run_if_queue_empty(
+                ctx,
+                ChatRunRequest {
+                    thread: target.thread,
+                    expected_run: run,
+                }
+            )
+            .await
+            .unwrap()
+            .outcome,
+        FinishChatRunOutcome::Cleared,
+    );
+}
+
 pub(super) async fn check_restored_chat(
     canonical: &CanonicalStore,
     scope: &HistoryScope,

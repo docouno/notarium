@@ -30,7 +30,7 @@ use crate::{
 };
 
 pub const SQLITE_VERIFIER_ARGUMENT: &str = "--internal-verify-sqlite-archive";
-const HELLO: &[u8] = b"NOTARIUM_SQLITE_VERIFY_1\n";
+const HELLO: &[u8] = b"NOTARIUM_SQLITE_VERIFY_2\n";
 const MAX_READ: usize = 128 * 1024;
 const DEFAULT_HEAP_BYTES: u64 = 80 * 1024 * 1024;
 
@@ -112,11 +112,11 @@ pub(crate) fn verify_sqlite(
                 std::thread::park_timeout(Duration::from_millis(10));
             }
         });
-        let index = index.map(CasIndex::source);
+        let (records, data) = index.map(CasIndex::sources).unzip();
         let exchange = pump(
             &mut input,
             &mut output,
-            [Some(control), Some(canonical), index.clone()],
+            [Some(control), Some(canonical), records, data],
             &Request {
                 manifest: manifest.clone(),
                 with_index: index.is_some(),
@@ -160,13 +160,13 @@ fn kill(process: &Mutex<Child>) {
 fn pump(
     input: &mut impl Write,
     output: &mut impl BufRead,
-    mut sources: [Option<ArchiveRange>; 3],
+    mut sources: [Option<ArchiveRange>; 4],
     request: &Request,
 ) -> Result<Report, PortError> {
     // An embedded test harness may print its own program identification.
     let mut hello = Vec::new();
     let mut remaining = 4096;
-    while !hello.ends_with(HELLO) {
+    loop {
         hello.clear();
         let read = output
             .take(remaining)
@@ -174,6 +174,14 @@ fn pump(
             .map_err(io_error)?;
         remaining -= read as u64;
         if read == 0 || remaining == 0 {
+            return Err(invalid(ValidationReason::UnsupportedContainer));
+        }
+        if hello.ends_with(HELLO) {
+            break;
+        }
+        // A worker with a different protocol is already waiting for input.
+        const PREFIX: &[u8] = b"NOTARIUM_SQLITE_VERIFY_";
+        if hello.windows(PREFIX.len()).any(|part| part == PREFIX) {
             return Err(invalid(ValidationReason::UnsupportedContainer));
         }
     }
@@ -184,7 +192,7 @@ fn pump(
         output.read_exact(&mut code).map_err(io_error)?;
         match code[0] {
             0 => return read_message(output),
-            index @ 1..=3 => {
+            index @ 1..=4 => {
                 let mut header = [0; 12];
                 output.read_exact(&mut header).map_err(io_error)?;
                 let offset = u64::from_be_bytes(header[..8].try_into().unwrap());
@@ -237,7 +245,13 @@ pub fn run_sqlite_verifier() -> Result<(), PortError> {
         let canonical = range(2, manifest.canonical.bytes)?;
         let mut index = request
             .with_index
-            .then(|| CasIndex::open(range(3, manifest.index.bytes)?, manifest.index.bytes))
+            .then(|| {
+                CasIndex::open(
+                    range(3, manifest.index.bytes)?,
+                    manifest.index.bytes,
+                    range(4, manifest.cas.bytes)?,
+                )
+            })
             .transpose()?;
         inspect_sqlite(
             control,

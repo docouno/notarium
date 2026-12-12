@@ -182,6 +182,12 @@ enum HistoryCase {
     LostEntryTaint,
     BodyFormat(&'static str),
     FolderLifecycle,
+    ModelBlobFormat,
+    NoteCutoff,
+    NoteTitle,
+    MissingPayload,
+    MissingEvent,
+    UnlinkedEvent,
     BinaryTitle,
     TitleMismatch,
     RoomEpoch(i64),
@@ -289,6 +295,27 @@ impl HistoryCase {
             BodyFormat(kind) => assert_eq!(db.execute(
                 "UPDATE chat_entries SET kind=?1,body_format=1", [kind],
             ).unwrap(), 1),
+            ModelBlobFormat => {
+                let count = db.query_row("SELECT count(*) FROM chat_entries WHERE kind='model'
+                    AND body_format=1 AND payload_blake3 IS NOT NULL", [], |row| row.get::<_,i64>(0)).unwrap();
+                assert_eq!(count,1);
+                assert_eq!(db.execute("UPDATE chat_entries SET body_format=1
+                    WHERE kind='model' AND body_format=0 AND payload_blake3 IS NOT NULL",[]).unwrap(),1);
+            }
+            NoteCutoff => assert_eq!(db.execute("UPDATE note_heads SET updated_seq=created_seq
+                WHERE slug='renamed-schema' AND updated_seq>created_seq",[]).unwrap(),1),
+            NoteTitle => assert_eq!(db.execute("UPDATE note_heads SET title='Other', title_fold='other'
+                WHERE slug='renamed-schema'",[]).unwrap(),1),
+            MissingPayload => assert_eq!(db.execute("DELETE FROM change_payloads WHERE payload_id=(
+                SELECT payload_id FROM change_log WHERE entity_type='note' AND payload_id IS NOT NULL
+                ORDER BY space_seq DESC LIMIT 1)",[]).unwrap(),1),
+            MissingEvent | UnlinkedEvent => {
+                let action = if self==MissingEvent {"DELETE FROM change_log"} else {
+                    "UPDATE change_log SET command_id='different'"
+                };
+                assert_eq!(db.execute(&format!("{action} WHERE space_seq=(
+                    SELECT min(space_seq) FROM change_log WHERE entity_type='note')"),[]).unwrap(),1);
+            }
             FolderLifecycle => assert!(db.execute(
                 "UPDATE folder_heads SET lifecycle_state='trashed' WHERE is_root=0 AND lifecycle_state='active'", [],
             ).unwrap() > 0),
@@ -476,6 +503,61 @@ impl HistoryCase {
             BodyFormat(kind) => {
                 set_column(spool, "chat_entries", "kind", Text(kind.into()));
                 return set_column(spool, "chat_entries", "body_format", Int(1));
+            }
+            ModelBlobFormat => {
+                return change_table(spool, "chat_entries", |rows| {
+                    let mut models = rows.iter_mut().filter(|r| {
+                        matches!(&r[5], Text(kind) if kind=="model") && matches!(&r[10], Bytes(_))
+                    });
+                    let plain = models.next().unwrap();
+                    assert_eq!(plain[21], Int(0));
+                    plain[21] = Int(1);
+                    assert_eq!(models.next().unwrap()[21], Int(1));
+                });
+            }
+            NoteCutoff | NoteTitle => {
+                return change_table(spool, "note_heads", |rows| {
+                    let head = rows
+                        .iter_mut()
+                        .find(|r| matches!(&r[3], Text(slug) if slug=="renamed-schema"))
+                        .unwrap();
+                    if self == NoteCutoff {
+                        assert_ne!(head[14], head[15]);
+                        head[15] = head[14].clone();
+                    } else {
+                        head[5] = Text("Other".into());
+                        head[6] = Text("other".into());
+                    }
+                });
+            }
+            MissingPayload => {
+                let event = table_rows(spool, "change_log")
+                    .into_iter()
+                    .rev()
+                    .find(|r| {
+                        matches!(&r[6], Text(kind) if kind=="note") && matches!(&r[12], Text(_))
+                    })
+                    .unwrap();
+                return change_table(spool, "change_payloads", |rows| {
+                    let index = rows
+                        .iter()
+                        .position(|p| p[0] == event[0] && p[1] == event[12])
+                        .unwrap();
+                    rows.remove(index);
+                });
+            }
+            MissingEvent | UnlinkedEvent => {
+                return change_table(spool, "change_log", |rows| {
+                    let index = rows
+                        .iter()
+                        .position(|r| matches!(&r[6], Text(kind) if kind=="note"))
+                        .unwrap();
+                    if self == MissingEvent {
+                        rows.remove(index);
+                    } else {
+                        rows[index][3] = Text("different".into());
+                    }
+                });
             }
             FolderLifecycle => {
                 return change_table(spool, "folder_heads", |rows| {
@@ -833,8 +915,18 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
     use PostgresSpoolValue::{Bytes, Int, Text};
 
     // This cut includes the non-root folder created for the skill carriers.
-    let case = HistoryCase::FolderLifecycle;
-    reject_archive(target, case.archive(path, scratch, target, &[]), case).await;
+    for case in [
+        HistoryCase::FolderLifecycle,
+        HistoryCase::ModelBlobFormat,
+        HistoryCase::NoteCutoff,
+        HistoryCase::NoteTitle,
+        HistoryCase::MissingPayload,
+        HistoryCase::MissingEvent,
+        HistoryCase::UnlinkedEvent,
+    ] {
+        reject_archive(target, case.archive(path, scratch, target, &[]), case).await;
+    }
+    assert_uninstalled(target).await;
 
     // The writer's purged skill has no carrier. Its head still needs a revision ID.
     let archive = match target {

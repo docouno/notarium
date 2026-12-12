@@ -3,7 +3,7 @@ use std::os::unix::fs::MetadataExt;
 use super::*;
 use notarium_core::{
     DomainError,
-    error::{PortError, ValidationReason},
+    error::{CommitEffect, PortError, ValidationReason},
 };
 use notarium_jobs::RestoreReport;
 
@@ -369,7 +369,14 @@ pub(super) async fn interrupted_install(
     let result = retry().await.unwrap();
     assert_eq!(result.histories, report.histories);
     assert!(!journal.exists());
-    if !existing {
+    if existing {
+        // A crash after removing the guard can leave the linked manifest
+        // and the Install journal in place.
+        fs::create_dir(stage.root()).unwrap();
+        fs::hard_link(root.manifest(), stage.manifest()).unwrap();
+        fs::write(stage.restore_guard(), report.archive_digest.to_hex()).unwrap();
+        assert_eq!(write_install_journal(root, &stage, report, true), journal);
+    } else {
         // Simulate a crash after the directory rename, before journal removal.
         // The root still matches even if a component has been moved or replaced.
         fs::write(&journal, &install_journal).unwrap();
@@ -389,16 +396,104 @@ pub(super) async fn interrupted_install(
         assert_eq!(fs::read(&journal).unwrap(), install_journal);
         assert_eq!(fs::read_to_string(root.restore_guard()).unwrap(), guard);
         fs::remove_file(root.restore_guard()).unwrap();
+    }
 
-        let live = root.active_projection_generation().with_extension("lock");
-        fs::write(&live, b"").unwrap();
-        let lock_id = identity(&live);
-        let replayed = retry().await.unwrap();
-        assert_eq!(replayed.histories, report.histories);
-        assert_eq!(replayed.installation, report.installation);
-        assert!(root.blob(space, publication).is_file());
-        assert_eq!(identity(&live), lock_id);
-        fs::remove_file(live).unwrap();
+    // Keep component inodes and history intact. Neither publication path
+    // may acknowledge databases that cannot reopen together.
+    let published = fs::read(&journal).unwrap();
+    let other = InstallationId::from_bytes([27; 16]);
+    let canonical = root.canonical();
+    let control = root.control();
+    for (database, change) in [
+        (
+            &canonical,
+            format!("UPDATE schema_meta SET installation_id='{other}'"),
+        ),
+        (
+            &canonical,
+            "UPDATE schema_meta SET migration_state='migrating'".into(),
+        ),
+        (&canonical, "UPDATE schema_meta SET epoch_version=2".into()),
+        (&canonical, "UPDATE schema_meta SET schema_version=2".into()),
+        (
+            &canonical,
+            "UPDATE schema_meta SET manifest_checksum=zeroblob(32)".into(),
+        ),
+        (
+            &canonical,
+            "UPDATE schema_meta SET initialized_at_sec=initialized_at_sec+1".into(),
+        ),
+        (
+            &control,
+            format!("UPDATE v1_storage_epoch SET installation_id='{other}'"),
+        ),
+        (
+            &control,
+            "UPDATE v1_storage_epoch SET state='migrating'".into(),
+        ),
+        (
+            &control,
+            "UPDATE v1_storage_epoch SET epoch_version=2".into(),
+        ),
+        (
+            &control,
+            "UPDATE _sqlx_migrations SET checksum=zeroblob(48) WHERE version=1".into(),
+        ),
+    ] {
+        let pristine = fs::read(database).unwrap();
+        assert_eq!(
+            rusqlite::Connection::open(database)
+                .unwrap()
+                .execute(&change, [])
+                .unwrap(),
+            1
+        );
+        assert!(
+            matches!(
+                retry().await,
+                Err(PortError::Unavailable(failure)) if failure.effect() == CommitEffect::Unknown
+            ),
+            "{change}"
+        );
+        assert_eq!(fs::read(&journal).unwrap(), published);
+        fs::write(database, pristine).unwrap();
+    }
+
+    // A real command committed after publication must survive replay.
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        report.installation.clone(),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let before = store.read_space(space).await.unwrap();
+    held_export(&store, &before.scope, &before.owner)
+        .await
+        .release()
+        .await
+        .unwrap();
+    let advanced = store.read_space(space).await.unwrap().last_seq;
+    assert!(advanced > report.histories[0].after);
+    runtime.shutdown().await.unwrap();
+    let live = root.active_projection_generation().with_extension("lock");
+    fs::write(&live, b"").unwrap();
+    let lock_id = identity(&live);
+    let replayed = retry().await.unwrap();
+    assert_eq!(replayed.histories, report.histories);
+    assert_eq!(replayed.installation, report.installation);
+    let seq: i64 = rusqlite::Connection::open(&canonical)
+        .unwrap()
+        .query_row(
+            "SELECT last_seq FROM spaces WHERE space_id=?1",
+            [space.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(seq, advanced.get() as i64);
+    assert!(root.blob(space, publication).is_file());
+    assert_eq!(identity(&live), lock_id);
+    fs::remove_file(live).unwrap();
+    if !existing {
         assert_eq!(fs::read(&external_file).unwrap(), b"external");
         fs::remove_file(external_file).unwrap();
     }

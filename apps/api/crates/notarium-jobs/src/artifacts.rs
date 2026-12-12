@@ -577,11 +577,12 @@ impl ArchiveStorage {
             }
             if let Some(version) = remote.pinned_version(segment.version.as_deref()) {
                 if marker.version_id() != segment.version {
-                    delete_segment_version(remote, &key, version, cancellation).await?;
+                    delete_segment_version(remote, &key, version, &marker, cancellation).await?;
                 } else if version == "null" {
                     // A missing header can mean an old fence or a newer
                     // marker hiding the original, unversioned ZIP.
-                    retire_if_data(remote, &key, version, Some(segment), cancellation).await?;
+                    retire_if_data(remote, &key, version, Some(segment), &marker, cancellation)
+                        .await?;
                 }
             }
         }
@@ -885,12 +886,20 @@ async fn retire_unsealed_key(
         return Err(invalid(ValidationReason::InvalidDigest));
     }
     if remote.bucket_mode() == S3BucketMode::Enabled {
-        for version in segment_versions(remote, key, cancellation).await? {
+        for version in segment_versions(remote, key, &marker, cancellation).await? {
             check_cancelled(cancellation)?;
             if version.is_delete_marker || version.is_latest {
                 continue;
             }
-            retire_if_data(remote, key, &version.version_id, None, cancellation).await?;
+            retire_if_data(
+                remote,
+                key,
+                &version.version_id,
+                None,
+                &marker,
+                cancellation,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -901,6 +910,7 @@ async fn retire_if_data(
     key: &str,
     version: &str,
     sealed: Option<&ArchiveSegment>,
+    marker: &S3RawResponse,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
     match get_segment(store, key, Some(version), SEGMENT_BYTES, cancellation).await {
@@ -911,10 +921,10 @@ async fn retire_if_data(
             }) {
                 return Err(invalid(ValidationReason::InvalidDigest));
             }
-            delete_segment_version(store, key, version, cancellation).await
+            delete_segment_version(store, key, version, marker, cancellation).await
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-            confirm_version_absent(store, key, version, cancellation).await
+            confirm_version_absent(store, key, version, marker, cancellation).await
         }
         Err(error) => Err(error),
     }
@@ -923,10 +933,22 @@ async fn retire_if_data(
 async fn segment_versions(
     store: &S3BlobStore,
     key: &str,
+    marker: &S3RawResponse,
     cancellation: &Cancellation,
 ) -> Result<Vec<S3ObjectVersionEntry>, PortError> {
     let physical = remote_key(store, key);
-    await_s3(cancellation, store.list_exact_key_versions(&physical)).await
+    let versions = await_s3(cancellation, store.list_exact_key_versions(&physical)).await?;
+    // Both the initial listing and any 404 reconciliation must include the
+    // exact fence read at the origin, including a fence predating versioning.
+    let mut latest = versions.iter().filter(|entry| entry.is_latest);
+    let fence = latest.next().ok_or_else(remote_error)?;
+    if fence.is_delete_marker
+        || fence.version_id != marker.version_id().as_deref().unwrap_or("null")
+        || latest.next().is_some()
+    {
+        return Err(remote_error());
+    }
+    Ok(versions)
 }
 
 // A peer may have already deleted the version. A single 404 on GET or
@@ -935,9 +957,10 @@ async fn confirm_version_absent(
     store: &S3BlobStore,
     key: &str,
     version: &str,
+    marker: &S3RawResponse,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
-    if segment_versions(store, key, cancellation)
+    if segment_versions(store, key, marker, cancellation)
         .await?
         .iter()
         .any(|entry| entry.version_id == version)
@@ -975,6 +998,7 @@ async fn delete_segment_version(
     store: &S3BlobStore,
     key: &str,
     version: &str,
+    marker: &S3RawResponse,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
     let result = s3_request(
@@ -992,7 +1016,7 @@ async fn delete_segment_version(
     .await?;
     match result.status {
         200 | 204 => Ok(()),
-        404 => confirm_version_absent(store, key, version, cancellation).await,
+        404 => confirm_version_absent(store, key, version, marker, cancellation).await,
         _ => Err(remote_error()),
     }
 }
@@ -1178,7 +1202,7 @@ mod tests {
                         req.query,
                         [
                             ("versions".to_owned(), String::new()),
-                            ("prefix".to_owned(), "ops/archives/key".to_owned()),
+                            ("prefix".to_owned(), "R&D Lab/archives/key".to_owned()),
                         ]
                     );
                     return Ok(reply);
@@ -1216,7 +1240,7 @@ mod tests {
             endpoint: "http://localhost".into(),
             region: "test".into(),
             bucket: "archive".into(),
-            application_prefix: "ops".into(),
+            application_prefix: "R&D Lab".into(),
             addressing: S3AddressingStyle::PathStyle,
             credentials: S3Credentials {
                 access_key_id: "key".into(),
@@ -1452,6 +1476,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn abandoned_segments_require_the_verified_fence_as_the_only_latest_version() {
+        let marker = || {
+            (
+                Method::GET,
+                None,
+                response(200, Some("end"), RETIRED_SEGMENT),
+            )
+        };
+        for entries in [
+            "",
+            "<Version><Key>R&amp;D Lab/archives/key</Key><VersionId>data</VersionId><IsLatest>true</IsLatest></Version>",
+            "<DeleteMarker><Key>R&amp;D Lab/archives/key</Key><VersionId>end</VersionId><IsLatest>true</IsLatest></DeleteMarker>",
+            "<Version><Key>R&amp;D Lab/archives/key</Key><VersionId>end</VersionId><IsLatest>false</IsLatest></Version>",
+            "<Version><Key>R&amp;D Lab/archives/key</Key><VersionId>end</VersionId><IsLatest>true</IsLatest></Version>
+             <Version><Key>R&amp;D Lab/archives/key</Key><VersionId>other</VersionId><IsLatest>true</IsLatest></Version>",
+        ] {
+            let mut list = response(200, None, b"");
+            list.body = Bytes::from(format!("<ListVersionsResult><IsTruncated>false</IsTruncated>{entries}</ListVersionsResult>"));
+            let (store, _) = enabled_store([marker(), marker(), (Method::GET, None, list)]).await;
+            assert!(matches!(
+                retire_unsealed_key(&store, "key", &Cancellation::default()).await,
+                Err(PortError::Unavailable(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn abandoned_segments_require_confirmation_after_get_or_delete_not_found() {
         let marker = || {
             (
@@ -1462,12 +1513,14 @@ mod tests {
         };
         let listed = || {
             (Method::GET, None, response(200, None, b"<ListVersionsResult>
-                <Version><Key>ops/archives/key</Key><VersionId>end</VersionId><IsLatest>true</IsLatest></Version>
-                <Version><Key>ops/archives/key</Key><VersionId>data</VersionId><IsLatest>false</IsLatest></Version>
+                <IsTruncated>false</IsTruncated>
+                <Version><Key>R&amp;D Lab/archives/key</Key><VersionId>end</VersionId><IsLatest>true</IsLatest></Version>
+                <Version><Key>R&amp;D Lab/archives/key</Key><VersionId>data</VersionId><IsLatest>false</IsLatest></Version>
             </ListVersionsResult>"))
         };
         let gone = response(200, None, b"<ListVersionsResult>
-            <Version><Key>ops/archives/key</Key><VersionId>end</VersionId><IsLatest>true</IsLatest></Version>
+            <IsTruncated>false</IsTruncated>
+            <Version><Key>R&amp;D Lab/archives/key</Key><VersionId>end</VersionId><IsLatest>true</IsLatest></Version>
         </ListVersionsResult>");
         let (store, transport) = enabled_store([
             marker(),
@@ -1481,6 +1534,20 @@ mod tests {
             (Method::GET, Some("data"), response(200, Some("data"), b"x")),
             (Method::DELETE, Some("data"), response(404, None, b"")),
             listed(),
+            // An empty listing cannot confirm the peer's deletion without the fence.
+            marker(),
+            marker(),
+            listed(),
+            (Method::GET, Some("data"), response(404, None, b"")),
+            (
+                Method::GET,
+                None,
+                response(
+                    200,
+                    None,
+                    b"<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>",
+                ),
+            ),
             // A peer actually removed the version between LIST and GET.
             marker(),
             marker(),
@@ -1490,7 +1557,7 @@ mod tests {
         ])
         .await;
         let cancel = Cancellation::default();
-        for _ in 0..2 {
+        for _ in 0..3 {
             assert!(matches!(
                 retire_unsealed_key(&store, "key", &cancel).await,
                 Err(PortError::Unavailable(_))

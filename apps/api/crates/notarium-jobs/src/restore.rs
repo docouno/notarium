@@ -15,7 +15,7 @@ use notarium_canonical::{
 use notarium_control::{
     backup::{BackupConfig, ControlBackup},
     keyring::{Keyring, KeyringLocation, verify_backup_keys},
-    store::ControlStore,
+    store::{ControlStore, sqlite_migrations_applied},
 };
 use notarium_core::{
     DomainError,
@@ -34,7 +34,8 @@ use crate::{
     ArchiveInput, BackupOptions,
     backup_format::{CasRecord, MAX_BACKUP_METADATA_JSON_BYTES, copy_hash, invalid, io_error},
     fsck::{
-        ArchiveRange, VerifiedArchive, canary_identity, verify_archive, verify_sqlite_operations,
+        ArchiveRange, VerifiedArchive, canary_identity, verify_archive,
+        verify_sqlite_canonical_epoch, verify_sqlite_control_epoch, verify_sqlite_operations,
     },
     import::check_cancelled,
     maintenance::MaintenanceDeadline,
@@ -289,7 +290,7 @@ async fn restore_local(
         crate::maintenance::read_source(&ctx.budget.cancellation, move || {
             let _lock = worker_lock;
             materialize_local(&verified, &work, &keys, &budget)?;
-            clear_operational_rows(&work)
+            clear_operational_rows(&work, &verified.report.installation)
         })
         .await?;
         rebind_local(&stage, &journal, &keyring, &ctx).await?;
@@ -660,22 +661,19 @@ const PRUNE_PUBLICATIONS: &str = "DELETE FROM blob_publications AS p WHERE NOT E
       AND r.content_blake3=p.content_blake3 AND r.publication_id=p.publication_id
 )";
 
-fn clear_operational_rows(stage: &DataRoot) -> Result<(), PortError> {
+fn clear_operational_rows(
+    stage: &DataRoot,
+    installation: &InstallationId,
+) -> Result<(), PortError> {
     let mut db = Connection::open(stage.canonical()).map_err(sql_error)?;
     db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
         .map_err(sql_error)?;
     let tx = db.transaction().map_err(sql_error)?;
     // The local CAS pairing includes the SQLite initialization time. Even
     // on a coarse clock the restored database must get a distinct identity.
-    let source: (i64, i32) = tx
-        .query_row(
-            "SELECT initialized_at_sec,initialized_at_nsec FROM schema_meta WHERE singleton_id=1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map_err(sql_error)?;
+    let source = verify_sqlite_canonical_epoch(&tx, installation)?;
     let (mut sec, mut nsec) = codec::encode_timestamp_parts(codec::now_utc_timestamp()?);
-    if source == (sec, nsec) {
+    if source.initialized_at_sec == sec && source.initialized_at_nsec == i64::from(nsec) {
         nsec = (nsec + 1) % 1_000_000_000;
         sec += i64::from(nsec == 0);
     }
@@ -752,6 +750,24 @@ fn pending_file(dir: &Dir, name: &str) -> Result<File, PortError> {
     Ok(dir.open_with(name, &options).map_err(io_error)?.into_std())
 }
 
+fn verify_local_pairing(
+    blobs: &Dir,
+    canonical: &Connection,
+    installation: &InstallationId,
+) -> Result<(), PortError> {
+    let expected = verify_sqlite_canonical_epoch(canonical, installation)?;
+    let marker = pending_file(blobs, ".pairing.json")?;
+    if marker.metadata().map_err(io_error)?.len() > 4096 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let pairing: LocalCasPairingIdentity = serde_json::from_reader(marker.take(4096))
+        .map_err(|_| invalid(ValidationReason::InvalidState))?;
+    if pairing != expected {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(())
+}
+
 // Only an interrupted, unpublished installation still has to match the
 // archive's complete data set. A live target may already have advanced.
 fn verify_pending(
@@ -795,28 +811,14 @@ fn verify_pending(
     }
 
     let blobs = dir.open_dir_nofollow("blobs").map_err(io_error)?;
-    let marker = pending_file(&blobs, ".pairing.json")?;
-    if marker.metadata().map_err(io_error)?.len() > 4096 {
-        return Err(invalid(ValidationReason::InvalidState));
-    }
-    let pairing: LocalCasPairingIdentity = serde_json::from_reader(marker.take(4096))
-        .map_err(|_| invalid(ValidationReason::InvalidState))?;
     let db = Connection::open_with_flags(root.canonical(), OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(sql_error)?;
+    verify_local_pairing(&blobs, &db, &archive.report.installation)?;
     let (records, mut index) = archive.restore_index()?;
-    let (sec, nsec, count): (i64, i64, i64) = db
-        .query_row(
-            "SELECT initialized_at_sec,initialized_at_nsec,(SELECT count(*) FROM blob_catalog)
-             FROM schema_meta WHERE singleton_id=1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM blob_catalog", [], |row| row.get(0))
         .map_err(sql_error)?;
-    if pairing.version != 1
-        || pairing.installation_id != archive.report.installation.as_str()
-        || (pairing.initialized_at_sec, pairing.initialized_at_nsec) != (sec, nsec)
-        || u64::try_from(count).ok() != Some(records)
-    {
+    if u64::try_from(count).ok() != Some(records) {
         return Err(invalid(ValidationReason::InvalidState));
     }
     let mut publications = publication_by_digest(&db)?;
@@ -1124,19 +1126,16 @@ fn verify_installed(
     require_cut: bool,
 ) -> Result<(), PortError> {
     verify_manifest(root, &journal.installation)?;
-    let canonical = Connection::open_with_flags(root.canonical(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(sql_error)?;
-    let control = Connection::open_with_flags(root.control(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(sql_error)?;
-    let installation: String = control
-        .query_row(
-            "SELECT installation_id FROM v1_storage_epoch WHERE singleton=1 AND state='ready'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_error)?;
-    if installation != journal.installation.as_str() {
-        return Err(invalid(ValidationReason::InvalidAuthority));
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let canonical = Connection::open_with_flags(root.canonical(), flags).map_err(sql_error)?;
+    let control = Connection::open_with_flags(root.control(), flags).map_err(sql_error)?;
+    let blobs = Dir::open_ambient_dir(root.root(), ambient_authority())
+        .and_then(|dir| dir.open_dir_nofollow("blobs"))
+        .map_err(io_error)?;
+    verify_local_pairing(&blobs, &canonical, &journal.installation)?;
+    verify_sqlite_control_epoch(&control, &journal.installation)?;
+    if !sqlite_migrations_applied(&control).map_err(sql_error)? {
+        return Err(invalid(ValidationReason::InvalidState));
     }
     for cursor in &journal.histories {
         let (history, seq): (Vec<u8>, i64) = canonical

@@ -42,7 +42,7 @@ use crate::{
     backup_format::{CasRecord, authenticated_payload, invalid, io_error},
     fsck::{FsckInput, VerifiedArchive, run_fsck},
     import::check_cancelled,
-    maintenance::{MaintenanceDeadline, limit_source, read_source},
+    maintenance::{MaintenanceDeadline, read_source},
 };
 
 /// A dedicated database and initially empty S3 prefix. Backups contain neither
@@ -476,13 +476,8 @@ async fn restore_canonical_rows(
         .await
         .map_err(pg_error)?;
     let cancellation = &ctx.budget.cancellation;
-    let input = limit_source(
-        cancellation,
-        authenticated_payload(archive.canonical()?, archive.manifest.canonical),
-    )
-    .await?;
     let witness = import_postgres_spool(
-        input,
+        authenticated_payload(archive.canonical()?, archive.manifest.canonical),
         archive.manifest.canonical.bytes,
         options.max_pg_row_bytes,
         cancellation.clone(),

@@ -796,10 +796,11 @@ fn decode_model(text: &str) -> Result<ModelTurn, PortError> {
         .map_err(|error| internal_not_committed("decode_chat_model", error.to_string()))
 }
 
-/// Verify the stored format, decoding structured inline bodies without loading CAS.
-pub fn verify_chat_body(format: i32, kind: &str, inline: Option<&str>) -> Result<(), PortError> {
+/// Verify the stored format and decode any supplied structured body.
+/// A caller checking CAS references can supply the body once per digest.
+pub fn verify_chat_body(format: i32, kind: &str, body: Option<&str>) -> Result<(), PortError> {
     if BodyFormat::from_db(format, kind)? == BodyFormat::Model
-        && let Some(text) = inline
+        && let Some(text) = body
     {
         decode_model(text)?;
     }
