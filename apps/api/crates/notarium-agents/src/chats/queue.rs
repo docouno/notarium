@@ -62,6 +62,7 @@ impl AgentRunSupervisor {
         account: AccountContext,
         input: SubmitUserChatInput,
         options: ChatRunOptions,
+        deadline: Instant,
     ) -> Result<ChatSubmission, PortError> {
         if self.inner.shutdown.is_cancelled() {
             return Err(owner_unavailable());
@@ -69,7 +70,6 @@ impl AgentRunSupervisor {
         if !options.limits.fits(RunLimits::HARD_CEILING) {
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
-        let deadline = deadline_from(account.budget.remaining);
         let mut account = self.live_account(account).await?;
         if account.auth().kind() != &PrincipalKind::DirectHuman {
             return Err(DomainError::AccessDenied.into());

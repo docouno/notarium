@@ -339,7 +339,7 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
         );
     }
     sqlx::raw_sql(
-        "INSERT INTO spaces VALUES ('sp_00000000000000000000000000000001',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,0,'{}',0,0);
+        "INSERT INTO spaces VALUES ('sp_00000000000000000000000000000001',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,0,0,'{}',0,0);
          INSERT INTO content_jobs(space_id,job_id,job_kind,state,lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq)
          VALUES ('sp_00000000000000000000000000000001','j','backup','queued',0,'[]',decode(repeat('aa',8192),'hex'),1,1);
          INSERT INTO account_catalog_receipts VALUES ('owner','actor','key',decode(repeat('00',32),'hex'),decode(repeat('aa',4096),'hex'))",
@@ -1242,7 +1242,7 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
     let mut sq = temp.open_raw_sqlite().await;
     let sid_sq = sample_space_id(81);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO spaces VALUES('{}',zeroblob(16),'root','home','home','personal','owner','active',1,10,'{{}}',0,0);
+        "INSERT INTO spaces VALUES('{}',zeroblob(16),'root','home','home','personal','owner','active',1,10,0,'{{}}',0,0);
          INSERT INTO chat_threads(
              space_id, history_incarnation, thread_id, kind, owner_id, project_folder_id,
              title, head_leaf_seq, head_rev_id, next_entry_seq, active_run_id,
@@ -1383,7 +1383,7 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
     .unwrap();
     let sid_pg = sample_space_id(82);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO spaces VALUES('{}',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,10,'{{}}',0,0);
+        "INSERT INTO spaces VALUES('{}',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,10,0,'{{}}',0,0);
          INSERT INTO chat_threads(
              space_id, history_incarnation, thread_id, kind, owner_id, project_folder_id,
              title, head_leaf_seq, head_rev_id, next_entry_seq, active_run_id,

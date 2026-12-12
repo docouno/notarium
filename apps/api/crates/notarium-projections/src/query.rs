@@ -205,7 +205,8 @@ pub fn note_universe(
     if space.kind == SpaceKind::Instance {
         classes.and_inplace(&posting(index, &PostingKey::DocClass(DocClass::Skill))?);
     }
-    if matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_)) {
+    let keeper = matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_));
+    if keeper {
         let mut unpinned = posting(index, &PostingKey::DocClass(DocClass::Skill))?;
         for note_ref in auth.readonly_abilities() {
             if note_ref.space_id == space.id
@@ -220,12 +221,18 @@ pub fn note_universe(
         None => classes,
         Some(folder) => {
             let mut visible = folder_notes(index, folder, true)?;
-            if grant.read_classes.contains(&DocClass::Skill)
+            if keeper
+                && grant.read_classes.contains(&DocClass::Skill)
                 && !auth.readonly_abilities_in_project_only()
             {
+                // These are candidates only. The runtime verifies the project
+                // of each exception before trusting even an up-to-date cut.
                 for note_ref in auth.readonly_abilities() {
                     if note_ref.space_id == space.id
                         && let Some(dense) = index.dense_id(&note_ref.note_id)
+                        && index
+                            .note_header(dense)
+                            .is_some_and(|header| header.doc_class == DocClass::Skill)
                     {
                         visible.add(dense);
                     }

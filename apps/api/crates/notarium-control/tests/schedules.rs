@@ -4823,6 +4823,50 @@ async fn delete_schedule_replay_survives_short_compact_retention(pg: bool) {
         .unwrap()
         .value;
 
+    // Replaying the original request must also validate the stored result.
+    // Keep the command fingerprint and all other receipt fields intact.
+    let original = fixture
+        .observer
+        .text("SELECT safe_result FROM control_commands WHERE target='update-schedule'")
+        .await;
+    let other_owner = PrincipalId::from_bytes([185; 16]);
+    let other_id = ScheduleId::from_bytes([186; 16]);
+    assert!(original.contains(updated.owner.as_str()) && original.contains(updated.id.as_str()));
+    for saved in [
+        original.replace(updated.owner.as_str(), other_owner.as_str()),
+        original.replace(updated.id.as_str(), other_id.as_str()),
+        original.clone(),
+    ] {
+        let sql = "UPDATE control_commands SET safe_result=$1 WHERE target='update-schedule'";
+        let affected = match &mut fixture.observer {
+            Observer::Sqlite(conn) => sqlx::query(sql)
+                .bind(&saved)
+                .execute(conn)
+                .await
+                .unwrap()
+                .rows_affected(),
+            Observer::Postgres(conn) => sqlx::query(sql)
+                .bind(&saved)
+                .execute(conn)
+                .await
+                .unwrap()
+                .rows_affected(),
+        };
+        assert_eq!(affected, 1);
+        let replay = service.update_schedule(ctx.clone(), update.clone()).await;
+        if saved == original {
+            let replayed = replay.unwrap().value;
+            assert_eq!(replayed.id, updated.id);
+            assert_eq!(replayed.owner, updated.owner);
+        } else {
+            assert!(matches!(
+                replay,
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidState
+            ));
+        }
+    }
+
     const DAY_MS: i64 = 24 * 60 * 60 * 1000;
     fixture.clock.0.fetch_sub(5 * DAY_MS, Ordering::SeqCst);
 

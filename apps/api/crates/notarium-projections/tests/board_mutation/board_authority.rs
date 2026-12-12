@@ -2636,6 +2636,149 @@ fn view_carrier(key: &ViewKey, kind: &str, source: &str, body: &str) -> String {
     format!("```nota\nid: {key}\ntype: {kind}\nsource: {source}\n{body}```\n")
 }
 
+#[tokio::test]
+async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
+    use notarium_canonical::{CanonicalConfig, CanonicalRuntime};
+    use notarium_core::{
+        auth::{EngineAuthContext, VerifiedHuman},
+        ids::{GrantId, InstallationId, ProjectionGeneration},
+        model::NoteRef,
+    };
+    use notarium_projections::{NoteLinkDirection, ProjectionConfig};
+
+    let scratch = super::Scratch::new();
+    let root = scratch.root();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(random_bytes()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let (scope, owner) = open_space(&store).await;
+    let author = SpaceContext::new(
+        EngineAuthContext::for_human(
+            VerifiedHuman::attest(
+                owner.auth().principal().clone(),
+                GrantId::from_bytes(random_bytes()),
+                owner.auth().spaces().clone(),
+                true,
+            )
+            .with_human_management(true),
+        ),
+        scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    let project = folder(&store, &author, None, "keeper-project", true)
+        .await
+        .unwrap();
+    let sibling = folder(&store, &author, None, "sibling", true)
+        .await
+        .unwrap();
+    let shared = folder(&store, &author, None, ".abilities", false)
+        .await
+        .unwrap();
+    let private = folder(&store, &author, Some(sibling), ".abilities", false)
+        .await
+        .unwrap();
+    let skill = NoteId::from_bytes(random_bytes());
+    let created = store
+        .create_note(
+            author.clone(),
+            mutation(
+                &author,
+                CreateNote {
+                    folder_page: false,
+                    note: skill.clone(),
+                    parent: Some(shared.clone()),
+                    slug: "shared-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: skill\nname: shared-skill\n---\nShared skill.\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let keeper = SpaceContext::new(
+        owner
+            .auth()
+            .for_keeper(
+                AgentRunId::from_bytes(random_bytes()),
+                scope.space_id.clone(),
+                Some(project),
+                BTreeSet::from([NoteRef {
+                    space_id: scope.space_id.clone(),
+                    note_id: skill.clone(),
+                }]),
+            )
+            .unwrap(),
+        scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        super::projection_context(),
+        root,
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let engine = runtime.engine();
+    let snapshot = || engine.acquire_snapshot(keeper.clone(), causal());
+    let initial = snapshot().await.unwrap();
+    assert!(initial.lookup(&skill).unwrap().is_some());
+
+    let relocate = |parent, revision| {
+        let mut request = mutation(
+            &author,
+            MoveNote {
+                note: skill.clone(),
+                parent: Some(parent),
+                slug: "shared-skill".into(),
+            },
+        );
+        request.preconditions.revision = Some(revision);
+        store.move_note(author.clone(), request)
+    };
+    let moved = relocate(private, created.value.revision).await.unwrap();
+    sync(&store, &runtime, &scope).await;
+    assert!(!engine.is_live_visible(&keeper, &skill).await.unwrap());
+    assert!(initial.lookup(&skill).unwrap().is_none());
+    let current = snapshot().await.unwrap();
+    assert_eq!(current.cut().projected_seq, moved.receipt.seq());
+    assert_eq!(current.cut().canonical_seq, current.cut().projected_seq);
+    assert!(current.lookup(&skill).unwrap().is_none());
+
+    {
+        let _hold = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+        let returned = relocate(shared, moved.value.revision).await.unwrap();
+        assert!(engine.is_live_visible(&keeper, &skill).await.unwrap());
+        let lagging = snapshot().await.unwrap();
+        assert_eq!(lagging.cut().canonical_seq, returned.receipt.seq());
+        assert_eq!(lagging.cut().projected_seq, moved.receipt.seq());
+        assert!(lagging.lookup(&skill).unwrap().is_none());
+        assert!(matches!(
+            engine
+                .note_links(
+                    keeper.clone(),
+                    &skill,
+                    NoteLinkDirection::Outgoing,
+                    None,
+                    PageLimit::new(1).unwrap(),
+                )
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+    }
+    sync(&store, &runtime, &scope).await;
+    assert!(snapshot().await.unwrap().lookup(&skill).unwrap().is_some());
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
 async fn keeper_readonly_abilities_isolation_on_changes_events_and_graph(
     store: &CanonicalStore,
     runtime: &ProjectorRuntime,

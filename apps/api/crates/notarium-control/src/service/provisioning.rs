@@ -3,6 +3,7 @@ use super::{
     authority::*,
     commands::{Command, SavedResult},
     passwords::normalize_account,
+    spaces::valid_space_name,
 };
 use crate::{
     auth::{password, token},
@@ -87,21 +88,39 @@ impl ControlOperationsRow {
         }
     }
 
-    pub(crate) fn check_pending_admission(
+    pub(crate) fn check_pending_transition(
         &self,
         admission: &SpaceAdmissionRow,
+        instance: bool,
+        personal_owner: Option<&str>,
+        pending_owner: Option<&str>,
     ) -> Result<(), PortError> {
+        let kind = match (instance, personal_owner) {
+            (true, None) => SpaceKind::Instance,
+            (false, Some(_)) => SpaceKind::Personal,
+            (false, None) => SpaceKind::Shared,
+            (true, Some(_)) => return Err(invalid(ValidationReason::InvalidState)),
+        };
         match self.kind.as_str() {
             "create-space" => {
-                if admission.state != "pending"
-                    || admission.revision != 0
-                    || admission.admission_epoch != 0
+                let (pending, _) = self.decode_creation()?;
+                let member = (kind != SpaceKind::Instance).then_some(pending.owner.as_str());
+                if pending.kind != kind
+                    || pending_owner != member
+                    || personal_owner.is_some_and(|owner| owner != pending.owner.as_str())
                 {
                     return Err(invalid(ValidationReason::InvalidState));
                 }
-                Ok(())
+                pending.check_admission(admission)
             }
-            "lifecycle" => self.decode_lifecycle()?.0.check_admission(admission),
+            "lifecycle" => {
+                let (pending, receipt) = self.decode_lifecycle()?;
+                if receipt.is_some_and(|result| result.0.kind != kind) {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                pending.check_space_kind(kind, personal_owner)?;
+                pending.check_admission(admission)
+            }
             _ => Err(invalid(ValidationReason::InvalidState)),
         }
     }
@@ -138,6 +157,7 @@ impl ControlOperationsRow {
         let (pending, receipt) = self.decode_operation::<PendingSpace>("create-space")?;
         if pending.version != 1
             || pending.space.as_str() != self.target_space
+            || !pending.valid_origin()
             || operation_id(&pending.identity()).as_str() != self.operation_id
             || receipt
                 .as_ref()
@@ -150,6 +170,30 @@ impl ControlOperationsRow {
 }
 
 impl PendingSpace {
+    fn valid_origin(&self) -> bool {
+        match self.kind {
+            SpaceKind::Personal => {
+                self.name == "Personal" && self.identity() == identity(&self.owner, &self.space)
+            }
+            SpaceKind::Instance => {
+                self.name == "Instance"
+                    && self.identity() == instance_identity(&self.owner, &self.space)
+            }
+            SpaceKind::Shared => self.actor == self.owner && valid_space_name(&self.name),
+        }
+    }
+
+    fn check_admission(&self, admission: &SpaceAdmissionRow) -> Result<(), PortError> {
+        if admission.space_id != self.space.as_str()
+            || admission.state != "pending"
+            || admission.revision != 0
+            || admission.admission_epoch != 0
+        {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        Ok(())
+    }
+
     fn matches_result(&self, space: &Space, history: &HistoryScope) -> bool {
         space.id == self.space
             && history.space_id == self.space
@@ -489,10 +533,18 @@ impl ControlService {
                 if current.payload_hash!=row.payload_hash {return Err(invalid(ValidationReason::InvalidState));}
                 if current.state=="committed" {return Ok(());}
                 let admission = super::spaces::admission(tx.inner_mut(), &pending.space, true).await?;
-                current.check_pending_admission(&admission)?;
+                pending.check_admission(&admission)?;
                 execute!(tx.inner_mut(),"UPDATE space_admission SET state='active' WHERE space_id=$1","UPDATE v1_control.space_admission SET state='active' WHERE space_id=$1";pending.space.as_str())?;
                 if pending.kind!=SpaceKind::Instance {
-                    execute!(tx.inner_mut(),"UPDATE space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND admission='pending'","UPDATE v1_control.space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND admission='pending'";pending.space.as_str(),pending.owner.as_str())?;
+                    let activated = execute!(
+                        tx.inner_mut(),
+                        "UPDATE space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND role='owner' AND admission='pending' AND revision=0",
+                        "UPDATE v1_control.space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND role='owner' AND admission='pending' AND revision=0";
+                        pending.space.as_str(),pending.owner.as_str()
+                    )?;
+                    if activated != 1 {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
                 }
                 let updated_at = current.updated_at.max(self.clock.now_ms()?);
                 execute!(tx.inner_mut(),"UPDATE control_operations SET state='committed',canonical_receipt=$1,next_action='done',updated_at=$2 WHERE operation_id=$3","UPDATE v1_control.control_operations SET state='committed',canonical_receipt=$1,next_action='done',updated_at=$2 WHERE operation_id=$3";&receipt,updated_at,id.as_str())?;

@@ -449,8 +449,7 @@ impl AgentRunSupervisor {
         request: StartChatRun,
     ) -> Result<AgentRunId, PortError> {
         let service = self.clone();
-        detached(async move {
-            let deadline = deadline_from(account.budget.remaining);
+        detached(account, move |account, deadline| async move {
             let mut account = service.live_account(account).await?;
             if account.auth().kind() != &PrincipalKind::DirectHuman {
                 return Err(DomainError::AccessDenied.into());
@@ -517,7 +516,10 @@ impl AgentRunSupervisor {
         options: ChatRunOptions,
     ) -> Result<ChatSubmission, PortError> {
         let service = self.clone();
-        detached(async move { service.submit(account, request, options).await }).await
+        detached(account, move |account, deadline| async move {
+            service.submit(account, request, options, deadline).await
+        })
+        .await
     }
 
     pub async fn subscribe(
@@ -662,13 +664,8 @@ impl AgentRunSupervisor {
         key: CommandKey,
     ) -> Result<Committed<RollbackResult>, PortError> {
         let service = self.clone();
-        detached(async move {
-            let started = tokio::time::Instant::now();
-            let remaining_budget = || {
-                let mut budget = account.budget.clone();
-                budget.remaining = budget.remaining.saturating_sub(started.elapsed());
-                budget
-            };
+        detached(account, move |account, deadline| async move {
+            let remaining_budget = || refresh_budget(&account.budget, deadline);
             account.auth().authorize_human_management()?;
             if account.auth().taint().is_tainted() {
                 return Err(DomainError::CrossSpaceTainted.into());
@@ -679,7 +676,7 @@ impl AgentRunSupervisor {
                 .control()
                 .revalidate_auth(AccountContext::new(
                     account.auth().clone(),
-                    remaining_budget(),
+                    remaining_budget()?,
                 ))
                 .await?;
             live_auth.authorize_human_management()?;
@@ -698,13 +695,13 @@ impl AgentRunSupervisor {
                 .inner
                 .registry
                 .catalog()
-                .space(remaining_budget(), scope.space_id.clone())
+                .space(remaining_budget()?, scope.space_id.clone())
                 .await?;
             if space_record.space.lifecycle != notarium_core::auth::SpaceLifecycle::Active {
                 return Err(DomainError::ResourceNotFound.into());
             }
             scope.check(&space_record.history)?;
-            let ctx = SpaceContext::new(live_auth.clone(), scope.clone(), remaining_budget())?;
+            let ctx = SpaceContext::new(live_auth.clone(), scope.clone(), remaining_budget()?)?;
             let mut ctx = service
                 .inner
                 .registry
@@ -722,7 +719,7 @@ impl AgentRunSupervisor {
                     &scope.space_id,
                     &run,
                     live_auth.principal(),
-                    &remaining_budget(),
+                    &remaining_budget()?,
                 )
                 .await?;
             service
@@ -730,7 +727,7 @@ impl AgentRunSupervisor {
                 .registry
                 .control()
                 .ensure_run_inactive(
-                    AccountContext::new(live_auth.clone(), remaining_budget()),
+                    AccountContext::new(live_auth.clone(), remaining_budget()?),
                     scope.space_id.clone(),
                     run.clone(),
                 )
@@ -739,7 +736,7 @@ impl AgentRunSupervisor {
                 .inner
                 .registry
                 .catalog()
-                .agent_run_has_head(remaining_budget(), scope.space_id.clone(), run.clone())
+                .agent_run_has_head(remaining_budget()?, scope.space_id.clone(), run.clone())
                 .await?
             {
                 return Err(DomainError::ResourceNotFound.into());
@@ -752,7 +749,7 @@ impl AgentRunSupervisor {
                 .registry
                 .control()
                 .ensure_run_inactive(
-                    AccountContext::new(live_auth.clone(), remaining_budget()),
+                    AccountContext::new(live_auth.clone(), remaining_budget()?),
                     scope.space_id.clone(),
                     run.clone(),
                 )
@@ -760,7 +757,7 @@ impl AgentRunSupervisor {
             ctx.canonical_effect()
                 .ok_or_else(|| invalid(ValidationReason::InvalidAuthority))?
                 .check()?;
-            ctx.budget = remaining_budget();
+            ctx.budget = remaining_budget()?;
             service
                 .inner
                 .registry
@@ -826,13 +823,12 @@ impl AgentRunSupervisor {
         request: Mutation<RedactChatEntry>,
     ) -> Result<Committed<RedactedChat>, PortError> {
         let service = self.clone();
-        detached(async move {
+        detached(account, move |account, deadline| async move {
             if service.inner.shutdown.is_cancelled() {
                 return Err(owner_unavailable());
             }
             let scope = request.identity.scope.clone();
             let thread = request.input.thread.clone();
-            let deadline = deadline_from(account.budget.remaining);
             require_write_bearer(account.auth())?;
             let mut account = service.live_account(account).await?;
             require_write_bearer(account.auth())?;
@@ -850,7 +846,7 @@ impl AgentRunSupervisor {
             let ownership_lost = account.budget.cancellation.child();
             service.inner.shutdown.link_child(&ownership_lost);
             account.budget = bounded(&account.budget, MAINTENANCE_BUDGET, ownership_lost);
-            let op_deadline = deadline_from(account.budget.remaining);
+            let op_deadline = deadline.min(deadline_from(account.budget.remaining));
             let route = service
                 .admit_chat_route(&scope, &thread, &account.budget)
                 .await?;
@@ -2302,12 +2298,23 @@ impl ActiveRun {
     }
 }
 
-async fn detached<T: Send + 'static>(
-    work: impl std::future::Future<Output = Result<T, PortError>> + Send + 'static,
-) -> Result<T, PortError> {
+async fn detached<T: Send + 'static, F>(
+    mut account: AccountContext,
+    work: impl FnOnce(AccountContext, Instant) -> F + Send + 'static,
+) -> Result<T, PortError>
+where
+    F: Future<Output = Result<T, PortError>> + Send + 'static,
+{
+    // Queueing on the executor spends the caller's admission budget. Once
+    // admitted, the worker still owns settlement even if the receiver drops.
+    let deadline = deadline_from(account.budget.remaining);
     let (reply, receive) = oneshot::channel();
     tokio::spawn(async move {
-        let _ = reply.send(work.await);
+        let result = match refresh_account(&mut account, deadline) {
+            Ok(()) => work(account, deadline).await,
+            Err(error) => Err(error),
+        };
+        let _ = reply.send(result);
     });
     receive.await.map_err(|_| owner_unavailable())?
 }

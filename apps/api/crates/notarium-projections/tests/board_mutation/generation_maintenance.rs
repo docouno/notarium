@@ -44,7 +44,7 @@ async fn prepare_abandoned_candidate(
     scope.space_id
 }
 
-async fn purge_offline(store: &CanonicalStore, owner: &SpaceContext, victim: &NoteId) {
+async fn purge(store: &CanonicalStore, owner: &SpaceContext, victim: &NoteId) {
     store
         .delete_note(
             owner.clone(),
@@ -71,6 +71,59 @@ async fn purge_offline(store: &CanonicalStore, owner: &SpaceContext, victim: &No
         inventory.rows.first().map(|fence| &fence.note_id),
         Some(victim)
     );
+}
+
+#[tokio::test]
+async fn sqlite_purge_unlinks_old_checkpoints_while_another_space_pins_the_generation() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let config =
+        CanonicalConfig::local_default(InstallationId::from_bytes(random_bytes()), root.clone());
+    let (store, canonical) = CanonicalRuntime::open(config).await.unwrap();
+    let (scope_a, owner_a) = open_space(&store).await;
+    let (scope_b, owner_b) = open_space(&store).await;
+    let victim = note(&store, &owner_a, "victim", DocClass::UserDoc, "A".into()).await;
+    let survivor = note(&store, &owner_b, "survivor", DocClass::UserDoc, "B".into()).await;
+    let initial = ProjectionGeneration::new(1).unwrap();
+    let next = initial.checked_next().unwrap();
+    let mut runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_context(),
+        root.clone(),
+        initial,
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope_a).await;
+    sync(&store, &runtime, &scope_b).await;
+    let engine = runtime.engine();
+    let causal = CausalBasis::Await(AwaitWatermarks::default());
+    let held = engine
+        .acquire_snapshot(owner_b, causal.clone())
+        .await
+        .unwrap();
+    assert_eq!(held.cut().generation, initial);
+    let head_a = store.read_space(&scope_a.space_id).await.unwrap().last_seq;
+    let head_b = held.cut().projected_seq;
+    let old_a = find_checkpoint_file(&root, initial, &scope_a.space_id, head_a).unwrap();
+    let old_b = find_checkpoint_file(&root, initial, &scope_b.space_id, head_b).unwrap();
+
+    runtime.rotate(next, &budget()).await.unwrap();
+    sync(&store, &runtime, &scope_b).await;
+    assert!(old_a.is_file());
+    purge(&store, &owner_a, &victim.note).await;
+    sync(&store, &runtime, &scope_a).await;
+    let current = engine.acquire_snapshot(owner_a, causal).await.unwrap();
+    assert_eq!(current.cut().generation, next);
+    assert!(current.lookup(&victim.note).unwrap().is_none());
+    assert!(!old_a.exists());
+    assert!(old_b.is_file());
+    assert!(root.derived(initial).is_file());
+    assert!(held.lookup(&survivor.note).unwrap().is_some());
+    drop((held, current));
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -118,7 +171,7 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
         .unwrap();
     assert!(old.lookup(&victim.note).unwrap().is_some());
     runtime.shutdown().await.unwrap();
-    purge_offline(&canonical, &owner, &victim.note).await;
+    purge(&canonical, &owner, &victim.note).await;
     let head = canonical
         .read_space(&scope.space_id)
         .await
@@ -474,9 +527,19 @@ async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
         .space_fast_index_dir(initial, &scope_b.space_id);
     assert!(old_files_a.is_dir());
     assert!(old_files_b.is_dir());
+    let causal = CausalBasis::Await(AwaitWatermarks::default());
+    let held = runtime
+        .engine()
+        .acquire_snapshot(owner_a.clone(), causal.clone())
+        .await
+        .unwrap();
+    let old_head = store.read_space(&scope_b.space_id).await.unwrap().last_seq;
+    let obsolete_file =
+        find_checkpoint_file(&cache.root(), initial, &scope_b.space_id, old_head).unwrap();
     runtime.shutdown().await.unwrap();
 
-    purge_offline(&store, &owner_b, &victim_b.note).await;
+    purge(&store, &owner_b, &victim_b.note).await;
+    assert!(obsolete_file.is_file());
     let obsolete = format!("UPDATE {old_schema}.derived_schema_meta SET mmap_format_ver = 0");
     let stamped = sqlx::query(sqlx::AssertSqlSafe(obsolete))
         .execute(&pool)
@@ -582,7 +645,6 @@ async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
     assert_eq!(active.publication_epoch, previous.publication_epoch + 1);
     assert!(control.candidate().await.unwrap().is_none());
 
-    let causal = CausalBasis::Await(AwaitWatermarks::default());
     let snapshot_a = runtime
         .engine()
         .acquire_snapshot(owner_a, causal.clone())
@@ -602,6 +664,9 @@ async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
     assert!(snapshot_a.lookup(&note_a.note).unwrap().is_some());
     assert!(snapshot_b.lookup(&note_b.note).unwrap().is_some());
     assert!(snapshot_b.lookup(&victim_b.note).unwrap().is_none());
+    assert!(!obsolete_file.exists());
+    assert!(old_files_a.is_dir());
+    drop(held);
     let victim_query = format!(
         "SELECT EXISTS (SELECT 1 FROM {new_schema}.projected_notes WHERE space_id = $1 AND note_id = $2)"
     );

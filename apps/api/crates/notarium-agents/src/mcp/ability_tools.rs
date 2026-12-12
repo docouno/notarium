@@ -1958,6 +1958,10 @@ async fn resolve_ability(
     })
 }
 
+fn ability_instructions(body: &str) -> &str {
+    notarium_syntax::lines::strip_ending(body.trim_start_matches(['\r', '\n']))
+}
+
 async fn read_ability_body(
     call: &ToolCallContext<'_>,
     summary: &AbilitySummary,
@@ -2034,10 +2038,8 @@ async fn read_ability_body(
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
             let carrier = Carrier::scan(&carrier_text)?;
-            let raw_body =
-                carrier_text[carrier.body.start()..carrier.body.end()].trim_start_matches('\n');
-            let body = raw_body.strip_suffix('\n').unwrap_or(raw_body).to_owned();
-            Ok((body, foreign))
+            let instructions = ability_instructions(carrier.body.slice(&carrier_text)?);
+            Ok((instructions.to_owned(), foreign))
         }
     }
 }
@@ -3213,10 +3215,7 @@ async fn load_pinned_role_snapshot(
             if parsed.kind != AbilityKind::Role {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            let carrier = Carrier::scan(&carrier_text)?;
-            let raw_body =
-                carrier_text[carrier.body.start()..carrier.body.end()].trim_start_matches('\n');
-            let instructions = raw_body.strip_suffix('\n').unwrap_or(raw_body).to_owned();
+            let instructions = ability_instructions(header.carrier.body.slice(&carrier_text)?);
             let summary = AbilitySummary {
                 reference: role.clone(),
                 kind: AbilityKind::Role,
@@ -3227,7 +3226,7 @@ async fn load_pinned_role_snapshot(
                 skill_links: parsed.skills,
                 metadata: Some(metadata),
             };
-            Ok((summary, instructions, foreign))
+            Ok((summary, instructions.to_owned(), foreign))
         }
     }
 }
@@ -3741,6 +3740,16 @@ mod tests {
         ports::BranchEgressScope,
     };
     use std::sync::{Mutex, atomic::AtomicBool};
+
+    #[test]
+    fn ability_instructions_preserve_internal_line_endings() {
+        let instructions = "First\r\nSecond\rThird\nLast";
+        for eol in ["", "\n", "\r\n", "\r"] {
+            let body = format!("{eol}{instructions}{eol}");
+            assert_eq!(ability_instructions(&body), instructions);
+        }
+        assert_eq!(ability_instructions("First\r\n\r\n"), "First\r\n");
+    }
 
     #[test]
     fn budget_dropped_skill_delta_witnesses_foreign_instance_system_and_primary() {

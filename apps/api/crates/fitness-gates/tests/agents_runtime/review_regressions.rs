@@ -19349,16 +19349,18 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 input: CreateNote {
                     note: eof_skill_id.clone(),
                     parent: Some(abilities_folder.reference.folder_id),
-                    slug: "eof-delim-skill".into(),
+                    slug: "eof".into(),
                     class: DocClass::Skill,
-                    carrier: "---\nkind: skill\nname: eof-delim-skill\ndescription: EOF delim\n---"
-                        .into(),
+                    carrier: "---\r\nkind: skill\r\nname: eof\r\n---".into(),
                     folder_page: false,
                 },
             },
         )
         .await
         .unwrap();
+    // One token for the name and 99 for the instructions. Counting even
+    // half of the CRLF appended by the editor would exceed this budget.
+    let instructions = "a".repeat(297);
     let eof_edited = local
         .registry
         .call_tool(
@@ -19367,7 +19369,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             json!({
                 "ref": eof_skill_id,
                 "versionToken": eof_created.value.revision,
-                "instructions": "Body after EOF delimiter",
+                "instructions": instructions,
             }),
         )
         .await
@@ -19378,14 +19380,12 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .call_tool(
             ext_call(22),
             "use_skill",
-            json!({ "ref": eof_skill_id, "project": proj_handle }),
+            json!({ "ref": eof_skill_id, "project": proj_handle, "budgetTokens": 100 }),
         )
         .await
         .expect("use_skill must parse ability edited from EOF --- without trailing newline");
-    assert_eq!(
-        eof_loaded.structured_content["instructions"],
-        json!("Body after EOF delimiter")
-    );
+    assert_eq!(eof_loaded.structured_content["instructions"], instructions);
+    assert_eq!(eof_loaded.structured_content["usedTokens"], 100);
 
     // 4. `use_role {}` rejected before key reservation -> same key with valid selector succeeds;
     //    and `use_role` degrades an oversized (>32 KiB) optional attached skill into `omittedSkills`

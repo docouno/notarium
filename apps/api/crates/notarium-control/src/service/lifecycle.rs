@@ -87,6 +87,21 @@ impl PendingLifecycle {
             && allows_lifecycle(space.kind, space.lifecycle)
     }
 
+    pub(super) fn check_space_kind(
+        &self,
+        kind: SpaceKind,
+        personal_owner: Option<&str>,
+    ) -> Result<(), PortError> {
+        // Instance has no owner membership to authorize a lifecycle transition.
+        if kind == SpaceKind::Instance
+            || !allows_lifecycle(kind, self.lifecycle)
+            || personal_owner.is_some_and(|owner| owner != self.owner.as_str())
+        {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        Ok(())
+    }
+
     pub(super) fn check_admission(&self, current: &SpaceAdmissionRow) -> Result<(), PortError> {
         if current.state != "closing"
             || current.revision != self.revision

@@ -520,6 +520,41 @@ async fn l7_projection_refs_postgres_bounded_pages_and_erasure() {
         vec![repeated, tail.clone()],
     )
     .await;
+    let leaf = append_refs(
+        &store,
+        &probe_ctx,
+        probe_entry.thread.clone(),
+        probe_entry.seq,
+        Vec::new(),
+    )
+    .await;
+    // The leaf alone fits one autocommit statement. Including its parent
+    // requires one repeatable-read transaction for the window and both refs.
+    for (limit, transactions) in [(1, 0), (2, 1)] {
+        store.reset_projection_read_metrics_for_test();
+        let branch = store
+            .read_chat(
+                probe_ctx.clone(),
+                ChatRead {
+                    thread: leaf.thread.clone(),
+                    leaf: leaf.seq,
+                    before: None,
+                    after: None,
+                    max_entries: PageLimit::new(limit).unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(branch.entries.len(), usize::from(limit));
+        assert!(branch.entries.last().unwrap().referenced_notes.is_empty());
+        if limit == 2 {
+            assert_eq!(branch.entries[0].referenced_notes[1], tail);
+        }
+        assert_eq!(
+            store.projection_read_metrics_for_test().transactions,
+            transactions
+        );
+    }
     fixed_cut_terminates_during_appends(&store).await;
     let (scope, entry) = exercise(&store).await;
 

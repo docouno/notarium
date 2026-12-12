@@ -26,6 +26,90 @@ enum Change {
     Update(UpdateSchedule),
     Delete(DeleteSchedule),
 }
+
+impl ControlCommandsRow {
+    // Both restore and replay can check the original owner's receipt without
+    // consulting a schedule that may since have advanced or been deleted.
+    pub(in crate::service) fn check_schedule_receipt(&self, raw: &str) -> Result<(), PortError> {
+        let saved: SavedResult<Option<SavedScheduleReceipt>> =
+            crate::store::values::closed_json(raw)?;
+        let receipt = match (self.target.as_str(), saved.value, saved.events.as_slice()) {
+            ("delete-schedule", None, [_]) => return Ok(()),
+            ("create-schedule", Some(value), [])
+                if value.next_slot.is_some() && value.revision == value.config_revision =>
+            {
+                value
+            }
+            ("update-schedule", Some(value), [_])
+                if value.config_revision > ControlRevision::ZERO
+                    && value.config_revision <= value.revision =>
+            {
+                value
+            }
+            _ => return Err(invalid(ValidationReason::InvalidState)),
+        };
+        if receipt.owner.as_str() != self.owner
+            || !matches!(
+                receipt.paused_reason,
+                None | Some(SchedulePauseReason::Manual)
+            )
+            || receipt.next_slot.is_some_and(|slot| slot.nanosecond() != 0)
+            || !approvals::valid_skill_set(&receipt.approved_skills)
+        {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        Ok(())
+    }
+}
+
+fn replay_schedule(
+    saved: Option<SavedScheduleReceipt>,
+    change: Change,
+) -> Result<Option<AgentSchedule>, PortError> {
+    // The fingerprint covers the request, not the saved response. Check
+    // the fields supplied by that request before returning historical pins.
+    let (receipt, definition) = match (saved, change) {
+        (None, Change::Delete(_)) => return Ok(None),
+        (Some(receipt), Change::Create(input))
+            if receipt.id == input.id
+                && receipt.approved_skills == input.approved_skills
+                && receipt.paused_reason == input.paused.then_some(SchedulePauseReason::Manual)
+                && receipt.next_slot == Some(input.next_slot) =>
+        {
+            (receipt, input.definition)
+        }
+        (Some(receipt), Change::Update(input))
+            if receipt.id == input.schedule
+                && receipt.revision == input.expected.checked_next()?
+                && input
+                    .approved_skills
+                    .as_ref()
+                    .is_none_or(|pins| pins == &receipt.approved_skills)
+                && receipt.paused_reason == input.paused.then_some(SchedulePauseReason::Manual)
+                && receipt.next_slot == input.next_slot =>
+        {
+            (receipt, input.definition)
+        }
+        _ => return Err(invalid(ValidationReason::InvalidState)),
+    };
+    if receipt.approved_skills.iter().any(|skill| {
+        skill.identity == definition.approved_role.identity
+            || !definition.approved_role.scope.can_attach(&skill.scope)
+    }) {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(Some(AgentSchedule {
+        id: receipt.id,
+        owner: receipt.owner,
+        definition,
+        approved_skills: receipt.approved_skills,
+        paused_reason: receipt.paused_reason,
+        revision: receipt.revision,
+        config_revision: receipt.config_revision,
+        next_slot: receipt.next_slot,
+    }))
+}
+
 fn pause_only(input: &UpdateSchedule, previous: &AgentSchedule) -> bool {
     input.paused
         && input.approved_skills.is_none()
@@ -202,30 +286,7 @@ impl ControlService {
             if let Some((revision, saved)) =
                 command.replay::<Option<SavedScheduleReceipt>>(tx.inner_mut()).await?
             {
-                let replayed = match (saved.value, change) {
-                    (Some(receipt), Change::Create(input)) => Some(AgentSchedule {
-                        id: receipt.id,
-                        owner: receipt.owner,
-                        definition: input.definition,
-                        approved_skills: receipt.approved_skills,
-                        paused_reason: receipt.paused_reason,
-                        revision: receipt.revision,
-                        config_revision: receipt.config_revision,
-                        next_slot: receipt.next_slot,
-                    }),
-                    (Some(receipt), Change::Update(input)) => Some(AgentSchedule {
-                        id: receipt.id,
-                        owner: receipt.owner,
-                        definition: input.definition,
-                        approved_skills: receipt.approved_skills,
-                        paused_reason: receipt.paused_reason,
-                        revision: receipt.revision,
-                        config_revision: receipt.config_revision,
-                        next_slot: receipt.next_slot,
-                    }),
-                    (None, Change::Delete(_)) => None,
-                    _ => return Err(invalid(ValidationReason::InvalidState)),
-                };
+                let replayed = replay_schedule(saved.value, change)?;
                 return Ok((revision, replayed, saved.events, Vec::new()));
             }
             expect_revision(&owner,command.identity.expected)?;

@@ -756,11 +756,22 @@ async fn cleanup_operational_tables(pg: bool) {
                     actor: owner.to_string(),
                     command_key: CommandKey::from_bytes([62; 16]).to_string(),
                     request_hash: vec![7; 32],
-                    target: "update-schedule".into(),
+                    target: "telemetry-settings".into(),
                     expected: 0,
                     result_revision: Some(1),
                     state: "committed".into(),
-                    safe_result: Some("{}".into()),
+                    safe_result: Some(
+                        serde_json::json!({
+                            "value": {
+                                "detailed_enabled": false,
+                                "compact_retention_days": 90,
+                                "detailed_retention_days": 30,
+                                "revision": 1,
+                            },
+                            "events": [],
+                        })
+                        .to_string(),
+                    ),
                     operation_id: None,
                     expires_at: now - 60_000,
                 },
@@ -1916,6 +1927,40 @@ async fn check_operation_imports(
     );
 }
 
+async fn reject_transition(fixture: &Fixture, records: &[TargetRecord]) {
+    let mut import = fixture
+        .store
+        .begin_target_import(restore_ctx())
+        .await
+        .unwrap();
+    import.append(records).await.unwrap();
+    assert_invalid_state(import.finish().await.unwrap_err());
+}
+
+async fn reject_creation_payloads(fixture: &Fixture, operation: &TargetRecord) {
+    for name in [String::new(), "a".repeat(257), "a\0b".into()] {
+        let mut bad = operation.clone();
+        let TargetRecord::ControlOperations {
+            payload,
+            payload_hash,
+            ..
+        } = &mut bad
+        else {
+            unreachable!()
+        };
+        let mut value: serde_json::Value = serde_json::from_str(payload).unwrap();
+        value["name"] = serde_json::json!(name);
+        *payload = value.to_string();
+        *payload_hash = blake3::hash(payload.as_bytes()).as_bytes().to_vec();
+        let mut import = fixture
+            .store
+            .begin_target_import(restore_ctx())
+            .await
+            .unwrap();
+        assert_invalid_state(import.append(&[bad]).await.unwrap_err());
+    }
+}
+
 async fn recover_pending_operations(pg: bool) {
     let _serial = AUTH_TEST_LOCK.lock().await;
     let mut fixture = Fixture::new(pg, "recover_pending_operations").await;
@@ -1967,20 +2012,55 @@ async fn recover_pending_operations(pg: bool) {
         .observer
         .execute("UPDATE space_admission SET state='active' WHERE space_id IN (SELECT space_id FROM instance_space)")
         .await;
-    assert_invalid_state(
-        fixture
-            .store
-            .import_target_batch(restore_ctx(), &operations.records)
-            .await
-            .unwrap_err(),
-    );
+    reject_transition(&fixture, &operations.records).await;
     fixture
         .observer
         .execute("UPDATE space_admission SET state='pending'")
         .await;
+
+    // Omitting either operation used to leave a pending admission forever.
+    // Malformed names must be rejected even with a recomputed payload hash.
+    for operation in &operations.records {
+        reject_transition(&fixture, std::slice::from_ref(operation)).await;
+        reject_creation_payloads(&fixture, operation).await;
+    }
+    let instance = fixture
+        .observer
+        .text("SELECT space_id FROM instance_space WHERE singleton=1")
+        .await;
+    fixture.observer.execute("DELETE FROM instance_space").await;
+    reject_transition(&fixture, &operations.records).await;
+    let mut cut = operations.records;
+    cut.push(TargetRecord::InstanceSpace {
+        singleton: 1,
+        space_id: instance.clone(),
+    });
+    fixture
+        .observer
+        .execute("UPDATE space_members SET role='viewer'")
+        .await;
+    reject_transition(&fixture, &cut).await;
+    fixture.observer.execute("DELETE FROM space_members").await;
+    reject_transition(&fixture, &cut).await;
+    let personal = fixture
+        .observer
+        .text("SELECT personal_space_id FROM users WHERE is_admin=1")
+        .await;
+    let member = |space_id| TargetRecord::SpaceMembers {
+        space_id,
+        user_id: owner.to_string(),
+        role: "owner".into(),
+        admission: "pending".into(),
+        revision: 0,
+        created_at: fixture.clock.0.load(Ordering::SeqCst),
+    };
+    cut.push(member(personal));
+    cut.push(member(instance));
+    reject_transition(&fixture, &cut).await;
+    cut.pop();
     fixture
         .store
-        .import_target_batch(restore_ctx(), &operations.records)
+        .import_target_batch(restore_ctx(), &cut)
         .await
         .unwrap();
     fixture
@@ -1997,18 +2077,68 @@ async fn recover_pending_operations(pg: bool) {
     );
 
     let auth = control.trusted_none(perimeter(), budget()).await.unwrap();
+    let create = AccountMutation {
+        identity: command(&owner, &owner, 1, ControlRevision::ZERO),
+        input: CreateSpace {
+            id: SpaceId::from_bytes([2; 16]),
+            kind: SpaceKind::Shared,
+            name: "Shared".into(),
+        },
+    };
+    fixture
+        .catalog
+        .fail_after_create
+        .store(true, Ordering::SeqCst);
+    assert!(
+        control
+            .create_space(AccountContext::new(auth, budget()), create.clone())
+            .await
+            .is_err()
+    );
+    drop(control);
+    fixture
+        .catalog
+        .fail_after_create
+        .store(false, Ordering::SeqCst);
+    let (_, operations) = operation_cut(&fixture, pg).await;
+    let shared_operation = operations
+        .records
+        .iter()
+        .find(|row| {
+            matches!(row, TargetRecord::ControlOperations { state, .. } if state == "pending")
+        })
+        .unwrap();
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='migrating'")
+        .await;
+    fixture
+        .observer
+        .execute("DELETE FROM control_operations WHERE state='pending'")
+        .await;
+    reject_creation_payloads(&fixture, shared_operation).await;
+    fixture
+        .observer
+        .execute("UPDATE space_members SET admission='active' WHERE admission='pending'")
+        .await;
+    reject_transition(&fixture, std::slice::from_ref(shared_operation)).await;
+    fixture
+        .observer
+        .execute("UPDATE space_members SET admission='pending' WHERE space_id IN (SELECT space_id FROM space_admission WHERE state='pending')")
+        .await;
+    fixture
+        .store
+        .import_target_batch(restore_ctx(), std::slice::from_ref(shared_operation))
+        .await
+        .unwrap();
+    fixture
+        .observer
+        .execute("UPDATE v1_storage_epoch SET state='ready'")
+        .await;
+    let control = fixture.service(mode.clone()).await.unwrap();
+    let auth = control.trusted_none(perimeter(), budget()).await.unwrap();
     let shared = control
-        .create_space(
-            AccountContext::new(auth, budget()),
-            AccountMutation {
-                identity: command(&owner, &owner, 1, ControlRevision::ZERO),
-                input: CreateSpace {
-                    id: SpaceId::from_bytes([2; 16]),
-                    kind: SpaceKind::Shared,
-                    name: "Shared".into(),
-                },
-            },
-        )
+        .create_space(AccountContext::new(auth, budget()), create)
         .await
         .unwrap();
     let auth = control.trusted_none(perimeter(), budget()).await.unwrap();
@@ -2060,6 +2190,16 @@ async fn recover_pending_operations(pg: bool) {
         .observer
         .execute("DELETE FROM control_operations")
         .await;
+    // A closing admission cannot be recovered from committed creates alone.
+    let creates: Vec<_> = operations
+        .records
+        .iter()
+        .filter(|row| {
+            matches!(row, TargetRecord::ControlOperations { kind, .. } if kind == "create-space")
+        })
+        .cloned()
+        .collect();
+    reject_transition(&fixture, &creates).await;
     for sql in [
         "UPDATE space_admission SET revision=2,admission_epoch=1 WHERE state='closing'",
         "UPDATE space_admission SET revision=1,admission_epoch=2 WHERE state='closing'",

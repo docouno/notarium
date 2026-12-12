@@ -570,10 +570,11 @@ pub(super) async fn read_chat_impl(
         return pending_taint.finish_boundary(ctx.auth(), tx_result);
     }
 
-    let scope = ctx.scope().clone();
-    let auth = ctx.auth().clone();
-
+    let started = tokio::time::Instant::now();
     if request.before.is_none() && request.leaf != ThreadEntrySeq::ZERO {
+        let scope = ctx.scope().clone();
+        let auth = ctx.auth().clone();
+        let request = request.clone();
         let (tx_result, pending_taint) = store
             .with_pg_autocommit_read_budget(Some(&ctx.budget), |conn| {
                 Box::pin(
@@ -581,13 +582,22 @@ pub(super) async fn read_chat_impl(
                 )
             })
             .await?;
-        return pending_taint.finish_boundary(ctx.auth(), tx_result);
+        match tx_result {
+            Ok(Some(branch)) => return pending_taint.finish_boundary(ctx.auth(), Ok(branch)),
+            Err(error) => return pending_taint.finish_boundary(ctx.auth(), Err(error)),
+            Ok(None) => pending_taint.discard(),
+        }
     }
 
-    // Multi-statement PostgreSQL `before: Some(...)` / `leaf == ZERO` path.
+    // Reread the entire window when references need filtering. The thread,
+    // note heads and folder ancestry must share one repeatable-read snapshot.
+    let scope = ctx.scope().clone();
+    let auth = ctx.auth().clone();
+    let mut budget = ctx.budget.clone();
+    budget.remaining = budget.remaining.saturating_sub(started.elapsed());
     let (tx_result, pending_taint) = store
         .with_read_tx_budget_pg_local_sql(
-            Some(&ctx.budget),
+            Some(&budget),
             Some("SET LOCAL enable_seqscan = off"),
             |tx| {
                 Box::pin(async move {
@@ -776,7 +786,7 @@ async fn read_chat_pg_single_query(
     request: &ChatRead,
 ) -> Result<
     (
-        Result<ChatBranch, PortError>,
+        Result<Option<ChatBranch>, PortError>,
         notarium_core::auth::PendingTaint,
     ),
     PortError,
@@ -878,7 +888,7 @@ async fn read_chat_pg_single_query(
     let mut taint = notarium_core::auth::TaintScope::new(auth);
     taint.stage(boundary);
 
-    let inner = async {
+    let inner = (|| {
         if hdr.get::<Option<&str>, usize>(3).is_none() {
             return Err(DomainError::ResourceNotFound.into());
         }
@@ -926,10 +936,10 @@ async fn read_chat_pg_single_query(
             return Err(DomainError::ResourceNotFound.into());
         }
         if request.after == Some(request.leaf) {
-            return Ok(finalize_branch(thread_out, Vec::new(), request.after));
+            return Ok(Some(finalize_branch(thread_out, Vec::new(), request.after)));
         }
 
-        let raw_rows = rows
+        let raw_rows: Vec<_> = rows
             .iter()
             .map(|r| RawChatEntryRow {
                 entry_seq: r.get::<i64, usize>(10),
@@ -950,13 +960,13 @@ async fn read_chat_pg_single_query(
             })
             .collect();
 
-        let mut entries =
+        if raw_rows.iter().any(|row| row.referenced_notes_json != "[]") {
+            return Ok(None);
+        }
+        let entries =
             decode_and_authorize_branch_entries(auth, &space, &thread_out, raw_rows, &mut taint)?;
-        let mut backend = BackendConn::Postgres(conn);
-        filter_branch_referenced_notes_tx(&mut backend, &space, auth, &mut entries).await?;
-        Ok(finalize_branch(thread_out, entries, request.after))
-    }
-    .await;
+        Ok(Some(finalize_branch(thread_out, entries, request.after)))
+    })();
     Ok((inner, taint.into_pending()))
 }
 

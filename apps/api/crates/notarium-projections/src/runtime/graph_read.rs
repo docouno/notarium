@@ -398,7 +398,17 @@ impl ProjectionEngine {
             }
             authorize_graph_entry(&permit, ctx, &cut)?;
             let dense = index.dense_id(note).ok_or(DomainError::ResourceNotFound)?;
-            let recorded_visible = structural_universe(&index, permit.space(), ctx.auth())?;
+            let mut recorded_visible = structural_universe(&index, permit.space(), ctx.auth())?;
+            let permit = self
+                .await_admission(super::read::verify_keeper_pins(
+                    &index,
+                    &cut,
+                    ctx,
+                    permit,
+                    &mut recorded_visible,
+                    LifecycleMask::Active,
+                ))
+                .await?;
             if !recorded_visible.contains(dense) {
                 return Err(DomainError::ResourceNotFound.into());
             }

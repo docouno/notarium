@@ -240,10 +240,13 @@ local `.mmap` checkpoints in the current history incarnation (both online and
 across restarts after offline erasures). Portable backups carry canonical data and exclude
 installation-local projection cache bindings.
 
-For a batch containing a purge and subsequent writes, delivery waits for the
-end of the batch. Recovery can bind a replacement checkpoint at the last purge
-and apply the remaining commands from there. A delayed receipt from an older
-history cannot replace the restored history's erasure barriers.
+A batch with a purge or redaction records its last sequence in
+`spaces.erasure_batch_seq` alongside the head update. Delivery waits for
+that sequence even after an ownership transfer or restart. Recovery can
+bind a replacement checkpoint at the last purge and apply the remaining
+commands from there. Later ordinary writes leave the delivery barrier intact.
+A delayed receipt from an older history cannot replace the restored history's
+erasure barriers.
 
 For each new PostgreSQL node using a persistent local mmap volume, call
 `PostgresProjectionCache::provision(root)` once on its intended cache volume.

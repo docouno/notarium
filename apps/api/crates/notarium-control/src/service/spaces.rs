@@ -64,6 +64,10 @@ fn membership_command(
         payload,
     )
 }
+pub(super) fn valid_space_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 256 && !name.contains('\0')
+}
+
 pub(super) fn expect_space(
     row: &SpaceAdmissionRow,
     expected: ControlRevision,
@@ -384,11 +388,7 @@ impl ControlService {
         ctx: AccountContext,
         request: AccountMutation<CreateSpace>,
     ) -> Result<ControlCommit<AccessibleSpace>, PortError> {
-        if request.input.kind != SpaceKind::Shared
-            || request.input.name.is_empty()
-            || request.input.name.len() > 256
-            || request.input.name.contains('\0')
-        {
+        if request.input.kind != SpaceKind::Shared || !valid_space_name(&request.input.name) {
             return Err(invalid(ValidationReason::InvalidQuery));
         }
         let command = Command::new(

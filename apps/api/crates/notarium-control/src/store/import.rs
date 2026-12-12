@@ -1,6 +1,7 @@
 use super::{
     ControlStore, EXPORT_PAGE_BYTES, Transaction, encoded_size,
     lease::{LeasedTransaction, OperationBudget, TransactionLease},
+    statements::rows,
     target::{ControlCommandsRow, ControlOperationsRow, SpaceAdmissionRow, TargetRecord},
 };
 use crate::error::{database, invalid};
@@ -63,27 +64,48 @@ async fn check_pending_admissions(
         admission_state: Option<String>,
         revision: Option<i64>,
         admission_epoch: Option<i64>,
+        instance: bool,
+        personal_owner: Option<String>,
+        member: Option<String>,
+        initial_owner: bool,
     }
+    // A creation starts with exactly one pending owner, except for Instance
+    // which has no memberships. Joining every member makes extras duplicates.
+    // Lifecycle changes preserve the existing membership set.
     let mut pending = match tx {
         Transaction::Sqlite(conn) => sqlx::query_as::<_, Pending>(
-            "SELECT o.*,a.state AS admission_state,a.revision,a.admission_epoch
-             FROM control_operations o LEFT JOIN space_admission a ON a.space_id=o.target_space
+            "SELECT o.*,a.state AS admission_state,a.revision,a.admission_epoch,
+                    i.space_id IS NOT NULL AS instance,p.user_id AS personal_owner,m.user_id AS member,
+                    coalesce(m.role='owner' AND m.admission='pending' AND m.revision=0,false) AS initial_owner
+             FROM control_operations o
+             LEFT JOIN space_admission a ON a.space_id=o.target_space
+             LEFT JOIN instance_space i ON i.space_id=o.target_space
+             LEFT JOIN users p ON p.personal_space_id=o.target_space
+             LEFT JOIN space_members m ON m.space_id=o.target_space AND o.kind='create-space'
              WHERE o.state IN ('pending','canonical') ORDER BY o.target_space",
         )
         .fetch(&mut **conn),
         Transaction::Postgres(conn) => sqlx::query_as::<_, Pending>(
-            "SELECT o.*,a.state AS admission_state,a.revision,a.admission_epoch
+            "SELECT o.*,a.state AS admission_state,a.revision,a.admission_epoch,
+                    i.space_id IS NOT NULL AS instance,p.user_id AS personal_owner,m.user_id AS member,
+                    coalesce(m.role='owner' AND m.admission='pending' AND m.revision=0,false) AS initial_owner
              FROM v1_control.control_operations o
              LEFT JOIN v1_control.space_admission a ON a.space_id=o.target_space
+             LEFT JOIN v1_control.instance_space i ON i.space_id=o.target_space
+             LEFT JOIN v1_control.users p ON p.personal_space_id=o.target_space
+             LEFT JOIN v1_control.space_members m ON m.space_id=o.target_space AND o.kind='create-space'
              WHERE o.state IN ('pending','canonical') ORDER BY o.target_space",
         )
         .fetch(&mut **conn),
     };
     let invalid_state = || invalid(ValidationReason::InvalidState);
     let mut previous = None;
+    let mut transitions = 0_i64;
     while let Some(row) = pending.try_next().await.map_err(database)? {
         budget.check(CommitEffect::NotCommitted)?;
-        if previous.as_ref() == Some(&row.operation.target_space) {
+        if previous.as_ref() == Some(&row.operation.target_space)
+            || (row.member.is_some() && !row.initial_owner)
+        {
             return Err(invalid_state());
         }
         let admission = SpaceAdmissionRow {
@@ -92,8 +114,25 @@ async fn check_pending_admissions(
             revision: row.revision.ok_or_else(invalid_state)?,
             admission_epoch: row.admission_epoch.ok_or_else(invalid_state)?,
         };
-        row.operation.check_pending_admission(&admission)?;
+        row.operation.check_pending_transition(
+            &admission,
+            row.instance,
+            row.personal_owner.as_deref(),
+            row.member.as_deref(),
+        )?;
         previous = Some(admission.space_id);
+        transitions += 1;
+    }
+    drop(pending);
+    // Each operation matched a distinct transition. Equal cardinality rules
+    // out the reverse orphan without a per-Space probe of control_operations.
+    let (admissions,) = rows!(
+        tx, (i64,), fetch_one,
+        "SELECT count(*) FROM space_admission WHERE state IN ('pending','closing')",
+        "SELECT count(*) FROM v1_control.space_admission WHERE state IN ('pending','closing')";
+    )?;
+    if transitions != admissions {
+        return Err(invalid_state());
     }
     Ok(())
 }

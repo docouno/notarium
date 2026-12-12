@@ -161,7 +161,6 @@ impl IndexView {
         })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn folder_id_str(&self, index: u32) -> Option<&str> {
         self.l0
             .folders

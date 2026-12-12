@@ -80,11 +80,11 @@ receipt must match the target Space and, for lifecycle changes, its history
 incarnation. Older receipts may omit the slug. At finish, a streaming join
 checks the operation ID, kind, Space and command identity, including the
 derived personal Space identity for account creation. Either side may arrive
-first on separate pages. An unfinished operation needs the corresponding
-pending or closing Space admission so startup can resume it. Calls referencing
-episodes and retrievals referencing calls must have the same owner as their
-parent. Refresh-rotation
-references are checked at commit so primary-key export order can be restored
+first on separate pages. Each pending or closing Space admission needs
+exactly one matching unfinished operation and vice versa. A new Space also
+needs its pending owner or the Instance record so startup can finish creation.
+Calls referencing episodes and retrievals referencing calls must have the same
+owner as their parent. Refresh-rotation references are checked at commit so primary-key export order can be restored
 without loading the corpus into memory. Settled provider calls and terminal
 schedule runs require completion timestamps. Unfinished rows omit them.
 `import_target_batch` is a convenience for a complete cut fitting in one page.
@@ -755,7 +755,9 @@ Space, project and ability note revisions through the approval transaction and v
 live ability visibility. An ordinary edit retains the previous approval. Pausing
 the exact existing definition remains possible after its role or project disappears.
 Definitions contain a private title and initial prompt, redacted in Debug. Receipts
-persist the schedule ID and omit private configuration. Titles allow
+persist the schedule ID and omit private configuration. Restore validates the
+owner and receipt type. Replay also checks the ID and supplied settings against
+the original request before returning the saved revisions and skills. Titles allow
 128 scalars/512 UTF-8 bytes and prompts 32 KiB. Cron expressions include seconds,
 require a minimum interval of 60 seconds and are validated with `cron`.
 Timezones use the IANA `chrono-tz` catalog. Slot

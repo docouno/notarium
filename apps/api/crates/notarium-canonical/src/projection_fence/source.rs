@@ -191,7 +191,8 @@ const FOLDERS_DELTA: &str = "SELECT folder_id, parent_folder_id, lifecycle_state
 
 const ERASURE_FLOORS_SQL: &str = "SELECT
     COALESCE((SELECT MAX(purge_seq) FROM revision_purge_fences WHERE space_id=$1 AND history_incarnation=$2), 0),
-    COALESCE((SELECT MAX(redacted_at_seq) FROM chat_entries WHERE space_id=$1 AND redacted_at_seq IS NOT NULL), 0)";
+    COALESCE((SELECT MAX(redacted_at_seq) FROM chat_entries WHERE space_id=$1 AND redacted_at_seq IS NOT NULL), 0),
+    erasure_batch_seq FROM spaces WHERE space_id=$1 AND history_incarnation=$2";
 
 struct Patch {
     record: SpaceRecord,
@@ -207,7 +208,7 @@ async fn read_erasure_floors_tx(
 ) -> Result<(SpaceSeq, SpaceSeq), PortError> {
     let sid = scope.space_id.as_str();
     let inc = scope.incarnation.as_bytes().as_slice();
-    let (purge_seq, redact_seq): (i64, i64) = match tx {
+    let (purge_seq, redact_seq, batch_seq): (i64, i64, i64) = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(ERASURE_FLOORS_SQL)
             .bind(sid)
             .bind(inc)
@@ -223,7 +224,7 @@ async fn read_erasure_floors_tx(
     };
     Ok((
         crate::codec::i64_to_space_seq(purge_seq)?,
-        crate::codec::i64_to_space_seq(redact_seq)?,
+        crate::codec::i64_to_space_seq(batch_seq.max(redact_seq).max(purge_seq))?,
     ))
 }
 
@@ -317,14 +318,11 @@ pub(super) async fn refresh(
         })
         .await?
         .ok_or_else(not_ready)?;
-    if let Some((purge_floor, redact_floor)) = patch.erasure_floors {
+    if let Some((purge_floor, delivery_floor)) = patch.erasure_floors {
         if purge_floor > SpaceSeq::ZERO {
             state.retire_lookup_before(purge_floor);
         }
-        state.required_erasure_seq = state
-            .required_erasure_seq
-            .max(purge_floor)
-            .max(redact_floor);
+        state.required_erasure_seq = state.required_erasure_seq.max(delivery_floor);
         store.inner.live_visibility.publish_floors(
             &state.record.scope,
             state.record.active_epoch,

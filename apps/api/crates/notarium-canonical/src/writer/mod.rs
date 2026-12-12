@@ -2985,6 +2985,7 @@ async fn execute_batch_on_conn(
             record,
             persisted_initial_seq,
             effective_cut,
+            changes,
             ..
         } = entry
             && *effective_cut > *persisted_initial_seq
@@ -2996,6 +2997,7 @@ async fn execute_batch_on_conn(
                 record.active_epoch,
                 delta,
                 *persisted_initial_seq,
+                changes.erasures(),
             )
             .await
             {
@@ -4056,6 +4058,7 @@ async fn bump_space_seq_exact_tx(
     active_epoch: LeaseEpoch,
     delta: u64,
     expected_before: SpaceSeq,
+    has_erasure: bool,
 ) -> Result<SpaceSeq, PortError> {
     if delta == 0 {
         return Ok(expected_before);
@@ -4070,15 +4073,19 @@ async fn bump_space_seq_exact_tx(
     let epoch_i64 = active_epoch.get() as i64;
     let before_i64 = expected_before.get() as i64;
     let max_allowed_before = (SpaceSeq::MAX.get() - delta) as i64;
+    // The erasure marker retires old checkpoints. Delivery waits for the
+    // batch tail, which must survive a drain or restart as well as a live commit.
+    let erasure_batch_seq = has_erasure.then_some(new_last.get() as i64);
 
     let affected = match tx {
         BackendConn::Sqlite(conn) => sqlx::query(
             "UPDATE spaces
-             SET last_seq = last_seq + ?
+             SET last_seq = last_seq + ?, erasure_batch_seq = COALESCE(?, erasure_batch_seq)
              WHERE space_id = ? AND history_incarnation = ? AND active_epoch = ?
                AND last_seq = ? AND last_seq <= ?",
         )
         .bind(delta_i64)
+        .bind(erasure_batch_seq)
         .bind(scope.space_id.as_str())
         .bind(scope.incarnation.as_bytes().as_slice())
         .bind(epoch_i64)
@@ -4090,11 +4097,12 @@ async fn bump_space_seq_exact_tx(
         .rows_affected(),
         BackendConn::Postgres(conn) => sqlx::query(
             "UPDATE spaces
-             SET last_seq = last_seq + $1
-             WHERE space_id = $2 AND history_incarnation = $3 AND active_epoch = $4
-               AND last_seq = $5 AND last_seq <= $6",
+             SET last_seq = last_seq + $1, erasure_batch_seq = COALESCE($2, erasure_batch_seq)
+             WHERE space_id = $3 AND history_incarnation = $4 AND active_epoch = $5
+               AND last_seq = $6 AND last_seq <= $7",
         )
         .bind(delta_i64)
+        .bind(erasure_batch_seq)
         .bind(scope.space_id.as_str())
         .bind(scope.incarnation.as_bytes().as_slice())
         .bind(epoch_i64)

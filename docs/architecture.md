@@ -83,7 +83,7 @@ Collaboration tests cover wire framing, CRDT policy, carrier round-trips and dua
 Agent tests cover tool schemas, stream replay and calendar rules. Fitness tests
 exercise agent services with SQLite, PostgreSQL and offline provider fixtures.
 
-`notarium-control` owns a 41-table baseline in SQLite and the PostgreSQL
+`notarium-control` owns the same baseline tables in SQLite and the PostgreSQL
 `v1_control` schema. Its typed target records support offline import and paged
 export from a retained read snapshot. `ControlService` implements `AuthPort` and
 Space membership/lifecycle operations with durable revocation and canonical

@@ -165,7 +165,7 @@ pub(super) fn system_names(role: &AbilityRef, skills: &[AbilityRef]) -> BTreeSet
         .collect()
 }
 
-fn valid_skill_set(skills: &[AbilityRef]) -> bool {
+pub(super) fn valid_skill_set(skills: &[AbilityRef]) -> bool {
     skills.len() <= MAX_ATTACHED_SKILLS
         && skills.iter().enumerate().all(|(index, skill)| {
             skills[..index]

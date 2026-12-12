@@ -9,7 +9,7 @@ use notarium_core::{
 };
 
 use crate::{
-    derived::{DerivedStore, PostgresCacheOwner},
+    derived::{DerivedStore, GenerationFiles, PostgresCacheOwner},
     mmap::{
         BaseIndexHandle, CheckpointRange, IndexIdentity, parse_checkpoint_seq,
         sweep_erased_checkpoint,
@@ -62,7 +62,7 @@ impl ProjectionEngine {
         let maintenance = Arc::new(Arc::clone(&self.generation_cleanup).lock_owned().await);
         erase_scoped_checkpoints(
             &self.cache_root,
-            store.generation(),
+            store,
             &CheckpointRange::exact(scope, through),
             self.postgres_cache_owner.as_ref(),
             &maintenance,
@@ -103,7 +103,7 @@ impl ProjectionEngine {
         if !erasures.purged.is_empty() {
             erase_scoped_checkpoints(
                 &self.cache_root,
-                store.generation(),
+                store,
                 &CheckpointRange::exact(&erasures.scope, erasures.through),
                 self.postgres_cache_owner.as_ref(),
                 &maintenance,
@@ -116,24 +116,36 @@ impl ProjectionEngine {
 
 async fn erase_scoped_checkpoints(
     root: &DataRoot,
-    generation: ProjectionGeneration,
+    store: &DerivedStore,
     range: &CheckpointRange,
     cache_owner: Option<&Arc<PostgresCacheOwner>>,
     maintenance: &Maintenance,
 ) -> Result<(), PortError> {
-    let root = root.clone();
-    let range = range.clone();
-    let cache_owner = cache_owner.cloned();
-    let maintenance = Arc::clone(maintenance);
-    tokio::task::spawn_blocking(move || {
-        let _maintenance = maintenance;
-        let _cache_owner = cache_owner;
-        retire_registered(&root, generation, &range)?;
-        sweep_checkpoint_files(&root, generation, &range, Sweep::Purged)?;
-        Ok(())
-    })
-    .await
-    .map_err(checkpoint_error)?
+    // A snapshot in another Space can pin a retired generation. Purge this
+    // history's files in every local generation without reclaiming its peers.
+    for generation in GenerationFiles::inventory(root).await? {
+        let lease = if generation == store.generation() {
+            store.cache_lease()?
+        } else {
+            GenerationFiles::hold(root, generation).await?
+        };
+        let root = root.clone();
+        let range = range.clone();
+        let cache_owner = cache_owner.cloned();
+        let maintenance = Arc::clone(maintenance);
+        tokio::task::spawn_blocking(move || {
+            // Hold the shared file lease and publication lock even if the
+            // caller stops waiting for this unlink.
+            let _generation_lease = lease;
+            let _maintenance = maintenance;
+            let _cache_owner = cache_owner;
+            retire_registered(&root, generation, &range)?;
+            sweep_checkpoint_files(&root, generation, &range, Sweep::Purged)
+        })
+        .await
+        .map_err(checkpoint_error)??;
+    }
+    Ok(())
 }
 
 fn retire_registered(

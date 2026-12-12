@@ -48,14 +48,14 @@ pub(crate) fn validate_command_operation_ref(
                     None,
                 )?;
             }
-            saved.value.operation
+            Some(saved.value.operation)
         }
         "change-space-lifecycle" => {
             let saved = closed_json::<SavedResult<ResultOperation>>(result()?)?;
             if let Some(payload) = payload {
                 closed_json::<PendingLifecycle>(payload)?.check_command(row, &saved.events)?;
             }
-            saved.value.operation
+            Some(saved.value.operation)
         }
         "create-account" => {
             let saved = closed_json::<SavedResult<AccountInfo>>(result()?)?;
@@ -75,12 +75,16 @@ pub(crate) fn validate_command_operation_ref(
                     Some(&account.id),
                 )?;
             }
-            personal_space_operation_id(&account.id, space)
+            Some(personal_space_operation_id(&account.id, space))
+        }
+        "create-schedule" | "update-schedule" | "delete-schedule" => {
+            row.check_schedule_receipt(result()?)?;
+            None
         }
         _ if row.operation_id.is_none() => return Ok(()),
         _ => return Err(invalid_state()),
     };
-    if row.operation_id.as_deref() != Some(operation.as_str())
+    if row.operation_id.as_deref() != operation.as_ref().map(RequestId::as_str)
         || row.state != "committed"
         || row.owner != row.actor
         || CommandKey::parse(&row.command_key).is_err()

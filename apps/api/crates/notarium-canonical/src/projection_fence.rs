@@ -1639,12 +1639,12 @@ impl CanonicalStore {
         }
         let record =
             source::owner_space_record(self, &fence.process, scope, &ctx.budget, deadline).await?;
-        let (db_purge_floor, db_redact_floor) =
+        let (db_purge_floor, db_delivery_floor) =
             source::read_erasure_floors(self, scope, &ctx.budget, deadline).await?;
         fence.publish_floors(
             scope,
             record.active_epoch,
-            db_purge_floor.max(db_redact_floor),
+            db_delivery_floor,
             (db_purge_floor > SpaceSeq::ZERO).then_some(db_purge_floor),
         );
         let mut retired_floor = fence.retired_floor(scope);

@@ -1338,7 +1338,7 @@ async fn postgres_multi_space_trickle_writes_never_starve_admit() {
 async fn mixed_batch_retires_lookups_at_the_purge_but_waits_for_the_tail_on_delivery() {
     let root = TempDataRoot::new("visibility-mixed-purge");
     let config = CanonicalConfig::local_default(sample_installation_id(76), root.data_root());
-    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
     let projection = maintenance_ctx(ServicePurpose::Projection);
     let space = create_space(&store, 76).await;
     let (_, _, note) = folder_and_note(&store, &space).await;
@@ -1423,6 +1423,35 @@ async fn mixed_batch_retires_lookups_at_the_purge_but_waits_for_the_tail_on_deli
         recovered.try_read().unwrap().required_erasure_seq(),
         through
     );
+
+    // A later ordinary batch must neither clear the delivery floor nor
+    // force recovery to wait for unrelated commands at the current head.
+    let later = store
+        .submit_fixture_write_command::<u64>(&projection.budget, queued_owner_write(&space))
+        .await
+        .unwrap();
+    assert!(later > through.get());
+    store
+        .drain_projection_owner(&maintenance_ctx(ServicePurpose::Revocation), &space.scope)
+        .await
+        .unwrap();
+    assert!(recovered.try_read().is_err());
+    let readmitted = store
+        .admit_projection_space_with_lookup(&projection, &space.scope, lookup(purge_seq))
+        .await
+        .unwrap();
+    assert_eq!(
+        readmitted.try_read().unwrap().required_erasure_seq(),
+        through
+    );
+    runtime.shutdown().await.unwrap();
+
+    let (fresh, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let cold = fresh
+        .admit_projection_space_with_lookup(&projection, &space.scope, lookup(purge_seq))
+        .await
+        .unwrap();
+    assert_eq!(cold.try_read().unwrap().required_erasure_seq(), through);
     runtime.shutdown().await.unwrap();
 }
 

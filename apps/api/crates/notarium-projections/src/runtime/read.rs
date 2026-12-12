@@ -1961,6 +1961,81 @@ fn ensure_active_head(permit: &LiveReadPermit, head: SpaceSeq) -> Result<(), Por
 
 const VISIBILITY_BATCH: usize = 32;
 
+/// A pinned Space skill can move under a different project. Check the pins
+/// before both the equal-head and change-journal shortcuts.
+pub(super) async fn verify_keeper_pins(
+    index: &IndexView,
+    cut: &PublishedCut,
+    ctx: &SpaceContext,
+    mut permit: LiveReadPermit,
+    bitmap: &mut Bitmap,
+    lifecycle: LifecycleMask,
+) -> Result<LiveReadPermit, PortError> {
+    let auth = ctx.auth();
+    let space = &ctx.scope().space_id;
+    if !matches!(auth.kind(), PrincipalKind::Keeper(_)) || auth.readonly_abilities_in_project_only()
+    {
+        return Ok(permit);
+    }
+    let Some(project) = auth
+        .spaces()
+        .get(space)
+        .and_then(|grant| grant.project_root.as_ref())
+    else {
+        return Ok(permit);
+    };
+    let head = permit.head();
+    let seq = cut.cut.projected_seq;
+    let mut pins = auth.readonly_abilities().iter();
+    loop {
+        let mut parents = Vec::new();
+        for pin in pins.by_ref().take(VISIBILITY_BATCH) {
+            if &pin.space_id != space {
+                continue;
+            }
+            let Some(dense) = index
+                .dense_id(&pin.note_id)
+                .filter(|id| bitmap.contains(*id))
+            else {
+                continue;
+            };
+            let header = index.note_header(dense).ok_or_else(stale)?;
+            if header.doc_class != DocClass::Skill {
+                continue;
+            }
+            if current_facts(&permit, ctx, &pin.note_id, lifecycle, true)?.is_none() {
+                bitmap.remove(dense);
+            } else if seq != head {
+                // A move out of a sibling project must not expose that project's
+                // old links while the published cut still precedes the move.
+                let id = index
+                    .folder_id_str(header.parent_dense_folder_id)
+                    .ok_or_else(stale)?;
+                parents.push((dense, FolderId::parse(id)?));
+            }
+        }
+        if parents.is_empty() && pins.len() == 0 {
+            return Ok(permit);
+        }
+        drop(permit);
+        if !parents.is_empty() {
+            let ids = parents.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
+            let folders = cut.store.hydrate_folders(ctx.scope(), seq, &ids).await?;
+            for (dense, id) in parents {
+                let folder = folders.get(&id).ok_or_else(stale)?;
+                if folder
+                    .project_folder_id
+                    .as_ref()
+                    .is_some_and(|id| id != project)
+                {
+                    bitmap.remove(dense);
+                }
+            }
+        }
+        permit = next_visibility_batch(cut, ctx, head).await?;
+    }
+}
+
 pub(super) async fn current_bitmap(
     index: &IndexView,
     cut: &PublishedCut,
@@ -1974,6 +2049,7 @@ pub(super) async fn current_bitmap(
     if cut.cut.projected_seq < permit.required_erasure_seq() {
         return Err(stale());
     }
+    permit = verify_keeper_pins(index, cut, ctx, permit, &mut bitmap, lifecycle).await?;
     if head == cut.cut.projected_seq {
         return Ok((bitmap, permit));
     }
