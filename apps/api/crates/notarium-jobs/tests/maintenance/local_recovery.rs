@@ -180,6 +180,7 @@ pub(super) async fn interrupted_install(
 ) {
     let parent = root.root().parent().unwrap();
     let (stage, keyring, journal) = prepare_install(root, source, report, existing);
+    let install_journal = fs::read(&journal).unwrap();
     let data = if existing { root } else { &stage };
     let retry = || {
         run_restore(
@@ -279,6 +280,42 @@ pub(super) async fn interrupted_install(
         assert_eq!(root.restore_guard().exists(), existing);
         fs::rename(&missing, file).unwrap();
     }
+
+    // Neither SQL length may drift from the restored frame, even when both
+    // rows agree with each other. Keep the file and all ownership intact.
+    let adjust_sizes = |publication_delta: i64, catalog_delta: i64| {
+        let db = rusqlite::Connection::open(data.canonical()).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE blob_publications SET compressed_size=compressed_size+?1
+                 WHERE publication_id=?2 AND state='active'",
+                (publication_delta, publication),
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.execute(
+                "UPDATE blob_catalog SET compressed_size=compressed_size+?1
+                 WHERE current_publication_id=?2",
+                (catalog_delta, publication),
+            )
+            .unwrap(),
+            1
+        );
+    };
+    for (published, catalog) in [(1, 0), (0, 1), (1, 1)] {
+        adjust_sizes(published, catalog);
+        assert!(matches!(
+            retry().await,
+            Err(PortError::Domain(DomainError::ValidationFailed { .. }))
+        ));
+        assert_eq!(fs::read(&journal).unwrap(), install_journal);
+        assert!(!root.manifest().exists());
+        assert_eq!(root.restore_guard().exists(), existing);
+        adjust_sizes(-published, -catalog);
+    }
+
     // Drop a superseded thread revision. No head, cut, or blob owner changes.
     let intact = fs::read(data.canonical()).unwrap();
     let deleted = rusqlite::Connection::open(data.canonical())
@@ -331,7 +368,37 @@ pub(super) async fn interrupted_install(
     }
     let result = retry().await.unwrap();
     assert_eq!(result.histories, report.histories);
+    assert!(!journal.exists());
     if !existing {
+        // Simulate a crash after the directory rename, before journal removal.
+        // The root still matches even if a component has been moved or replaced.
+        fs::write(&journal, &install_journal).unwrap();
+        let installed = root.root().join("blobs");
+        let saved = parent.join("saved-blobs");
+        fs::rename(&installed, &saved).unwrap();
+        assert!(retry().await.is_err());
+        assert_eq!(fs::read(&journal).unwrap(), install_journal);
+        fs::create_dir(&installed).unwrap();
+        assert!(retry().await.is_err());
+        assert_eq!(fs::read(&journal).unwrap(), install_journal);
+        fs::remove_dir(&installed).unwrap();
+        fs::rename(saved, &installed).unwrap();
+        let guard = report.archive_digest.to_hex();
+        fs::write(root.restore_guard(), &guard).unwrap();
+        assert!(retry().await.is_err());
+        assert_eq!(fs::read(&journal).unwrap(), install_journal);
+        assert_eq!(fs::read_to_string(root.restore_guard()).unwrap(), guard);
+        fs::remove_file(root.restore_guard()).unwrap();
+
+        let live = root.active_projection_generation().with_extension("lock");
+        fs::write(&live, b"").unwrap();
+        let lock_id = identity(&live);
+        let replayed = retry().await.unwrap();
+        assert_eq!(replayed.histories, report.histories);
+        assert_eq!(replayed.installation, report.installation);
+        assert!(root.blob(space, publication).is_file());
+        assert_eq!(identity(&live), lock_id);
+        fs::remove_file(live).unwrap();
         assert_eq!(fs::read(&external_file).unwrap(), b"external");
         fs::remove_file(external_file).unwrap();
     }

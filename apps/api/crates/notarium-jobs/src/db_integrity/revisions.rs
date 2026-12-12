@@ -2,8 +2,10 @@
 mod shape;
 
 use super::*;
+use notarium_canonical::chats::{valid_chat_title, verify_chat_body};
 use notarium_canonical::codec::{
-    chat_thread_kind_to_db, doc_class_to_db, lifecycle_to_db, verify_schema_descriptor,
+    FolderRevisionMetadata, chat_thread_kind_to_db, doc_class_to_db, lifecycle_to_db,
+    normalize_slug_key, verify_schema_descriptor,
 };
 use notarium_core::{
     classes::DocClass,
@@ -29,11 +31,12 @@ pub(super) fn metadata(
         (Folder(f), "folder") => {
             f.folder_id.as_str() == owner
                 && f.is_root == f.parent_folder_id.is_none()
+                && f.is_project == f.project_slug.is_some()
                 && (!f.is_root || f.lifecycle == Lifecycle::Active)
                 && f.parent_folder_id.as_ref() != Some(&f.folder_id)
         }
         (Note(n), "note") => n.note_id.as_str() == owner,
-        (Thread(t), "thread") => t.thread_id.as_str() == owner,
+        (Thread(t), "thread") => t.thread_id.as_str() == owner && valid_chat_title(&t.title),
         (Rank(r), "rank") => {
             owner == format!("{}:{}:{}", r.view_note_id, r.view_key, r.target_note_id)
         }
@@ -57,16 +60,76 @@ fn head_link(value: &RevisionMetadataPayload) -> Option<&str> {
     }
 }
 
-// Reader-visible note paths and authorization fields must describe the
+// The DDL binds is_root to the parent and is_project to the project slug.
+// The reader uses lock presence, independent of the JSON spelling.
+#[derive(PartialEq)]
+struct FolderFields<'a> {
+    lifecycle: &'a str,
+    slug: &'a str,
+    slug_fold: &'a str,
+    display_name: &'a str,
+    project_slug: Option<&'a str>,
+    description: Option<&'a str>,
+    cover: Option<&'a str>,
+    write_locked: bool,
+}
+
+impl<'a> From<&'a FolderRevisionMetadata> for FolderFields<'a> {
+    fn from(f: &'a FolderRevisionMetadata) -> Self {
+        Self {
+            lifecycle: lifecycle_to_db(f.lifecycle),
+            slug: &f.slug,
+            slug_fold: &f.slug_fold,
+            display_name: &f.display_name,
+            project_slug: f.project_slug.as_deref(),
+            description: f.description.as_deref(),
+            cover: f.cover_note_id.as_ref().map(NoteId::as_str),
+            write_locked: f.write_locked,
+        }
+    }
+}
+
+impl FolderFields<'_> {
+    fn check_paths(&self, project_fold: Option<&str>) -> Result<(), PortError> {
+        // A project may use a different key from its folder's sibling key.
+        let fold = |slug: &str| normalize_slug_key(slug).map_err(|_| invalid_history());
+        if fold(self.slug)? != self.slug_fold
+            || self.project_slug.map(fold).transpose()?.as_deref() != project_fold
+        {
+            return Err(invalid_history());
+        }
+        Ok(())
+    }
+
+    fn witness(&self, rev: &str, parent: &str) -> Key {
+        let mut hash = blake3::Hasher::new();
+        for field in [
+            rev,
+            parent,
+            self.lifecycle,
+            self.slug,
+            self.slug_fold,
+            self.display_name,
+        ] {
+            scalar(&mut hash, b't', field.as_bytes());
+        }
+        for field in [self.project_slug, self.description, self.cover] {
+            match field {
+                Some(text) => scalar(&mut hash, b't', text.as_bytes()),
+                None => scalar(&mut hash, b'n', &[]),
+            };
+        }
+        hash.update(&[u8::from(self.write_locked)]);
+        *hash.finalize().as_bytes()
+    }
+}
+
+// Reader-visible paths and authorization fields must describe the
 // selected revision. Thread taint has a separate monotonicity check.
 fn head_witness(rev: &str, value: &RevisionMetadataPayload) -> Key {
     let parent = head_link(value).unwrap_or("");
     match value {
-        RevisionMetadataPayload::Folder(f) => key(&[
-            rev,
-            parent,
-            f.cover_note_id.as_ref().map_or("", NoteId::as_str),
-        ]),
+        RevisionMetadataPayload::Folder(f) => FolderFields::from(f).witness(rev, parent),
         RevisionMetadataPayload::Note(n) => key(&[
             rev,
             parent,
@@ -83,6 +146,7 @@ fn head_witness(rev: &str, value: &RevisionMetadataPayload) -> Key {
             chat_thread_kind_to_db(t.kind),
             t.owner_id.as_str(),
             &t.head_leaf_seq.get().to_string(),
+            &t.title,
         ]),
         _ => key(&[rev, parent]),
     }
@@ -138,6 +202,11 @@ pub(super) fn chat_entry(
     }
     u32::try_from(depth).map_err(|_| invalid_history())?;
     check_taint(live_mask, 0, tainted)
+}
+
+pub(super) fn chat_body(kind: &str, format: i64, inline: Option<&str>) -> Result<(), PortError> {
+    let format = i32::try_from(format).map_err(|_| invalid_history())?;
+    verify_chat_body(format, kind, inline).map_err(|_| invalid_history())
 }
 
 // A purge keeps a readable head, even when no revision remains to witness it.
@@ -460,14 +529,14 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         }
     }
     let mut heads = db.prepare(
-        "SELECT space_id,'folder',folder_id,head_rev_id,parent_folder_id,cover_note_id,NULL,NULL,NULL,NULL,NULL,
-                created_seq,updated_seq,last_seq FROM folder_heads JOIN spaces USING(space_id)
+        "SELECT space_id,'folder',folder_id,head_rev_id,parent_folder_id,cover_note_id,f.lifecycle_state,display_name,project_slug,f.slug,f.slug_fold,
+                created_seq,updated_seq,last_seq,project_slug_fold,description,write_lock_json FROM folder_heads f JOIN spaces USING(space_id)
          UNION ALL SELECT space_id,'note',note_id,head_rev_id,parent_folder_id,doc_class,n.lifecycle_state,byte_size,visibility_mask,n.slug,n.slug_fold,
-                created_seq,updated_seq,last_seq FROM note_heads n JOIN spaces USING(space_id)
-         UNION ALL SELECT space_id,'thread',thread_id,head_rev_id,project_folder_id,kind,t.owner_id,head_leaf_seq,active_run_id,NULL,NULL,
-                created_seq,updated_seq,last_seq FROM chat_threads t JOIN spaces USING(space_id)
-         UNION ALL SELECT space_id,'rank',view_note_id||':'||view_key||':'||target_note_id,rank_rev_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM view_rank_overlays
-         UNION ALL SELECT space_id,'agent_run',run_id,run_revision,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM agent_run_heads",
+                created_seq,updated_seq,last_seq,NULL,NULL,NULL FROM note_heads n JOIN spaces USING(space_id)
+         UNION ALL SELECT space_id,'thread',thread_id,head_rev_id,project_folder_id,kind,t.owner_id,head_leaf_seq,active_run_id,t.title,NULL,
+                created_seq,updated_seq,last_seq,NULL,NULL,NULL FROM chat_threads t JOIN spaces USING(space_id)
+         UNION ALL SELECT space_id,'rank',view_note_id||':'||view_key||':'||target_note_id,rank_rev_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM view_rank_overlays
+         UNION ALL SELECT space_id,'agent_run',run_id,run_revision,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM agent_run_heads",
     ).map_err(sql_error)?;
     let mut latest = db
         .prepare(
@@ -497,16 +566,15 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         }
         let owner: String = row.get(2).map_err(sql_error)?;
         let expected: String = row.get(3).map_err(sql_error)?;
+        let text = |index: usize| {
+            row.get_ref(index)
+                .map_err(sql_error)?
+                .as_str()
+                .map_err(|_| invalid_history())
+        };
+        let optional = |index: usize| sqlite_optional_text(row.get_ref(index).map_err(sql_error)?);
         if kind == "thread" {
-            stored_ids(
-                &expected,
-                row.get_ref(6)
-                    .map_err(sql_error)?
-                    .as_str()
-                    .map_err(|_| invalid_history())?,
-                sqlite_optional_text(row.get_ref(8).map_err(sql_error)?)?,
-                None,
-            )?;
+            stored_ids(&expected, text(6)?, optional(8)?, None)?;
         }
         let link: Option<String> = row.get(4).map_err(sql_error)?;
         let mut versions = latest
@@ -534,14 +602,21 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
             return Err(invalid_history());
         }
         match payload {
-            RevisionMetadataPayload::Folder(f)
-                if row
-                    .get::<_, Option<String>>(5)
-                    .map_err(sql_error)?
-                    .as_deref()
-                    != f.cover_note_id.as_ref().map(NoteId::as_str) =>
-            {
-                return Err(invalid_history());
+            RevisionMetadataPayload::Folder(f) => {
+                let fields = FolderFields {
+                    lifecycle: text(6)?,
+                    slug: text(9)?,
+                    slug_fold: text(10)?,
+                    display_name: text(7)?,
+                    project_slug: optional(8)?,
+                    description: optional(15)?,
+                    cover: optional(5)?,
+                    write_locked: optional(16)?.is_some(),
+                };
+                if fields != FolderFields::from(&f) {
+                    return Err(invalid_history());
+                }
+                fields.check_paths(optional(14)?)?;
             }
             RevisionMetadataPayload::Note(n)
                 if row.get::<_, String>(5).map_err(sql_error)? != doc_class_to_db(n.doc_class)
@@ -556,9 +631,9 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 return Err(invalid_history());
             }
             RevisionMetadataPayload::Thread(t)
-                if row.get::<_, String>(5).map_err(sql_error)?
-                    != chat_thread_kind_to_db(t.kind)
-                    || row.get::<_, String>(6).map_err(sql_error)? != t.owner_id.as_str()
+                if text(5)? != chat_thread_kind_to_db(t.kind)
+                    || text(6)? != t.owner_id.as_str()
+                    || text(9)? != t.title
                     || u64::try_from(row.get::<_, i64>(7).map_err(sql_error)?).ok()
                         != Some(t.head_leaf_seq.get()) =>
             {
@@ -924,6 +999,7 @@ impl Partition<'_> {
                     int(&row[12])? != 0,
                     thread.live_mask,
                 )?;
+                chat_body(string(&row[5])?, int(&row[21])?, optional(&row[9])?)?;
                 if created <= thread.created
                     || created > thread.updated
                     || matches!(&row[18], PostgresSpoolValue::Int(redacted)
@@ -1024,12 +1100,11 @@ impl Partition<'_> {
                 {
                     state.at_zero = true;
                 }
-                let witness = head_witness(rev, &value);
                 match state.latest {
                     Some((old, _)) if old == order => state.tie = true,
                     Some((old, _)) if old > order => {}
                     _ => {
-                        state.latest = Some((order, witness));
+                        state.latest = Some((order, head_witness(rev, &value)));
                         state.tie = false;
                     }
                 }
@@ -1109,11 +1184,18 @@ impl Partition<'_> {
             let parent = link.unwrap_or("");
             state.head = Some(match table {
                 "folder_heads" => {
-                    let cover = optional(&row[11])?;
-                    if let Some(note) = cover {
-                        NoteId::parse(note).map_err(|_| invalid_history())?;
-                    }
-                    key(&[rev, parent, cover.unwrap_or("")])
+                    let fields = FolderFields {
+                        lifecycle: string(&row[13])?,
+                        slug: string(&row[4])?,
+                        slug_fold: string(&row[5])?,
+                        display_name: string(&row[6])?,
+                        project_slug: optional(&row[8])?,
+                        description: optional(&row[10])?,
+                        cover: optional(&row[11])?,
+                        write_locked: optional(&row[12])?.is_some(),
+                    };
+                    fields.check_paths(optional(&row[9])?)?;
+                    fields.witness(rev, parent)
                 }
                 "note_heads" => key(&[
                     rev,
@@ -1131,6 +1213,7 @@ impl Partition<'_> {
                     string(&row[3])?,
                     string(&row[4])?,
                     &int(&row[7])?.to_string(),
+                    string(&row[6])?,
                 ]),
                 _ => key(&[rev, parent]),
             });
@@ -1160,5 +1243,68 @@ impl Partition<'_> {
             return Err(invalid_history());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_revision_keeps_large_titles_and_rejects_invalid_text() {
+        use notarium_canonical::codec::ThreadRevisionMetadata;
+        use notarium_core::{
+            ids::{ChatThreadId, ThreadEntrySeq},
+            ports::ChatThreadKind,
+        };
+
+        let thread_id = ChatThreadId::from_bytes([1; 16]);
+        let check = |title| {
+            let revision = ThreadRevisionMetadata {
+                thread_id: thread_id.clone(),
+                kind: ChatThreadKind::Personal,
+                owner_id: PrincipalId::from_bytes([2; 16]),
+                project_folder_id: None,
+                title,
+                head_leaf_seq: ThreadEntrySeq::ZERO,
+                tainted: false,
+                taint_mask: 0,
+            };
+            let raw = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(revision))
+                .encode()
+                .unwrap();
+            metadata("thread", thread_id.as_str(), &raw)
+        };
+        check("x".repeat(1024 * 1024 + 1)).unwrap();
+        assert!(check("  \t".into()).is_err());
+        assert!(check("visible\0suffix".into()).is_err());
+    }
+
+    #[test]
+    fn project_and_folder_names_have_independent_lookup_keys() {
+        let revision = FolderRevisionMetadata {
+            confirmation: None,
+            folder_id: FolderId::from_bytes([1; 16]),
+            parent_folder_id: Some(FolderId::from_bytes([2; 16])),
+            is_root: false,
+            slug: "Research".into(),
+            slug_fold: "research".into(),
+            display_name: "Internal research".into(),
+            is_project: true,
+            project_slug: Some("Lab".into()),
+            description: None,
+            cover_note_id: None,
+            write_locked: true,
+            lifecycle: Lifecycle::Trashed,
+        };
+        let mut fields = FolderFields::from(&revision);
+        fields.check_paths(Some("lab")).unwrap();
+        assert!(fields.check_paths(Some("research")).is_err());
+        let original = fields.witness("revision", "parent");
+        fields.description = Some("");
+        assert_ne!(original, fields.witness("revision", "parent"));
+        fields.description = None;
+        fields.write_locked = false;
+        assert_ne!(original, fields.witness("revision", "parent"));
     }
 }

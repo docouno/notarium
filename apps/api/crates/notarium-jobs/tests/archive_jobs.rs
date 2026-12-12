@@ -592,7 +592,8 @@ async fn exercise_local_archive_worker(entries: usize) {
         return;
     }
 
-    let (thread, retained_body) = Box::pin(seed_archive_sections(&store, &ctx)).await;
+    let (thread, retained_body) =
+        Box::pin(seed_archive_sections(&store, &ctx, entries == 201)).await;
     let started = std::time::Instant::now();
     let artifact = jobs
         .enqueue(
@@ -674,8 +675,7 @@ async fn exercise_local_archive_worker(entries: usize) {
         let expires = session.expires_at_ms;
         assert!(later_session.expires_at_ms > expires);
         let later = resolve(&later_session).await;
-        // A second, empty thread contributes its own mask to the next ZIP.
-        // The earlier publication must still carry only the first mask.
+        // An empty thread contributes its own mask only to the next ZIP.
         let external = resolve(&later_session).await;
         external.auth().taint().mark_external_read();
         store
@@ -1467,6 +1467,10 @@ fn exported_title() -> String {
     format!("{}💬\n{}", "x".repeat(80_000), "\u{1}\"\\".repeat(16_384))
 }
 
+fn escaped_threads() -> [ChatThreadId; 2] {
+    [254, 255].map(|id| ChatThreadId::from_bytes([id; 16]))
+}
+
 fn check_export_contents(
     bytes: Vec<u8>,
     thread: &ChatThreadId,
@@ -1483,7 +1487,7 @@ fn check_export_contents(
     assert!(carrier.contains("[["));
     assert!(!carrier.contains("[[entry-00001]]"));
     {
-        let read_entry = |archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name| {
+        let read_entry = |archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name: &str| {
             let mut result = String::new();
             archive
                 .by_name(name)
@@ -1535,6 +1539,23 @@ fn check_export_contents(
         assert_eq!(rows[7]["kind"], "compaction");
         assert_eq!(rows[7]["compacts_through"], rows[1]["entry_seq"]);
         assert_eq!(rows[7]["body"], "summary");
+        if entries == 201 {
+            let body = "\u{1}".repeat(ChatInputBody::MAX_ENTRY_BYTES);
+            for id in escaped_threads() {
+                let chat = read_entry(&mut archive, &format!("chats/{id}.jsonl"));
+                let mut lines = chat
+                    .split_terminator('\n')
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+                assert_eq!(lines.next().unwrap()["header"]["thread"], id.as_str());
+                for seq in 1..=3 {
+                    let line = lines.next().unwrap();
+                    assert_eq!(line["entry_seq"], seq);
+                    assert!(line["body"] == body);
+                }
+                assert!(lines.next().is_none());
+                assert!(chat.ends_with('\n'));
+            }
+        }
         assert_eq!(
             archive
                 .file_names()
@@ -2136,6 +2157,7 @@ const SKILL_CARRIER: &str = "---\nclass: skill\nkind: skill\nname: archive-skill
 async fn seed_archive_sections(
     store: &CanonicalStore,
     ctx: &SpaceContext,
+    include_escaped: bool,
 ) -> (ChatThreadId, String) {
     use notarium_canonical::{CreateFolderSpec, UpdateSpaceSchema};
     use notarium_core::classes::DocClass;
@@ -2197,23 +2219,26 @@ async fn seed_archive_sections(
         .await
         .unwrap();
 
+    let create = async |thread, title| {
+        store
+            .create_chat(
+                ctx.clone(),
+                mutation(
+                    ctx,
+                    CreateChat {
+                        thread,
+                        kind: ChatThreadKind::Personal,
+                        owner: owner.clone(),
+                        project_folder: None,
+                        title,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    };
     let thread = ChatThreadId::from_bytes(codec::ordered_id_16().unwrap());
-    store
-        .create_chat(
-            ctx.clone(),
-            mutation(
-                ctx,
-                CreateChat {
-                    thread: thread.clone(),
-                    kind: ChatThreadKind::Personal,
-                    owner,
-                    project_folder: None,
-                    title: exported_title(),
-                },
-            ),
-        )
-        .await
-        .unwrap();
+    create(thread.clone(), exported_title()).await;
     let retained = "A staged chat body with a quote \" and a newline.\n".repeat(800);
     assert!(retained.len() as u64 > ChatInputBody::INLINE_MAX_BYTES);
     let append = |parent, body| {
@@ -2235,6 +2260,24 @@ async fn seed_archive_sections(
             },
         )
     };
+    if include_escaped {
+        // Six valid turns in adjacent files expand to over 9 MiB of JSONL.
+        for id in escaped_threads() {
+            create(id.clone(), "Escaped chat".into()).await;
+            let mut parent = ThreadEntrySeq::ZERO;
+            for _ in 0..3 {
+                let body = "\u{1}".repeat(ChatInputBody::MAX_ENTRY_BYTES);
+                let mut request = append(parent, ChatInputBody::Text(body));
+                request.input.thread = id.clone();
+                parent = store
+                    .append_chat(ctx.clone(), request)
+                    .await
+                    .unwrap()
+                    .value
+                    .seq;
+            }
+        }
+    }
     let parent = store
         .append_chat(
             ctx.clone(),

@@ -154,6 +154,15 @@ pub(crate) fn check_space_record(
     Ok(())
 }
 
+// Restore fences active rooms and the history update fires the Space privacy
+// trigger. Live checks can see the final value after either increment.
+pub(crate) fn check_rotation_counter(value: i64, increment: bool) -> Result<(), PortError> {
+    if increment && value == i64::MAX {
+        return Err(invalid(ValidationReason::InvalidArchive));
+    }
+    Ok(())
+}
+
 // Both stores use a single clean baseline. Compare the SQLite-normalized
 // definitions byte-for-byte, including CHECK constraints and partial indexes.
 // In particular, never execute a trigger supplied by the archive.
@@ -527,7 +536,8 @@ fn check_sqlite_chat_entries(
               AND e.revision_id<>r.rev_id AND e.created_space_seq>t.created_seq
               AND e.created_space_seq<=t.updated_seq AND (e.redacted_at_seq IS NULL OR
                 (typeof(e.redacted_at_seq)='integer' AND e.redacted_at_seq>e.created_space_seq
-                 AND e.redacted_at_seq<=t.updated_seq))
+                 AND e.redacted_at_seq<=t.updated_seq)),
+            e.kind,e.body_format
          FROM chat_entries e
          LEFT JOIN chat_threads t ON t.space_id=e.space_id AND t.thread_id=e.thread_id
          LEFT JOIN change_log l ON l.space_id=e.space_id AND l.space_seq=e.created_space_seq
@@ -570,7 +580,7 @@ fn check_sqlite_chat_entries(
             entry.get(11).map_err(sql_error)?,
             entry.get(12).map_err(sql_error)?,
         )?;
-        let _ = optional(13)?; // Validate inline UTF-8 without copying the body.
+        revisions::chat_body(text(15)?, entry.get(16).map_err(sql_error)?, optional(13)?)?;
         let space = text(0)?;
         let thread = text(1)?;
         let entry_seq: i64 = entry.get(2).map_err(sql_error)?;
@@ -647,6 +657,7 @@ const MISSING_BLOB_REFERENCE_SQL: &str = "
 
 pub(crate) fn check_sqlite_blob_owners(
     db: &Connection,
+    require_rotation: bool,
     cancellation: &Cancellation,
 ) -> Result<u64, PortError> {
     let bad: bool = db
@@ -702,11 +713,18 @@ pub(crate) fn check_sqlite_blob_owners(
     // typeof reads the record header. Selecting the value itself would exceed
     // SQLite's per-value limit for otherwise valid large room checkpoints.
     let mut snapshots = db
-        .prepare("SELECT rowid,yrs_snapshot_blake3,typeof(yrs_snapshot_blob) FROM collab_sessions")
+        .prepare(
+            "SELECT rowid,yrs_snapshot_blake3,typeof(yrs_snapshot_blob),lease_epoch,room_state='active'
+             FROM collab_sessions",
+        )
         .map_err(sql_error)?;
     let mut rows = snapshots.query([]).map_err(sql_error)?;
     let mut buffer = vec![0; 64 * 1024];
     while let Some(row) = rows.next().map_err(sql_error)? {
+        check_rotation_counter(
+            row.get(3).map_err(sql_error)?,
+            require_rotation && row.get(4).map_err(sql_error)?,
+        )?;
         let hash: Option<Vec<u8>> = row.get(1).map_err(sql_error)?;
         let kind: String = row.get(2).map_err(sql_error)?;
         let expected = match (hash, kind.as_str()) {
@@ -1495,15 +1513,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn archived_space_must_have_room_for_one_rotation() {
+    fn archived_counters_must_have_room_for_one_rotation() {
         let root = FolderId::from_bytes([1; 16]);
         let owner = PrincipalId::from_bytes([2; 16]);
-        let check = |epoch, archive| {
-            check_space_record(root.as_str(), owner.as_str(), epoch, 0, 0, archive)
-        };
-        check(i64::MAX - 1, true).unwrap();
-        assert!(check(i64::MAX, true).is_err());
-        check(i64::MAX, false).unwrap();
+        for (value, rotate, valid) in [
+            (i64::MAX - 1, true, true),
+            (i64::MAX, true, false),
+            (i64::MAX, false, true),
+        ] {
+            let space = check_space_record(root.as_str(), owner.as_str(), value, 0, 0, rotate);
+            assert_eq!(space.is_ok(), valid);
+            assert_eq!(check_rotation_counter(value, rotate).is_ok(), valid);
+        }
     }
 
     #[test]

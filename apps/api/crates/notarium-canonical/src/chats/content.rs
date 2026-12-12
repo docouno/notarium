@@ -34,6 +34,17 @@ impl BodyFormat {
     pub(super) fn db(self) -> i32 {
         self as i32
     }
+
+    fn from_db(format: i32, kind: &str) -> Result<Self, PortError> {
+        match (format, kind) {
+            (0, _) => Ok(Self::Plain),
+            (1, "model") => Ok(Self::Model),
+            _ => Err(internal_not_committed(
+                "chat_body_format",
+                "wrong chat payload format",
+            )),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -785,20 +796,23 @@ fn decode_model(text: &str) -> Result<ModelTurn, PortError> {
         .map_err(|error| internal_not_committed("decode_chat_model", error.to_string()))
 }
 
+/// Verify the stored format, decoding structured inline bodies without loading CAS.
+pub fn verify_chat_body(format: i32, kind: &str, inline: Option<&str>) -> Result<(), PortError> {
+    if BodyFormat::from_db(format, kind)? == BodyFormat::Model
+        && let Some(text) = inline
+    {
+        decode_model(text)?;
+    }
+    Ok(())
+}
+
 /// Decode the durable body before exposing transcript or search text.
 pub(crate) fn decode_turn(format: i32, kind: &str, body: String) -> Result<ModelTurn, PortError> {
-    let text = match (format, kind) {
-        (0, _) => body,
-        (1, "model") => return decode_model(&body),
-        _ => {
-            return Err(internal_not_committed(
-                "chat_body_format",
-                "wrong chat payload format",
-            ));
-        }
-    };
+    if BodyFormat::from_db(format, kind)? == BodyFormat::Model {
+        return decode_model(&body);
+    }
     Ok(ModelTurn {
-        text,
+        text: body,
         tool_calls: Vec::new(),
         interruption: None,
     })
@@ -1894,6 +1908,34 @@ async fn load_branch_payloads(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::{decode_turn, verify_chat_body};
+
+    #[test]
+    fn stored_formats_match_transcript_decoding() {
+        let structured =
+            r#"{"text":"answer","tool_calls":[{"id":"call","name":"read","arguments":{}}]}"#;
+        for kind in ["human", "model", "tool", "compaction"] {
+            verify_chat_body(0, kind, Some("plain")).unwrap();
+            assert_eq!(decode_turn(0, kind, "plain".into()).unwrap().text, "plain");
+            verify_chat_body(0, kind, None).unwrap();
+            assert_eq!(verify_chat_body(1, kind, None).is_ok(), kind == "model");
+            assert_eq!(
+                verify_chat_body(1, kind, Some(structured)).is_ok(),
+                kind == "model"
+            );
+            assert_eq!(
+                decode_turn(1, kind, structured.into()).is_ok(),
+                kind == "model"
+            );
+        }
+        verify_chat_body(0, "redacted", None).unwrap();
+        assert!(verify_chat_body(1, "redacted", None).is_err());
+        assert!(verify_chat_body(1, "model", Some(r#"{"text":"missing calls"}"#)).is_err());
+    }
 }
 
 #[cfg(test)]

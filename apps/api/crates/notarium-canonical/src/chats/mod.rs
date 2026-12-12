@@ -42,11 +42,11 @@ use std::{
     },
 };
 
-pub use content::ModelTurn;
 pub(crate) use content::{
     DerivedChatEntryMeta, decode_turn, load_current_chats_for_egress_space_batch_tx,
     verify_confirmed_chat_step_tx,
 };
+pub use content::{ModelTurn, verify_chat_body};
 use notarium_core::{
     DomainError,
     auth::{EngineAuthContext, PrincipalKind, Space, SpaceKind, SpaceLifecycle},
@@ -1398,6 +1398,11 @@ fn build_ancestors_vec(
     v
 }
 
+/// Thread titles retain their original spelling in the head and its revisions.
+pub fn valid_chat_title(title: &str) -> bool {
+    !title.trim().is_empty() && !title.contains('\0')
+}
+
 async fn create_chat_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
@@ -1409,7 +1414,7 @@ async fn create_chat_impl(
     if request.input.owner != *ctx.auth().principal() {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
-    if request.input.title.trim().is_empty() || request.input.title.contains('\0') {
+    if !valid_chat_title(&request.input.title) {
         return Err(DomainError::validation(ValidationReason::InvalidRange).into());
     }
 

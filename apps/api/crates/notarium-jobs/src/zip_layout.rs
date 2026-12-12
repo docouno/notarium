@@ -132,7 +132,9 @@ fn read_directory(
         }
         (entries, size, start, zip64_at)
     } else {
-        if count32 == u16::MAX || size32 == u32::MAX || start32 == u32::MAX {
+        // Without a locator, 65,535 can be the exact entry count. read_layout
+        // requires those entries to fill the directory up to this footer.
+        if size32 == u32::MAX || start32 == u32::MAX {
             return Err(invalid_zip());
         }
         (
@@ -396,4 +398,55 @@ fn invalid_zip() -> PortError {
 
 fn limit_exceeded() -> PortError {
     DomainError::validation(ValidationReason::BudgetExceeded).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn classic_zip_counts_are_exact_up_to_the_zip64_boundary() {
+        let max = usize::from(u16::MAX);
+        let limits = || ZipLimits {
+            bytes: 8 * 1024 * 1024,
+            metadata_bytes: 4 * 1024 * 1024,
+            entries: 100_000,
+        };
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for count in [max - 1, max, max + 1] {
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            for index in 0..count {
+                writer.start_file(format!("{index}.md"), options).unwrap();
+                writer.write_all(b"x").unwrap();
+            }
+            let mut bytes = writer.finish().unwrap().into_inner();
+            let footer = bytes.len() - END_SIZE;
+            assert_eq!(le32(&bytes, footer - LOCATOR_SIZE) == LOCATOR, count > max);
+            {
+                let (mut archive, spans) = open_zip(Cursor::new(&bytes), limits()).unwrap();
+                assert_eq!(archive.len(), count);
+                assert_eq!(spans.len(), count);
+                let mut last = String::new();
+                archive
+                    .by_index(count - 1)
+                    .unwrap()
+                    .read_to_string(&mut last)
+                    .unwrap();
+                assert_eq!(last, "x");
+            }
+            if count <= max {
+                // Change both counts together, leaving the directory intact.
+                let wrong = if count == max { u16::MAX - 1 } else { u16::MAX };
+                for offset in [footer + 8, footer + 10] {
+                    bytes[offset..offset + 2].copy_from_slice(&wrong.to_le_bytes());
+                }
+                assert_eq!(
+                    open_zip(Cursor::new(bytes), limits()).err(),
+                    Some(invalid_zip())
+                );
+            }
+        }
+    }
 }

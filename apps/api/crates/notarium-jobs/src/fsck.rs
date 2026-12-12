@@ -36,8 +36,8 @@ use crate::{
         io_error,
     },
     db_integrity::{
-        Partition, PgRowChecks, Relations, check_space_record, check_sqlite_blob_owners,
-        check_sqlite_canonical, check_sqlite_control,
+        Partition, PgRowChecks, Relations, check_rotation_counter, check_space_record,
+        check_sqlite_blob_owners, check_sqlite_canonical, check_sqlite_control,
     },
     import::check_cancelled,
     range_source::RangeSource,
@@ -389,8 +389,10 @@ pub(crate) fn inspect_sqlite(
                         s.active_epoch,s.created_at_sec,s.created_at_nsec,s.slug,
                         s.last_seq=0 OR EXISTS (
                           SELECT 1 FROM change_commands c WHERE c.space_id=s.space_id
-                            AND c.history_incarnation=s.history_incarnation AND c.last_seq=s.last_seq)
-                 FROM spaces s ORDER BY s.space_id",
+                            AND c.history_incarnation=s.history_incarnation AND c.last_seq=s.last_seq),
+                        p.generation
+                 FROM spaces s LEFT JOIN archive_privacy p ON p.space_id=s.space_id
+                 ORDER BY s.space_id",
             )
             .map_err(sql_error)?;
             let mut rows = query.query([]).map_err(sql_error)?;
@@ -398,6 +400,9 @@ pub(crate) fn inspect_sqlite(
             while let Some(row) = rows.next().map_err(sql_error)? {
                 if !row.get::<_, bool>(9).map_err(sql_error)? {
                     return Err(invalid(ValidationReason::InvalidArchive));
+                }
+                if let Some(generation) = row.get(10).map_err(sql_error)? {
+                    check_rotation_counter(generation, archive)?;
                 }
                 let text = |i: usize| {
                     row.get_ref(i)
@@ -557,7 +562,7 @@ pub(crate) fn verify_sqlite_references(
     if missing_root {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    let revisions = check_sqlite_blob_owners(db, cancellation)?;
+    let revisions = check_sqlite_blob_owners(db, index.is_some(), cancellation)?;
     let lost: bool = db.query_row(
         "SELECT EXISTS (SELECT 1 FROM blob_references r
             LEFT JOIN blob_catalog c ON c.space_id=r.space_id AND c.content_blake3=r.content_blake3
@@ -772,6 +777,12 @@ fn verify_canonical_spool(
                     check_space_record(root, owner, *epoch, *sec, *nsec, index.is_some())?;
                     histories.push(cursor(id, history, *seq)?);
                     check_history_count(histories.len())?;
+                }
+                ("archive_privacy", [_, Int(generation)]) => {
+                    check_rotation_counter(*generation, index.is_some())?;
+                }
+                ("collab_sessions", [_, _, Int(lease), _, _, _, Text(state), ..]) => {
+                    check_rotation_counter(*lease, index.is_some() && state == "active")?;
                 }
                 ("revisions", _) => revisions += 1,
                 ("blob_catalog", [Text(space), Bytes(digest), Int(raw), _, Int(refs), ..]) => {

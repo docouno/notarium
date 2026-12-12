@@ -199,10 +199,12 @@ fn index_zip(
     let tx = plan.transaction().map_err(plan_error)?;
     let mut expanded = 0_u64;
     let mut remaining_entries = limits.entries;
-    for index in 0..zip.len() {
+    let metadata = zip.metadata();
+    for index in 0..metadata.len() {
         check_cancelled(cancellation)?;
-        let mut entry = zip
-            .by_index(index)
+        // Classify the entry before opening a decoder or charging carrier bytes.
+        let entry = metadata
+            .entry(index)
             .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
         let name = std::str::from_utf8(entry.name_raw())
             .map_err(|_| invalid(ValidationReason::InvalidUtf8))?;
@@ -215,9 +217,9 @@ fn index_zip(
             return Err(invalid(ValidationReason::InvalidArchive).into());
         }
         let directory = name.ends_with('/');
-        let name = name.strip_suffix('/').unwrap_or(name).to_owned();
-        let components = valid_path(&name, limits.depth)?;
-        PreflightError::for_entry(&name, || {
+        let name = name.strip_suffix('/').unwrap_or(name);
+        let components = valid_path(name, limits.depth)?;
+        PreflightError::for_entry(name, || {
             let unix_type = entry.unix_mode().unwrap_or(0) & 0o170000;
             if (unix_type != 0 && unix_type != if directory { 0o040000 } else { 0o100000 })
                 || entry.is_symlink()
@@ -228,11 +230,15 @@ fn index_zip(
             if lookup_key(components[0]) == ".notarium" {
                 return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
             }
-            let (parent, leaf) = if directory {
+            let (parent, slug) = if directory {
                 (components.as_slice(), None)
             } else {
                 let (leaf, parent) = components.split_last().expect("validated nonempty path");
-                (parent, Some(*leaf))
+                let (slug, _) = leaf
+                    .rsplit_once('.')
+                    .filter(|(_, extension)| extension.eq_ignore_ascii_case("md"))
+                    .ok_or_else(|| invalid(ValidationReason::UnsupportedArchiveEntry))?;
+                (parent, Some(slug))
             };
             let parent_key = insert_directories(&tx, parent, &mut remaining_entries)?;
             if directory && entry.size() != 0 {
@@ -247,15 +253,18 @@ fn index_zip(
             if stored_expanded > allowed {
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
-            let carrier = read_carrier(&mut entry, stored_expanded, allowed, cancellation)?;
+            let mut reader = zip
+                .by_index(index)
+                .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+            let carrier = read_carrier(&mut reader, stored_expanded, allowed, cancellation)?;
             expanded += stored_expanded;
-            if let Some(filename) = leaf {
+            if let Some(slug) = slug {
                 insert_note(
                     &tx,
                     index,
-                    &name,
+                    name,
                     &parent_key,
-                    filename,
+                    slug,
                     carrier,
                     &mut remaining_entries,
                 )?;
@@ -421,16 +430,10 @@ fn insert_note(
     index: usize,
     path: &str,
     parent: &str,
-    filename: &str,
+    slug: &str,
     carrier: String,
     remaining_entries: &mut usize,
 ) -> Result<(), PortError> {
-    let (slug, extension) = filename
-        .rsplit_once('.')
-        .ok_or_else(|| invalid(ValidationReason::UnsupportedArchiveEntry))?;
-    if !extension.eq_ignore_ascii_case("md") {
-        return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
-    }
     PortableFilename::note_slug(slug)?;
     let class = frontmatter::declared_class(&carrier)?;
     if class == DocClass::Skill {
@@ -771,6 +774,14 @@ mod tests {
     }
 
     fn prepare(bytes: Vec<u8>, plan: &Path) -> Result<(), PortError> {
+        prepare_with_limits(bytes, plan, ImportLimits::default()).map_err(|failure| failure.error)
+    }
+
+    fn prepare_with_limits(
+        bytes: Vec<u8>,
+        plan: &Path,
+        limits: ImportLimits,
+    ) -> Result<(), PreflightError> {
         let digest = ContentDigest::from_bytes(*blake3::hash(&bytes).as_bytes());
         prepare_import(
             Cursor::new(bytes),
@@ -781,10 +792,9 @@ mod tests {
             },
             &JobId::from_bytes([3; 16]),
             digest,
-            ImportLimits::default(),
+            limits,
             &Cancellation::default(),
         )
-        .map_err(|failure| failure.error)
     }
 
     #[tokio::test]
@@ -1034,13 +1044,13 @@ mod tests {
         // The carrier fits. Storing and indexing its title exceeds the limit.
         let tx = db.transaction().unwrap();
         let mut remaining = 2;
-        insert_note(&tx, 0, "A.md", "", "A.md", "# A".into(), &mut remaining).unwrap();
+        insert_note(&tx, 0, "A.md", "", "A", "# A".into(), &mut remaining).unwrap();
         let error = insert_note(
             &tx,
             1,
             "B.md",
             "",
-            "B.md",
+            "B",
             format!("# {}", "t".repeat(64 * 1024)),
             &mut remaining,
         )
@@ -1383,6 +1393,57 @@ mod tests {
             .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
             .unwrap();
         assert_eq!(entries, 0);
+    }
+
+    #[test]
+    fn rejects_service_entries_before_applying_carrier_limits() {
+        let scratch = Scratch::new();
+        let limits = ImportLimits::default();
+        let chat = "chats/Cafe\u{301}.jsonl";
+        let bytes = zip(&[(chat, &"{}\n".repeat(limits.carrier_bytes as usize / 3 + 1))]);
+        let failure = prepare_with_limits(bytes, &scratch.0.join("chat"), limits).unwrap_err();
+        assert_eq!(
+            failure.error,
+            invalid(ValidationReason::UnsupportedArchiveEntry)
+        );
+        assert_eq!(failure.path.as_deref(), Some("chats/Café.jsonl"));
+
+        let limits = ImportLimits {
+            carrier_bytes: 1,
+            ..limits
+        };
+        for (case, name, reason) in [
+            (
+                "schema",
+                ".Notarium/fields/schema.yaml",
+                ValidationReason::UnsupportedArchiveEntry,
+            ),
+            (
+                "metadata",
+                ".Notarium/readme.md",
+                ValidationReason::UnsupportedArchiveEntry,
+            ),
+            (
+                "skill",
+                "P/.AbiLities/a.md",
+                ValidationReason::UnsupportedArchiveEntry,
+            ),
+            (
+                "note",
+                "chats/large.jsonl.MD",
+                ValidationReason::BudgetExceeded,
+            ),
+        ] {
+            let bytes = zip(&[("first.md", "x"), (name, "{}")]);
+            let failure = prepare_with_limits(bytes, &scratch.0.join(case), limits).unwrap_err();
+            assert_eq!(failure.error, invalid(reason), "{case}");
+            assert_eq!(failure.path.as_deref(), Some(name), "{case}");
+        }
+        prepare(
+            zip(&[("chats.jsonl/a.b.Md", "# A")]),
+            &scratch.0.join("ordinary"),
+        )
+        .unwrap();
     }
 
     #[test]

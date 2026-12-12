@@ -478,6 +478,11 @@ impl ArchiveJobs {
                 } else {
                     LOCAL_IMPORT_GROUP_LIMIT
                 });
+        // A lost writer acknowledgement can mean either commit or rollback.
+        // A new claim fences the old writer before we reload the pinned ordinal.
+        // Halve the cap on every reclaim, stopping at one note.
+        let reclaims = job.claim().attempts.saturating_sub(1);
+        group_limit >>= reclaims.min(u64::from(group_limit.ilog2()));
         while applied < plan.entries {
             let batch = job
                 .blocking({

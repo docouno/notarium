@@ -399,7 +399,13 @@ impl ArchiveStorage {
             await_s3(cancellation, remote.verify_runtime_bucket_mode()).await?;
             let mut output = tokio::fs::File::from_std(scratch.open_new(name)?);
             for (index, segment) in object.segments.iter().enumerate() {
-                let data = verified_segment(remote, &base, index, segment, cancellation).await?;
+                // A single miss must not fail the job and release its pinned input.
+                let data = verified_segment(remote, &base, index, segment, cancellation)
+                    .await
+                    .map_err(|error| match error {
+                        PortError::Domain(DomainError::ResourceNotFound) => remote_error(),
+                        other => other,
+                    })?;
                 hasher.update(&data);
                 output.write_all(&data).await.map_err(storage_io)?;
             }
@@ -1146,6 +1152,7 @@ mod tests {
     #[derive(Debug)]
     struct ScriptedS3 {
         exchanges: Mutex<VecDeque<Exchange>>,
+        pinned_reads: Mutex<Vec<String>>,
         cancel_during_mode_read: Mutex<Option<Cancellation>>,
     }
 
@@ -1183,6 +1190,9 @@ mod tests {
                         .into_iter()
                         .collect::<Vec<_>>()
                 );
+                if method == Method::GET && version.is_some() {
+                    self.pinned_reads.lock().unwrap().push(req.key.unwrap());
+                }
                 Ok(reply)
             })
         }
@@ -1231,6 +1241,7 @@ mod tests {
         steps.extend(script);
         let transport = Arc::new(ScriptedS3 {
             exchanges: Mutex::new(steps),
+            pinned_reads: Mutex::default(),
             cancel_during_mode_read: Mutex::new(None),
         });
         let store = S3BlobStore::open(config, Some(transport.clone()))
@@ -1294,6 +1305,50 @@ mod tests {
             }],
         };
         (root, storage, object)
+    }
+
+    #[tokio::test]
+    async fn missing_import_segments_retry_the_pinned_version_without_changing_download_errors() {
+        let version = Some("pinned");
+        let miss = || (Method::GET, version, response(404, None, b""));
+        let hit = || (Method::GET, version, response(200, version, b"x"));
+        let (remote, transport) = enabled_store([miss(), hit(), miss(), hit(), miss()]).await;
+        let (root, storage, mut object) = cloud_export(remote);
+        object.segments[0].version = version.map(str::to_owned);
+        let cancel = Cancellation::default();
+        for kind in [ArchiveObjectKind::Source, ArchiveObjectKind::ImportPlan] {
+            object.kind = kind;
+            let key = remote_key(
+                storage.remote.as_ref().unwrap(),
+                &segment_key(&base_key(&object), 0),
+            );
+            let attempt = || async {
+                let scratch = storage.scratch().unwrap();
+                storage
+                    .materialize(&object, &scratch, "copy", &cancel)
+                    .await?;
+                Ok::<_, PortError>(fs::read(scratch.file("copy")).unwrap())
+            };
+            assert!(matches!(
+                attempt().await,
+                Err(PortError::Unavailable(failure))
+                    if matches!(failure.retry(), notarium_core::error::RetryAdvice::After(_))
+            ));
+            assert_eq!(attempt().await.unwrap(), b"x");
+            let reads = std::mem::take(&mut *transport.pinned_reads.lock().unwrap());
+            assert_eq!(reads, [key.clone(), key]);
+        }
+        object.kind = ArchiveObjectKind::Export;
+        let mut reader = storage.open_download(&object, &cancel).await.unwrap();
+        assert_eq!(
+            storage
+                .download_chunk(&object, &mut reader, 0, 1, &cancel)
+                .await,
+            Err(DomainError::ResourceNotFound.into())
+        );
+        assert!(transport.exchanges.lock().unwrap().is_empty());
+        drop(storage);
+        fs::remove_dir_all(root.root()).unwrap();
     }
 
     #[tokio::test]

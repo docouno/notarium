@@ -54,7 +54,9 @@ after the end of its deflate stream. The reader also checks the actual output
 length and CRC and enforces independent per-carrier and total output limits.
 The importer accepts ordinary and encrypted notes. Encrypted notes occupy
 their paths but cannot be link targets by name. Preflight rejects reserved
-folder pages (`index.md`), structural `.abilities/` directories and Skill carriers. A carrier can have
+folder pages (`index.md`), structural `.abilities/` directories and Skill carriers.
+It rejects non-Markdown files such as exported chat transcripts before
+applying the note size limit or decoding the file. A carrier can have
 up to 4,096 internal link candidates. Exceeding that limit fails the whole
 preflight. For links within the archive, the importer checks the target folder
 for a filename, title and authored slug in that order. Unqualified links can
@@ -70,6 +72,8 @@ leases use the plan's original IDs and committed ordinal. A concurrent write
 that claims a planned path can cause a conflict after a valid prefix has been
 committed. A rejected preflight commits zero content items. An I/O failure
 while reading the staged ZIP leaves the source available for a retry.
+In Cloud, a missing segment during materialization of a pinned source
+or plan leaves the job eligible to retry with the same object and progress.
 A malformed ZIP or a CRC mismatch fails validation. The submitting
 credential can read the validation reason and normalized relative entry path
 through `get_job`. Invalid names and archive-wide failures omit the path. Job
@@ -77,9 +81,12 @@ lists and change notifications carry only the shared job summary.
 The worker reads at most 200 notes from the plan at a time. It yields between
 writer groups of at most four notes on Local and 32 on Cloud. The smaller
 Local groups limit how long a foreground edit waits for the shared SQLite
-writer. A smaller configured writer limit takes precedence. If a group runs
-out of time, the worker reads the durable ordinal and halves the group size
-down to one note. When staging a single Cloud note, the worker allows one
+writer. A smaller configured writer limit takes precedence. On a confirmed
+timeout the worker reads the durable ordinal and halves the group size.
+If the writer acknowledgement is lost, the worker leaves recovery to a
+fresh claim. Each subsequent claim halves the initial group limit down to
+one note and resumes from the pinned plan's durable ordinal.
+When staging a single Cloud note, the worker allows one
 request timeout for the bucket check and two per part for the PUT and a
 possible verification GET. SQL registration, part confirmation and the final
 write keep their short command deadlines. Lease renewal continues during staging.
@@ -116,7 +123,8 @@ once within the caller's remaining budget. Both attempts check the same cut.
 Schema lookups use the Space history and installation sequence. The writer
 preserves a row's first pre-image while the cut is active. Chat pages account
 for up to 1 MiB of title bytes or one larger title before loading the rows.
-The ZIP writer escapes long titles incrementally in chunks of up to 64 KiB.
+The ZIP writer escapes titles and messages as it writes each JSONL record.
+It caps individual writes at 64 KiB and never queues expanded JSON lines.
 The writer reads large chat threads one page at a time. When the current
 schema note differs from the installed revision, the ZIP preserves both the
 installed schema and the live note at its public path. Trashing the current
@@ -127,7 +135,9 @@ hold and bounded buffers. The ZIP worker starts before the first CAS read, so
 waiting for a worker slot does not consume the transfer budget.
 The runner limits blob transfer separately from SQL. A Cloud export reserves
 the expected compressed frame size before reading a part, so a frame just
-over 4 MiB fits alongside the decoder and output buffers.
+over 4 MiB fits alongside the decoder and output buffers. The 8 MiB limit
+applies to the adapter's I/O buffers. Account separately for the manifest,
+the ZIP directory, the decoded fields of one model turn and process RSS.
 It allows three seconds of processing per 4 MiB of raw content plus one S3
 request timeout per remote part. Lease loss or shutdown cancels the transfer.
 A privacy mutation invalidates the export generation
@@ -229,10 +239,13 @@ hold is released.
   the Space's captured history and sequence ceiling. The verifier checks
   timestamps and revision pointers for folders, notes and threads, including
   Skill notes. Each chat entry must resolve to the thread event and revision
-  that supply its timestamp at export.
+  that supply its timestamp at export. Inline bodies must decode in the
+  selected format. A folder's lifecycle must agree with its revision.
   It checks the current chat tip and allocation sequence across branches,
   active room carriers and the owners of retained collaboration snapshots.
-  A fenced room must have no live owner. A purged note cannot retain a
+  An archive must leave room to advance active room leases and privacy
+  generations on restore. A fenced room must have no live owner.
+  A purged note cannot retain a
   content revision. Space field descriptors must decode and match both the
   canonical encoding and the stored fingerprint. Each schema must reference
   its installation revision. The current schema must agree with the latest
@@ -314,7 +327,9 @@ and loading Canonical. Local restore assigns fresh publication IDs and updates
 all references, pairing each database with its own blob directory. It checks
 the staged components and exact installation manifest before publication.
 Unexpected files inside the pending generation stop publication. Recovery
-leaves those files and the journal in place.
+leaves those files and the journal in place. If a journal remains after
+the root was published, recovery checks the identities of the installed
+components while allowing new files from normal use.
 In Cloud, normal schema bootstrap
 and restore coordinate through a PostgreSQL advisory lock. Opening a restored
 database requires both schemas to belong to the ready installation.

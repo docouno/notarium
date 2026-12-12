@@ -317,12 +317,7 @@ async fn restore_local(
         Some(verified)
     };
     deadline.check(&ctx.budget.cancellation)?;
-    if let Some(manifest) = journal.published_manifest {
-        if regular_identity(&root.manifest())? != Some(manifest) || exists(&root.restore_guard())? {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        require_installed_components(&root, &journal)?;
-    } else {
+    if journal.published_manifest.is_none() {
         let recheck = async |pending: DataRoot| {
             let worker_lock = lock.try_clone().map_err(io_error)?;
             let budget = ctx.budget.clone();
@@ -374,13 +369,10 @@ async fn restore_local(
         })
         .await?;
     }
-    verify_installed(&root, &journal, false).map_err(after_local_publication)?;
+    let manifest = verify_published(&root, &journal).map_err(after_local_publication)?;
     if journal.existing.is_some() {
         if journal.published_manifest.is_none() {
-            journal.published_manifest =
-                Some(regular_identity(&root.manifest())?.ok_or_else(|| {
-                    after_local_publication(invalid(ValidationReason::InvalidState))
-                })?);
+            journal.published_manifest = Some(manifest);
             save_journal(&journal_path, &journal).map_err(after_local_publication)?;
         }
         cleanup_local_stage(&parent, &journal).map_err(after_local_publication)?;
@@ -529,8 +521,8 @@ fn rekey_publication(
     let active = db
         .execute(
             "UPDATE blob_publications SET publication_id=?3, compressed_size=?4
-             WHERE space_id=?1 AND content_blake3=?2 AND state='active'",
-            (space, digest, publication, compressed),
+             WHERE space_id=?1 AND content_blake3=?2 AND state='active' AND raw_size=?5",
+            (space, digest, publication, compressed, raw),
         )
         .map_err(sql_error)?;
     let rebound = db
@@ -546,16 +538,33 @@ fn rekey_publication(
     Ok(())
 }
 
-fn current_publication(db: &Connection, record: &CasRecord) -> Result<String, PortError> {
-    // A digest may have multiple retired publications. Only the current
-    // catalog entry determines the physical path.
-    let publication: String = db
+// Packing can recompress the source. Only after rekeying must both SQL rows
+// describe the exact frame copied from the archive into the local CAS.
+const RESTORED_PUBLICATION: &str =
+    "SELECT p.publication_id FROM blob_publications p JOIN blob_catalog c
+       ON c.space_id=p.space_id AND c.content_blake3=p.content_blake3
+      AND c.current_publication_id=p.publication_id
+      AND c.raw_size=p.raw_size AND c.compressed_size=p.compressed_size
+     WHERE p.space_id=?1 AND p.compressed_size=?2 AND p.state='active'
+       AND c.ref_count>0 AND c.blob_state='active'";
+
+fn publication_by_digest(db: &Connection) -> Result<rusqlite::Statement<'_>, PortError> {
+    db.prepare(&format!(
+        "{RESTORED_PUBLICATION} AND p.content_blake3=?3 AND p.raw_size=?4"
+    ))
+    .map_err(sql_error)
+}
+
+fn current_publication(
+    query: &mut rusqlite::Statement<'_>,
+    record: &CasRecord,
+) -> Result<String, PortError> {
+    let publication: String = query
         .query_row(
-            "SELECT current_publication_id FROM blob_catalog
-             WHERE space_id=?1 AND content_blake3=?2 AND ref_count>0 AND blob_state='active'
-               AND raw_size=?3",
             rusqlite::params![
                 record.space.as_str(),
+                i64::try_from(record.compressed)
+                    .map_err(|_| invalid(ValidationReason::InvalidRange))?,
                 record.digest.as_bytes().as_slice(),
                 i64::try_from(record.raw).map_err(|_| invalid(ValidationReason::InvalidRange))?
             ],
@@ -810,10 +819,11 @@ fn verify_pending(
     {
         return Err(invalid(ValidationReason::InvalidState));
     }
+    let mut publications = publication_by_digest(&db)?;
     for _ in 0..records {
         check_cancelled(&budget.cancellation)?;
         let record = CasRecord::read(&mut index)?;
-        let publication = current_publication(&db, &record)?;
+        let publication = current_publication(&mut publications, &record)?;
         let shard = blobs
             .open_dir_nofollow(record.space.as_str())
             .and_then(|space| space.open_dir_nofollow(local_blob_shard(&publication)))
@@ -847,9 +857,7 @@ async fn install_local(
         }
         if exists(&root.manifest())? && !exists(&root.restore_guard())? {
             // Normal use may already have created staging or other root entries.
-            // The shared manifest inode and installed component identities prove
-            // that this journal published the target before its owner stopped.
-            require_installed_components(root, journal)?;
+            // Confirm the shared manifest inode before the common live checks.
             let marker = regular_identity(&stage.join(LOCAL_MANIFEST))?
                 .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             if regular_identity(&root.manifest())? != Some(marker) {
@@ -933,6 +941,21 @@ fn require_installed_components(root: &DataRoot, journal: &Journal) -> Result<()
         }
     }
     Ok(())
+}
+
+// Both the whole-directory rename and removal of the guard can precede a crash.
+// The live tree may have advanced, but its components must still belong to this
+// installation before we discard the journal.
+fn verify_published(root: &DataRoot, journal: &Journal) -> Result<Identity, PortError> {
+    require_installed_components(root, journal)?;
+    let manifest = regular_identity(&root.manifest())?
+        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+    if exists(&root.restore_guard())? || journal.published_manifest.is_some_and(|id| id != manifest)
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    verify_installed(root, journal, false)?;
+    Ok(manifest)
 }
 
 fn cleanup_local_stage(parent: &Path, journal: &Journal) -> Result<(), PortError> {
@@ -1375,7 +1398,12 @@ mod journal_tests {
         db.progress_handler(2_000, Some(|| true)).unwrap();
         rekey_publication(&db, &record, &publication).unwrap();
         db.progress_handler(0, None::<fn() -> bool>).unwrap();
-        assert_eq!(current_publication(&db, &record).unwrap(), publication);
+        let mut lookup = publication_by_digest(&db).unwrap();
+        assert_eq!(
+            current_publication(&mut lookup, &record).unwrap(),
+            publication
+        );
+        assert!(lookup.get_status(rusqlite::StatementStatus::VmStep) < 2_000);
         let mut cleanup = db.prepare(PRUNE_PUBLICATIONS).unwrap();
         assert_eq!(cleanup.execute([]).unwrap(), 1);
         assert!(cleanup.get_status(rusqlite::StatementStatus::VmStep) < 200_000);

@@ -31,10 +31,10 @@ use crate::{ArchiveJobs, JobExecution, import::check_cancelled, worker::command_
 
 const MAX_EXPORT_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
-struct ZipEntry {
-    path: String,
-    header: Option<Arc<ExportChatHeader>>,
-    body: mpsc::Receiver<Bytes>,
+enum ZipCommand {
+    Blob(String, mpsc::Receiver<Bytes>),
+    Chat(String, Arc<ExportChatHeader>),
+    Entry(ExportChatEntry),
 }
 
 struct ExportSource {
@@ -78,7 +78,7 @@ impl ArchiveJobs {
             }
         };
         let result = tokio::select! {
-            object = self.write_export(job, &ctx.budget, &source, entries, files) => object,
+            object = self.write_export(job, &ctx.budget, &source, entries) => object,
             failed = monitor => failed,
         };
         let seq = cut.seq;
@@ -99,12 +99,12 @@ impl ArchiveJobs {
         budget: &CallBudget,
         source: &ExportSource,
         entries: Vec<ExportEntry>,
-        files: u64,
     ) -> Result<StoredExport, PortError> {
         let scratch = self.artifacts.scratch()?;
         let file = scratch.open_new("export.zip")?;
-        // Start the CAS transfer budget only once the ZIP worker can drain the
-        // bounded body channel. Cancellation in the blocking queue drops ready.
+        // Start CAS transfers only once the ZIP worker can drain the channel.
+        // All files share one slot. The writer and the next slot each hold
+        // at most 256 KiB of raw chat payload, regardless of JSON escaping.
         let (ready, started) = tokio::sync::oneshot::channel();
         let writer = job.blocking(move |cancel| {
             let (commands, receiver) = mpsc::channel(1);
@@ -113,53 +113,12 @@ impl ArchiveJobs {
         });
         let producer = async {
             let commands = started.await.map_err(|_| cancelled())?;
-            let mut chat_taint_mask = 0;
-            for (index, entry) in entries.into_iter().enumerate() {
-                if index % 128 == 0 {
-                    job.authorize().await?;
-                }
-                check_cancelled(job.cancellation())?;
-                let begin = async |header| {
-                    let (out, body) = mpsc::channel(2);
-                    commands
-                        .send(ZipEntry {
-                            path: entry.path,
-                            header,
-                            body,
-                        })
-                        .await
-                        .map_err(|_| cancelled())?;
-                    Ok::<_, PortError>(out)
-                };
-                match entry.data {
-                    ExportData::Blob(digest) => {
-                        let out = begin(None).await?;
-                        self.store
-                            .stream_export_blob(budget, &source.hold, job.scope(), digest, &out)
-                            .await?;
-                    }
-                    ExportData::Chat(chat) => {
-                        chat_taint_mask |= chat.header.page_taint_mask(&chat.entries);
-                        let out = begin(Some(Arc::new(chat.header))).await?;
-                        self.export_chat_entries(budget, source, chat.entries, &out)
-                            .await?;
-                    }
-                    ExportData::PagedChat(header, chat) => {
-                        let header = Arc::new(header);
-                        let out = begin(Some(header.clone())).await?;
-                        let mut after = 0;
-                        loop {
-                            let page = chat.page(&self.store, budget, after).await?;
-                            chat_taint_mask |= header.page_taint_mask(&page);
-                            let Some(last) = page.last() else { break };
-                            after = last.seq;
-                            self.export_chat_entries(budget, source, page, &out).await?;
-                        }
-                    }
-                }
-                job.report_progress(index as u64 + 1, Some(files));
+            tokio::select! {
+                biased;
+                () = job.cancellation().cancelled() => Err(cancelled()),
+                () = commands.closed() => Err(cancelled()),
+                result = self.produce_zip(job, budget, source, entries, &commands) => result,
             }
-            Ok::<_, PortError>(chat_taint_mask)
         };
         let (produced, written) = tokio::join!(producer, writer);
         written?;
@@ -179,65 +138,81 @@ impl ArchiveJobs {
         })
     }
 
+    async fn produce_zip(
+        &self,
+        job: &JobExecution,
+        budget: &CallBudget,
+        source: &ExportSource,
+        entries: Vec<ExportEntry>,
+        commands: &mpsc::Sender<ZipCommand>,
+    ) -> Result<u32, PortError> {
+        let files = entries.len() as u64;
+        let mut chat_taint_mask = 0;
+        for (index, entry) in entries.into_iter().enumerate() {
+            if index % 128 == 0 {
+                job.authorize().await?;
+            }
+            check_cancelled(job.cancellation())?;
+            let slot = commands.reserve().await.map_err(|_| cancelled())?;
+            match entry.data {
+                ExportData::Blob(digest) => {
+                    let (out, body) = mpsc::channel(2);
+                    slot.send(ZipCommand::Blob(entry.path, body));
+                    self.store
+                        .stream_export_blob(budget, &source.hold, job.scope(), digest, &out)
+                        .await?;
+                }
+                ExportData::Chat(chat) => {
+                    chat_taint_mask |= chat.header.page_taint_mask(&chat.entries);
+                    slot.send(ZipCommand::Chat(entry.path, Arc::new(chat.header)));
+                    self.export_chat_entries(budget, source, chat.entries, commands)
+                        .await?;
+                }
+                ExportData::PagedChat(header, chat) => {
+                    let header = Arc::new(header);
+                    slot.send(ZipCommand::Chat(entry.path, header.clone()));
+                    let mut after = 0;
+                    loop {
+                        let page = chat.page(&self.store, budget, after).await?;
+                        chat_taint_mask |= header.page_taint_mask(&page);
+                        let Some(last) = page.last() else { break };
+                        after = last.seq;
+                        self.export_chat_entries(budget, source, page, commands)
+                            .await?;
+                    }
+                }
+            }
+            job.report_progress(index as u64 + 1, Some(files));
+        }
+        Ok(chat_taint_mask)
+    }
+
     async fn export_chat_entries(
         &self,
         budget: &CallBudget,
         source: &ExportSource,
         entries: Vec<ExportChatEntry>,
-        output: &mpsc::Sender<Bytes>,
+        commands: &mpsc::Sender<ZipCommand>,
     ) -> Result<(), PortError> {
-        #[derive(Serialize)]
-        struct Entry<'a> {
-            #[serde(rename = "type")]
-            entry_type: &'static str,
-            entry_seq: u64,
-            parent_seq: Option<u64>,
-            kind: &'a str,
-            author: &'a str,
-            seconds: i64,
-            nanos: u32,
-            body: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            tool_call_id: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            compacts_through: Option<u64>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            interruption: Option<CompletionFinish>,
-            #[serde(skip_serializing_if = "<[ProviderToolCall]>::is_empty")]
-            tool_calls: &'a [ProviderToolCall],
-        }
-        for entry in entries {
+        for mut entry in entries {
             check_cancelled(&budget.cancellation)?;
-            let turn = match &entry.body {
-                ExportChatBody::Redacted => None,
-                ExportChatBody::Inline(text) => Some(entry.decode_body(text.clone())?),
+            // Reserve before reading so a full queue cannot start another CAS read.
+            let slot = commands.reserve().await.map_err(|_| cancelled())?;
+            match &entry.body {
                 ExportChatBody::Blob(digest) => {
                     let text = self.export_chat_blob(budget, source, *digest).await?;
-                    Some(entry.decode_body(text)?)
+                    entry.body = ExportChatBody::Inline(text);
                 }
-            };
-            let mut line = json(&Entry {
-                entry_type: "entry",
-                entry_seq: entry.seq,
-                parent_seq: entry.parent,
-                kind: &entry.kind,
-                author: entry.author.as_str(),
-                seconds: entry.seconds,
-                nanos: entry.nanos,
-                body: turn.as_ref().map(|t| t.text.as_str()),
-                tool_call_id: entry.tool_call_id.as_deref(),
-                compacts_through: entry.compacts_through,
-                interruption: turn.as_ref().and_then(|t| t.interruption),
-                tool_calls: turn.as_ref().map_or(&[], |t| t.tool_calls.as_slice()),
-            })?;
-            line.push(b'\n');
-            send(output, Bytes::from(line), &budget.cancellation).await?;
+                ExportChatBody::Inline(text) if text.len() > ChatInputBody::MAX_ENTRY_BYTES => {
+                    return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+                }
+                _ => {}
+            }
+            slot.send(ZipCommand::Entry(entry));
         }
         Ok(())
     }
 
-    // Model turns can store a JSON envelope in either carrier. Verify and
-    // decode one bounded entry at a time, never an entire thread.
     async fn export_chat_blob(
         &self,
         budget: &CallBudget,
@@ -254,7 +229,7 @@ impl ArchiveJobs {
             result
         };
         let collect = async move {
-            let mut bytes = Vec::new();
+            let mut bytes = Vec::with_capacity(ChatInputBody::MAX_ENTRY_BYTES);
             while let Some(chunk) = chunks.recv().await {
                 if chunk.len() > ChatInputBody::MAX_ENTRY_BYTES - bytes.len() {
                     return Err(PortError::from(DomainError::validation(
@@ -263,30 +238,28 @@ impl ArchiveJobs {
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            String::from_utf8(bytes).map_err(|_| invalid_utf8())
+            Ok(bytes)
         };
-        let (read, collected) = tokio::join!(read, collect);
-        let text = collected?;
-        read?;
-        Ok(text)
+        let (_, bytes) = tokio::try_join!(read, collect)?;
+        String::from_utf8(bytes).map_err(|_| invalid_utf8())
     }
 }
 
-const HEADER_CHUNK: usize = 64 * 1024;
+const JSONL_CHUNK: usize = 64 * 1024;
 
 // BufWriter batches individual JSON escapes. Limit direct writes too, since
 // a long run without escapes bypasses the buffer.
-struct HeaderWriter<'a, W> {
+struct JsonlWriter<'a, W> {
     output: &'a mut W,
     cancellation: &'a Cancellation,
 }
 
-impl<W: Write> Write for HeaderWriter<'_, W> {
+impl<W: Write> Write for JsonlWriter<'_, W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if self.cancellation.is_cancelled() {
             return Err(io::Error::other("archive export cancelled"));
         }
-        self.output.write(&data[..data.len().min(HEADER_CHUNK)])
+        self.output.write(&data[..data.len().min(JSONL_CHUNK)])
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -296,18 +269,40 @@ impl<W: Write> Write for HeaderWriter<'_, W> {
 
 #[cfg(test)]
 #[test]
-fn direct_header_writes_observe_cancellation_between_chunks() {
-    let cancellation = Cancellation::default();
-    let mut output = Vec::new();
-    let mut writer = HeaderWriter {
-        output: &mut output,
-        cancellation: &cancellation,
-    };
-    let title = vec![b'x'; 2 * HEADER_CHUNK];
-    assert_eq!(writer.write(&title).unwrap(), HEADER_CHUNK);
-    cancellation.cancel();
-    assert!(writer.write_all(&title[HEADER_CHUNK..]).is_err());
-    assert_eq!(output.len(), HEADER_CHUNK);
+fn slow_jsonl_writes_observe_cancellation_between_chunks() {
+    struct SlowSink {
+        cancellation: Cancellation,
+        bytes: usize,
+    }
+    impl Write for SlowSink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            assert!(data.len() <= JSONL_CHUNK);
+            let written = data.len().min(4096);
+            self.bytes += written;
+            if self.bytes >= JSONL_CHUNK {
+                self.cancellation.cancel();
+            }
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    // Exercise both the direct-write path and a full buffer of JSON escapes.
+    for text in ["x", "\u{1}"] {
+        let cancellation = Cancellation::default();
+        let mut sink = SlowSink {
+            cancellation: cancellation.clone(),
+            bytes: 0,
+        };
+        let body = text.repeat(ChatInputBody::MAX_ENTRY_BYTES);
+        assert!(matches!(
+            write_json_line(&mut sink, &body, &cancellation),
+            Err(PortError::Cancelled(_))
+        ));
+        assert!((JSONL_CHUNK..JSONL_CHUNK + 4096).contains(&sink.bytes));
+    }
 }
 
 fn write_chat_header(
@@ -322,19 +317,80 @@ fn write_chat_header(
         record_type: &'static str,
         version: u8,
     }
-    let mut writer = BufWriter::with_capacity(
-        HEADER_CHUNK,
-        HeaderWriter {
-            output,
-            cancellation,
-        },
-    );
     let line = Line {
         header,
         record_type: "thread",
         version: 1,
     };
-    let result = serde_json::to_writer(&mut writer, &line)
+    write_json_line(output, &line, cancellation)
+}
+
+fn write_chat_entry(
+    output: &mut impl Write,
+    mut entry: ExportChatEntry,
+    cancellation: &Cancellation,
+) -> Result<(), PortError> {
+    #[derive(Serialize)]
+    struct Entry<'a> {
+        #[serde(rename = "type")]
+        entry_type: &'static str,
+        entry_seq: u64,
+        parent_seq: Option<u64>,
+        kind: &'a str,
+        author: &'a str,
+        seconds: i64,
+        nanos: u32,
+        body: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compacts_through: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        interruption: Option<CompletionFinish>,
+        #[serde(skip_serializing_if = "<[ProviderToolCall]>::is_empty")]
+        tool_calls: &'a [ProviderToolCall],
+    }
+    // Both inline and CAS-backed model envelopes are decoded only here.
+    let turn = match &mut entry.body {
+        ExportChatBody::Redacted => None,
+        ExportChatBody::Inline(text) => {
+            let text = std::mem::take(text);
+            Some(entry.decode_body(text)?)
+        }
+        ExportChatBody::Blob(_) => {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
+    };
+    let line = Entry {
+        entry_type: "entry",
+        entry_seq: entry.seq,
+        parent_seq: entry.parent,
+        kind: &entry.kind,
+        author: entry.author.as_str(),
+        seconds: entry.seconds,
+        nanos: entry.nanos,
+        body: turn.as_ref().map(|t| t.text.as_str()),
+        tool_call_id: entry.tool_call_id.as_deref(),
+        compacts_through: entry.compacts_through,
+        interruption: turn.as_ref().and_then(|t| t.interruption),
+        tool_calls: turn.as_ref().map_or(&[], |t| t.tool_calls.as_slice()),
+    };
+    write_json_line(output, &line, cancellation)
+}
+
+fn write_json_line(
+    output: &mut impl Write,
+    line: &impl Serialize,
+    cancellation: &Cancellation,
+) -> Result<(), PortError> {
+    let mut writer = BufWriter::with_capacity(
+        JSONL_CHUNK,
+        JsonlWriter {
+            output,
+            cancellation,
+        },
+    );
+    let result = serde_json::to_writer(&mut writer, line)
         .map_err(io::Error::from)
         .and_then(|()| writer.write_all(b"\n"))
         .and_then(|()| writer.into_inner().map_err(|e| e.into_error()));
@@ -344,22 +400,30 @@ fn write_chat_header(
 
 fn write_zip(
     file: File,
-    mut commands: mpsc::Receiver<ZipEntry>,
+    mut commands: mpsc::Receiver<ZipCommand>,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
     let mut zip = ZipWriter::new(LimitedFile::new(file, MAX_EXPORT_BYTES));
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .large_file(true);
-    while let Some(mut entry) = commands.blocking_recv() {
+    while let Some(command) = commands.blocking_recv() {
         check_cancelled(cancellation)?;
-        zip.start_file(entry.path, options).map_err(zip_error)?;
-        if let Some(header) = entry.header {
-            write_chat_header(&mut zip, &header, cancellation)?;
-        }
-        while let Some(data) = entry.body.blocking_recv() {
-            check_cancelled(cancellation)?;
-            zip.write_all(&data).map_err(zip_io)?;
+        match command {
+            ZipCommand::Blob(path, mut body) => {
+                zip.start_file(path, options).map_err(zip_error)?;
+                while let Some(data) = body.blocking_recv() {
+                    check_cancelled(cancellation)?;
+                    zip.write_all(&data).map_err(zip_io)?;
+                }
+            }
+            ZipCommand::Chat(path, header) => {
+                zip.start_file(path, options).map_err(zip_error)?;
+                write_chat_header(&mut zip, &header, cancellation)?;
+            }
+            ZipCommand::Entry(entry) => {
+                write_chat_entry(&mut zip, entry, cancellation)?;
+            }
         }
     }
     check_cancelled(cancellation)?;
@@ -410,23 +474,6 @@ impl Seek for LimitedFile {
         let position = self.file.seek(pos)?;
         self.position = position;
         Ok(position)
-    }
-}
-
-fn json(value: &impl Serialize) -> Result<Vec<u8>, PortError> {
-    serde_json::to_vec(value)
-        .map_err(|e| codec::internal_not_committed("export_chat_json", e.to_string()))
-}
-
-async fn send(
-    output: &mpsc::Sender<Bytes>,
-    data: Bytes,
-    cancellation: &Cancellation,
-) -> Result<(), PortError> {
-    tokio::select! {
-        biased;
-        () = cancellation.cancelled() => Err(cancelled()),
-        result = output.send(data) => result.map_err(|_| cancelled()),
     }
 }
 

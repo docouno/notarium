@@ -180,6 +180,12 @@ enum HistoryCase {
     WrongAppendKind,
     StaleAppendRevision,
     LostEntryTaint,
+    BodyFormat(&'static str),
+    FolderLifecycle,
+    BinaryTitle,
+    TitleMismatch,
+    RoomEpoch(i64),
+    PrivacyGeneration(i64),
     InvalidToolCall,
     ExcessiveDepth,
     InvalidRevisionTime(&'static str),
@@ -279,6 +285,25 @@ impl HistoryCase {
             }
             LostEntryTaint => assert_eq!(db.execute(
                 "UPDATE chat_entries SET ext_space_tainted=1 WHERE ext_space_tainted=0", [],
+            ).unwrap(), 1),
+            BodyFormat(kind) => assert_eq!(db.execute(
+                "UPDATE chat_entries SET kind=?1,body_format=1", [kind],
+            ).unwrap(), 1),
+            FolderLifecycle => assert!(db.execute(
+                "UPDATE folder_heads SET lifecycle_state='trashed' WHERE is_root=0 AND lifecycle_state='active'", [],
+            ).unwrap() > 0),
+            BinaryTitle => assert_eq!(db.execute(
+                "UPDATE chat_threads SET title=CAST(title AS BLOB)", [],
+            ).unwrap(), 1),
+            TitleMismatch => assert_eq!(db.execute(
+                "UPDATE chat_threads SET title=title||' copy'", [],
+            ).unwrap(), 1),
+            RoomEpoch(epoch) => assert!(db.execute(
+                "UPDATE collab_sessions SET lease_epoch=?1 WHERE room_state='active'", [epoch],
+            ).unwrap() > 0),
+            PrivacyGeneration(generation) => assert_eq!(db.execute(
+                "INSERT OR REPLACE INTO archive_privacy SELECT space_id,?1 FROM spaces ORDER BY space_id LIMIT 1",
+                [generation],
             ).unwrap(), 1),
             InvalidToolCall => db.execute_batch(
                 "UPDATE chat_entries SET kind='tool',tool_call_id=''",
@@ -448,6 +473,36 @@ impl HistoryCase {
             LostEntryTaint => {
                 return set_column(spool, "chat_entries", "ext_space_tainted", Int(1));
             }
+            BodyFormat(kind) => {
+                set_column(spool, "chat_entries", "kind", Text(kind.into()));
+                return set_column(spool, "chat_entries", "body_format", Int(1));
+            }
+            FolderLifecycle => {
+                return change_table(spool, "folder_heads", |rows| {
+                    let child = rows.iter_mut().find(|r| matches!(r[3], Int(0))).unwrap();
+                    assert!(matches!(&child[13], Text(state) if state=="active"));
+                    child[13] = Text("trashed".into());
+                });
+            }
+            BinaryTitle => unreachable!("PostgreSQL requires a text title"),
+            TitleMismatch => {
+                return change_table(spool, "chat_threads", |rows| {
+                    let Text(title) = &mut rows[0][6] else {
+                        panic!("expected chat title")
+                    };
+                    title.push_str(" copy");
+                });
+            }
+            PrivacyGeneration(generation) => {
+                let space = table_rows(spool, "spaces")[0][0].clone();
+                return change_table(spool, "archive_privacy", |rows| {
+                    if let Some(first) = rows.first_mut() {
+                        first[1] = Int(generation);
+                    } else {
+                        rows.push(vec![space, Int(generation)]);
+                    }
+                });
+            }
             InvalidToolCall => {
                 return change_table(spool, "chat_entries", |rows| {
                     rows[0][5] = Text("tool".into());
@@ -533,6 +588,11 @@ impl HistoryCase {
         }
         let stale = self == StaleCarrier;
         let fenced = matches!(self, StaleCarrier | Fenced | FencedWithOwner);
+        let (epoch, state) = match self {
+            RoomEpoch(epoch) => (epoch, "active"),
+            _ if fenced => (2, "fenced"),
+            _ => (1, "closed"),
+        };
         if self != MissingRoom {
             let snapshot = if self == WrongDigest {
                 &[0, 0][..]
@@ -544,7 +604,7 @@ impl HistoryCase {
                 rows.push(vec![
                     space.clone(),
                     note.clone(),
-                    Int(if fenced { 2 } else { 1 }),
+                    Int(epoch),
                     Int(1),
                     if stale {
                         claim[3].clone()
@@ -552,8 +612,8 @@ impl HistoryCase {
                         head[8].clone()
                     },
                     digest,
-                    Text(if fenced { "fenced" } else { "closed" }.into()),
-                    if self == FencedWithOwner {
+                    Text(state.into()),
+                    if self == FencedWithOwner || state == "active" {
                         Text("checkpoint-owner".into())
                     } else {
                         Null
@@ -617,6 +677,8 @@ pub(super) async fn check_chats_and_rooms(
         LostTaint,
         ReplacedTaint,
         AddedTaint,
+        RoomEpoch(i64::MAX - 1),
+        PrivacyGeneration(i64::MAX - 1),
         EmptyId("note_heads", "last_actor_id"),
         EmptyId("note_heads", "settlement_successor_id"),
         EmptyId("chat_threads", "active_run_id"),
@@ -646,7 +708,10 @@ pub(super) async fn check_chats_and_rooms(
             options.clone(),
         )
         .await;
-        if matches!(case, SharedSnapshot | Fenced | AddedTaint) {
+        if matches!(
+            case,
+            SharedSnapshot | Fenced | AddedTaint | RoomEpoch(_) | PrivacyGeneration(_)
+        ) {
             checked.unwrap();
         } else {
             let reason = match (target, case) {
@@ -691,13 +756,20 @@ pub(super) async fn check_chats_and_rooms(
         WrongAppendKind,
         StaleAppendRevision,
         LostEntryTaint,
+        BodyFormat("human"),
+        BodyFormat("model"),
+        BinaryTitle,
+        TitleMismatch,
+        RoomEpoch(i64::MAX),
+        PrivacyGeneration(i64::MAX),
         EmptyId("chat_entries", "revision_id"),
         EmptyId("chat_entries", "author_id"),
         EmptyId("chat_entries", "agent_run_id"),
         InvalidToolCall,
         ExcessiveDepth,
     ] {
-        if case == ExcessiveDepth && matches!(target, RestoreTarget::Cloud(_)) {
+        if matches!(case, ExcessiveDepth | BinaryTitle) && matches!(target, RestoreTarget::Cloud(_))
+        {
             continue;
         }
         let forged = case.archive(&inline, scratch, target, carrier);
@@ -759,6 +831,10 @@ async fn assert_uninstalled(target: &RestoreTarget) {
 
 pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: &RestoreTarget) {
     use PostgresSpoolValue::{Bytes, Int, Text};
+
+    // This cut includes the non-root folder created for the skill carriers.
+    let case = HistoryCase::FolderLifecycle;
+    reject_archive(target, case.archive(path, scratch, target, &[]), case).await;
 
     // The writer's purged skill has no carrier. Its head still needs a revision ID.
     let archive = match target {

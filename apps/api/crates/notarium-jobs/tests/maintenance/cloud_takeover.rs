@@ -231,6 +231,15 @@ fn deadline_zip(count: u8) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_deadline_resumes_after_the_last_durable_writer_group() {
+    check_local_writer_retry(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_reclaim_halves_the_group_after_a_lost_commit_reply() {
+    check_local_writer_retry(true).await;
+}
+
+async fn check_local_writer_retry(lose_reply: bool) {
     let scratch = Scratch::new();
     let root = DataRoot::new(scratch.0.clone());
     fs::create_dir_all(root.root().join("v1")).unwrap();
@@ -241,9 +250,10 @@ async fn local_deadline_resumes_after_the_last_durable_writer_group() {
         [installation.as_str()],
     ).unwrap();
     let mut config = CanonicalConfig::local_default(installation.clone(), root.clone());
-    // Each compressed note fits separately, forcing multiple physical commits
-    // within the worker's four-note group.
-    config.writer.max_staged_bytes = 1024;
+    if !lose_reply {
+        // Force multiple physical commits within the worker's four-note group.
+        config.writer.max_staged_bytes = 1024;
+    }
     let (canonical, runtime) = CanonicalRuntime::open(config).await.unwrap();
     let registry = Registry::default();
     let control = control_service(
@@ -258,29 +268,54 @@ async fn local_deadline_resumes_after_the_last_durable_writer_group() {
     let jobs = Arc::new(
         ArchiveJobs::new(canonical.clone(), control, storage, ImportLimits::default()).unwrap(),
     );
-    let job = enqueue_import(&jobs, &ctx, &deadline_zip(4)).await;
+    let entries = if lose_reply { 8 } else { 4 };
+    let job = enqueue_import(&jobs, &ctx, &deadline_zip(entries)).await;
     let observer = rusqlite::Connection::open(root.canonical()).unwrap();
     let gate = Arc::new(ArchiveAckGate::new(1));
-    *canonical.writer_faults().unwrap().archive_ack.lock().await = Some(gate.clone());
+    let faults = canonical.writer_faults().unwrap();
+    *faults.archive_ack.lock().await = Some(gate.clone());
     let stop = Cancellation::default();
-    let running = tokio::spawn(
-        jobs.runner(JobWorkerConfig {
-            exports: 0,
-            ..Default::default()
-        })
-        .unwrap()
-        .run(stop.clone()),
-    );
+    let mut worker = JobWorkerConfig {
+        exports: 0,
+        ..Default::default()
+    };
+    if lose_reply {
+        worker.lease = Duration::from_secs(2);
+        worker.heartbeat = Duration::from_millis(500);
+    }
+    let running = tokio::spawn(jobs.runner(worker).unwrap().run(stop.clone()));
     let first = tokio::time::timeout(Duration::from_secs(10), gate.wait_until_durable()).await;
-    let prefix = observer.query_row(
-        "SELECT completed_units FROM content_jobs WHERE job_id=?1",
-        [job.id.as_str()],
-        |row| row.get::<_, i64>(0),
-    );
-    // Allow the next item's check, then fail its pre-commit check. The failed
-    // call returns no outcomes, including the first committed item's ordinal.
-    registry.deadline_on_check.store(2, Ordering::Release);
-    gate.resume();
+    let progress = || {
+        observer.query_row(
+            "SELECT completed_units FROM content_jobs WHERE job_id=?1",
+            [job.id.as_str()],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    let prefix = progress();
+    if lose_reply {
+        let next = Arc::new(ArchiveAckGate::new(1));
+        *faults.archive_ack.lock().await = Some(next.clone());
+        faults
+            .drop_commit_response_once
+            .store(true, Ordering::SeqCst);
+        gate.resume();
+        let resumed =
+            tokio::time::timeout(Duration::from_secs(10), next.wait_until_durable()).await;
+        let after = progress();
+        next.resume();
+        resumed.expect("another claim must resume the pinned plan");
+        assert_eq!(
+            after.unwrap(),
+            6,
+            "the new claim must commit only two notes"
+        );
+    } else {
+        // Allow the next item's check, then fail its pre-commit check. The failed
+        // call returns no outcomes, including the first committed item's ordinal.
+        registry.deadline_on_check.store(2, Ordering::Release);
+        gate.resume();
+    }
     let done = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let current = canonical
@@ -297,11 +332,17 @@ async fn local_deadline_resumes_after_the_last_durable_writer_group() {
     stop.cancel();
     running.await.unwrap().unwrap();
     first.expect("the first physical group must commit");
-    assert_eq!(prefix.unwrap(), 1);
+    assert_eq!(prefix.unwrap(), if lose_reply { 4 } else { 1 });
     assert_eq!(registry.deadline_on_check.load(Ordering::Acquire), 0);
-    let done = done.expect("the same worker must finish the pinned plan");
-    assert_eq!((done.state, done.completed_units), (JobState::Succeeded, 4));
-    assert_eq!(done.lease.get(), job.lease.get() + 2);
+    let done = done.expect("the worker must finish the pinned plan");
+    assert_eq!(
+        (done.state, done.completed_units),
+        (JobState::Succeeded, u64::from(entries))
+    );
+    assert_eq!(
+        done.lease.get(),
+        job.lease.get() + 2 + u64::from(lose_reply)
+    );
     let notes: i64 = observer
         .query_row(
             "SELECT count(*) FROM note_heads WHERE slug LIKE 'slow-%'",
@@ -309,9 +350,114 @@ async fn local_deadline_resumes_after_the_last_durable_writer_group() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(notes, 4);
+    assert_eq!(notes, i64::from(entries));
     db.close().await;
     runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_reclaims_an_import_after_writer_timeout_and_lost_commit_reply() {
+    // Keep CAS requests at normal speed. The writer delay belongs in SQL.
+    with_slow_cas(http::Method::OPTIONS, check_writer_reclaim).await;
+}
+
+async fn check_writer_reclaim(
+    canonical: &CanonicalStore,
+    jobs: &Arc<ArchiveJobs>,
+    ctx: &SpaceContext,
+    db: &mut PgConnection,
+    _: &SlowCas,
+) {
+    // The seventeenth insert holds the admitted transaction past both the
+    // command deadline and lease expiry. Only the sequence survives rollback.
+    sqlx::raw_sql(
+        "CREATE SEQUENCE public.delayed_groups;
+         CREATE TABLE public.writer_groups (id xid8 PRIMARY KEY, items integer);
+         CREATE FUNCTION public.delay_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+             DECLARE n integer;
+             BEGIN
+                 INSERT INTO public.writer_groups AS g VALUES (pg_current_xact_id(), 1)
+                 ON CONFLICT (id) DO UPDATE SET items=g.items+1 RETURNING items INTO n;
+                 IF n=17 THEN
+                     PERFORM nextval('public.delayed_groups');
+                     PERFORM pg_sleep(5);
+                 END IF;
+                 RETURN NEW;
+             END; $$;
+         CREATE TRIGGER slow_writer BEFORE INSERT ON v1_canonical.note_heads
+             FOR EACH ROW EXECUTE FUNCTION public.delay_writer();",
+    )
+    .execute(&mut *db)
+    .await
+    .unwrap();
+    let job = enqueue_import(jobs, ctx, &deadline_zip(32)).await;
+    let faults = canonical.writer_faults().unwrap();
+    let gate = Arc::new(ArchiveAckGate::new(1));
+    *faults.archive_ack.lock().await = Some(gate.clone());
+    let stop = Cancellation::default();
+    let running = tokio::spawn(
+        jobs.runner(JobWorkerConfig {
+            exports: 0,
+            lease: Duration::from_secs(4),
+            heartbeat: Duration::from_secs(1),
+            ..Default::default()
+        })
+        .unwrap()
+        .run(stop.clone()),
+    );
+    let space = &ctx.scope().space_id;
+    let ids = async |db: &mut PgConnection| -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT note_id FROM v1_canonical.note_heads
+             WHERE space_id=$1 AND slug LIKE 'slow-%' ORDER BY created_seq",
+        )
+        .bind(space.as_str())
+        .fetch_all(db)
+        .await
+        .unwrap()
+    };
+    let committed = tokio::time::timeout(Duration::from_secs(20), gate.wait_until_durable()).await;
+    let prefix = ids(db).await;
+    // Lose the reply to a successful smaller transaction too. The next
+    // claimant must retain its IDs and start at the following ordinal.
+    faults
+        .drop_commit_response_once
+        .store(true, Ordering::SeqCst);
+    gate.resume();
+    let done = tokio::time::timeout(
+        Duration::from_secs(15),
+        wait_for(db, space, &job.id, 32, true),
+    )
+    .await;
+    stop.cancel();
+    running.await.unwrap().unwrap();
+    committed.expect("a smaller group must commit after rollback");
+    assert_eq!(prefix.len(), 16);
+    assert_eq!(done.unwrap(), ("succeeded".into(), 32));
+    let counts: (i32, i64, Vec<i32>) = sqlx::query_as(
+        "SELECT attempts,
+                (SELECT last_value FROM public.delayed_groups WHERE is_called),
+                ARRAY(SELECT items FROM public.writer_groups ORDER BY id)
+         FROM v1_canonical.content_jobs WHERE space_id=$1 AND job_id=$2",
+    )
+    .bind(space.as_str())
+    .bind(job.id.as_str())
+    .fetch_one(&mut *db)
+    .await
+    .unwrap();
+    assert_eq!(counts, (3, 1, vec![16, 8, 8]));
+    let all = ids(db).await;
+    assert_eq!(all.len(), 32);
+    assert_eq!(&all[..16], prefix.as_slice());
+    let changes: Vec<String> = sqlx::query_scalar(
+        "SELECT entity_id FROM v1_canonical.change_log
+         WHERE space_id=$1 AND entity_type='note' ORDER BY space_seq",
+    )
+    .bind(space.as_str())
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(changes, all);
 }
 
 async fn check_slow_staging(jobs: &Arc<ArchiveJobs>, ctx: &SpaceContext, db: &mut PgConnection) {

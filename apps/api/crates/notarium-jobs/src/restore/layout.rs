@@ -9,7 +9,7 @@ use notarium_core::{
 };
 use rusqlite::Connection;
 
-use super::pending_file_len;
+use super::{RESTORED_PUBLICATION, pending_file_len};
 use crate::{
     backup_format::{invalid, io_error},
     import::check_cancelled,
@@ -74,12 +74,7 @@ pub(super) fn check_blobs(
     pending_file_len(&blobs, ".pairing.json")?;
     require_entries(&blobs.open_dir_nofollow(".staging").map_err(io_error)?, 0)?;
     let mut membership = fresh
-        .map(|db| {
-            db.prepare(
-                "SELECT 1 FROM blob_publications
-             WHERE space_id=?1 AND publication_id=?2 AND compressed_size=?3 AND state='active'",
-            )
-        })
+        .map(|db| db.prepare(&format!("{RESTORED_PUBLICATION} AND p.publication_id=?3")))
         .transpose()
         .map_err(sql_error)?;
     for entry in blobs.entries().map_err(io_error)? {
@@ -106,7 +101,7 @@ pub(super) fn check_blobs(
                     return Err(unexpected());
                 }
                 if let Some(query) = &mut membership
-                    && !query.exists((space_id, id, bytes)).map_err(sql_error)?
+                    && !query.exists((space_id, bytes, id)).map_err(sql_error)?
                 {
                     return Err(unexpected());
                 }
