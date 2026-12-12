@@ -368,10 +368,39 @@ before testing. All times below are in milliseconds.
 | High | <6 | <25 | <10 | <35 |
 | Medium | <13 | <19 | <24 | <50 |
 
-Three consecutive series passed on each isolated reference using ext4,
-8 vCPUs and 16 GiB RAM. Both databases ran on each reference.
-Each cell reports median / p95 / max. The first call of each series warmed
-the fixture and is excluded. Rows are in run order within each reference.
+The isolated references each use ext4, 8 vCPUs and 16 GiB RAM. Both databases
+ran on each reference. These measurements cover the `apps/api` tree
+`897acf5b446fb388ff94a0e4701ae1368bb6553e`. Each cell reports median / p95 / max.
+The first call of each series warmed the fixture and is excluded. Rows are in
+run order within each reference.
+
+| Reference | Series | SQLite | PostgreSQL | Result |
+| --- | ---: | ---: | ---: | --- |
+| High | 1 | 4.2055 / 4.714 / 4.716 | 6.3525 / 7.206 / 7.966 | Pass |
+| High | 2 | 4.2725 / 10.746 / 11.495 | 6.4 / 12.719 / 12.776 | SQLite p95 exceeded, PostgreSQL p95 exceeded |
+| High | 3 | 4.225 / 5.398 / 11.169 | 6.392 / 11.221 / 13.469 | PostgreSQL p95 exceeded |
+| High | 4 | 4.158 / 5.031 / 5.355 | 6.4565 / 7.238 / 7.343 | Pass |
+| High | 5 | 4.1955 / 5.553 / 5.756 | 6.2895 / 6.837 / 8.342 | Pass |
+| High | 6 | 4.1035 / 4.618 / 4.821 | 6.3165 / 6.942 / 7.114 | Pass |
+| Medium | 1 | 9.3275 / 11.651 / 12.722 | 14.7755 / 20.154 / 26.218 | Pass |
+| Medium | 2 | 9.104 / 10.59 / 98.789 | 14.9595 / 27.374 / 85.101 | SQLite max exceeded, PostgreSQL p95 exceeded, PostgreSQL max exceeded |
+| Medium | 3 | 9.362 / 10.776 / 12.977 | 13.983 / 15.869 / 18.53 | Pass |
+| Medium | 4 | 9.576 / 11.713 / 11.818 | 14.8095 / 21.609 / 23.019 | Pass |
+| Medium | 5 | 10.0895 / 12.529 / 13.673 | 15.4455 / 23.615 / 38.336 | Pass |
+| Medium | 6 | 9.2675 / 11.237 / 11.318 | 14.6705 / 17.727 / 20.41 | Pass |
+
+The first attempt had misses on both references. On High, a cluster
+of slow calls spanned series 2 and 3 and coincided with increased I/O pressure.
+On Medium, the largest outliers occurred on separate calls in series 2.
+These observations do not establish a cause. All calls restored the nine
+digests and replayed the receipt. A full repeat on the same build and hosts
+(series 4–6) passed every limit. The earlier misses remain relevant when
+assessing tail latency.
+
+<details>
+<summary>Earlier measurements before the batch and Markdown fixes</summary>
+
+On the earlier build, all six isolated series passed.
 
 | Reference | Series | SQLite | PostgreSQL | Result |
 | --- | ---: | ---: | ---: | --- |
@@ -389,8 +418,7 @@ exceeded p95. All calls restored the nine digests and replayed the receipt.
 The cause of the outliers remains undetermined. Keep failed observations
 when repeating a measurement on a quiet reference system.
 
-<details>
-<summary>Additional Medium runs before the isolated measurement</summary>
+Additional runs in the development environment
 
 | Reference | Series | SQLite | PostgreSQL | Result |
 | --- | ---: | ---: | ---: | --- |
