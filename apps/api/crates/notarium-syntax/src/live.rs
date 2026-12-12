@@ -159,6 +159,17 @@ pub fn raw_header_plan_between(
     raw_header_plan(old_prefix, new_prefix, class, identity).map(Some)
 }
 
+/// Upper bound for an unchanged or field-edited header and a staged body.
+/// Retain the original framing (including opaque headers and fence padding)
+/// and allow for a full YAML mapping, two new fences and a body separator.
+pub fn max_projected_bytes(base: &Carrier, body_bytes: usize) -> usize {
+    base.body
+        .start()
+        .saturating_add(crate::yaml::MAX_YAML_BYTES)
+        .saturating_add("---\r\n---\r\n\r\n".len())
+        .saturating_add(body_bytes)
+}
+
 /// Combines the header framing from `header_source` with `body`, guaranteeing
 /// `Carrier::scan(result)?.body.slice(&result)? == body`.
 pub fn project_body(header_source: &str, body: &str) -> DomainResult<String> {

@@ -2095,6 +2095,68 @@ async fn revoke_recovers_unsettled_room_and_invalid_shutdown_budget_keeps_hub_op
 }
 
 #[tokio::test]
+async fn live_commands_commit_the_exact_planned_header() {
+    let (_root, store, runtime, hub, owner) =
+        open_sqlite_env("live-planned-edits", fast_config()).await;
+
+    // The title shrinks more than the new status grows. Only status is
+    // mirrored in the shared map, so that map alone is not the final header.
+    let yaml = format!(
+        "title: {}\n#{}\n",
+        "a".repeat(100),
+        "b".repeat(1_048_576 - 110)
+    );
+    assert_eq!(yaml.len(), 1_048_576);
+    let source = format!("---\n{yaml}---\nBody");
+    let note = create_note(&store, &owner, 151, &source, None).await;
+    let (_client, _) = synced_client(&hub, &owner, &note.note, 951).await;
+    let change = edit(
+        &owner,
+        &note.note,
+        &source,
+        CarrierEditOrigin::Header,
+        4,
+        4 + 108,
+        "title: x\nstatus: done\n",
+    );
+    store.edit_note(owner.clone(), change).await.unwrap();
+    let expected = format!("---\ntitle: x\nstatus: done\n{}", &source[4 + 108..]);
+    assert!(note_head(&store, &owner, &note.note).await.1 == expected);
+
+    hub.shutdown(&budget()).await.unwrap();
+    drop((_client, hub));
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_commands_preserve_unedited_view_blocks() {
+    let (_root, store, runtime, hub, owner) =
+        open_sqlite_env("live-planned-body", fast_config()).await;
+    // A prepared edit must not assign an ID to an untouched view block.
+    let source = "Intro\n\n```nota\ntype: table\n```\n";
+    let view = create_note(&store, &owner, 152, source, None).await;
+    let (_view_client, _) = synced_client(&hub, &owner, &view.note, 952).await;
+    let append = edit(
+        &owner,
+        &view.note,
+        source,
+        CarrierEditOrigin::Body,
+        source.len(),
+        source.len(),
+        "Tail",
+    );
+    store.edit_note(owner.clone(), append).await.unwrap();
+    assert_eq!(
+        note_head(&store, &owner, &view.note).await.1,
+        format!("{source}Tail")
+    );
+
+    hub.shutdown(&budget()).await.unwrap();
+    drop((_view_client, hub));
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn header_edge_cases_and_fenced_or_pinned_title_renames() {
     let mut cfg = fast_config();
     cfg.idle_checkpoint = Duration::from_secs(60);

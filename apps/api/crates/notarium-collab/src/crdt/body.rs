@@ -258,6 +258,9 @@ pub(super) struct BodyIndex {
     head: Option<ID>,
     tail: Option<ID>,
     pub(super) len: u32,
+    // Exact after rebuild. Each locally deleted UTF-16 unit frees at least
+    // one byte, so deletions can only make this bound more conservative.
+    pub(super) max_utf8_bytes: usize,
     fences: usize,
     deleted_anchors: HashMap<ID, Gap>,
     deleted_order: VecDeque<ID>,
@@ -270,6 +273,7 @@ pub(super) struct LocalEdit {
 }
 
 pub(super) struct Insertion {
+    bytes: usize,
     pub(super) id: ID,
     pub(super) units: NibbleBuf,
     left: Option<ID>,
@@ -298,6 +302,7 @@ impl BodyIndex {
             plain_lines(body)?
         };
         let mut result = Self {
+            max_utf8_bytes: body.len(),
             fences,
             ..Self::default()
         };
@@ -414,6 +419,7 @@ impl BodyIndex {
         guard_work!(utf16_writes += units.len() as usize);
         Some(LocalEdit {
             insert: Some(Insertion {
+                bytes: text.len(),
                 id: block.id,
                 left,
                 right,
@@ -485,12 +491,14 @@ impl BodyIndex {
             }
             self.join(left, right);
             self.len -= len;
+            self.max_utf8_bytes -= len as usize;
             self.remember_deleted_anchor(
                 ID::new(first.client, first.clock + len - 1),
                 (left, right),
             );
         }
         if let Some(Insertion {
+            bytes,
             id,
             left,
             right,
@@ -501,6 +509,7 @@ impl BodyIndex {
             let inserted = units.len();
             self.insert_gap(id, left, right, &units, plain);
             self.len += inserted;
+            self.max_utf8_bytes = self.max_utf8_bytes.saturating_add(bytes);
         }
     }
 

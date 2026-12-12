@@ -741,6 +741,54 @@ mod tests {
     }
 
     #[test]
+    fn view_patch_limits_the_combined_yaml_in_block_and_flow_mappings() {
+        use super::{DocClass, NoteId, ViewBlockPatch, ViewRef, patch, patch_view_block};
+        use crate::yaml::MAX_YAML_BYTES;
+        use notarium_core::{DomainError, error::ValidationReason};
+
+        let view = ViewRef {
+            note: NoteId::from_bytes([6; 16]),
+            key: ViewKey::from_bytes([7; 16]),
+        };
+        let schema = std::collections::BTreeMap::new();
+        let id = &view.key;
+        for mapping in [
+            format!("id: {id}\ntype: 'list'\noptions:\n  label: 'abcdefghijklmnop'\n"),
+            format!("{{id: {id}, type: 'list', options: {{label: 'abcdefghijklmnop'}}}}\n"),
+        ] {
+            let padding = "a".repeat(MAX_YAML_BYTES - mapping.len() - 2);
+            let source = format!("```nota\n#{padding}\n{mapping}```\n");
+            let apply = |edits: &ViewBlockPatch| {
+                let plan = patch_view_block(&source, DocClass::UserDoc, &view, edits, &schema)?;
+                patch::apply(&source, &plan)
+            };
+
+            // The mapping starts at exactly 1 MiB. Shortening the nested
+            // label frees 15 bytes for a longer type and a new root key.
+            let mut edits = ViewBlockPatch {
+                common: vec![set("type", "table")],
+                options: vec![set("label", "x")],
+                ..Default::default()
+            };
+            let expected = source
+                .replace("'list'", "'table'")
+                .replace("'abcdefghijklmnop'", "'x'");
+            assert_eq!(apply(&edits).unwrap(), expected);
+
+            edits.common.push(set("badge", "x"));
+            let changed = apply(&edits).unwrap();
+            assert!(changed.contains("\"badge\": \"x\""));
+            assert!(changed.len() <= source.len());
+
+            edits.options = vec![set("label", "xxx")];
+            assert_eq!(
+                apply(&edits),
+                Err(DomainError::validation(ValidationReason::InvalidYaml))
+            );
+        }
+    }
+
+    #[test]
     fn view_fragments_preserve_quote_prefixes_across_many_edits() {
         use super::{DocClass, NoteId, ViewBlockPatch, ViewRef, patch, patch_view_block};
 

@@ -32,6 +32,56 @@ fn edit(replica: &Replica, run: impl FnOnce(&mut TransactionMut<'_>)) -> Vec<u8>
 }
 
 #[test]
+fn peer_admission_bounds_the_complete_staged_document_before_ack() {
+    let (state, body) = carrier("a");
+    let mut twin = TwinDoc::seed(&body).unwrap();
+    let peer = author(&twin);
+    let insert = edit(&peer, |txn| peer.body.push(txn, "🚀"));
+    let (prefix, path) = twin
+        .stage_peer_bounded(&insert, &state, &note(), false, 5)
+        .unwrap();
+    assert_eq!(path, GuardPath::Ordinary);
+    let too_much = edit(&peer, |txn| peer.body.push(txn, "x"));
+    assert_eq!(
+        twin.stage_peer_bounded(&too_much, &state, &note(), false, 5)
+            .unwrap_err(),
+        Reject::InvalidBodyContent
+    );
+    twin.reset_staging(&[&prefix.bytes]).unwrap();
+    assert_eq!(twin.staging_body(), "a🚀");
+    twin.publish(&prefix.bytes).unwrap();
+    assert_eq!(twin.live_body(), "a🚀");
+
+    let peer = author(&twin);
+    let field = edit(&peer, |txn| {
+        peer.fields.insert(txn, "status", "done");
+    });
+    assert_eq!(
+        twin.stage_peer_bounded(&field, &state, &note(), false, 5)
+            .unwrap_err(),
+        Reject::InvalidBodyContent
+    );
+    twin.reset_staging::<&[u8]>(&[]).unwrap();
+    assert!(twin.staging_overrides().unwrap().is_empty());
+
+    // The authored bytes fit exactly, but the generated view ID must fit too.
+    let peer = author(&twin);
+    let block = "\n\n```nota\ntype: table\n```\n";
+    let view = edit(&peer, |txn| peer.body.push(txn, block));
+    assert_eq!(
+        twin.stage_peer_bounded(&view, &state, &note(), false, 5 + block.len())
+            .unwrap_err(),
+        Reject::InvalidBodyContent
+    );
+    twin.reset_staging::<&[u8]>(&[]).unwrap();
+    let (_, path) = twin
+        .stage_peer_bounded(&view, &state, &note(), false, 128)
+        .unwrap();
+    assert_eq!(path, GuardPath::Structural);
+    assert!(twin.staging_body().contains("id"));
+}
+
+#[test]
 fn ordinary_unicode_uses_local_proof_and_matches_structural_oracle() {
     let source = "Обычная проза 🚀 здесь";
     let (carrier, _) = carrier(source);
@@ -464,9 +514,7 @@ fn frontmatter_only_edit_and_command_skip_body_index_rebuild() {
         "count".into(),
         AppliedFmEntry::Set(notarium_core::value::YamlValue::Number(42_i64.into())),
     )]);
-    let (cmd_bytes, _, _) = twin
-        .stage_command(None, &int_delta, &carrier, &note())
-        .unwrap();
+    let (cmd_bytes, _, _) = twin.stage_command(None, &int_delta, &carrier).unwrap();
     assert_eq!(cmd_bytes, EMPTY_UPDATE);
 }
 

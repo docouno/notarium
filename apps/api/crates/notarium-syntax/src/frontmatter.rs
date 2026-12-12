@@ -563,28 +563,32 @@ pub(crate) fn edit_mapping(
     edits: &[FieldEdit],
     eol: &str,
 ) -> DomainResult<Vec<(ByteSpan, String)>> {
-    let parsed = yaml::parse(source)?;
-    let is_null_root = matches!(parsed, YamlValue::Null);
-    let mut desired = match parsed {
-        YamlValue::Mapping(fields) => fields,
-        YamlValue::Null => BTreeMap::new(),
-        _ => return Err(failure(ValidationReason::FmNotWritable)),
-    };
-    let concrete = cst(source)?;
-    if is_null_root && concrete.has_tokens {
-        return Err(failure(ValidationReason::FmNotWritable));
-    }
-    let keys: BTreeSet<_> = concrete.entries.iter().map(|e| e.key.clone()).collect();
-    if keys.len() != concrete.entries.len() || keys != desired.keys().cloned().collect() {
-        return Err(failure(ValidationReason::FmNotWritable));
-    }
+    edit_nested_mapping(source, edits, &[], eol)
+}
+
+fn mapping_size(source: &str, splices: &[(ByteSpan, String)]) -> usize {
+    let removed = splices.iter().map(|(span, _)| span.len()).sum::<usize>();
+    let added = splices.iter().map(|(_, text)| text.len()).sum::<usize>();
+    source.len().saturating_sub(removed).saturating_add(added)
+}
+
+// Keep all edits in original coordinates. Account for shorter nested values
+// when checking the size of root edits, before expanding any indentation.
+fn finish_mapping(
+    source: &str,
+    concrete: &MappingCst,
+    mut desired: BTreeMap<String, YamlValue>,
+    edits: &[FieldEdit],
+    eol: &str,
+    mut result: Vec<(ByteSpan, String)>,
+    block_insertions: Vec<String>,
+) -> DomainResult<Vec<(ByteSpan, String)>> {
     let mut seen = BTreeSet::new();
     let entries: BTreeMap<_, _> = concrete
         .entries
         .iter()
         .map(|entry| (entry.key.as_str(), entry))
         .collect();
-    let mut result = Vec::new();
     let mut removed = BTreeSet::new();
     let mut insertions = Vec::new();
     for edit in edits {
@@ -649,6 +653,7 @@ pub(crate) fn edit_mapping(
             }
         }
     }
+    insertions.extend(block_insertions);
     if let Some(close) = concrete.flow_close {
         let remaining: Vec<_> = concrete
             .entries
@@ -687,18 +692,12 @@ pub(crate) fn edit_mapping(
             } else {
                 ", "
             };
-            let removed_bytes: usize = result.iter().map(|(s, _)| s.len()).sum();
-            let added_bytes: usize = result.iter().map(|(_, t)| t.len()).sum();
             let inserted_bytes: usize = sep
                 .len()
                 .saturating_add(insertions.iter().map(String::len).sum::<usize>())
                 .saturating_add(insertions.len().saturating_sub(1).saturating_mul(2));
-            let projected = source
-                .len()
-                .saturating_sub(removed_bytes)
-                .saturating_add(added_bytes)
-                .saturating_add(inserted_bytes);
-            if projected > yaml::MAX_YAML_BYTES {
+            let base_size = mapping_size(source, &result);
+            if base_size.saturating_add(inserted_bytes) > yaml::MAX_YAML_BYTES {
                 return Err(DomainError::validation(ValidationReason::InvalidYaml));
             }
             result.push((
@@ -708,20 +707,14 @@ pub(crate) fn edit_mapping(
         }
     } else if !insertions.is_empty() {
         let needs_leading_eol = !source.is_empty() && !source.ends_with(['\r', '\n']);
-        let removed_bytes: usize = result.iter().map(|(s, _)| s.len()).sum();
-        let added_bytes: usize = result.iter().map(|(_, t)| t.len()).sum();
+        let base_size = mapping_size(source, &result);
         let mut insert_bytes = if needs_leading_eol { eol.len() } else { 0 };
         for insertion in &insertions {
             insert_bytes = insert_bytes
                 .saturating_add(concrete.indent)
                 .saturating_add(insertion.len())
                 .saturating_add(eol.len());
-            let projected = source
-                .len()
-                .saturating_sub(removed_bytes)
-                .saturating_add(added_bytes)
-                .saturating_add(insert_bytes);
-            if projected > yaml::MAX_YAML_BYTES {
+            if base_size.saturating_add(insert_bytes) > yaml::MAX_YAML_BYTES {
                 return Err(DomainError::validation(ValidationReason::InvalidYaml));
             }
         }
@@ -748,14 +741,18 @@ pub(crate) fn edit_mapping(
             && previous.end() == bytes.start()
         {
             *previous = span(previous.start(), bytes.end())?;
-            replacement.push_str(&text);
+            let appended = if replacement.ends_with(['\r', '\n']) {
+                text.strip_prefix(eol).unwrap_or(&text)
+            } else {
+                &text
+            };
+            replacement.push_str(appended);
         } else {
             composed.push((bytes, text));
         }
     }
-    let result = composed;
-    verify_mapping_splices(source, &result, desired)?;
-    Ok(result)
+    verify_mapping_splices(source, &composed, desired)?;
+    Ok(composed)
 }
 
 fn verify_mapping_splices(
@@ -763,6 +760,9 @@ fn verify_mapping_splices(
     splices: &[(ByteSpan, String)],
     desired: BTreeMap<String, YamlValue>,
 ) -> DomainResult<()> {
+    if mapping_size(source, splices) > yaml::MAX_YAML_BYTES {
+        return Err(failure(ValidationReason::InvalidYaml));
+    }
     let test_plan = patch::plan(
         source,
         span(0, source.len())?,
@@ -772,9 +772,6 @@ fn verify_mapping_splices(
             .collect(),
     )?;
     let changed = patch::apply(source, &test_plan)?;
-    if changed.len() > yaml::MAX_YAML_BYTES {
-        return Err(failure(ValidationReason::InvalidYaml));
-    }
     let actual = yaml::parse(&changed).map_err(|_| failure(ValidationReason::FmNotWritable))?;
     let actual = if actual == YamlValue::Null {
         YamlValue::Mapping(BTreeMap::new())
@@ -811,13 +808,7 @@ pub(crate) fn edit_nested_mapping(
     if keys.len() != concrete.entries.len() || keys != desired.keys().cloned().collect() {
         return Err(failure(ValidationReason::FmNotWritable));
     }
-    let entries: BTreeMap<_, _> = concrete
-        .entries
-        .iter()
-        .map(|entry| (entry.key.as_str(), entry))
-        .collect();
-
-    let mut effective_top = top_edits.to_vec();
+    let mut effective_top = std::borrow::Cow::Borrowed(top_edits);
     let mut nested_splices: Vec<(ByteSpan, String)> = Vec::new();
     let mut block_insertions: Vec<String> = Vec::new();
 
@@ -860,7 +851,11 @@ pub(crate) fn edit_nested_mapping(
         // with `FmNotWritable` rather than overwriting its span and wiping comments.
         let had_existing_mapping = matches!(desired.get(*parent_key), Some(YamlValue::Mapping(_)));
         let mut patched_in_place = false;
-        if let Some(entry) = entries.get(*parent_key).copied()
+        let entry = concrete
+            .entries
+            .iter()
+            .find(|entry| entry.key == *parent_key);
+        if let Some(entry) = entry
             && entry.values.len() == 1
             && !entry.values[0].is_empty()
         {
@@ -953,86 +948,21 @@ pub(crate) fn edit_nested_mapping(
             continue;
         }
 
-        effective_top.push(FieldEdit::Set {
+        effective_top.to_mut().push(FieldEdit::Set {
             key: (*parent_key).to_owned(),
             value: YamlValue::Mapping(child_desired),
         });
     }
 
-    // Apply `effective_top` to `desired` so final verification compares the full mapping.
-    for edit in &effective_top {
-        match edit {
-            FieldEdit::Set { key, value } => {
-                value.validate_keys()?;
-                desired.insert(key.clone(), value.clone());
-            }
-            FieldEdit::Unset { key } => {
-                desired.remove(key);
-            }
-        }
-    }
-
-    let top_splices = if effective_top.is_empty() {
-        Vec::new()
-    } else {
-        edit_mapping(source, &effective_top, eol)?
-    };
-
-    // Place in-place nested splices before top-level/new-block EOF insertions so
-    // an insertion at the end of a trailing sub-mapping precedes new top-level keys.
-    let mut combined = nested_splices;
-    combined.extend(top_splices);
-    if !block_insertions.is_empty() {
-        let needs_leading_eol = !source.is_empty() && !source.ends_with(['\r', '\n']);
-        let removed_bytes: usize = combined.iter().map(|(s, _)| s.len()).sum();
-        let added_bytes: usize = combined.iter().map(|(_, t)| t.len()).sum();
-        let mut insert_bytes = if needs_leading_eol { eol.len() } else { 0 };
-        for block in &block_insertions {
-            insert_bytes = insert_bytes
-                .saturating_add(concrete.indent)
-                .saturating_add(block.len())
-                .saturating_add(eol.len());
-            let projected = source
-                .len()
-                .saturating_sub(removed_bytes)
-                .saturating_add(added_bytes)
-                .saturating_add(insert_bytes);
-            if projected > yaml::MAX_YAML_BYTES {
-                return Err(DomainError::validation(ValidationReason::InvalidYaml));
-            }
-        }
-        let indent = " ".repeat(concrete.indent);
-        let mut text = String::with_capacity(insert_bytes);
-        if needs_leading_eol {
-            text.push_str(eol);
-        }
-        for block in block_insertions {
-            text.push_str(&indent);
-            text.push_str(&block);
-            text.push_str(eol);
-        }
-        combined.push((span(source.len(), source.len())?, text));
-    }
-    combined.sort_by_key(|(s, _)| (s.start(), s.end()));
-
-    let mut composed: Vec<(ByteSpan, String)> = Vec::with_capacity(combined.len());
-    for (bytes, text) in combined {
-        if let Some((previous, replacement)) = composed.last_mut()
-            && previous.end() == bytes.start()
-        {
-            *previous = span(previous.start(), bytes.end())?;
-            let appended = if replacement.ends_with(['\r', '\n']) {
-                text.strip_prefix(eol).unwrap_or(&text)
-            } else {
-                &text
-            };
-            replacement.push_str(appended);
-        } else {
-            composed.push((bytes, text));
-        }
-    }
-    verify_mapping_splices(source, &composed, desired)?;
-    Ok(composed)
+    finish_mapping(
+        source,
+        &concrete,
+        desired,
+        &effective_top,
+        eol,
+        nested_splices,
+        block_insertions,
+    )
 }
 
 pub fn patch_frontmatter(

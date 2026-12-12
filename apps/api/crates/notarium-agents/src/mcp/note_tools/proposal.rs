@@ -806,74 +806,63 @@ fn unified_preview_from_plan(
                     break 'hunks;
                 }
             }
-            for &edit_idx in &hunk.edits {
-                let edit = &mapped[edit_idx];
-                let repl = active_edits[edit.replacement].2;
+            // Combine overlapping context windows. Each side must include all edits
+            // in the window, or a neighbor's deleted text can appear as an addition.
+            let mut snippet = String::new();
+            for group in hunk.edits.chunk_by(|&left, &right| {
+                mapped[right].start - mapped[left].end <= 2 * INLINE_WINDOW_BYTES
+            }) {
+                let first = &mapped[group[0]];
+                let last = &mapped[group[group.len() - 1]];
                 let win_start =
-                    ceil_char_boundary(before, edit.start.saturating_sub(INLINE_WINDOW_BYTES))
+                    ceil_char_boundary(before, first.start.saturating_sub(INLINE_WINDOW_BYTES))
                         .max(region_start);
                 let win_end = floor_char_boundary(
                     before,
-                    edit.end.saturating_add(INLINE_WINDOW_BYTES).min(region_end),
+                    last.end.saturating_add(INLINE_WINDOW_BYTES).min(region_end),
                 );
-                let pre = &before[win_start..edit.start];
-                let old_mid = &before[edit.start..edit.end];
-                let post = &before[edit.end..win_end];
-                let pre_elided = win_start > region_start;
-                let post_elided = win_end < region_end;
-                let old_cap = floor_char_boundary(old_mid, 4096);
-                let new_cap = floor_char_boundary(repl, 4096);
-                let mut old_snippet = String::new();
-                if pre_elided {
-                    old_snippet.push_str("...");
-                }
-                old_snippet.push_str(pre);
-                old_snippet.push_str(&old_mid[..old_cap]);
-                if old_cap < old_mid.len() {
-                    old_snippet.push_str("...");
-                }
-                old_snippet.push_str(post);
-                if post_elided {
-                    old_snippet.push_str("...");
-                }
-                if !old_snippet.is_empty() {
-                    if !notarium_syntax::lines::ends_with_eol(&old_snippet) {
-                        old_snippet.push('\n');
+                for marker in ['-', '+'] {
+                    snippet.clear();
+                    if win_start > region_start {
+                        snippet.push_str("...");
                     }
-                    for (ls, le) in notarium_syntax::lines::with_endings_spans(&old_snippet) {
-                        if !push_diff_line(
-                            &mut output,
-                            '-',
-                            &old_snippet[ls..le],
-                            None,
-                            &mut truncated,
-                        ) {
-                            break 'hunks;
+                    let mut cursor = win_start;
+                    for &edit_idx in group {
+                        // A chain of nearby edits can span the whole document.
+                        if snippet.len() >= LARGE_REGION_THRESHOLD {
+                            snippet.push_str("...");
+                            break;
                         }
+                        let edit = &mapped[edit_idx];
+                        snippet.push_str(&before[cursor..edit.start]);
+                        let text = if marker == '-' {
+                            &before[edit.start..edit.end]
+                        } else {
+                            active_edits[edit.replacement].2
+                        };
+                        let room = LARGE_REGION_THRESHOLD.saturating_sub(snippet.len());
+                        let end = floor_char_boundary(text, room.min(4096));
+                        snippet.push_str(&text[..end]);
+                        if end < text.len() {
+                            snippet.push_str("...");
+                        }
+                        cursor = edit.end;
                     }
-                }
-                let mut new_snippet = String::new();
-                if pre_elided {
-                    new_snippet.push_str("...");
-                }
-                new_snippet.push_str(pre);
-                new_snippet.push_str(&repl[..new_cap]);
-                if new_cap < repl.len() {
-                    new_snippet.push_str("...");
-                }
-                new_snippet.push_str(post);
-                if post_elided {
-                    new_snippet.push_str("...");
-                }
-                if !new_snippet.is_empty() {
-                    if !notarium_syntax::lines::ends_with_eol(&new_snippet) {
-                        new_snippet.push('\n');
+                    snippet.push_str(&before[last.end..win_end]);
+                    if win_end < region_end {
+                        snippet.push_str("...");
                     }
-                    for (ls, le) in notarium_syntax::lines::with_endings_spans(&new_snippet) {
+                    if snippet.is_empty() {
+                        continue;
+                    }
+                    if !notarium_syntax::lines::ends_with_eol(&snippet) {
+                        snippet.push('\n');
+                    }
+                    for (ls, le) in notarium_syntax::lines::with_endings_spans(&snippet) {
                         if !push_diff_line(
                             &mut output,
-                            '+',
-                            &new_snippet[ls..le],
+                            marker,
+                            &snippet[ls..le],
                             None,
                             &mut truncated,
                         ) {
@@ -902,6 +891,84 @@ fn unified_preview_from_plan(
         diff: output,
         truncated,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn preview_large_body_replacement_with_new_frontmatter_matches_the_plan() {
+    use notarium_core::ids::{HistoryIncarnation, SpaceId};
+
+    let route = NoteRoute {
+        scope: HistoryScope {
+            space_id: SpaceId::from_bytes([1; 16]),
+            incarnation: HistoryIncarnation::from_bytes([2; 16]),
+        },
+        note: NoteId::from_bytes([3; 16]),
+        revision: RevisionId::from_bytes([4; 16]),
+    };
+    let before = format!("OLD\n{}", "x".repeat(9000));
+    let input: EditInput = decode(json!({
+        "ref": route.note, "fields": { "status": "done" },
+        "operation": "replace", "content": "short",
+    }))
+    .unwrap();
+    input.validate().unwrap();
+    let plan = input
+        .plan(&before, DocClass::UserDoc, &route, &BTreeMap::new())
+        .unwrap();
+    let after = notarium_syntax::patch::apply(&before, &plan).unwrap();
+    let preview = unified_preview_from_plan(&before, &plan).unwrap();
+    assert!(preview.truncated);
+    assert!(preview.diff.contains("\n-OLD\n"));
+    let added = preview
+        .diff
+        .lines()
+        .skip(2)
+        .filter_map(|line| line.strip_prefix('+'));
+    assert!(added.eq(after.lines()), "{}", preview.diff);
+}
+
+#[cfg(test)]
+#[test]
+fn preview_large_windows_compose_nearby_edits_and_keep_utf8_context() {
+    use notarium_core::{patch::CarrierEditOrigin, span::ByteSpan};
+
+    let before = format!("OLD_A🎯OLD_B{}OLD_COLD_D\r\n", "界".repeat(3000));
+    let edits = [
+        ("OLD_A", "first"),
+        ("OLD_B", "second"),
+        ("OLD_C", "third"),
+        ("OLD_D", ""),
+    ]
+    .into_iter()
+    .map(|(old, new)| {
+        let start = before.find(old).unwrap();
+        (
+            CarrierEditOrigin::Body,
+            ByteSpan::new(start, start + old.len()).unwrap(),
+            new.to_owned(),
+        )
+    })
+    .collect();
+    let body = ByteSpan::new(0, before.len()).unwrap();
+    let plan = notarium_syntax::patch::plan(&before, body, edits).unwrap();
+    let preview = unified_preview_from_plan(&before, &plan).unwrap();
+    assert!(preview.truncated);
+    assert!(preview.diff.len() <= 20 * 1024);
+    let added = preview
+        .diff
+        .lines()
+        .skip(2)
+        .filter_map(|line| line.strip_prefix('+'));
+    // Each 128-byte window fits 42 whole three-byte scalars.
+    let context = "界".repeat(42);
+    let first = format!("first🎯second{context}...");
+    let second = format!("...{context}third");
+    assert!(
+        added.eq([first.as_str(), second.as_str()]),
+        "{}",
+        preview.diff
+    );
 }
 
 #[cfg(test)]

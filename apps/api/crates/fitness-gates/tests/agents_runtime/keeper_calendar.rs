@@ -5,7 +5,7 @@ use std::{
 
 use notarium_agents::{
     chats::ExclusiveDataRoot,
-    keepers::{ClusterKeeperAuthority, KeeperScheduler, KeeperSlot},
+    keepers::{ClusterKeeperAuthority, KeeperScheduler, KeeperSlot, TickSummary},
 };
 use notarium_canonical::CreateFolderSpec;
 use notarium_core::{
@@ -102,6 +102,50 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
         next_slot,
         paused: false,
     };
+    let registry = provider.registry;
+    let scheduler = KeeperScheduler::new_local(
+        registry.clone(),
+        fixture.revocations.clone(),
+        ExclusiveDataRoot::attest_open_writer(),
+    );
+
+    // New York skips 02:30 on March 8. The next Sunday is already on EDT.
+    let before = parse("2026-03-01T07:30:00Z");
+    let gap = parse("2026-03-08T07:30:00Z");
+    let after = parse("2026-03-15T06:30:00Z");
+    set_clock(before);
+    let spring = create(
+        fixture,
+        125,
+        new_schedule(
+            125,
+            "Spring gap",
+            "0 30 2 1,8,15 3 * 2026",
+            "America/New_York",
+            before,
+        ),
+    )
+    .await;
+    successful_tick(&scheduler, before, &listener, "Before the gap").await;
+    let runs = schedule_runs(fixture, &spring.id).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].slot, before);
+    assert_eq!(runs[0].reserved_next_slot, Some(after));
+    let advanced = fixture
+        .control
+        .get_schedule(space.clone(), spring.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(advanced.next_slot, Some(after));
+
+    set_clock(gap);
+    assert_eq!(scheduler.tick(gap).await.unwrap(), TickSummary::default());
+    set_clock(after);
+    successful_tick(&scheduler, after, &listener, "After the gap").await;
+    let runs = schedule_runs(fixture, &spring.id).await;
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().any(|run| run.slot == after));
+
     set_clock(early);
     let weekly = create(
         fixture,
@@ -152,12 +196,6 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
         ),
     )
     .await;
-    let registry = provider.registry;
-    let scheduler = KeeperScheduler::new_local(
-        registry.clone(),
-        fixture.revocations.clone(),
-        ExclusiveDataRoot::attest_open_writer(),
-    );
     set_clock(first_tick);
     successful_tick(&scheduler, first_tick, &listener, "Old scope answer").await;
     let runs = schedule_runs(fixture, &weekly.id).await;

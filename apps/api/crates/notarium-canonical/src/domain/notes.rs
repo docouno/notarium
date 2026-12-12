@@ -5774,6 +5774,29 @@ fn check_observed_digest(carrier: &str, declared: ContentDigest) -> Result<(), P
     Ok(())
 }
 
+fn observed_body_plan(
+    before: &str,
+    after: &str,
+    identity: BodyIdentity,
+) -> Result<notarium_core::patch::BodyPatchPlan, PortError> {
+    use notarium_syntax::{carrier::Carrier, patch};
+
+    // The room applies the header separately. Check the observed file size
+    // and translate only the body, without counting the previous header.
+    if after.len() > notarium_core::document::MAX_BLOB_BYTES {
+        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
+    }
+    let old_body = Carrier::scan(before)?.body.slice(before)?;
+    let new_body = Carrier::scan(after)?.body.slice(after)?;
+    let span = ByteSpan::new(0, old_body.len())?;
+    let plan = patch::plan(
+        old_body,
+        span,
+        vec![(CarrierEditOrigin::Body, span, new_body.to_owned())],
+    )?;
+    Ok(patch::body_plan(old_body, &plan, identity)?)
+}
+
 fn observation_plan_fingerprint(plan: &CarrierPatchPlan) -> ContentDigest {
     let mut hash = blake3::Hasher::new_derive_key("notarium external observation plan v1");
     hash_carrier_plan(&mut hash, plan);
@@ -6187,27 +6210,10 @@ pub(crate) async fn accept_external_observation_impl(
                     &base_head.head_rev_id,
                 )?,
                 ObservedContent::Carrier(_) => {
-                    let old_body =
-                        notarium_syntax::frontmatter::analyze(&base_carrier, base_head.doc_class)?
-                            .carrier
-                            .body;
-                    let new_body =
-                        notarium_syntax::frontmatter::analyze(&new_carrier, base_head.doc_class)?
-                            .carrier
-                            .body;
-                    let plan = notarium_syntax::patch::plan(
-                        &base_carrier,
-                        old_body,
-                        vec![(
-                            CarrierEditOrigin::Body,
-                            old_body,
-                            new_body.slice(&new_carrier)?.to_owned(),
-                        )],
-                    )?;
                     let (body_id, header_id) =
                         derive_body_header_identities(&base_head.head_rev_id);
                     (
-                        notarium_syntax::patch::body_plan(&base_carrier, &plan, body_id)?,
+                        observed_body_plan(&base_carrier, &new_carrier, body_id)?,
                         collab_raw_header(
                             &base_carrier,
                             &new_carrier,
@@ -9302,6 +9308,33 @@ fn enforce_unchanged_protected_frontmatter(
 #[cfg(test)]
 mod protected_frontmatter_tests {
     use super::*;
+
+    #[test]
+    fn observed_body_plan_counts_only_the_final_header_at_the_blob_limit() {
+        use notarium_core::document::MAX_BLOB_BYTES;
+
+        let before = "---\nstatus: todo\n---\n🚀";
+        let header = "---\n---\n";
+        let mut after = "x".repeat(MAX_BLOB_BYTES + 1);
+        after.replace_range(..header.len(), header);
+        let identity = BodyIdentity::from_bytes([7; 16]);
+        let exact = &after[..MAX_BLOB_BYTES];
+        let plan = observed_body_plan(before, exact, identity.clone()).unwrap();
+        assert_eq!(plan.body_identity, identity);
+        assert_eq!(plan.base_body_hash, notarium_syntax::content_digest("🚀"));
+        assert_eq!(plan.edits.len(), 1);
+        let edit = &plan.edits[0];
+        assert_eq!(edit.bytes.0, ByteSpan::new(0, "🚀".len()).unwrap());
+        assert_eq!(edit.utf16.0.start(), 0);
+        assert_eq!(edit.utf16.0.end(), 2);
+        assert!(edit.replacement == exact[header.len()..]);
+
+        // The body alone still fits, but the complete observation is one byte over.
+        assert_eq!(
+            observed_body_plan(before, &after, identity).unwrap_err(),
+            PortError::Domain(DomainError::validation(ValidationReason::InvalidRange))
+        );
+    }
 
     #[test]
     fn header_analysis_always_describes_the_after_carrier() {

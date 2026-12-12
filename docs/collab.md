@@ -119,12 +119,20 @@ with a byte-order-mark character or a literal Markdown fence.
 A new lineage installs its initial CRDT snapshot before the first Ready.
 Each peer update is validated in staging, committed to `collab_update_log`
 under the active lease and published to live state before the durable ACK.
+Before the log append, the room checks that the projected Markdown fits
+the 64 MiB uncompressed blob limit, including pending fields and generated
+view IDs. Local edits update a conservative byte count. The room checks
+the exact projection when that count cannot establish that the update fits.
+An oversized update leaves the earlier accepted updates intact.
 The writer checks each author's current session registration after waiting
 for queue capacity. It checks cancellation and expiry for the whole batch
 before the mailbox send while those registrations are held.
 The write transaction checks the room lease and canonical write authority again.
-Closing a valid `nota` block can assign its ID as part of that same staged
-update. A checkpoint projects the committed CRDT state into Markdown,
+Closing a valid `nota` block in a peer update can assign its ID as part of
+that same staged update. A prepared command applies its planned body edits
+without generating IDs for other blocks. The room checks the complete
+proposed header, including fields outside the shared map.
+A checkpoint projects the committed CRDT state into Markdown,
 persists the snapshot and compacts the covered log prefix in one transaction.
 A durable peer ACK does not advance the canonical change feed. A checkpoint
 that changes the Markdown publishes the revision consumed by projections and search.
