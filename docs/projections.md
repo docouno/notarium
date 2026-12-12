@@ -238,7 +238,10 @@ until asynchronous catch-up applies the erasure, scrubs derived rows and
 in-memory event queues, and (for note `Purge`/`MintAndPurge`) unlinks obsolete
 local `.mmap` checkpoints. Cleanup covers the same history in current, candidate
 and retained generations, including generations pinned by another Space.
-It also runs on recovery after offline erasures. Portable backups carry canonical data and exclude
+Recovery also applies offline erasures. SQL cleanup requires the current
+table layout and still runs if only the index format or Unicode versions
+are obsolete. Incompatible tables stay unavailable until their generation
+can be reclaimed after the last handle closes. Portable backups carry canonical data and exclude
 installation-local projection cache bindings.
 
 A batch with a purge or redaction records its last sequence in

@@ -206,8 +206,9 @@ Minted secrets are returned once. Lost mint responses require inspection and new
 explicit issuance; replay receipts never contain raw secrets or password digests.
 Password changes use account revision CAS and reconciliation through fresh login.
 Other metadata commands bind the actual normalized payload, caller-supplied digest,
-expected revision, owner, actor and command key. Changed payloads cannot reuse a
-key. Account creation advances the administrator's command revision; the created
+expected revision, owner, actor and command key. While Control retains the
+receipt, changing the payload under the same key is rejected. Once cleanup
+removes the receipt, the key can identify a new command. Account creation advances the administrator's command revision; the created
 account starts at revision zero. PAT pages bind owner, revision and last token ID,
 with at most 200 rows and 8 MiB of encoded target rows.
 
@@ -217,7 +218,10 @@ Account/personal-Space and shared-Space creation first commit a pending operatio
 and membership, then call the idempotent canonical catalog outside SQL, and finally
 activate admission. Pending Spaces cannot appear in authentication grants. A
 failure after canonical creation leaves the same durable operation for replay or
-startup recovery, with the same Space ID and catalog identity.
+startup recovery, with the same Space ID and catalog identity. Creation and
+lifecycle changes derive the catalog key from the durable operation ID. This
+keeps retries stable when a catalog reply is lost and prevents a new command
+from replaying a catalog receipt after Control has cleared the client key.
 Creation returns the saved canonical receipt, including on exact replay, without
 a second catalog read that could misreport an already committed effect.
 

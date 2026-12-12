@@ -614,6 +614,90 @@ async fn exercise(pg: bool) {
         );
         revision = committed.revision;
     }
+    // Control receipts expire before the canonical catalog forgets them.
+    // Reusing a client key must never strand admission in the closing state.
+    fixture
+        .clock
+        .0
+        .fetch_add(31 * 86_400_000, std::sync::atomic::Ordering::SeqCst);
+    control
+        .cleanup_telemetry(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+                budget: budget(),
+            },
+            200,
+        )
+        .await
+        .unwrap();
+    let management = control
+        .admit_space_management(context(&control).await, managed.value.history.clone())
+        .await
+        .unwrap();
+    let archive = control
+        .change_space_lifecycle(
+            management,
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([40; 16]),
+                lifecycle: SpaceLifecycle::Archived,
+                expected: revision,
+            },
+        )
+        .await;
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT count(*) FROM control_operations WHERE state <> 'committed'")
+            .await,
+        0,
+    );
+    let archived = archive.unwrap();
+    assert_eq!(archived.value.space.lifecycle, SpaceLifecycle::Archived);
+    assert_eq!(
+        canonical
+            .space(budget(), managed.value.space.id.clone())
+            .await
+            .unwrap()
+            .space
+            .lifecycle,
+        SpaceLifecycle::Archived
+    );
+    // Reuse a lifecycle key for creation, then reuse the same creation key
+    // for a new Space while the previous operation still awaits cleanup.
+    for target in [49, 50] {
+        if target == 50 {
+            fixture
+                .clock
+                .0
+                .fetch_add(31 * 86_400_000, std::sync::atomic::Ordering::SeqCst);
+            // Model the boundary between two bounded cleanup batches.
+            fixture
+                .observer
+                .execute("DELETE FROM control_commands WHERE target='create-space'")
+                .await;
+        }
+        let account = context(&control).await;
+        let revision = control
+            .account(account.clone(), owner.clone())
+            .await
+            .unwrap()
+            .revision;
+        let created = control
+            .create_space(
+                account,
+                AccountMutation {
+                    identity: support::command(&owner, &owner, 41, revision),
+                    input: CreateSpace {
+                        id: SpaceId::from_bytes([target; 16]),
+                        kind: SpaceKind::Shared,
+                        name: format!("Team {target}"),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.value.space.id, SpaceId::from_bytes([target; 16]));
+    }
     drop(control);
     drop(canonical);
     runtime.shutdown().await.unwrap();

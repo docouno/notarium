@@ -683,17 +683,21 @@ async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
     assert!(snapshot_b.lookup(&victim_b.note).unwrap().is_none());
     assert!(!obsolete_file.exists());
     assert!(old_files_a.is_dir());
+    // The old index format does not change the layout of projected_notes.
+    // Check both schemas before releasing the pin on the old generation.
+    for schema in [&old_schema, &new_schema] {
+        let victim_query = format!(
+            "SELECT EXISTS (SELECT 1 FROM {schema}.projected_notes WHERE space_id = $1 AND note_id = $2)"
+        );
+        let victim_exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(victim_query))
+            .bind(scope_b.space_id.as_str())
+            .bind(victim_b.note.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(!victim_exists);
+    }
     drop(held);
-    let victim_query = format!(
-        "SELECT EXISTS (SELECT 1 FROM {new_schema}.projected_notes WHERE space_id = $1 AND note_id = $2)"
-    );
-    let victim_exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(victim_query))
-        .bind(scope_b.space_id.as_str())
-        .bind(victim_b.note.as_str())
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(!victim_exists);
     assert!(!contains_abandoned().await);
     assert!(
         find_checkpoint_file(&cache.root(), next, &scope_a.space_id, head_a)

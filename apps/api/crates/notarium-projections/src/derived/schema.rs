@@ -27,7 +27,7 @@ pub(super) async fn initialize(
     if metadata_present(tx).await? {
         match metadata_state(tx, "derived_schema_meta", generation).await? {
             MetadataState::Current => return Ok(true),
-            MetadataState::Obsolete => return Ok(false),
+            MetadataState::Obsolete { .. } => return Ok(false),
             MetadataState::Empty => {}
         }
     } else {
@@ -104,7 +104,21 @@ pub(super) fn sqlite_ddl() -> String {
 pub(super) enum MetadataState {
     Empty,
     Current,
-    Obsolete,
+    Obsolete { schema_version: i64 },
+}
+
+impl MetadataState {
+    /// An older index format or Unicode version prevents serving the
+    /// generation, but leaves its SQL rows safe to erase.
+    pub(super) fn supports_erasure(&self) -> bool {
+        matches!(
+            self,
+            Self::Current
+                | Self::Obsolete {
+                    schema_version: SCHEMA_VERSION
+                }
+        )
+    }
 }
 
 pub(super) async fn metadata_present(tx: &mut SqlTransaction<'_>) -> Result<bool, PortError> {
@@ -167,7 +181,9 @@ pub(super) async fn metadata_state(
     {
         return Err(generation_mismatch());
     }
-    Ok(MetadataState::Obsolete)
+    Ok(MetadataState::Obsolete {
+        schema_version: schema,
+    })
 }
 
 fn expected_metadata(generation: ProjectionGeneration) -> Vec<SqlValue> {

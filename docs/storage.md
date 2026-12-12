@@ -192,7 +192,9 @@ Key schema invariants enforced directly in the v1 baseline:
 
 The canonical store implements `ControlCatalogPort`. Account provisioning and
 lifecycle changes store a compact receipt keyed by owner, actor and command key
-in the transaction that changes the Space. Receipts retain the request digest
+in the transaction that changes the Space. Control derives this internal key
+from its durable operation ID, independently of client key retention.
+Receipts retain the request digest
 and resulting Space identity, history and cutoff, including after restart.
 The caller can replay a pending control operation after losing the canonical
 response. Reusing the key with a different payload is rejected. Rebinding a

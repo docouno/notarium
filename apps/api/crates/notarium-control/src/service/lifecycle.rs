@@ -2,7 +2,7 @@ use super::{
     ControlService,
     authority::*,
     commands::{Command, SavedResult},
-    provisioning::{SpaceReceipt, save_space_receipt},
+    provisioning::{SpaceReceipt, catalog_identity, save_space_receipt},
     spaces::{admission, expect_space, require_owner_for_lifecycle},
 };
 use crate::{
@@ -299,7 +299,7 @@ impl ControlService {
                 )
                 .await?;
             }
-            let identity = pending.identity();
+            let identity = catalog_identity(id, pending.identity());
             let result=budget.run(self.catalog.change_lifecycle(budget.context(id.clone()),identity,pending.scope.clone(),pending.lifecycle),CommitEffect::Unknown).await?;
             if !pending.matches_result(&result.space, &result.history) {return Err(invalid(ValidationReason::InvalidState));}
             let receipt=save_space_receipt(&result)?;

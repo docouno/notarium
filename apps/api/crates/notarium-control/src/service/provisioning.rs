@@ -162,7 +162,7 @@ impl ControlOperationsRow {
         if pending.version != 1
             || pending.space.as_str() != self.target_space
             || !pending.valid_origin()
-            || operation_id(&pending.identity()).as_str() != self.operation_id
+            || operation_id(&pending.identity(), &pending.space).as_str() != self.operation_id
             || receipt
                 .as_ref()
                 .is_some_and(|result| !pending.matches_result(&result.0, &result.1))
@@ -259,19 +259,33 @@ fn instance_identity(user: &PrincipalId, space: &SpaceId) -> AccountCommandIdent
     }
 }
 pub(crate) fn personal_space_operation_id(user: &PrincipalId, space: &SpaceId) -> RequestId {
-    operation_id(&identity(user, space))
+    operation_id(&identity(user, space), space)
 }
 
-fn operation_id(identity: &AccountCommandIdentity) -> RequestId {
+// Shared Spaces can be created with the same client key after Control
+// expires a command. An older operation may still be awaiting cleanup.
+fn operation_id(identity: &AccountCommandIdentity, space: &SpaceId) -> RequestId {
     let bytes = token::digest(
         format!(
-            "notarium:space-operation:v1:{}:{}:{}",
+            "notarium:space-operation:v1:{}:{}:{}:{space}",
             identity.owner, identity.actor, identity.key
         )
         .as_bytes(),
     );
     RequestId::from_bytes(bytes[..16].try_into().expect("digest prefix"))
 }
+
+// The catalog keeps receipts beyond the lifetime of a client key. Use
+// the durable operation for all attempts, including recovery after a crash.
+pub(super) fn catalog_identity(
+    id: &RequestId,
+    mut identity: AccountCommandIdentity,
+) -> AccountCommandIdentity {
+    let digest = token::digest(format!("notarium:catalog-operation:v1:{id}").as_bytes());
+    identity.key = CommandKey::from_bytes(digest[..16].try_into().expect("digest prefix"));
+    identity
+}
+
 pub(super) async fn stage_instance(
     tx: &mut Transaction,
     current: &UsersRow,
@@ -280,7 +294,7 @@ pub(super) async fn stage_instance(
 ) -> Result<RequestId, PortError> {
     let owner = PrincipalId::parse(&current.user_id)?;
     let identity = instance_identity(&owner, &space);
-    let id = operation_id(&identity);
+    let id = operation_id(&identity, &space);
     let data = PendingSpace {
         version: 1,
         owner: identity.owner.clone(),
@@ -354,7 +368,7 @@ pub(super) async fn stage_space(
     space: CreateSpace,
     now: i64,
 ) -> Result<RequestId, PortError> {
-    let id = operation_id(&identity);
+    let id = operation_id(&identity, &space.id);
     let data = PendingSpace {
         version: 1,
         owner: identity.owner.clone(),
@@ -525,7 +539,7 @@ impl ControlService {
             if row.state=="committed" {
                 return self.load_space_receipt(budget, id, receipt).await;
             }
-            let identity = pending.identity();
+            let identity = catalog_identity(id, pending.identity());
             let catalog=budget.run(self.catalog.ensure_space(budget.context(id.clone()),EnsureCatalogSpace{identity,owner:pending.owner.clone(),space:CreateSpace{id:pending.space.clone(),kind:pending.kind,name:pending.name.clone()}}),CommitEffect::Unknown).await?;
             if !pending.matches_result(&catalog.space, &catalog.history) {return Err(invalid(ValidationReason::InvalidState));}
             let receipt=save_space_receipt(&catalog)?;
