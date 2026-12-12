@@ -354,33 +354,55 @@ changed memory notes. It includes live authorization, the registered collaborati
 hub and the durable commit. Each test also verifies all nine restored digests
 and the receipt returned by a retry after the timer stops.
 
+The limits apply to **each** release series of 20 fresh calls. A single
+slow call can leave p95 unchanged, so both p95 and the maximum must pass.
 Choose the [High or Medium reference](storage-performance.md#storage-acceptance-by-hardware-class)
-before running the benchmark. The table gives the per-series latency limits for
-each 20-sample run (`p95` detects ordinary regressions while tolerating a single
-host I/O spike; `max` bounds worst-case tail latency on a quiet host) alongside
-the observed distribution. All values are milliseconds.
+before testing. All times below are in milliseconds.
 
-| Reference | Database | Observed median | Observed p95 | Series p95 limit | Series max limit |
-| --- | --- | ---: | ---: | ---: | ---: |
-| High (pre-hardening baseline) | SQLite | 2.685 | 3.295 | <6 | <25 |
-| High (pre-hardening baseline) | PostgreSQL | 4.716 | 5.650 | <10 | <35 |
-| Medium | SQLite | 9.165 | 11.272 | <13 | <19 |
-| Medium | PostgreSQL | 15.959 | 19.367 | <24 | <50 |
+| Reference | SQLite p95 | SQLite max | PostgreSQL p95 | PostgreSQL max |
+| --- | ---: | ---: | ---: | ---: |
+| High | <6 | <25 | <10 | <35 |
+| Medium | <13 | <19 | <24 | <50 |
 
-The Medium observed medians and p95 values come from three quiet 20-call series
-per database on the current hardened rollback path (max observed `13.503 ms`
-Medium SQLite and `22.541 ms` Medium PostgreSQL; per-series p95 `10.794–11.272 ms`
-SQLite and `18.130–20.726 ms` PostgreSQL). Two additional runs on the same host
-encountered isolated single-sample host I/O spikes (`74–117 ms`) while keeping
-ordinary medians steady (`9.0–16.8 ms`). The High rows still reflect the earlier
-three-series quiet baseline (`max` observed `3.409 ms` High SQLite, `7.700 ms`
-High PostgreSQL) captured before the final durability and rollback hardening
-pass and should be recalibrated on a quiet High reference host when available.
-As in earlier calibration runs (`61–122 ms` isolated spikes), a series affected
-by external host I/O pressure should be rerun on a quiet host rather than
-loosening regression budgets. Compare median and p95 across runs to detect
-shifts in ordinary latency. The component benchmark measures the p95 of 1,000
-canonical storage commands separately.
+Three consecutive series passed on each isolated reference using ext4,
+8 vCPUs and 16 GiB RAM. Both databases ran on each reference.
+Each cell reports median / p95 / max. The first call of each series warmed
+the fixture and is excluded. Rows are in run order within each reference.
+
+| Reference | Series | SQLite | PostgreSQL | Result |
+| --- | ---: | ---: | ---: | --- |
+| High | 1 | 4.1175 / 4.695 / 5.081 | 6.305 / 7.295 / 7.516 | Pass |
+| High | 2 | 4.209 / 4.906 / 4.979 | 6.32 / 6.616 / 7.61 | Pass |
+| High | 3 | 4.1945 / 4.36 / 4.779 | 6.3165 / 7.831 / 8.344 | Pass |
+| Medium | 1 | 9.196 / 11.157 / 12.232 | 15.049 / 18.353 / 19.626 | Pass |
+| Medium | 2 | 9.8435 / 12.411 / 12.432 | 14.347 / 21.318 / 26.733 | Pass |
+| Medium | 3 | 8.5785 / 9.859 / 9.962 | 14.529 / 18.424 / 19.786 | Pass |
+
+An existing Medium development environment with the same CPU and memory
+limits and filesystem type showed more variable PostgreSQL latency on the
+same code. Five of nine series exceeded the maximum and one of those also
+exceeded p95. All calls restored the nine digests and replayed the receipt.
+The cause of the outliers remains undetermined. Keep failed observations
+when repeating a measurement on a quiet reference system.
+
+<details>
+<summary>Additional Medium runs before the isolated measurement</summary>
+
+| Reference | Series | SQLite | PostgreSQL | Result |
+| --- | ---: | ---: | ---: | --- |
+| Medium | 1 | 9.99 / 11.971 / 12.668 | 14.9865 / 18.226 / 26.812 | Pass |
+| Medium | 2 | 9.4035 / 10.184 / 10.976 | 14.7575 / 21.361 / 55.863 | PostgreSQL max exceeded |
+| Medium | 3 | 9.9465 / 11.385 / 11.859 | 15.4875 / 23.803 / 148.295 | PostgreSQL max exceeded |
+| Medium | 4 | 8.7035 / 11.696 / 15.078 | 14.493 / 16.684 / 38.02 | Pass |
+| Medium | 5 | 9.833 / 11.151 / 14.652 | 15.0675 / 17.658 / 81.488 | PostgreSQL max exceeded |
+| Medium | 6 | 9.7145 / 10.482 / 10.685 | 15.228 / 21.547 / 22.668 | Pass |
+| Medium | 7 | 9.7705 / 12.466 / 12.53 | 15.0685 / 18.338 / 21.207 | Pass |
+| Medium | 8 | 9.201 / 9.839 / 11.376 | 16.058 / 24.009 / 53.896 | PostgreSQL p95 and max exceeded |
+| Medium | 9 | 9.0385 / 11.605 / 15.326 | 14.364 / 18.311 / 324.648 | PostgreSQL max exceeded |
+
+</details>
+
+The component benchmark measures 1,000 canonical storage commands separately.
 
 Run the following command from the checkout root on a quiet reference system.
 Use a disk-backed Cargo target for SQLite WAL with `synchronous=FULL` and a
