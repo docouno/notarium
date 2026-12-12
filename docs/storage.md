@@ -35,6 +35,9 @@ combinations such as PostgreSQL with local CAS or SQLite with S3):
   Guarded writes check their synchronous `AuthorityGuard` at mailbox admission,
   receipt replay, savepoints and immediately before outer SQL commit without
   holding cross-service revocation barriers across PostgreSQL connections.
+  If a late revocation rolls back the batch, revoked commands receive their
+  guard errors. Peers receive a retryable `NotCommitted` result, including
+  peers whose conflicts depended on writes that just rolled back.
 
 `CanonicalRuntime::open` acquires lifetime `DataRootOwnerLock` guards where
 local storage is used, verifies local SQLite/CAS pairing (`blobs/.pairing.json`)
@@ -107,6 +110,11 @@ the active reachable branch and hydrates ranked candidates against live facts.
 An independent `ChangeBroadcast` acknowledgement advances only after the
 derived cut is durable. Purge and redaction also retire old derived index
 files before acknowledgement. See [search index storage](search.md#storage).
+
+Direct `CanonicalStore::create_space` initializes only canonical storage.
+In an installation paired with Control, use [Control provisioning](control.md#space-coordination-and-revocation)
+so each Space has matching admission and ownership records. A direct insert
+can reserve an ID or slug without registering it in Control.
 
 In PostgreSQL, creating a Space grants its initial writer epoch to the
 provisioning runtime when storage receives the commit acknowledgement, even if

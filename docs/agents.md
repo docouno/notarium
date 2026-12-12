@@ -45,7 +45,10 @@ role and skill activation preserves the selected instruction bodies.
 `create_note` creates missing intermediate folders atomically with the note in
 one canonical command (`create_note_at`), requires an unused destination and
 accepts the legacy optional `versionToken`. `create_notes` commits each item
-independently and returns outcomes in input order. A `toTitle` link becomes a
+independently and returns outcomes in input order. Creation checks every
+generated link in the complete Markdown document. If a reference definition
+hides a generated wikilink, validation fails before that note commits.
+A `toTitle` link becomes a
 stable ID when exactly one other committed item matches the title (a
 self-reference to the note being created remains authored by title). Otherwise,
 the link remains authored by title. The tool journals each item's link decision
@@ -53,7 +56,8 @@ before the edit, so retries recover the same receipt even when another item
 later succeeds. Operational or rate-limit failures during link upgrades
 propagate with `CommitEffect::Unknown` and `RetryAdvice::RetrySameCommand` so
 callers retry with the same key; a `linkError` on a successful item reports a
-deterministic domain failure of the link upgrade.
+deterministic domain failure of the link upgrade. This includes a replacement
+that Markdown would hide, in which case the original title links remain.
 Confirmed creation proposals persist the title links shown during review.
 
 `start_session` resumes an existing flat session by `session.id`, finds or

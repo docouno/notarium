@@ -228,7 +228,11 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
             {"title":"Destination","fileName":"batch-target","body":"Destination body.",
                 "links":[{"relation":"back","toTitle":"Source"}]},
             {"title":"Blocked","fileName":"batch-target","body":"Conflicting destination."},
-            {"title":"Index","body":"Reserved ordinary name."}
+            {"title":"Index","body":"Reserved ordinary name."},
+            {"title":"Shadowed","body":"[Roadmap]: /docs\n","links":[
+                {"relation":"related","toTitle":"Destination"},
+                {"relation":"next","toTitle":"Roadmap"}
+            ]}
         ],
     });
     let batch = call(fixture, account, 148, "create_notes", batch_input.clone())
@@ -244,6 +248,8 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
     assert_eq!(results[2]["ok"], false);
     assert_eq!(results[2]["error"], "path_conflict");
     assert_eq!(results[3]["ok"], false);
+    assert_eq!(results[4]["ok"], false, "shortcut hid a generated link");
+    assert_eq!(results[4]["error"], "validation_failed");
     let source = results[0]["noteId"].as_str().unwrap();
     let target = results[1]["noteId"].as_str().unwrap();
     fixture.projections.include_notes([

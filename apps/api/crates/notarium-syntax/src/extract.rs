@@ -267,6 +267,24 @@ fn verify_link_line_round_trip(
     Ok(())
 }
 
+/// Check a block of `format_link_line` output in its final carrier. A
+/// reference definition elsewhere can turn a target into a Markdown link.
+pub fn verify_generated_link_block(source: &str, block: ByteSpan) -> DomainResult<()> {
+    let lines = block.slice(source)?;
+    let parsed = markdown::analyze(source, crate::carrier::Carrier::scan(source)?.body)?;
+    let (links, _) = links_and_tags(source, &parsed.text_ranges)?;
+    // The formatter forbids brackets inside relations, targets and labels.
+    let expected = lines.match_indices("[[").map(|(i, _)| block.start() + i);
+    let visible = links
+        .iter()
+        .map(|link| link.span.start())
+        .filter(|&start| (block.start()..block.end()).contains(&start));
+    if !visible.eq(expected) {
+        return Err(DomainError::validation(ValidationReason::InvalidQuery));
+    }
+    Ok(())
+}
+
 /// Validates a typed link relation key before serializing `- <relation>: [[...]]`.
 pub fn validate_link_relation(raw: &str) -> DomainResult<&str> {
     let rel = raw.trim();
@@ -391,6 +409,25 @@ pub fn format_link_line(
 #[cfg(test)]
 mod round_trip_tests {
     use super::*;
+
+    #[test]
+    fn generated_links_must_survive_reference_definitions_in_the_body() {
+        let note = NoteId::from_bytes([7; 16]);
+        let target = LinkTarget::Note(note.clone());
+        for label in [None, Some("Roadmap")] {
+            let line = format_link_line("related", &target, label).unwrap();
+            let token = label.map_or_else(|| note.to_string(), |s| format!("{note}|{s}"));
+            for eol in ["\n", "\r\n", "\r"] {
+                let prefix = format!("# Source{eol}{eol}");
+                let line = crate::lines::convert_lf(&line, eol);
+                let block = ByteSpan::new(prefix.len(), prefix.len() + line.len()).unwrap();
+                let carrier = format!("{prefix}{line}{eol}[{token}]: /docs{eol}");
+                assert!(verify_generated_link_block(&carrier, block).is_err());
+                let carrier = format!("{prefix}{line}{eol}```{eol}[{token}]: /docs{eol}");
+                verify_generated_link_block(&carrier, block).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn format_link_line_rejects_markdown_syntax_breakers_and_preserves_valid_links() {

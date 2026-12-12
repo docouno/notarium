@@ -14,7 +14,7 @@ use notarium_core::{
     value::{Timestamp, YamlValue},
 };
 use notarium_syntax::{
-    extract::finalize_document,
+    extract::{finalize_document, verify_generated_link_block},
     frontmatter::{self, FieldEdit},
     markdown, patch,
     unicode::{lookup_key, validate_component},
@@ -574,10 +574,9 @@ fn carrier_with_links(
     let lines = notarium_syntax::lines::convert_lf(&lines, eol);
     let start = at + separator.len();
     let block = ByteSpan::new(start, start + lines.len())?;
-    Ok((
-        format!("{before}{separator}{lines}{eol}{after}"),
-        Some(block),
-    ))
+    let carrier = format!("{before}{separator}{lines}{eol}{after}");
+    verify_generated_link_block(&carrier, block)?;
+    Ok((carrier, Some(block)))
 }
 
 async fn prepare_links_journaled(
@@ -1065,15 +1064,17 @@ async fn resolve_batch_links(
             notarium_syntax::content_digest(&resolved).as_bytes(),
         ],
     );
-    let plan = patch::plan(
-        &draft.carrier,
-        header.body,
-        vec![(CarrierEditOrigin::Body, block, resolved)],
-    )?;
     let scope = call
         .space(placement.project.scope.clone())?
         .restrict_to_project(&placement.project.reference)?;
     let edited = async {
+        let updated_block = ByteSpan::new(block.start(), block.start() + resolved.len())?;
+        let plan = patch::plan(
+            &draft.carrier,
+            header.body,
+            vec![(CarrierEditOrigin::Body, block, resolved)],
+        )?;
+        verify_generated_link_block(&patch::apply(&draft.carrier, &plan)?, updated_block)?;
         call.registry
             .engine
             .edit_note(

@@ -3080,10 +3080,12 @@ async fn execute_batch_on_conn(
             drop(batch_retained_tickets);
             drop(batch_retained_guards);
             drop(batch_authority_guards);
+            // Even a failed peer may have observed a revision from an
+            // earlier savepoint that the outer rollback just discarded.
             for (idx, slot) in slots.iter_mut().enumerate() {
                 if let Some(err) = revoked_map.remove(&idx) {
                     *slot = ItemOutcomeSlot::Failed(err);
-                } else if matches!(slot, ItemOutcomeSlot::Succeeded { .. }) {
+                } else {
                     *slot = ItemOutcomeSlot::Failed(unavailable_retryable(
                         "batch_aborted_peer_revoked",
                         "coalesced batch rolled back before commit because a peer slot lost authority",
@@ -4701,7 +4703,7 @@ mod tests {
             required_semantic_cut: None,
             execute: Box::new(move |tx, item_ctx| {
                 Box::pin(async move {
-                    // Simulate slot 0 losing authority while slot 1 runs.
+                    // Simulate slot 0 losing authority while its last peer runs.
                     late_revoked_trigger.store(true, Ordering::SeqCst);
                     let BackendConn::Sqlite(conn) = tx else {
                         unreachable!()
@@ -4732,6 +4734,33 @@ mod tests {
                 })
             }),
         });
+        // A conflict observed inside the batch can name a revision that
+        // disappears along with the revoked write.
+        let late_conflict = BatchWriteIntent::from(PreparedWriteIntent {
+            scope: rec.scope.clone(),
+            active_epoch: epoch,
+            idempotency: None,
+            source_note_ids: Vec::new(),
+            staged_bytes: 0,
+            required_semantic_cut: None,
+            execute: Box::new(|tx, _| {
+                Box::pin(async move {
+                    let BackendConn::Sqlite(conn) = tx else {
+                        unreachable!()
+                    };
+                    let seen: i64 = sqlx::query_scalar("SELECT v FROM batch_probe WHERE v = 30")
+                        .fetch_one(&mut **conn)
+                        .await
+                        .unwrap();
+                    assert_eq!(seen, 30);
+                    Err(DomainError::RevisionConflict {
+                        current: RevisionId::from_bytes([0xEB; 16]),
+                        lineage: None,
+                    }
+                    .into())
+                })
+            }),
+        });
         let late_outcome = {
             let mut guard = match &store.inner.sql {
                 SqlDriverState::Sqlite { writer, .. } => writer.lock().await,
@@ -4742,7 +4771,7 @@ mod tests {
             execute_batch_on_conn(
                 &store,
                 &mut backend,
-                vec![late_slot0, late_slot1],
+                vec![late_slot0, late_conflict, late_slot1],
                 &[],
                 WriterConfig::default(),
                 &WriterFaultState::default(),
@@ -4759,11 +4788,14 @@ mod tests {
             &late_slots[0],
             ItemOutcomeSlot::Failed(PortError::Domain(DomainError::AccessDenied))
         ));
-        assert!(matches!(
-            &late_slots[1],
-            ItemOutcomeSlot::Failed(PortError::Unavailable(failure))
-                if failure.effect() == notarium_core::error::CommitEffect::NotCommitted
-        ));
+        assert_eq!(late_slots.len(), 3);
+        for peer in &late_slots[1..] {
+            assert!(matches!(
+                peer,
+                ItemOutcomeSlot::Failed(PortError::Unavailable(failure))
+                    if failure.effect() == notarium_core::error::CommitEffect::NotCommitted
+            ));
+        }
         let values_after_late: Vec<i64> = store
             .with_write_tx(|tx| {
                 Box::pin(async move {
@@ -4781,7 +4813,7 @@ mod tests {
         assert_eq!(
             values_after_late,
             vec![10, 20],
-            "late pre-commit revocation must roll back both slot 0 and slot 1"
+            "late pre-commit revocation must roll back all writes"
         );
 
         drop(store);
