@@ -55,7 +55,7 @@ impl ViewBlockPatch {
                 }
             }
         }
-        Ok(())
+        spec::validate_patch(self)
     }
 }
 
@@ -584,6 +584,100 @@ mod tests {
         edits.validate().unwrap();
         edits.options.push(remove);
         assert_eq!(edits.validate(), Err(super::invalid_view()));
+    }
+
+    fn set(key: &str, value: &str) -> super::FieldEdit {
+        super::FieldEdit::Set {
+            key: key.into(),
+            value: crate::yaml::parse(value).unwrap(),
+        }
+    }
+
+    fn remove(key: &str) -> super::FieldEdit {
+        super::FieldEdit::Unset { key: key.into() }
+    }
+
+    #[test]
+    fn view_patch_rejects_impossible_values_before_lookup() {
+        use super::ViewBlockPatch;
+
+        for common in [
+            vec![remove("type")],
+            vec![set("type", "grid")],
+            vec![set("version", "2")],
+            vec![set("date_field", "false")],
+            vec![set("group_by", "__proto__")],
+            vec![set("type", "board"), remove("group_by")],
+            vec![set("type", "calendar"), remove("date_field")],
+            vec![set("filter", "{contains: {key: tags, value: null}}")],
+            vec![set("sort", "[{field: status}, {field: x, direction: up}]")],
+        ] {
+            let patch = ViewBlockPatch {
+                common,
+                ..Default::default()
+            };
+            assert!(patch.validate().is_err(), "{patch:?}");
+        }
+        for source in [
+            vec![set("bogus", "true")],
+            vec![set("recursive", "1")],
+            vec![set("folder", "../x")],
+            vec![set("scope", "folder"), remove("folder")],
+            vec![set("scope", "project"), set("folder", "roadmap")],
+        ] {
+            let patch = ViewBlockPatch {
+                source,
+                ..Default::default()
+            };
+            assert!(patch.validate().is_err(), "{patch:?}");
+        }
+    }
+
+    #[test]
+    fn view_patch_only_checks_columns_when_the_kind_is_known_to_be_board() {
+        let mut patch = super::ViewBlockPatch {
+            source: vec![set("folder", "tasks")],
+            options: vec![set("columns", "text")],
+            ..Default::default()
+        };
+        patch.validate().unwrap();
+        patch.common.push(set("type", "board"));
+        assert_eq!(patch.validate(), Err(super::invalid_view()));
+    }
+
+    #[test]
+    fn view_patch_preserves_inherited_fields_and_defers_schema_binding() {
+        use super::{DocClass, NoteId, ViewBlockPatch, ViewRef, patch_view_block};
+        use notarium_core::query::{FieldSchema, FieldType, ScalarType};
+        use std::collections::BTreeMap;
+
+        let view = ViewRef {
+            note: NoteId::from_bytes([6; 16]),
+            key: ViewKey::from_bytes([7; 16]),
+        };
+        let patch = ViewBlockPatch {
+            source: vec![set("scope", "folder"), remove("obsolete")],
+            common: vec![set("type", "board"), set("sort", "[{field: status}]")],
+            options: vec![],
+        };
+        patch.validate().unwrap();
+        let source = format!(
+            "```nota\nid: {}\ntype: list\ngroup_by: status\nsource:\n  folder: tasks\n  obsolete: true\n```\n",
+            view.key
+        );
+        let schema = BTreeMap::from([(
+            "status".to_owned(),
+            FieldSchema {
+                kind: FieldType::Scalar(ScalarType::String),
+                nullable: true,
+            },
+        )]);
+        patch_view_block(&source, DocClass::UserDoc, &view, &patch, &schema).unwrap();
+        assert!(
+            patch_view_block(&source, DocClass::UserDoc, &view, &patch, &BTreeMap::new()).is_err()
+        );
+        let no_folder = source.replace("  folder: tasks\n", "");
+        assert!(patch_view_block(&no_folder, DocClass::UserDoc, &view, &patch, &schema).is_err());
     }
 
     #[test]

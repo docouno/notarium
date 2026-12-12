@@ -219,6 +219,101 @@ fn invalid_query() -> DomainError {
     DomainError::validation(ValidationReason::InvalidQuery)
 }
 
+/// Check only what the patch fixes independently of the original mapping.
+/// A missing key may be inherited. An explicit removal cannot be.
+pub(super) fn validate_patch(patch: &super::ViewBlockPatch) -> DomainResult<()> {
+    use crate::frontmatter::FieldEdit;
+
+    let removed = |edits: &[FieldEdit], name: &str| {
+        edits
+            .iter()
+            .any(|edit| matches!(edit, FieldEdit::Unset { key } if key == name))
+    };
+    let mut kind = None;
+    for edit in &patch.common {
+        let FieldEdit::Set { key, value } = edit else {
+            if edit.key() == "type" {
+                return Err(invalid_view());
+            }
+            continue;
+        };
+        match key.as_str() {
+            "version" => validate_version(Some(value))?,
+            "type" => kind = Some(parse_kind(value)?),
+            "group_by" | "date_field" => {
+                view_field(value)?;
+            }
+            "filter" => {
+                parse_filter(Some(value), &BTreeMap::new())?;
+            }
+            "sort" => {
+                parse_sort_keys(value, None)?;
+            }
+            _ => {}
+        }
+    }
+    if kind == Some(ViewKind::Board) && removed(&patch.common, "group_by")
+        || kind == Some(ViewKind::Calendar) && removed(&patch.common, "date_field")
+    {
+        return Err(invalid_view());
+    }
+    if kind == Some(ViewKind::Board) {
+        for edit in &patch.options {
+            if let FieldEdit::Set { key, value } = edit
+                && key == "columns"
+            {
+                parse_column_values(Some(value), None)?;
+            }
+        }
+    }
+    if !patch.source.is_empty() {
+        let mut source = Fields::new();
+        super::apply_fields(&mut source, &patch.source);
+        parse_source(&source, !removed(&patch.source, "folder"))?;
+    }
+    Ok(())
+}
+
+fn validate_version(version: Option<&YamlValue>) -> DomainResult<()> {
+    if let Some(version) = version
+        && !matches!(version, YamlValue::Number(value) if value.as_json().as_u64() == Some(1))
+    {
+        return Err(DomainError::validation(
+            ValidationReason::UnsupportedQueryVersion,
+        ));
+    }
+    Ok(())
+}
+
+fn parse_kind(value: &YamlValue) -> DomainResult<ViewKind> {
+    match string(value)? {
+        "table" => Ok(ViewKind::Table),
+        "list" => Ok(ViewKind::List),
+        "board" => Ok(ViewKind::Board),
+        "calendar" => Ok(ViewKind::Calendar),
+        _ => Err(invalid_view()),
+    }
+}
+
+fn view_field(value: &YamlValue) -> DomainResult<String> {
+    valid_field_name(value).map_err(|_| invalid_view())
+}
+
+fn parse_filter(
+    value: Option<&YamlValue>,
+    schema: &BTreeMap<String, FieldSchema>,
+) -> DomainResult<FieldFilterAstV1> {
+    let filter = FieldFilterAstV1 {
+        version: 1,
+        predicate: value
+            .map(|value| parse_predicate(value, schema, 0, &mut 0))
+            .transpose()?
+            .unwrap_or_else(|| Predicate::All(Vec::new())),
+    };
+    filter.validate_declared(schema)?;
+    Ok(filter)
+}
+
 fn compile_ready(
     config: Option<&YamlValue>,
     id: &ViewKey,
@@ -230,47 +325,11 @@ fn compile_ready(
     if string(fields.get("id").ok_or_else(invalid_view)?)? != id.as_str() {
         return Err(invalid_view());
     }
-    if let Some(version) = fields.get("version")
-        && !matches!(version, YamlValue::Number(value) if value.as_json().as_u64() == Some(1))
-    {
-        return Err(DomainError::validation(
-            ValidationReason::UnsupportedQueryVersion,
-        ));
-    }
-    let kind = match string(fields.get("type").ok_or_else(invalid_view)?)? {
-        "table" => ViewKind::Table,
-        "list" => ViewKind::List,
-        "board" => ViewKind::Board,
-        "calendar" => ViewKind::Calendar,
-        _ => return Err(invalid_view()),
-    };
-    let filter = FieldFilterAstV1 {
-        version: 1,
-        predicate: fields
-            .get("filter")
-            .map(|value| parse_predicate(value, schema, 0, &mut 0))
-            .transpose()?
-            .unwrap_or_else(|| Predicate::All(Vec::new())),
-    };
-    filter.validate_declared(schema)?;
-    let group_by = optional_string(fields, "group_by")?
-        .map(|name| {
-            if name.is_empty() || name == "__proto__" {
-                Err(invalid_view())
-            } else {
-                Ok(name.to_owned())
-            }
-        })
-        .transpose()?;
-    let date_field = optional_string(fields, "date_field")?
-        .map(|name| {
-            if name.is_empty() || name == "__proto__" {
-                Err(invalid_view())
-            } else {
-                Ok(name.to_owned())
-            }
-        })
-        .transpose()?;
+    validate_version(fields.get("version"))?;
+    let kind = parse_kind(fields.get("type").ok_or_else(invalid_view)?)?;
+    let filter = parse_filter(fields.get("filter"), schema)?;
+    let group_by = fields.get("group_by").map(view_field).transpose()?;
+    let date_field = fields.get("date_field").map(view_field).transpose()?;
     if kind == ViewKind::Calendar {
         let field = date_field
             .as_deref()
@@ -297,13 +356,13 @@ fn compile_ready(
         kind,
         source: fields
             .get("source")
-            .map(parse_source)
+            .map(|value| parse_source(mapping(value)?, false))
             .transpose()?
             .unwrap_or_default(),
         filter,
         sort: fields
             .get("sort")
-            .map(|value| parse_sort(value, schema))
+            .map(|value| SortSpec::new(parse_sort_keys(value, Some(schema))?))
             .transpose()?
             .unwrap_or_default(),
         group_by,
@@ -369,8 +428,7 @@ fn boolean(value: &YamlValue) -> DomainResult<bool> {
 
 const MAX_SOURCE_TAGS: usize = 256;
 
-fn parse_source(value: &YamlValue) -> DomainResult<ViewSource> {
-    let fields = mapping(value)?;
+fn parse_source(fields: &Fields, may_inherit_folder: bool) -> DomainResult<ViewSource> {
     if fields.keys().any(|key| {
         !matches!(
             key.as_str(),
@@ -387,7 +445,7 @@ fn parse_source(value: &YamlValue) -> DomainResult<ViewSource> {
         None => SourceScope::Space,
         Some("space") if folder.is_none() => SourceScope::Space,
         Some("project") if folder.is_none() => SourceScope::Project,
-        Some("folder") if folder.is_some() => SourceScope::Folder,
+        Some("folder") if folder.is_some() || may_inherit_folder => SourceScope::Folder,
         _ => return Err(invalid_view()),
     };
     let mut classes = match fields.get("classes") {
@@ -465,7 +523,10 @@ fn parse_class(value: &YamlValue) -> DomainResult<DocClass> {
     }
 }
 
-fn parse_sort(value: &YamlValue, schema: &BTreeMap<String, FieldSchema>) -> DomainResult<SortSpec> {
+fn parse_sort_keys(
+    value: &YamlValue,
+    schema: Option<&BTreeMap<String, FieldSchema>>,
+) -> DomainResult<Vec<SortKey>> {
     let keys = sequence(value)?;
     if keys.is_empty() || keys.len() > 8 {
         return Err(DomainError::validation(ValidationReason::InvalidLimit));
@@ -499,13 +560,17 @@ fn parse_sort(value: &YamlValue, schema: &BTreeMap<String, FieldSchema>) -> Doma
             }
             SortColumn::UpdatedAt
         } else {
-            let declared = schema.get(name);
             let explicit = optional_string(key, "type")?
                 .map(parse_scalar_type)
                 .transpose()?
                 .map(FieldType::Scalar);
             let nullable = key.get("nullable").map(boolean).transpose()?;
-            let field_schema = match (declared, explicit) {
+            // Preflight still parses every key, including those after a field
+            // whose type is supplied only by the live Space schema.
+            let Some(schema) = schema else {
+                continue;
+            };
+            let field_schema = match (schema.get(name), explicit) {
                 (Some(field), explicit) => {
                     if explicit.is_some_and(|expected| expected != field.kind)
                         || nullable.is_some_and(|expected| expected != field.nullable)
@@ -527,7 +592,7 @@ fn parse_sort(value: &YamlValue, schema: &BTreeMap<String, FieldSchema>) -> Doma
         };
         result.push(SortKey { column, direction });
     }
-    SortSpec::new(result)
+    Ok(result)
 }
 
 fn unsupported_sort() -> DomainError {
@@ -556,7 +621,14 @@ fn parse_columns(
         Some(YamlValue::Mapping(options)) => options,
         Some(_) => return Err(invalid_view()),
     };
-    let columns = match options.get("columns") {
+    parse_column_values(options.get("columns"), schema)
+}
+
+fn parse_column_values(
+    value: Option<&YamlValue>,
+    schema: Option<&FieldSchema>,
+) -> DomainResult<Vec<GroupKey>> {
+    let columns = match value {
         None | Some(YamlValue::Null) => return Ok(Vec::new()),
         Some(YamlValue::Sequence(columns)) => columns,
         Some(_) => return Err(invalid_view()),

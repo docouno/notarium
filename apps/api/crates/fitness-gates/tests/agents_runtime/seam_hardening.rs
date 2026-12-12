@@ -16717,6 +16717,39 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
                 "common": { "set": { "title": "New" }, "remove": ["title"] }
             } }),
         ),
+        (
+            "edit_note",
+            json!({ "ref": fake_note, "view": {
+                "viewRef": missing_view, "common": { "remove": ["type"] }
+            } }),
+        ),
+        (
+            "edit_note",
+            json!({ "ref": s2_hidden_note, "view": {
+                "viewRef": foreign_view, "common": { "set": { "version": 2 } }
+            } }),
+        ),
+        (
+            "edit_note",
+            json!({ "ref": s2_hidden_note, "view": {
+                "viewRef": foreign_view, "source": { "set": { "bogus": true } }
+            } }),
+        ),
+        (
+            "edit_note",
+            json!({ "ref": fake_note, "view": {
+                "viewRef": missing_view,
+                "source": { "set": { "scope": "folder" }, "remove": ["folder"] }
+            } }),
+        ),
+        (
+            "edit_note",
+            json!({ "ref": fake_note, "view": {
+                "viewRef": missing_view, "common": { "set": {
+                    "sort": [{ "field": "status" }, { "field": "updated_at", "nullable": true }]
+                } }
+            } }),
+        ),
         // The portable filename includes the extension. Each folder component
         // has its own byte limit, even when the whole path fits the schema.
         (

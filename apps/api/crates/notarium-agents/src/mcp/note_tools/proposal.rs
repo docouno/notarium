@@ -7,7 +7,7 @@ use notarium_core::{
     classes::{ClassEgressFence, DocClass},
     error::{PortError, ValidationReason},
     ids::{FolderId, NoteId, RevisionId},
-    model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
+    model::{FolderRef, HistoryScope, Lifecycle, MAX_FOLDER_DEPTH, NoteRef},
     ports::{
         ConfirmedNoteDestination, DeleteDisposition, DeleteNote, EditNote, FolderSnapshot,
         Mutation, NoteSnapshot, RenameNote, SpaceContext,
@@ -1224,6 +1224,11 @@ pub(super) async fn resolve_destination(
     path: &str,
 ) -> Result<Destination, PortError> {
     let (anchor, tail) = corpus::resolve_nearest_live_folder(call, scope, base, path).await?;
+    // Canonical ancestry includes the Space root at depth zero.
+    let depth = anchor.ancestor_folders.len().saturating_sub(1);
+    if depth + usize::from(super::segment_count(&tail)?) > MAX_FOLDER_DEPTH {
+        return Err(invalid(ValidationReason::InvalidPathComponent));
+    }
     Ok(Destination {
         anchor: anchor.reference,
         revision: anchor.revision,

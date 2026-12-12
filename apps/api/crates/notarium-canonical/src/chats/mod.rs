@@ -5211,6 +5211,77 @@ async fn descendant_compactions_downward_tx(
     }
 }
 
+/// SQLite can queue a whole level before an outer LIMIT stops recursion.
+/// Follow only the first child and the next sibling in the parent index.
+/// The seed has no sibling, and rowids are local to this statement.
+async fn probe_chat_subtree_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    thread_id: &ChatThreadId,
+    target_raw: i64,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<(i64, bool)>, PortError> {
+    match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(
+            "WITH RECURSIVE tree(entry_seq, parent_seq, rid, live) AS (
+                 SELECT CAST(?3 AS BIGINT), NULL, NULL, FALSE WHERE EXISTS (
+                     SELECT 1 FROM chat_entries INDEXED BY idx_chat_entries_compaction
+                     WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq > ?3
+                       AND kind = 'compaction' AND checkpoint_stale = 0
+                     LIMIT 1 OFFSET ?5
+                 )
+                 UNION ALL
+                 SELECT e.entry_seq, e.parent_seq, e.rowid, e.kind = 'compaction' AND e.checkpoint_stale = 0
+                 FROM tree p CROSS JOIN chat_entries e
+                 WHERE e.rowid IN (
+                     (SELECT c.rowid FROM chat_entries c INDEXED BY idx_chat_entries_parent
+                      WHERE c.space_id = ?1 AND c.thread_id = ?2 AND c.parent_seq = p.entry_seq
+                      ORDER BY c.rowid LIMIT 1),
+                     (SELECT s.rowid FROM chat_entries s INDEXED BY idx_chat_entries_parent
+                      WHERE s.space_id = ?1 AND s.thread_id = ?2 AND s.parent_seq = p.parent_seq
+                        AND s.rowid > p.rid ORDER BY s.rowid LIMIT 1)
+                 )
+             )
+             SELECT entry_seq, live FROM tree LIMIT ?4",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(target_raw)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_probe_chat_subtree", err.to_string())),
+        BackendConn::Postgres(conn) => sqlx::query_as(
+            "WITH RECURSIVE tree(entry_seq, live) AS (
+                 SELECT CAST($3 AS BIGINT), FALSE WHERE EXISTS (
+                     SELECT 1 FROM chat_entries
+                     WHERE space_id = $1 AND thread_id = $2 AND entry_seq > $3
+                       AND kind = 'compaction' AND checkpoint_stale = 0
+                     LIMIT 1 OFFSET $5
+                 )
+                 UNION ALL
+                 SELECT e.entry_seq, e.kind = 'compaction' AND e.checkpoint_stale = 0
+                 FROM tree p CROSS JOIN LATERAL (
+                     SELECT entry_seq, kind, checkpoint_stale FROM chat_entries
+                     WHERE space_id = $1 AND thread_id = $2
+                       AND parent_seq IS NOT NULL AND parent_seq = p.entry_seq LIMIT $4
+                 ) e
+             )
+             SELECT entry_seq, live FROM tree LIMIT $4",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(target_raw)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("pg_probe_chat_subtree", err.to_string())),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn mark_descendant_compactions_stale_tx(
     tx: &mut BackendConn<'_>,
@@ -5227,75 +5298,40 @@ async fn mark_descendant_compactions_stale_tx(
     let space_id = &scope.space_id;
     let target_raw = target_entry_seq.get() as i64;
 
-    // No later checkpoint means there is nothing to invalidate. Otherwise
-    // try the target subtree first so a short branch pays no per-sibling cost.
-    // Bound the children of each node as well as the recursive output: SQLite
-    // can enqueue an entire level before the outer LIMIT stops the walk.
-    const PROBE_LIMIT: i64 = 65;
-    let subtree: Vec<(i64, bool)> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_as(
-            "WITH RECURSIVE tree(entry_seq, live) AS (
-                 SELECT CAST(?3 AS BIGINT), FALSE WHERE EXISTS (
-                     SELECT 1 FROM chat_entries INDEXED BY idx_chat_entries_compaction
-                     WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq > ?3
-                       AND kind = 'compaction' AND checkpoint_stale = 0
-                 )
-                 UNION ALL
-                 SELECT e.entry_seq, e.kind = 'compaction' AND e.checkpoint_stale = 0
-                 FROM tree p CROSS JOIN chat_entries e
-                 WHERE e.space_id = ?1 AND e.thread_id = ?2 AND e.entry_seq IN (
-                     SELECT c.entry_seq FROM chat_entries c INDEXED BY idx_chat_entries_parent
-                     WHERE c.space_id = ?1 AND c.thread_id = ?2
-                       AND c.parent_seq IS NOT NULL AND c.parent_seq = p.entry_seq LIMIT ?4
-                 )
-             )
-             SELECT entry_seq, live FROM tree LIMIT ?4",
-        )
-        .bind(space_id.as_str())
-        .bind(thread_id.as_str())
-        .bind(target_raw)
-        .bind(PROBE_LIMIT)
-        .fetch_all(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("sqlite_probe_chat_subtree", err.to_string()))?,
-        BackendConn::Postgres(conn) => sqlx::query_as(
-            "WITH RECURSIVE tree(entry_seq, live) AS (
-                 SELECT CAST($3 AS BIGINT), FALSE WHERE EXISTS (
-                     SELECT 1 FROM chat_entries
-                     WHERE space_id = $1 AND thread_id = $2 AND entry_seq > $3
-                       AND kind = 'compaction' AND checkpoint_stale = 0
-                 )
-                 UNION ALL
-                 SELECT e.entry_seq, e.kind = 'compaction' AND e.checkpoint_stale = 0
-                 FROM tree p CROSS JOIN LATERAL (
-                     SELECT entry_seq, kind, checkpoint_stale FROM chat_entries
-                     WHERE space_id = $1 AND thread_id = $2
-                       AND parent_seq IS NOT NULL AND parent_seq = p.entry_seq LIMIT $4
-                 ) e
-             )
-             SELECT entry_seq, live FROM tree LIMIT $4",
-        )
-        .bind(space_id.as_str())
-        .bind(thread_id.as_str())
-        .bind(target_raw)
-        .bind(PROBE_LIMIT)
-        .fetch_all(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("pg_probe_chat_subtree", err.to_string()))?,
-    };
-    let mut more = subtree.len() == PROBE_LIMIT as usize;
-    let mut matched = Vec::new();
-    if !more {
-        matched.extend(
-            subtree
-                .into_iter()
-                .filter_map(|(seq, live)| live.then_some(seq)),
-        );
-    }
-
-    // Large subtrees use paged checkpoint probes. Charge every candidate
-    // and every spine row, including ancestors read again on a later page.
+    // A checkpoint can require several ancestor lookups. Grow the probe
+    // while there is at least one unaccounted candidate per four rows
+    // of work so far. Charge each index prefix and tree to the same
+    // budget as the paged ancestor checks, including repeated reads.
+    const PROBE_GROWTH: i64 = 4;
     let mut remaining = MAX_SPINE_ROWS;
+    let mut limit = 65_i64;
+    let mut known = 0;
+    let mut matched = Vec::new();
+    let mut more = loop {
+        let offset = known + (MAX_SPINE_ROWS - remaining) / PROBE_GROWTH;
+        limit = limit.min(remaining - offset);
+        if limit <= 0 {
+            break true;
+        }
+        let subtree =
+            probe_chat_subtree_tx(tx, space_id, thread_id, target_raw, limit, offset).await?;
+        remaining -= offset + subtree.len() as i64;
+        if subtree.is_empty() {
+            // Only the first empty probe proves there are no later checkpoints.
+            break offset != 0;
+        }
+        if subtree.len() < limit as usize {
+            matched.extend(
+                subtree
+                    .into_iter()
+                    .filter_map(|(seq, live)| live.then_some(seq)),
+            );
+            break false;
+        }
+        known = subtree.iter().filter(|(_, live)| *live).count() as i64;
+        limit = (limit - 1) * PROBE_GROWTH + 1;
+    };
+
     let mut spine_remaining = max_spine_rows_override.unwrap_or(MAX_SPINE_ROWS);
     let mut cursor = target_raw;
     let mut resolved_base: std::collections::HashMap<i64, Option<i64>> =

@@ -5737,6 +5737,56 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             portable_limits.structured_content["outcome"],
             json!("approvalRequired")
         );
+        // Both spellings place the destination at depth 256 below the Space root.
+        let relative = ["x"; 255].join("/");
+        let absolute = format!("alpha-proj/{relative}");
+        for (tag, tool, args) in [
+            (
+                148,
+                "create_note",
+                json!({ "project": proj_handle, "body": "Relative", "path": relative }),
+            ),
+            (
+                149,
+                "create_note",
+                json!({ "project": proj_handle, "body": "Absolute", "path": absolute }),
+            ),
+            (
+                150,
+                "move_note",
+                json!({ "ref": src_id, "toFolder": absolute }),
+            ),
+        ] {
+            let result = local
+                .registry
+                .call_personal_tool(
+                    make_w_ctx(tainted_ok_run.clone(), tag),
+                    prop_binding_1.clone(),
+                    tool,
+                    args,
+                )
+                .await
+                .expect("a destination at the depth limit must fit");
+            assert_eq!(result.structured_content["outcome"], "approvalRequired");
+        }
+        let too_deep = format!("{relative}/x");
+        let (error, egress) = *local
+            .registry
+            .call_personal_tool_with_egress_for_test(
+                make_w_ctx(tainted_ok_run.clone(), 151),
+                prop_binding_1.clone(),
+                "create_note",
+                json!({ "project": proj_handle, "body": "Too deep", "path": too_deep }),
+            )
+            .await
+            .err()
+            .expect("a project plus 256 more folders cannot be confirmed");
+        assert!(matches!(
+            error,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidPathComponent
+        ));
+        assert!(egress.is_empty());
         let batch_mixed_prop = local
             .registry
             .call_personal_tool_with_egress_for_test(
@@ -5750,6 +5800,7 @@ async fn exercise_authored_link_sec7_f1_to_f3(
                         { "title": "Invalid Huge Draft", "body": "z".repeat(265_000), "fileName": "index.md" },
                         { "title": "Long Stem", "body": "z".repeat(265_000), "fileName": "a".repeat(253) },
                         { "title": "Long Component", "body": "z".repeat(265_000), "path": "b".repeat(256) },
+                        { "title": "Deep Path", "body": "z".repeat(265_000), "path": too_deep },
                     ],
                 }),
             )

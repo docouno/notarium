@@ -61,6 +61,9 @@ callers retry with the same key; a `linkError` on a successful item reports a
 deterministic domain failure of the link upgrade. This includes a replacement
 that Markdown would hide, in which case the original title links remain.
 Confirmed creation proposals persist the title links shown during review.
+Creation and move proposals check the full destination depth after resolving
+an optional project prefix. The 256-folder limit includes the project and
+its ancestors below the Space root.
 
 `start_session` resumes an existing flat session by `session.id`, finds or
 creates a session by unique `(owner, session.name)` (requiring an unnarrowed
@@ -94,9 +97,10 @@ Tools return `versionToken` for optimistic-concurrency preconditions on
 subsequent mutations (`edit_note`, `edit_ability`, `remember_*`), while
 read-only provenance records (`start_session` profile)
 report the observed `revision`.
-`edit_note.view` accepts nested YAML mappings (such as `nota` `filter:` trees)
-and validates the resulting `nota` view specification against the Space schema
-before committing.
+`edit_note.view` accepts nested YAML mappings such as `nota` filter trees.
+It checks the patch before looking up the note. For example, a patch cannot
+remove the required `type`. A partial edit can inherit fields from the
+existing block. The merged view must satisfy the Space schema before commit.
 
 `SystemAbilityCatalog` exposes the shipped `research` and `grooming` roles and
 their supporting skills. Supply the same decorated catalog to control inventory

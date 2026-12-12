@@ -7823,17 +7823,17 @@ async fn check_redaction_spine_budget(store: &CanonicalStore, ctx: &SpaceContext
         .await
         .unwrap();
 
-    // Root 1 has a short branch 2 -> 3 and a long branch 4 .. 2051.
+    // Root 1 has three branches of 2, 257 and 2,048 entries.
     // Each checkpoint summarizes through its immediate human parent.
     let space = scope.space_id.as_str();
     let id = thread.as_str();
     store
         .execute_diagnostic_write_sql_for_test(&format!(
             "WITH RECURSIVE seq(g) AS (
-                 SELECT 1 UNION ALL SELECT g + 1 FROM seq WHERE g < 2051
+                 SELECT 1 UNION ALL SELECT g + 1 FROM seq WHERE g < 2308
              ), nodes AS (
-                 SELECT g, CASE WHEN g <= 3 THEN g - 1 ELSE g - 3 END AS depth,
-                        g = 3 OR (g > 3 AND (g - 3) % 4 = 0) AS checkpoint
+                 SELECT g, CASE WHEN g <= 3 THEN g - 1 WHEN g <= 260 THEN g - 3 ELSE g - 260 END AS depth,
+                        g IN (3, 260) OR (g > 260 AND (g - 260) % 4 = 0) AS checkpoint
                  FROM seq
              )
              INSERT INTO chat_entries (
@@ -7842,7 +7842,7 @@ async fn check_redaction_spine_budget(store: &CanonicalStore, ctx: &SpaceContext
                  is_chain_node, branch_depth, anc_16_seq, anc_256_seq, created_space_seq,
                  compacts_through
              )
-             SELECT '{space}', '{id}', g, CASE WHEN g = 1 THEN NULL WHEN g = 4 THEN 1 ELSE g - 1 END,
+             SELECT '{space}', '{id}', g, CASE WHEN g = 1 THEN NULL WHEN g IN (4, 261) THEN 1 ELSE g - 1 END,
                     'rev_' || CAST(10000000 + g AS TEXT) || '000000000000000000000000',
                     CASE WHEN checkpoint THEN 'compaction' ELSE 'human' END,
                     '{}', 'text', '[]', 0, 1, depth,
@@ -7856,18 +7856,19 @@ async fn check_redaction_spine_budget(store: &CanonicalStore, ctx: &SpaceContext
         .unwrap();
     store
         .execute_diagnostic_write_sql_for_test(&format!(
-            "UPDATE chat_threads SET head_leaf_seq = 2051, next_entry_seq = 2052
+            "UPDATE chat_threads SET head_leaf_seq = 2308, next_entry_seq = 2309
              WHERE space_id = '{space}' AND thread_id = '{id}'"
         ))
         .await
         .unwrap();
 
-    // The short branch fits the local probe regardless of sibling depth.
+    // The 257-entry branch outgrows the first two probes. Its only checkpoint
+    // is at the tip. Scanning sibling checkpoints would exhaust a budget of 1.
     // The long branch needs two pages with 4 and 8 spine rows. Each fits
     // separately, but their combined cost exceeds a single budget of 8.
     let mut revision = created.value.revision;
     let mut fallbacks = Vec::new();
-    for (entry, budget) in [(2, 1), (4, 8)] {
+    for (entry, budget) in [(2, 1), (4, 1), (261, 8)] {
         let before = store.downward_compaction_fallback_hits_for_test();
         store.set_max_anc256_spine_rows_for_test(Some(budget));
         let result = store
@@ -7888,10 +7889,10 @@ async fn check_redaction_spine_budget(store: &CanonicalStore, ctx: &SpaceContext
         store.set_max_anc256_spine_rows_for_test(None);
         fallbacks.push(store.downward_compaction_fallback_hits_for_test() - before);
         revision = result.value.thread_revision;
-        let expected = if entry == 2 {
-            vec![3]
-        } else {
-            (7..=2051).step_by(4).collect()
+        let expected = match entry {
+            2 => vec![3],
+            4 => vec![260],
+            _ => (264..=2308).step_by(4).collect(),
         };
         let invalidated = result
             .value
@@ -7901,7 +7902,7 @@ async fn check_redaction_spine_budget(store: &CanonicalStore, ctx: &SpaceContext
             .collect::<Vec<_>>();
         assert_eq!(invalidated, expected);
     }
-    assert_eq!(fallbacks, [0, 1], "short branch, then two-page branch");
+    assert_eq!(fallbacks, [0, 0, 1], "local probes, then two pages");
 }
 
 /// Verify chat replay, `ChatRead.after` SQL pushdown, and adaptive redaction
