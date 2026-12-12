@@ -68,6 +68,7 @@ struct AuditingFaultS3Transport {
     strip_get_version: AtomicBool,
     drop_next_cas_put_response: AtomicBool,
     interrupted_cas_reads: AtomicUsize,
+    truncate_next_versions_list: AtomicBool,
     versioning_on_next_marker: Mutex<Option<notarium_canonical::S3Config>>,
     recorded_cas_put_keys: Mutex<Vec<String>>,
     version_read_fault: Mutex<Option<(String, VersionReadFault)>>,
@@ -87,6 +88,7 @@ impl AuditingFaultS3Transport {
             strip_get_version: AtomicBool::new(false),
             drop_next_cas_put_response: AtomicBool::new(false),
             interrupted_cas_reads: AtomicUsize::new(0),
+            truncate_next_versions_list: AtomicBool::new(false),
             versioning_on_next_marker: Mutex::new(None),
             recorded_cas_put_keys: Mutex::new(Vec::new()),
             version_read_fault: Mutex::new(None),
@@ -217,7 +219,18 @@ impl S3Transport for AuditingFaultS3Transport {
                 && ((req.method == Method::PUT && self.strip_put_version.load(Ordering::SeqCst))
                     || (req.method == Method::GET
                         && self.strip_get_version.load(Ordering::SeqCst)));
+            let list_versions = req.query.iter().any(|(key, _)| key == "versions");
             let mut resp = self.inner.send(req).await?;
+            if list_versions
+                && self
+                    .truncate_next_versions_list
+                    .swap(false, Ordering::SeqCst)
+            {
+                assert_eq!(resp.status, 200);
+                let end = "</IsTruncated>";
+                let offset = std::str::from_utf8(&resp.body).unwrap().find(end).unwrap();
+                resp.body.truncate(offset + end.len());
+            }
             if strip_version {
                 resp.headers.remove("x-amz-version-id");
             }
@@ -231,6 +244,47 @@ impl S3Transport for AuditingFaultS3Transport {
             Ok(resp)
         })
     }
+}
+
+#[tokio::test]
+async fn restore_checks_version_history_even_when_current_keys_are_empty() {
+    use notarium_canonical::blobs::s3::require_empty_prefix;
+    let fixtures = StorageTestFixtures::load_required();
+    let config = fixtures.s3_config(
+        fixtures.fresh_s3_bucket("restore-prefix"),
+        S3BucketModePolicy::DetectFromBucket,
+    );
+    admin_ensure_bucket(&config, Some("Enabled")).await.unwrap();
+    let audit = AuditingFaultS3Transport::new(ReqwestS3Transport::new(&config).unwrap());
+    let check = || require_empty_prefix(audit.as_ref(), config.bucket_mode_policy, "R&D/");
+    check().await.unwrap();
+    audit
+        .truncate_next_versions_list
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(check().await, Err(PortError::Unavailable(_))));
+
+    // Remove the original version explicitly, leaving only the delete marker.
+    let object = |method, query| {
+        audit.send(S3RawRequest {
+            method,
+            key: Some("R&D/old".into()),
+            query,
+            headers: vec![],
+            body: Bytes::new(),
+        })
+    };
+    let original = object(Method::PUT, vec![])
+        .await
+        .unwrap()
+        .version_id()
+        .unwrap();
+    let marker = object(Method::DELETE, vec![]).await.unwrap();
+    assert!(marker.version_id().is_some());
+    let removed = object(Method::DELETE, vec![("versionId".into(), original)])
+        .await
+        .unwrap();
+    assert_eq!(removed.status, 204);
+    assert_validation_err(&check().await, ValidationReason::InvalidState);
 }
 
 async fn init_test_space(store: &CanonicalStore, seed: u8) -> (HistoryScope, LeaseEpoch) {

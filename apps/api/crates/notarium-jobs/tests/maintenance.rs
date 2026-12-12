@@ -1088,7 +1088,7 @@ async fn sqlite_archive_verification_restore_and_rejection() {
             let adapter = ControlBackup::new(
                 restored_control.clone(),
                 keys,
-                restored,
+                restored.clone(),
                 BackupConfig::default(),
             )
             .unwrap();
@@ -1098,6 +1098,7 @@ async fn sqlite_archive_verification_restore_and_rejection() {
                 &result.histories[0].scope,
                 &owner,
                 &scratch.0,
+                ability_history::ModelFixture::Sqlite(restored.canonical()),
                 RestoreTarget::Local {
                     root: DataRoot::new(scratch.0.join("ability-target")),
                     keyring: RestoreKeyring::External(root.keyring()),
@@ -2176,6 +2177,12 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
             BackupConfig::default(),
         )
         .unwrap();
+        Box::pin(paired_load::sample_model_bodies(
+            &restored_store,
+            live_scope,
+            &owner,
+        ))
+        .await;
         Box::pin(cloud_recovery::exercise(
             &restored_store,
             &target_backup,
@@ -2195,6 +2202,7 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
             live_scope,
             &owner,
             &scratch.0,
+            ability_history::ModelFixture::Postgres(&target),
             RestoreTarget::Cloud(Box::new(CloudRestoreTarget {
                 database: ability_target.clone(),
                 object_store: fixture.s3("ability-target", bucket.clone()),
@@ -2205,10 +2213,31 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         .await;
         drop(target_backup);
         restored_control.close().await;
+        restored_store
+            .create_space(CreateSpaceSpec {
+                space_id: SpaceId::from_bytes([32; 16]),
+                incarnation: HistoryIncarnation::from_bytes([33; 16]),
+                root_folder_id: FolderId::from_bytes([34; 16]),
+                slug: "created-after-ready".into(),
+                kind: SpaceKind::Shared,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
         restored_runtime.shutdown().await.unwrap();
         let mut damaged = PgConnection::connect_with(&build_pg_connect_options(&target))
             .await
             .unwrap();
+        Box::pin(check_ready_cloud_witnesses(
+            &mut damaged,
+            &path,
+            &target_spec,
+            &restored,
+        ))
+        .await;
         sqlx::query("ALTER TABLE notarium_restore.readiness DROP COLUMN namespace_owner")
             .execute(&mut damaged)
             .await
@@ -2299,6 +2328,78 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
             .await
             .unwrap();
     }
+}
+
+async fn check_ready_cloud_witnesses(
+    db: &mut sqlx::PgConnection,
+    path: &Path,
+    target: &RestoreTarget,
+    restored: &notarium_jobs::RestoreReport,
+) {
+    use notarium_core::{
+        DomainError,
+        error::{PortError, ValidationReason},
+    };
+
+    let retry = || {
+        run_restore(
+            authority(ServicePurpose::Restore),
+            open(path),
+            target.clone(),
+            BackupOptions::default(),
+        )
+    };
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE saved_schema AS
+           SELECT schema_version,manifest_checksum FROM v1_canonical.schema_meta;
+         CREATE TEMP TABLE saved_ledger AS SELECT * FROM v1_control._sqlx_migrations",
+    )
+    .execute(&mut *db)
+    .await
+    .unwrap();
+    for (change, reason) in [
+        ("UPDATE v1_canonical.schema_meta SET schema_version=2", ValidationReason::InvalidState),
+        ("UPDATE v1_canonical.schema_meta SET manifest_checksum=decode(repeat('00',32),'hex')", ValidationReason::InvalidDigest),
+        ("UPDATE v1_control._sqlx_migrations SET checksum=decode(repeat('00',48),'hex')", ValidationReason::InvalidState),
+        ("UPDATE v1_control._sqlx_migrations SET success=false", ValidationReason::InvalidState),
+        ("DELETE FROM v1_control._sqlx_migrations WHERE version=1", ValidationReason::InvalidState),
+        ("INSERT INTO v1_control._sqlx_migrations(version,description,success,checksum,execution_time)
+          SELECT version+1,description,success,checksum,execution_time FROM saved_ledger", ValidationReason::InvalidState),
+    ] {
+        let changed = sqlx::query(change).execute(&mut *db).await.unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        let error = retry().await.unwrap_err();
+        assert!(
+            matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == reason),
+            "{change}: {error:?}"
+        );
+        sqlx::raw_sql(
+            "UPDATE v1_canonical.schema_meta SET schema_version=s.schema_version,
+                 manifest_checksum=s.manifest_checksum FROM saved_schema s;
+             DELETE FROM v1_control._sqlx_migrations;
+             INSERT INTO v1_control._sqlx_migrations SELECT * FROM saved_ledger",
+        )
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    }
+    // A replay must not bootstrap a missing ledger.
+    sqlx::query("ALTER TABLE v1_control._sqlx_migrations RENAME TO displaced_ledger")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    assert!(matches!(
+        retry().await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidState
+    ));
+    sqlx::query("ALTER TABLE v1_control.displaced_ledger RENAME TO _sqlx_migrations")
+        .execute(db)
+        .await
+        .unwrap();
+    // The target has advanced and gained a Space since publication.
+    assert_eq!(retry().await.unwrap().histories, restored.histories);
 }
 
 async fn check_cloud_archive(

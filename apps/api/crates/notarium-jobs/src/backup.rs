@@ -37,6 +37,7 @@ use crate::{
         CANONICAL, CAS_DATA, CAS_INDEX, CAS_INDEX_MAGIC, CONTROL, CasRecord, MANIFEST, Manifest,
         Payload, WorkDirectory, check_history_count, copy_hash, invalid, io_error, measure_file,
     },
+    db_integrity::chat::{ChatCheck, SqliteChatChecks},
     export::{LimitedFile, zip_error},
     import::check_cancelled,
     maintenance::MaintenanceDeadline,
@@ -152,7 +153,7 @@ impl Pair {
         &self,
         options: BackupOptions,
         cancellation: Cancellation,
-        references: mpsc::Sender<(SpaceId, ContentDigest)>,
+        references: mpsc::Sender<(SpaceId, ContentDigest, ChatCheck)>,
         require_rotation: bool,
     ) -> Result<BackupWorker<()>, PortError> {
         let spool = self.canonical_spool.clone();
@@ -509,6 +510,7 @@ async fn capture_spools(
 struct CasInput {
     scope: HistoryScope,
     digest: ContentDigest,
+    chat: ChatCheck,
     bytes: mpsc::Receiver<Bytes>,
 }
 
@@ -542,7 +544,7 @@ async fn pack_cas(
     })?;
     let histories = &pair.canonical_spool.receipt().witness.histories;
     let produce = async {
-        while let Some((space, digest)) = ref_rx.recv().await {
+        while let Some((space, digest, chat)) = ref_rx.recv().await {
             check_cancelled(&budget.cancellation)?;
             let scope = history_for(histories, &space)?;
             let (raw, bytes) = mpsc::channel(2);
@@ -550,6 +552,7 @@ async fn pack_cas(
                 .send(CasInput {
                     scope: scope.clone(),
                     digest,
+                    chat,
                     bytes,
                 })
                 .await
@@ -593,7 +596,7 @@ pub(crate) async fn verify_live_cas(
     let history = &pair.canonical_spool.receipt().witness.histories;
     let verify = async {
         let mut summary = (0_u64, 0_u64);
-        while let Some((space, digest)) = rx.recv().await {
+        while let Some((space, digest, chat)) = rx.recv().await {
             check_cancelled(&budget.cancellation)?;
             let scope = history_for(history, &space)?;
             let (sender, mut body) = mpsc::channel(2);
@@ -604,12 +607,18 @@ pub(crate) async fn verify_live_cas(
                 drop(sender);
                 result
             };
-            let discard = async { while body.recv().await.is_some() {} };
-            let (verified, ()) = tokio::join!(stream, discard);
+            let check_body = async {
+                let mut bytes = Vec::new();
+                while let Some(chunk) = body.recv().await {
+                    chat.append(&mut bytes, &chunk)?;
+                }
+                chat.verify(&bytes)
+            };
+            let (verified, ()) = tokio::try_join!(stream, check_body)?;
             summary.0 += 1;
             summary.1 = summary
                 .1
-                .checked_add(verified?)
+                .checked_add(verified)
                 .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
             if summary.0 > options.max_index_records {
                 return Err(invalid(ValidationReason::BudgetExceeded));
@@ -627,7 +636,7 @@ pub(crate) async fn verify_live_cas(
 fn snapshot_references(
     spool: &TemporaryBackupSpool,
     options: BackupOptions,
-    output: mpsc::Sender<(SpaceId, ContentDigest)>,
+    output: mpsc::Sender<(SpaceId, ContentDigest, ChatCheck)>,
     cancellation: &Cancellation,
     require_rotation: bool,
 ) -> Result<(), PortError> {
@@ -644,8 +653,9 @@ fn snapshot_references(
         }
         Ok(())
     };
-    let push = |space: &str, digest: &[u8]| -> Result<(), PortError> {
+    let push = |space: &str, digest: &[u8], raw: i64, chat: ChatCheck| -> Result<(), PortError> {
         check_cancelled(cancellation)?;
+        chat.check_size(u64::try_from(raw).map_err(|_| invalid(ValidationReason::InvalidDigest))?)?;
         let space = SpaceId::parse(space)?;
         let digest = ContentDigest::from_bytes(
             digest
@@ -653,7 +663,7 @@ fn snapshot_references(
                 .map_err(|_| invalid(ValidationReason::InvalidDigest))?,
         );
         output
-            .blocking_send((space, digest))
+            .blocking_send((space, digest, chat))
             .map_err(|_| invalid(ValidationReason::InvalidState))
     };
     match receipt.kind {
@@ -669,9 +679,10 @@ fn snapshot_references(
                     crate::fsck::verify_sqlite_references(db, None, require_rotation, cancellation);
                 check_cancelled(cancellation)?;
                 verified?;
+                let mut chats = SqliteChatChecks::new(db)?;
                 let mut query = db
                     .prepare(
-                        "SELECT DISTINCT space_id,content_blake3 FROM blob_references
+                        "SELECT space_id,content_blake3,raw_size FROM blob_catalog WHERE ref_count>0
                  ORDER BY space_id,content_blake3",
                     )
                     .map_err(sql_error)?;
@@ -679,28 +690,35 @@ fn snapshot_references(
                 while let Some(row) = rows.next().map_err(sql_error)? {
                     let space: String = row.get(0).map_err(sql_error)?;
                     let digest: Vec<u8> = row.get(1).map_err(sql_error)?;
-                    push(&space, &digest)?;
+                    push(
+                        &space,
+                        &digest,
+                        row.get(2).map_err(sql_error)?,
+                        chats.get(&space, &digest)?,
+                    )?;
                 }
                 Ok(())
             },
         )?,
         BackupArtifactKind::PostgresSpoolV1 => {
             let mut checks = crate::db_integrity::PgRowChecks::new(true)?;
-            crate::db_integrity::Relations::new(true)?.verify(cancellation, |keys| {
-                scan_postgres_spool_v1_with_checkpoints(
-                    File::open(path).map_err(io_error)?,
-                    bytes,
-                    options.max_archive_bytes,
-                    options.max_pg_row_bytes,
-                    |table, row| {
-                        check_cancelled(cancellation)?;
-                        checks.check(table, row, Some(keys))?;
-                        keys.canonical(table, row)
-                    },
-                    |_, _| check_cancelled(cancellation),
-                )?;
-                Ok(())
-            })?;
+            let chats =
+                crate::db_integrity::Relations::new(true)?.verify(cancellation, |keys| {
+                    scan_postgres_spool_v1_with_checkpoints(
+                        File::open(path).map_err(io_error)?,
+                        bytes,
+                        options.max_archive_bytes,
+                        options.max_pg_row_bytes,
+                        |table, row| {
+                            check_cancelled(cancellation)?;
+                            checks.check(table, row, Some(keys))?;
+                            keys.canonical(table, row)
+                        },
+                        |_, _| check_cancelled(cancellation),
+                    )?;
+                    Ok(())
+                })?;
+            let mut ordinal = 0;
             scan_postgres_spool_v1_with_checkpoints(
                 File::open(path).map_err(io_error)?,
                 bytes,
@@ -721,7 +739,7 @@ fn snapshot_references(
                         let [
                             PostgresSpoolValue::Text(space),
                             PostgresSpoolValue::Bytes(digest),
-                            _,
+                            PostgresSpoolValue::Int(raw),
                             _,
                             PostgresSpoolValue::Int(references),
                             ..,
@@ -730,7 +748,8 @@ fn snapshot_references(
                             return Err(invalid(ValidationReason::InvalidState));
                         };
                         if *references > 0 {
-                            push(space, digest)?;
+                            push(space, digest, *raw, chats.get(ordinal))?;
+                            ordinal += 1;
                         }
                     }
                     Ok(())
@@ -784,7 +803,13 @@ fn write_cas(
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
         let offset = data.stream_position().map_err(io_error)?;
-        let (raw, hash) = compress_blob(&mut data, &mut item.bytes, raw_left, cancellation)?;
+        let (raw, hash) = compress_blob(
+            &mut data,
+            &mut item.bytes,
+            item.chat,
+            raw_left,
+            cancellation,
+        )?;
         raw_left -= raw;
         if hash != item.digest {
             return Err(invalid(ValidationReason::InvalidDigest));
@@ -824,11 +849,13 @@ fn write_cas(
 fn compress_blob(
     output: &mut impl Write,
     bytes: &mut mpsc::Receiver<Bytes>,
+    chat: ChatCheck,
     limit: u64,
     cancellation: &Cancellation,
 ) -> Result<(u64, ContentDigest), PortError> {
     let mut writer = zstd::stream::write::Encoder::new(output, 3).map_err(io_error)?;
     let mut raw = 0_u64;
+    let mut body = Vec::new();
     let mut hash = blake3::Hasher::new();
     while let Some(chunk) = bytes.blocking_recv() {
         check_cancelled(cancellation)?;
@@ -836,9 +863,11 @@ fn compress_blob(
             .checked_add(chunk.len() as u64)
             .filter(|size| *size <= limit)
             .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
+        chat.append(&mut body, &chunk)?;
         hash.update(&chunk);
         writer.write_all(&chunk).map_err(io_error)?;
     }
+    chat.verify(&body)?;
     writer.finish().map_err(io_error)?;
     Ok((raw, ContentDigest::from_bytes(*hash.finalize().as_bytes())))
 }
@@ -854,7 +883,45 @@ fn new_file(path: &Path) -> Result<File, PortError> {
 #[cfg(test)]
 mod phase_tests {
     use super::*;
+    use notarium_core::ports::ChatInputBody;
     use std::time::Duration;
+
+    #[test]
+    fn packing_checks_complete_chat_bytes_across_chunk_boundaries() {
+        let pack = |chat, first: Bytes, second: Bytes| {
+            let (tx, mut rx) = mpsc::channel(2);
+            tx.try_send(first).unwrap();
+            tx.try_send(second).unwrap();
+            drop(tx);
+            compress_blob(
+                &mut std::io::sink(),
+                &mut rx,
+                chat,
+                u64::MAX,
+                &Cancellation::default(),
+            )
+        };
+        let mut start = vec![b'a'; ChatInputBody::MAX_ENTRY_BYTES - 2];
+        start.push(0xc3);
+        let start = Bytes::from(start);
+        let end = Bytes::from_static(&[0xa9]);
+        let (bytes, _) = pack(ChatCheck::Text, start.clone(), end.clone()).unwrap();
+        assert_eq!(bytes as usize, ChatInputBody::MAX_ENTRY_BYTES);
+        assert_eq!(
+            pack(ChatCheck::Model, start.clone(), end),
+            Err(invalid(ValidationReason::InvalidArchive))
+        );
+        assert_eq!(
+            pack(ChatCheck::Text, start.clone(), Bytes::new()),
+            Err(invalid(ValidationReason::InvalidArchive))
+        );
+        let over = Bytes::from_static(&[0xa9, b'x']);
+        assert_eq!(
+            pack(ChatCheck::Text, start.clone(), over.clone()),
+            Err(invalid(ValidationReason::BudgetExceeded))
+        );
+        pack(ChatCheck::Skip, start, over).unwrap();
+    }
 
     #[tokio::test]
     async fn a_cancelled_waiter_leaves_capacity_and_the_lease_with_its_worker() {

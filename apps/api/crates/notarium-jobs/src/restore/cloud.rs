@@ -11,7 +11,7 @@ use bytes::Bytes;
 use http::Method;
 use notarium_canonical::{
     CanonicalConfig, CanonicalRuntime, PgConnectConfig, S3Config, SqlBackendConfig, WriterConfig,
-    backup::import_postgres_spool,
+    backup::{import_postgres_spool, verify_schema_witness},
     blobs::{
         PreparedBlobPart, S3_MAX_RAW_CHUNK_BYTES,
         s3::{ReqwestS3Transport, S3BlobStore, S3RawRequest, S3Transport, namespace_fingerprint},
@@ -21,7 +21,7 @@ use notarium_canonical::{
 use notarium_control::{
     backup::{BackupConfig, ControlBackup, SpoolReader},
     keyring::{Keyring, KeyringLocation},
-    store::{ControlStore, PostgresConfig, TargetRecord},
+    store::{ControlStore, PostgresConfig, TargetRecord, postgres_migrations_applied},
 };
 use notarium_core::{
     DomainError,
@@ -332,61 +332,12 @@ async fn bind_prefix(
 
 async fn require_empty_prefix(config: &S3Config, prefix: &str) -> Result<(), PortError> {
     let transport = ReqwestS3Transport::new(config)?;
-    let response = transport
-        .send_bounded(
-            S3RawRequest {
-                method: Method::GET,
-                key: None,
-                query: vec![
-                    ("list-type".to_owned(), "2".to_owned()),
-                    ("max-keys".to_owned(), "1".to_owned()),
-                    ("prefix".to_owned(), format!("{prefix}/")),
-                ],
-                headers: Vec::new(),
-                body: Bytes::new(),
-            },
-            64 * 1024,
-        )
-        .await?;
-    let xml =
-        std::str::from_utf8(&response.body).map_err(|_| invalid(ValidationReason::InvalidState))?;
-    if response.status != 200
-        || !xml.contains("<KeyCount>0</KeyCount>")
-        || !xml.contains("<IsTruncated>false</IsTruncated>")
-    {
-        return Err(invalid(ValidationReason::InvalidState));
-    }
-    let mode =
-        notarium_canonical::blobs::s3::resolve_bucket_mode(&transport, config.bucket_mode_policy)
-            .await?;
-    if mode == notarium_canonical::S3BucketMode::Enabled {
-        let versions = transport
-            .send_bounded(
-                S3RawRequest {
-                    method: Method::GET,
-                    key: None,
-                    query: vec![
-                        ("versions".to_owned(), String::new()),
-                        ("max-keys".to_owned(), "1".to_owned()),
-                        ("prefix".to_owned(), format!("{prefix}/")),
-                    ],
-                    headers: Vec::new(),
-                    body: Bytes::new(),
-                },
-                64 * 1024,
-            )
-            .await?;
-        let xml = std::str::from_utf8(&versions.body)
-            .map_err(|_| invalid(ValidationReason::InvalidState))?;
-        if versions.status != 200
-            || !xml.contains("<IsTruncated>false</IsTruncated>")
-            || xml.contains("<Version>")
-            || xml.contains("<DeleteMarker>")
-        {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-    }
-    Ok(())
+    notarium_canonical::blobs::s3::require_empty_prefix(
+        &transport,
+        config.bucket_mode_policy,
+        &format!("{prefix}/"),
+    )
+    .await
 }
 
 async fn restore_control_rows(
@@ -795,18 +746,24 @@ async fn verify_restored(
 }
 
 async fn verify_witnesses(conn: &mut PgConnection, gate: &Gate) -> Result<(), PortError> {
-    let matching: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM v1_canonical.schema_meta c JOIN v1_control.v1_storage_epoch t
+    let (version, checksum): (i32, Vec<u8>) = sqlx::query_as(
+        "SELECT c.schema_version,c.manifest_checksum
+         FROM v1_canonical.schema_meta c JOIN v1_control.v1_storage_epoch t
           ON t.installation_id=c.installation_id WHERE c.installation_id=$1
            AND c.singleton_id=1 AND c.migration_state='ready' AND c.epoch_version=$2
-           AND t.singleton=1 AND t.state='ready' AND t.epoch_version=$2)",
+           AND t.singleton=1 AND t.state='ready' AND t.epoch_version=$2",
     )
     .bind(gate.installation.as_str())
     .bind(SUPPORTED_V1_EPOCH as i32)
-    .fetch_one(conn)
+    .fetch_optional(&mut *conn)
     .await
-    .map_err(pg_error)?;
-    if !matching {
+    .map_err(pg_error)?
+    .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+    verify_schema_witness(
+        u32::try_from(version).map_err(|_| invalid(ValidationReason::InvalidState))?,
+        &checksum,
+    )?;
+    if !postgres_migrations_applied(conn).await.map_err(pg_error)? {
         return Err(invalid(ValidationReason::InvalidState));
     }
     Ok(())

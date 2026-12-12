@@ -1,6 +1,7 @@
 //! Check the schema and references using trusted storage definitions. Logical
 //! spools cannot prove a foreign key by presenting only a self-authored header.
 
+pub(crate) mod chat;
 mod revisions;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,13 +21,14 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{FolderId, LeaseEpoch, PrincipalId},
     model::NoteRef,
-    ports::{AppendChat, Cancellation},
+    ports::{AppendChat, Cancellation, ChatInputBody},
 };
 use rusqlite::{
     Connection, params, params_from_iter,
     types::{ToSqlOutput, ValueRef},
 };
 
+use self::chat::{ChatCheck, SpoolChatChecks};
 use crate::{backup_format::invalid, import::check_cancelled, sqlite_range::sql_error};
 
 const MAX_KEYS_PER_PARTITION: usize = 128 * 1024;
@@ -580,7 +582,9 @@ fn check_sqlite_chat_entries(
             entry.get(11).map_err(sql_error)?,
             entry.get(12).map_err(sql_error)?,
         )?;
-        revisions::chat_body(text(15)?, entry.get(16).map_err(sql_error)?, optional(13)?)?;
+        let inline = optional(13)?;
+        check_inline_size(inline)?;
+        revisions::chat_body(text(15)?, entry.get(16).map_err(sql_error)?, inline)?;
         let space = text(0)?;
         let thread = text(1)?;
         let entry_seq: i64 = entry.get(2).map_err(sql_error)?;
@@ -605,6 +609,27 @@ fn check_sqlite_chat_entries(
         if rows.next().map_err(sql_error)?.is_some() {
             return Err(invalid(ValidationReason::InvalidArchive));
         }
+    }
+    // SQLite permits invalid UTF-8 even in a TEXT column. Queued inputs
+    // become ordinary human entries when consumed.
+    let mut pending = db
+        .prepare("SELECT inline_text,status<>'pending' AND payload_blake3 IS NOT NULL FROM chat_pending_inputs")
+        .map_err(sql_error)?;
+    let mut rows = pending.query([]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        check_cancelled(cancellation)?;
+        let inline = revisions::sqlite_optional_text(row.get_ref(0).map_err(sql_error)?)?;
+        check_inline_size(inline)?;
+        if row.get::<_, bool>(1).map_err(sql_error)? {
+            return Err(invalid(ValidationReason::InvalidArchive));
+        }
+    }
+    Ok(())
+}
+
+fn check_inline_size(inline: Option<&str>) -> Result<(), PortError> {
+    if inline.is_some_and(|text| text.len() as u64 > ChatInputBody::INLINE_MAX_BYTES) {
+        return Err(invalid(ValidationReason::BudgetExceeded));
     }
     Ok(())
 }
@@ -863,7 +888,8 @@ impl Relations {
         &self,
         cancellation: &Cancellation,
         mut scan: impl FnMut(&mut Partition<'_>) -> Result<(), PortError>,
-    ) -> Result<(), PortError> {
+    ) -> Result<SpoolChatChecks, PortError> {
+        let mut chats = SpoolChatChecks::default();
         let mut pending = vec![(0, 0)];
         while let Some((bits, prefix)) = pending.pop() {
             check_cancelled(cancellation)?;
@@ -873,6 +899,7 @@ impl Relations {
                 prefix,
                 keys: BTreeMap::new(),
                 references: BTreeMap::new(),
+                retained: 0,
                 history: revisions::Histories::default(),
                 full: false,
                 parts: None,
@@ -888,15 +915,25 @@ impl Relations {
                 flags & DUPLICATE != 0
                     || (flags & REQUIRED != 0 && flags & PRESENT == 0)
                     || (flags & EXACT != 0 && flags & REQUIRED == 0)
-            }) || partition.references.values().any(|blob| blob.count != 0)
-            {
+            }) {
                 return Err(invalid(ValidationReason::InvalidArchive));
             }
             if !partition.full {
                 partition.check_histories()?;
+                for blob in partition.references.values() {
+                    if blob.count != 0 {
+                        return Err(invalid(ValidationReason::InvalidArchive));
+                    }
+                    if blob.chat != ChatCheck::Skip {
+                        let ordinal = blob
+                            .ordinal
+                            .ok_or_else(|| invalid(ValidationReason::InvalidDigest))?;
+                        chats.record(partition.retained, ordinal, blob.chat)?;
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(chats)
     }
 }
 
@@ -906,6 +943,7 @@ pub(crate) struct Partition<'a> {
     prefix: u16,
     keys: BTreeMap<[u8; 32], u8>,
     references: BTreeMap<[u8; 32], BlobReferences>,
+    retained: usize,
     history: revisions::Histories,
     full: bool,
     parts: Option<PublicationParts>,
@@ -915,6 +953,8 @@ pub(crate) struct Partition<'a> {
 struct BlobReferences {
     count: i64,
     raw_size: Option<i64>,
+    ordinal: Option<usize>,
+    chat: ChatCheck,
 }
 
 impl BlobReferences {
@@ -1092,6 +1132,12 @@ impl Partition<'_> {
             }
             ("chat_entries", [Text(space), Text(thread), Int(entry_seq), _, Text(rev), ..]) => {
                 if let Bytes(hash) = &row[10] {
+                    if let Some(blob) = self.blob_references(space, hash) {
+                        let Int(format) = &row[21] else {
+                            return Err(invalid(ValidationReason::InvalidArchive));
+                        };
+                        blob.chat = blob.chat.max(ChatCheck::from_format(*format)?);
+                    }
                     let owner = format!("{thread}:{entry_seq}");
                     self.domain_key("chat_entry", &[space, &owner, rev, "body"], hash, 5);
                 }
@@ -1132,9 +1178,13 @@ impl Partition<'_> {
                 );
             }
             ("chat_pending_inputs", [Text(space), Text(thread), Text(id), ..]) => {
-                if let (Bytes(hash), Text(status), Int(seq)) = (&row[6], &row[10], &row[11])
-                    && status == "pending"
-                {
+                if let (Bytes(hash), Text(status), Int(seq)) = (&row[6], &row[10], &row[11]) {
+                    if status != "pending" {
+                        return Err(invalid(ValidationReason::InvalidArchive));
+                    }
+                    if let Some(blob) = self.blob_references(space, hash) {
+                        blob.chat = blob.chat.max(ChatCheck::Text);
+                    }
                     let owner = format!("{thread}:{id}");
                     self.domain_key(
                         "chat_pending_input",
@@ -1275,7 +1325,12 @@ impl Partition<'_> {
                 if admission != "open" || state != "active" || !matches!(row[9], Null) {
                     return Err(invalid(ValidationReason::InvalidState));
                 }
+                // Every partition scans the same catalog in spool order.
+                // Count even digests outside this partition to preserve CAS ordinals.
+                let ordinal = self.retained;
+                self.retained += 1;
                 if let Some(blob) = self.blob_references(space, hash) {
+                    blob.ordinal = Some(ordinal);
                     blob.count = blob
                         .count
                         .checked_add(*count)
@@ -1568,6 +1623,110 @@ mod tests {
             db.execute_batch("ROLLBACK TO change_reference; RELEASE change_reference")
                 .unwrap();
         }
+        let mut chats = chat::SqliteChatChecks::new(&db).unwrap();
+        let mut strongest = || chats.get("s", &[0; 32]).unwrap();
+        assert_eq!(strongest(), ChatCheck::Text);
+        db.execute_batch("UPDATE chat_entries SET kind='model',body_format=1")
+            .unwrap();
+        assert_eq!(strongest(), ChatCheck::Model);
+        db.execute_batch("DELETE FROM blob_references WHERE owner_kind='chat_entry'")
+            .unwrap();
+        assert_eq!(strongest(), ChatCheck::Text);
+        db.execute_batch("DELETE FROM blob_references WHERE owner_kind='chat_pending_input'")
+            .unwrap();
+        assert_eq!(strongest(), ChatCheck::Skip);
+    }
+
+    #[test]
+    fn sqlite_queued_inline_bodies_require_utf8_text() {
+        let db = trusted(true).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        db.execute_batch(
+            "INSERT INTO chat_pending_inputs
+               (space_id,thread_id,input_id,ordinal,author_id,inline_text,queued_base_leaf_seq,
+                in_flight_run_id,mentions_agent,status,enqueued_seq)
+             VALUES ('s','t','input',1,'actor','queued',1,'run',0,'pending',2002);",
+        )
+        .unwrap();
+        let check = || check_sqlite_chat_entries(&db, &Cancellation::default());
+        check().unwrap();
+        for value in ["CAST(x'ff' AS TEXT)", "x'61'"] {
+            db.execute(
+                &format!("UPDATE chat_pending_inputs SET inline_text={value}"),
+                [],
+            )
+            .unwrap();
+            assert!(check().is_err());
+        }
+    }
+
+    #[test]
+    fn chat_checks_keep_retained_ordinals_across_partition_splits() {
+        use PostgresSpoolValue::{Bytes, Int, Null, Text};
+
+        let checks = Relations(BTreeMap::new())
+            .verify(&Cancellation::default(), |keys| {
+                if keys.bits == 0 {
+                    keys.full = true;
+                    return Ok(());
+                }
+                // The model check must survive later plain and queued references
+                // to the same digest, even when the catalog spans partitions.
+                let space = Text("s".to_owned());
+                let thread = Text("t".to_owned());
+                keys.retained = 12;
+                for ordinal in 0..keys.retained {
+                    if let Some(blob) = keys.blob_references("s", &[ordinal as u8; 32]) {
+                        blob.ordinal = Some(ordinal);
+                    }
+                }
+                for (seq, format) in [(1, 0), (2, 1), (3, 0)] {
+                    let mut row = vec![Null; 22];
+                    row[..5].clone_from_slice(&[
+                        space.clone(),
+                        thread.clone(),
+                        Int(seq),
+                        Null,
+                        Text("rev".into()),
+                    ]);
+                    row[10] = Bytes(vec![7; 32]);
+                    row[21] = Int(format);
+                    keys.record_blob_owners("chat_entries", &row, None)?;
+                    keys.domain_key(
+                        "chat_entry",
+                        &["s", &format!("t:{seq}"), "rev", "body"],
+                        &[7; 32],
+                        PRESENT | EXACT,
+                    );
+                }
+                for ordinal in [0_u8, 3, 4, 7, 11] {
+                    let mut row = vec![Null; 12];
+                    let id = ordinal.to_string();
+                    row[..3].clone_from_slice(&[space.clone(), thread.clone(), Text(id.clone())]);
+                    row[6] = Bytes(vec![ordinal; 32]);
+                    row[10] = Text("pending".into());
+                    row[11] = Int(1);
+                    keys.record_blob_owners("chat_pending_inputs", &row, None)?;
+                    keys.domain_key(
+                        "chat_pending_input",
+                        &["s", &format!("t:{id}"), "1", "body"],
+                        &[ordinal; 32],
+                        PRESENT | EXACT,
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            checks.bodies().collect::<Vec<_>>(),
+            vec![
+                (0, ChatCheck::Text),
+                (3, ChatCheck::Text),
+                (4, ChatCheck::Text),
+                (7, ChatCheck::Model),
+                (11, ChatCheck::Text)
+            ]
+        );
     }
 
     #[test]
@@ -1737,7 +1896,7 @@ mod tests {
 
         let check = |updated, wal_lease, snapshot_lease, digest: PostgresSpoolValue| {
             let space = Text("space".to_owned());
-            let note = Text("note".to_owned());
+            let note = Text("legacyNote01".to_owned());
             Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {
                 keys.history_row(
                     "spaces",
@@ -1780,7 +1939,7 @@ mod tests {
                             Text("note".into()),
                             note.clone(),
                             Text("edit".into()),
-                            Text("rev".into()),
+                            Text("legacyRev001".into()),
                             Text("active".into()),
                             Null,
                             Null,

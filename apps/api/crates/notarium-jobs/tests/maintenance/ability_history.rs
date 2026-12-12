@@ -215,7 +215,14 @@ async fn replace_cover(store: &CanonicalStore, ctx: &SpaceContext) {
             parent: None,
             slug: "index".into(),
             class: DocClass::UserDoc,
-            carrier: "# Cover\n".into(),
+            // The archive tests also use these real CAS frames at the
+            // message size limit and one byte over it.
+            carrier: format!(
+                "# Cover\n{}",
+                "x".repeat(
+                    ChatInputBody::MAX_ENTRY_BYTES + usize::from(id == 0x99) - "# Cover\n".len()
+                )
+            ),
         };
         let created = store
             .create_note(ctx.clone(), mutation(ctx, cover))
@@ -227,21 +234,114 @@ async fn replace_cover(store: &CanonicalStore, ctx: &SpaceContext) {
     }
 }
 
+pub(super) enum ModelFixture<'a> {
+    Sqlite(PathBuf),
+    Postgres(&'a notarium_canonical::PgConnectConfig),
+}
+
+impl ModelFixture<'_> {
+    pub(super) async fn set_format(&self, old: i32, new: i32) {
+        use sqlx::{Connection, PgConnection};
+
+        // Target only the plain CAS reply from sample_model_bodies.
+        let digest = notarium_syntax::content_digest(&"x".repeat(40 * 1024));
+        let hash = digest.as_bytes().as_slice();
+        let changed = match self {
+            Self::Sqlite(path) => rusqlite::Connection::open(path)
+                .unwrap()
+                .execute(
+                    "UPDATE chat_entries SET body_format=?1
+                     WHERE kind='model' AND body_format=?2 AND payload_blake3=?3",
+                    rusqlite::params![new, old, hash],
+                )
+                .unwrap() as u64,
+            Self::Postgres(config) => {
+                let mut db = PgConnection::connect_with(
+                    &notarium_canonical::build_pg_connect_options(config),
+                )
+                .await
+                .unwrap();
+                sqlx::query(
+                    "UPDATE v1_canonical.chat_entries SET body_format=$1
+                     WHERE kind='model' AND body_format=$2 AND payload_blake3=$3",
+                )
+                .bind(new)
+                .bind(old)
+                .bind(hash)
+                .execute(&mut db)
+                .await
+                .unwrap()
+                .rows_affected()
+            }
+        };
+        assert_eq!(changed, 1);
+    }
+
+    async fn reject_mislabeled_reply(
+        &self,
+        canonical: &CanonicalStore,
+        control: &ControlBackup,
+        path: &Path,
+        target: &RestoreTarget,
+    ) {
+        use notarium_core::{
+            DomainError,
+            error::{PortError, ValidationReason},
+        };
+        let (options, keyring) = backup_parameters(target);
+        let live = || {
+            run_fsck(
+                authority(ServicePurpose::Fsck),
+                FsckInput::Live { canonical, control },
+                keyring,
+                options.clone(),
+            )
+        };
+        live().await.unwrap();
+        self.set_format(0, 1).await;
+        let checked = live().await.unwrap_err();
+        let backup = run_backup(
+            authority(ServicePurpose::Backup),
+            canonical,
+            control,
+            path,
+            options.clone(),
+        )
+        .await
+        .unwrap_err();
+        for (operation, error) in [("live fsck", checked), ("backup", backup)] {
+            assert!(
+                matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidArchive),
+                "{operation}: {error:?}"
+            );
+        }
+        assert!(!path.try_exists().unwrap());
+        self.set_format(1, 0).await;
+        live().await.unwrap();
+    }
+}
+
 pub(super) async fn round_trip(
     store: &CanonicalStore,
     control: &ControlBackup,
     scope: &HistoryScope,
     owner: &PrincipalId,
     scratch: &Path,
+    model: ModelFixture<'_>,
     target: RestoreTarget,
 ) {
     let history = AbilityHistory::create(store, scope, owner).await;
     history.check(store, scope, owner).await;
     Box::pin(replace_cover(store, &auth(scope, owner))).await;
-    Box::pin(paired_load::sample_model_bodies(store, scope, owner)).await;
+    if matches!(&target, RestoreTarget::Local { .. }) {
+        Box::pin(paired_load::sample_model_bodies(store, scope, owner)).await;
+    }
     let schema = Box::pin(install_schemas(store, &auth(scope, owner))).await;
     let path = scratch.join("ability-history.zip");
+    let cleared = scratch.join("cleared.zip");
     Box::pin(capture_verified_archive(store, control, &path, &target)).await;
+    Box::pin(model.reject_mislabeled_reply(store, control, &cleared, &target)).await;
     Box::pin(reject_corrupt_skills(&history, &path, scratch, &target)).await;
     Box::pin(revision_integrity::reject_corrupt_history(
         &path, scratch, &target,
@@ -253,13 +353,7 @@ pub(super) async fn round_trip(
     for action in [DeleteDisposition::Trash, DeleteDisposition::Purge] {
         Box::pin(disposition(store, &ctx, &schema, action)).await;
     }
-    Box::pin(capture_verified_archive(
-        store,
-        control,
-        &scratch.join("cleared.zip"),
-        &target,
-    ))
-    .await;
+    Box::pin(capture_verified_archive(store, control, &cleared, &target)).await;
 
     let (options, _) = backup_parameters(&target);
     let restored = run_restore(
@@ -270,6 +364,11 @@ pub(super) async fn round_trip(
     )
     .await
     .unwrap();
+    #[cfg(unix)]
+    Box::pin(local_recovery::resumed_model_bodies(
+        &path, &target, &restored,
+    ))
+    .await;
     let config = restored_config(restored.installation, target);
     let (cold, runtime) = CanonicalRuntime::open(config).await.unwrap();
     let rotated = &restored.histories[0].scope;

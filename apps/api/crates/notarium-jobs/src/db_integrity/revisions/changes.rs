@@ -1,6 +1,8 @@
 //! Every command occupies its whole range in the journal and owns at most one effect.
 use super::*;
-use notarium_canonical::{EFFECT_CODEC_V1, EffectEnvelopeV1};
+use notarium_canonical::{
+    EFFECT_CODEC_V1, EffectBodyV1, EffectEnvelopeV1, changes::decode_change_event,
+};
 
 pub(super) struct EffectSource {
     first: i64,
@@ -9,7 +11,11 @@ pub(super) struct EffectSource {
 }
 
 impl EffectSource {
-    fn check(&self, space: &str, body: &[u8]) -> Result<(), PortError> {
+    fn required_owners(
+        &self,
+        space: &str,
+        body: &[u8],
+    ) -> Result<impl Iterator<Item = NoteId>, PortError> {
         shape::check(EFFECT_CODEC_V1, body)?;
         let effect = EffectEnvelopeV1::decode(body).map_err(|_| invalid_history())?;
         // Rotation rebinds commands and events but preserves the original
@@ -21,39 +27,79 @@ impl EffectSource {
         {
             return Err(invalid_history());
         }
-        Ok(())
+        // A board can also own the effect through its view note.
+        let notes = match effect.body {
+            EffectBodyV1::Notes { notes } => notes,
+            _ => Vec::new(),
+        };
+        Ok(notes.into_iter().map(|note| note.note_id))
     }
+}
+
+fn sqlite_text<'r>(row: &'r rusqlite::Row<'_>, column: usize) -> Result<&'r str, PortError> {
+    row.get_ref(column)
+        .map_err(sql_error)?
+        .as_str()
+        .map_err(|_| invalid_history())
 }
 
 pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
     // Walk back from every nonzero Space tip. The predecessor is either in
     // this command or exactly the end of the preceding one. Both lookups
     // use unique keys, even for large or overlapping command ranges.
-    let mut broken = db.prepare(
-        "SELECT 1 FROM spaces s WHERE s.last_seq>0 AND NOT EXISTS (
-             SELECT 1 FROM change_log l WHERE l.space_id=s.space_id AND l.space_seq=s.last_seq)
-         UNION ALL
-         SELECT 1 FROM change_log l
-         LEFT JOIN change_commands c INDEXED BY uq_change_commands_last_seq
-           ON c.space_id=l.space_id AND c.history_incarnation=l.history_incarnation
-             AND c.last_seq=l.command_last_seq
-         LEFT JOIN change_log p ON p.space_id=l.space_id AND p.space_seq=l.space_seq-1
-         WHERE typeof(l.space_seq)<>'integer' OR c.command_id IS NOT l.command_id
+    let mut missing_tip = db
+        .prepare(
+            "SELECT 1 FROM spaces s WHERE s.last_seq>0 AND NOT EXISTS (
+             SELECT 1 FROM change_log l WHERE l.space_id=s.space_id AND l.space_seq=s.last_seq)",
+        )
+        .map_err(sql_error)?;
+    if missing_tip.exists([]).map_err(sql_error)? {
+        return Err(invalid_history());
+    }
+
+    let mut events = db.prepare(
+        "SELECT l.entity_type,l.entity_id,l.op_kind,l.rev_id,l.lifecycle_state,l.doc_class,
+            typeof(l.space_seq)<>'integer' OR typeof(l.command_first_seq)<>'integer'
+            OR typeof(l.command_last_seq)<>'integer' OR c.command_id IS NOT l.command_id
             OR c.first_seq IS NOT l.command_first_seq OR c.payload_id IS NOT l.payload_id
             OR (l.space_seq>1 AND p.command_last_seq IS NOT
                 CASE WHEN l.space_seq=l.command_first_seq THEN l.space_seq-1 ELSE l.command_last_seq END)
-         LIMIT 1",
+         FROM change_log l
+         LEFT JOIN change_commands c INDEXED BY uq_change_commands_last_seq
+           ON c.space_id=l.space_id AND c.history_incarnation=l.history_incarnation
+             AND c.last_seq=l.command_last_seq
+         LEFT JOIN change_log p ON p.space_id=l.space_id AND p.space_seq=l.space_seq-1",
     ).map_err(sql_error)?;
-    if broken.exists([]).map_err(sql_error)? {
-        return Err(invalid_history());
+    let mut rows = events.query([]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        check_cancelled(cancellation)?;
+        if row.get::<_, bool>(6).map_err(sql_error)? {
+            return Err(invalid_history());
+        }
+        decode_change_event(
+            sqlite_text(row, 0)?,
+            sqlite_text(row, 1)?,
+            sqlite_text(row, 2)?,
+            sqlite_text(row, 3)?,
+            sqlite_text(row, 4)?,
+            sqlite_optional_text(row.get_ref(5).map_err(sql_error)?)?,
+        )
+        .map_err(|_| invalid_history())?;
     }
 
     // Check the reverse link and decode each referenced effect once per
     // command. An erased effect still has its original row and sequence.
+    let mut owner = db
+        .prepare(
+            "SELECT 1 FROM payload_owners WHERE space_id=?1 AND note_id=?2
+            AND payload_kind='change_payload' AND payload_id=?3",
+        )
+        .map_err(sql_error)?;
+    let mut referenced = 0_i64;
     let mut commands = db
         .prepare(
             "SELECT s.space_id,c.first_seq,c.last_seq,c.command_kind,c.payload_id,
-                l.space_seq IS NOT NULL,p.codec,p.created_seq,p.erased_by_purge,p.effect_msgpack
+                l.space_seq IS NOT NULL,p.codec,p.created_seq,p.erased_by_purge,p.effect_msgpack,c.command_id
          FROM change_commands c
          LEFT JOIN spaces s ON s.space_id=c.space_id AND s.history_incarnation=c.history_incarnation
              AND c.last_seq<=s.last_seq
@@ -66,38 +112,67 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
     let mut rows = commands.query([]).map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
         check_cancelled(cancellation)?;
-        let text = |i: usize| {
-            row.get_ref(i)
-                .map_err(sql_error)?
-                .as_str()
-                .map_err(|_| invalid_history())
-        };
         let int = |i: usize| row.get::<_, i64>(i).map_err(sql_error);
-        let space = text(0)?;
+        let space = sqlite_text(row, 0)?;
         let first = int(1)?;
         let last = int(2)?;
+        let kind = sqlite_text(row, 3)?;
+        sqlite_text(row, 10)?;
         if !row.get::<_, bool>(5).map_err(sql_error)? {
             return Err(invalid_history());
         }
-        if sqlite_optional_text(row.get_ref(4).map_err(sql_error)?)?.is_some() {
-            if text(6)? != EFFECT_CODEC_V1 || int(7)? != last {
+        if let Some(payload) = sqlite_optional_text(row.get_ref(4).map_err(sql_error)?)? {
+            if sqlite_text(row, 6)? != EFFECT_CODEC_V1 || int(7)? != last {
                 return Err(invalid_history());
             }
+            referenced += 1;
             if int(8)? == 0 {
                 let body = row
                     .get_ref(9)
                     .map_err(sql_error)?
                     .as_blob()
                     .map_err(|_| invalid_history())?;
-                EffectSource {
+                let source = EffectSource {
                     first,
                     last,
-                    kind: key(&[text(3)?]),
+                    kind: key(&[kind]),
+                };
+                for note in source.required_owners(space, body)? {
+                    if !owner
+                        .exists([space, note.as_str(), payload])
+                        .map_err(sql_error)?
+                    {
+                        return Err(invalid_history());
+                    }
                 }
-                .check(space, body)?;
             }
         }
     }
+    // The Space and creation sequence fix exactly one command. A larger
+    // count means an effect lost its command link and escaped owner checks.
+    let stored: i64 = db
+        .query_row(
+            "SELECT count(*) FROM change_payloads WHERE codec=?1",
+            [EFFECT_CODEC_V1],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if stored != referenced {
+        return Err(invalid_history());
+    }
+    Ok(())
+}
+
+pub(super) fn check_event(row: &[PostgresSpoolValue]) -> Result<(), PortError> {
+    decode_change_event(
+        string(&row[6])?,
+        string(&row[7])?,
+        string(&row[8])?,
+        string(&row[9])?,
+        string(&row[10])?,
+        optional(&row[11])?,
+    )
+    .map_err(|_| invalid_history())?;
     Ok(())
 }
 
@@ -129,12 +204,40 @@ impl Partition<'_> {
             "change_payloads" => {
                 let space = string(&row[0])?;
                 let id = key(&[space, string(&row[1])?]);
+                if !self.includes(&id) {
+                    return Ok(());
+                }
                 if let Some(source) = self.history.effects.remove(&id) {
                     if string(&row[2])? != EFFECT_CODEC_V1 || int(&row[5])? != source.last {
                         return Err(invalid_history());
                     }
                     if int(&row[3])? == 0 {
-                        source.check(space, bytes(&row[4])?)?;
+                        for note in source.required_owners(space, bytes(&row[4])?)? {
+                            self.history
+                                .effect_owners
+                                .insert((id, key(&[note.as_str()])));
+                            if self.keys.len() + self.references.len() + self.history.len()
+                                > MAX_KEYS_PER_PARTITION
+                            {
+                                self.full = true;
+                                break;
+                            }
+                        }
+                    }
+                } else if string(&row[2])? == EFFECT_CODEC_V1 {
+                    return Err(invalid_history());
+                }
+                return Ok(());
+            }
+            "payload_owners" => {
+                // Owners follow payloads in the spool. Keep requirements in
+                // the payload partition even if the note hashes elsewhere.
+                if !self.history.effect_owners.is_empty() && string(&row[1])? == "change_payload" {
+                    let id = key(&[string(&row[0])?, string(&row[2])?]);
+                    if self.includes(&id) {
+                        self.history
+                            .effect_owners
+                            .remove(&(id, key(&[string(&row[3])?])));
                     }
                 }
                 return Ok(());
@@ -180,29 +283,46 @@ impl Partition<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notarium_canonical::{EffectBodyV1, build_effect_payload_draft};
+    use notarium_canonical::{
+        ChangedNoteSummaryV1, build_effect_payload_draft, writer::ChangePayloadDraft,
+    };
     use notarium_core::{
-        ids::{HistoryIncarnation, SpaceId, SpaceSeq},
+        ids::{ContentDigest, HistoryIncarnation, JobId, SpaceId, SpaceSeq},
         model::HistoryScope,
         ports::CommandSeqRange,
     };
 
-    #[test]
-    fn sqlite_complete_ranges_survive_rotation_and_effect_erasure() {
-        let db = trusted(true).unwrap();
-        let space = SpaceId::from_bytes([1; 16]);
-        let payload = build_effect_payload_draft(
+    fn board_effect(space: &SpaceId) -> ChangePayloadDraft {
+        let notes = [3, 4]
+            .into_iter()
+            .map(|seed| ChangedNoteSummaryV1 {
+                note_id: NoteId::from_bytes([seed; 16]),
+                revision: RevisionId::from_bytes([seed; 16]),
+                rank_version: ContentDigest::from_bytes([seed; 32]),
+                lifecycle: Lifecycle::Active,
+                doc_class: DocClass::UserDoc,
+                changed_fields: BTreeMap::new(),
+            })
+            .collect();
+        build_effect_payload_draft(
             "p".into(),
             HistoryScope {
                 space_id: space.clone(),
                 incarnation: HistoryIncarnation::from_bytes([2; 16]),
             },
             CommandSeqRange::new(SpaceSeq::new(1).unwrap(), SpaceSeq::new(2).unwrap()).unwrap(),
-            "bulk",
-            EffectBodyV1::NoRelevantEffect,
-            vec![],
+            "move_board_card",
+            EffectBodyV1::Notes { notes },
+            vec![NoteId::from_bytes([5; 16])],
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn sqlite_complete_ranges_survive_rotation_and_effect_erasure() {
+        let db = trusted(true).unwrap();
+        let space = SpaceId::from_bytes([1; 16]);
+        let payload = board_effect(&space);
         db.execute(
             "INSERT INTO spaces VALUES (?1,zeroblob(16),'root','s','s','shared','owner','active',1,4,0,'{}',0,0)",
             [space.as_str()],
@@ -212,12 +332,20 @@ mod tests {
             params![space.as_str(), payload.effect_msgpack],
         )
         .unwrap();
+        for id in &payload.owner_note_ids {
+            db.execute(
+                "INSERT INTO payload_owners VALUES (?1,'change_payload','p',?2)",
+                [space.as_str(), id.as_str()],
+            )
+            .unwrap();
+        }
         db.execute_batch(
-            "INSERT INTO change_commands SELECT space_id,history_incarnation,'a',1,2,'bulk','p',0 FROM spaces;
+            "INSERT INTO change_commands SELECT space_id,history_incarnation,'a',1,2,'move_board_card','p',0 FROM spaces;
              INSERT INTO change_commands SELECT space_id,history_incarnation,'b',3,4,'bulk',NULL,0 FROM spaces;
              WITH seq(i) AS (VALUES(1),(2),(3),(4))
              INSERT INTO change_log SELECT space_id,i,history_incarnation,command_id,first_seq,last_seq,
-                'folder','f','edit','r','active',NULL,payload_id,0 FROM change_commands
+                CASE i WHEN 3 THEN 'folder' WHEN 4 THEN 'job' ELSE 'note' END,
+                'legacyItem01','edit','legacyRev001','active',NULL,payload_id,0 FROM change_commands
                 JOIN seq ON i BETWEEN first_seq AND last_seq;",
         ).unwrap();
         let check = || sqlite(&db, &Cancellation::default());
@@ -226,11 +354,19 @@ mod tests {
             "UPDATE change_commands SET first_seq=2 WHERE command_id='b';
              UPDATE change_log SET command_first_seq=2 WHERE command_id='b'",
             "INSERT INTO change_commands SELECT space_id,history_incarnation,'extra',1,1,'bulk',NULL,0 FROM spaces",
+            "UPDATE change_log SET entity_id='' WHERE space_seq=1",
+            "UPDATE change_log SET rev_id='' WHERE space_seq=4",
+            "UPDATE change_log SET entity_id=CAST(entity_id AS BLOB) WHERE space_seq=3",
+            "UPDATE change_log SET rev_id=CAST(x'FF' AS TEXT) WHERE space_seq=2",
             "UPDATE change_log SET payload_id=NULL WHERE space_seq=1",
+            "UPDATE change_log SET payload_id=NULL; UPDATE change_commands SET payload_id=NULL",
             "UPDATE change_commands SET command_kind='different' WHERE command_id='a'",
             "UPDATE change_payloads SET codec='receipt_detail_v1'",
             "UPDATE change_payloads SET created_seq=1",
             "UPDATE change_payloads SET effect_msgpack=x'C1'",
+            "UPDATE payload_owners SET payload_kind='command_receipt'
+             WHERE note_id=(SELECT min(note_id) FROM payload_owners)",
+            "DELETE FROM payload_owners WHERE note_id=(SELECT min(note_id) FROM payload_owners)",
         ] {
             db.execute_batch("SAVEPOINT change").unwrap();
             db.execute_batch(change).unwrap();
@@ -238,9 +374,125 @@ mod tests {
             db.execute_batch("ROLLBACK TO change; RELEASE change")
                 .unwrap();
         }
-        db.execute_batch("UPDATE change_payloads SET erased_by_purge=1,effect_msgpack=NULL")
-            .unwrap();
+        db.execute_batch(
+            "UPDATE change_payloads SET erased_by_purge=1,effect_msgpack=NULL;
+            DELETE FROM payload_owners",
+        )
+        .unwrap();
         check().unwrap();
+    }
+
+    #[test]
+    fn spool_events_decode_the_page_fields_without_a_retained_revision() {
+        use PostgresSpoolValue::{Bytes, Null, Text};
+
+        let mut row = vec![Null; 12];
+        row[6] = Text("job".into());
+        row[7] = Text(JobId::from_bytes([1; 16]).into());
+        row[8] = Text("edit".into());
+        row[9] = Text(RevisionId::from_bytes([2; 16]).into());
+        row[10] = Text("active".into());
+        check_event(&row).unwrap();
+        for (index, bad) in [
+            (6, Text("note".into())),
+            (7, Text(String::new())),
+            (8, Text("complete_job".into())),
+            (9, Text(JobId::from_bytes([1; 16]).into())),
+            (10, Null),
+            (11, Bytes(b"user-doc".to_vec())),
+        ] {
+            let mut changed = row.clone();
+            changed[index] = bad;
+            assert!(check_event(&changed).is_err(), "column {index}");
+        }
+    }
+
+    #[test]
+    fn spool_owners_are_required_in_the_effect_partition_only_until_erasure() {
+        use PostgresSpoolValue::{Bytes, Int, Null, Text};
+
+        let space = SpaceId::from_bytes([1; 16]);
+        let payload = board_effect(&space);
+        let space = Text(space.into());
+        let id = Text("p".into());
+        let verify = |erased, owner_payload: &str| {
+            Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {
+                // Force the normal partition retry with a small fixture.
+                if keys.bits < 2 {
+                    keys.full = true;
+                    return Ok(());
+                }
+                keys.check_change(
+                    "change_commands",
+                    &[
+                        space.clone(),
+                        Bytes(vec![0; 16]),
+                        Text("cmd".into()),
+                        Int(1),
+                        Int(2),
+                        Text("move_board_card".into()),
+                        id.clone(),
+                        Int(0),
+                    ],
+                )?;
+                for seq in 1..=2 {
+                    keys.check_change(
+                        "change_log",
+                        &[
+                            space.clone(),
+                            Int(seq),
+                            Bytes(vec![0; 16]),
+                            Text("cmd".into()),
+                            Int(1),
+                            Int(2),
+                            Text("note".into()),
+                            Text("legacyNote01".into()),
+                            Text("move".into()),
+                            Text("legacyRev001".into()),
+                            Text("active".into()),
+                            Null,
+                            id.clone(),
+                            Int(0),
+                        ],
+                    )?;
+                }
+                keys.check_change(
+                    "change_payloads",
+                    &[
+                        space.clone(),
+                        id.clone(),
+                        Text(EFFECT_CODEC_V1.into()),
+                        Int(i64::from(erased)),
+                        if erased {
+                            Null
+                        } else {
+                            Bytes(payload.effect_msgpack.clone())
+                        },
+                        Int(2),
+                    ],
+                )?;
+                for note in &payload.owner_note_ids {
+                    let owner = if *note == NoteId::from_bytes([4; 16]) {
+                        Text(owner_payload.into())
+                    } else {
+                        id.clone()
+                    };
+                    keys.check_change(
+                        "payload_owners",
+                        &[
+                            space.clone(),
+                            Text("change_payload".into()),
+                            owner,
+                            Text(note.to_string()),
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+        };
+        verify(false, "p").unwrap();
+        assert!(verify(false, "other").is_err());
+        verify(true, "other").unwrap();
     }
 
     #[test]

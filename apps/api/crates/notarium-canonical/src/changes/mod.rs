@@ -1121,19 +1121,14 @@ impl CanonicalStore {
                                 latest_complete_in_page = Some(seq);
                             }
 
-                            let entity = parse_change_entity(&row.entity_type, &row.entity_id)?;
-                            let kind = parse_change_kind(&row.op_kind)?;
-                            let revision = RevisionId::parse(&row.rev_id).map_err(|_| {
-                                internal_not_committed(
-                                    "corrupt_change_rev",
-                                    "invalid rev_id in change_log",
-                                )
-                            })?;
-                            let lifecycle = lifecycle_from_db(&row.lifecycle_state)?;
-                            let class = match &row.doc_class {
-                                Some(s) => Some(doc_class_from_db(s)?),
-                                None => None,
-                            };
+                            let (entity, kind, revision, lifecycle, class) = decode_change_event(
+                                &row.entity_type,
+                                &row.entity_id,
+                                &row.op_kind,
+                                &row.rev_id,
+                                &row.lifecycle_state,
+                                row.doc_class.as_deref(),
+                            )?;
 
                             let effect = match &row.payload_id {
                                 None => default_effect_for_op(&row.entity_type, &row.op_kind),
@@ -2155,6 +2150,35 @@ async fn load_log_rows(
         }),
     }
     Ok((rows, has_more))
+}
+
+/// Decode the event fields shared by change pages and offline verification.
+/// A job or purge can publish a revision ID without a retained revision row.
+pub fn decode_change_event(
+    entity_type: &str,
+    entity_id: &str,
+    op_kind: &str,
+    rev_id: &str,
+    lifecycle_state: &str,
+    doc_class: Option<&str>,
+) -> Result<
+    (
+        EntityId,
+        ChangeKind,
+        RevisionId,
+        Lifecycle,
+        Option<DocClass>,
+    ),
+    PortError,
+> {
+    let entity = parse_change_entity(entity_type, entity_id)?;
+    let kind = parse_change_kind(op_kind)?;
+    let revision = RevisionId::parse(rev_id).map_err(|_| {
+        internal_not_committed("corrupt_change_rev", "invalid rev_id in change_log")
+    })?;
+    let lifecycle = lifecycle_from_db(lifecycle_state)?;
+    let class = doc_class.map(doc_class_from_db).transpose()?;
+    Ok((entity, kind, revision, lifecycle, class))
 }
 
 fn parse_change_entity(entity_type: &str, entity_id: &str) -> Result<EntityId, PortError> {

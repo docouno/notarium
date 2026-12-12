@@ -96,7 +96,8 @@ same input extends its retention. A queued or running job retains its input
 until it reaches a terminal state. Finishing the job releases its source
 reference while leaving the upload available through its retention window.
 Unsealed uploads become eligible for cleanup at their request deadline
-or when their Space history changes. Cleanup scans bounded pages and
+or when their Space history changes. Waiting for the writer consumes part
+of the original request budget. Cleanup scans bounded pages and
 rechecks eligible generations before taking ownership. Local replay verifies
 and copies the sealed plan into private scratch in one pass, checking for
 cancellation every 128 KiB.
@@ -246,14 +247,16 @@ hold is released.
   the Space's captured history and sequence ceiling. The verifier checks
   timestamps and revision pointers for folders, notes and threads, including
   Skill notes. A retained note's title and update sequence must match
-  its current revision and visibility cutoff. A folder's lifecycle must
+  its current revision and visibility cutoff. Title and slug lookup keys
+  must match the keys used by the writer. A folder's lifecycle must
   agree with its revision. Each chat entry must resolve to the thread event
-  and revision that supply its timestamp at export. Structured model replies
-  must decode in the selected format whether stored inline or in CAS.
-  Verification reads one such CAS message at a time (up to 256 KiB)
-  and decodes each distinct structured body once. When a PostgreSQL
-  spool includes these messages, the first pass uses one bit per CAS
-  record (up to 2,500,000 bytes) to track the bodies already decoded.
+  and revision that supply its timestamp at export. Stored chat bodies
+  and pending inputs must fit the message limit and contain valid UTF-8.
+  Structured model replies also have to decode in the selected format.
+  Backup, live verification and recovery use the captured body format
+  when checking the CAS bytes. They buffer at most one chat body at a time
+  (up to 256 KiB). A PostgreSQL spool with chat bodies uses two bits per
+  CAS record (up to 5,000,000 bytes) to track the required checks.
   It checks the current chat tip and allocation sequence across branches,
   active room carriers and the owners of retained collaboration snapshots.
   An archive must leave room to advance active room leases and privacy
@@ -267,8 +270,10 @@ hold is released.
   be readable at the cut. Thread heads retain the accumulated taint of
   their entries. A nonzero Space cutoff must end on a recorded command.
   The change log must cover every sequence through that cutoff and match
-  the command ranges. Referenced effects must exist, including the markers
-  left by a purge.
+  the command ranges. Event identifiers must decode using the same rules as
+  the change feed. Referenced effects must exist, including the markers
+  left by a purge. Each retained note summary must still have a matching
+  owner so a later purge can erase its data.
   Before decoding, both backends limit ordinary revision metadata to 131,072
   MessagePack nodes and 144 nested containers. Map keys and values count
   separately. In a tagged note, generated entries for missing fields and
@@ -288,6 +293,8 @@ hold is released.
   default keyring directory from the separately saved files. Cloud restore
   requires a dedicated, empty PostgreSQL database and a fresh S3 prefix. A
   durable marker ties readiness to the database installation and S3 namespace.
+  Empty-prefix checks require complete S3 responses. On a versioned bucket,
+  even an old version or a delete marker makes the prefix ineligible.
   Before loading either store, restore reserves the prefix with a create-only
   `.notarium-restore-owner` object containing the target database's restore
   generation ID. Keep this object with the restored CAS. A retry checks the
@@ -349,7 +356,8 @@ the staged components and exact installation manifest before publication.
 Unexpected files inside the pending generation stop publication. Recovery
 leaves those files and the journal in place. If a journal remains after
 the root was published, recovery checks the identities of the installed
-components and the identity, epoch and readiness of both databases. New
+components and the identity, epoch and readiness of both databases. Both
+backends verify the Canonical schema and Control migration records. New
 files and writes from normal use may remain in place.
 In Cloud, normal schema bootstrap
 and restore coordinate through a PostgreSQL advisory lock. Opening a restored

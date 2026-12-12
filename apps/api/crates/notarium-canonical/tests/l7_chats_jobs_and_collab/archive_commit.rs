@@ -74,6 +74,110 @@ async fn archive_space(store: &CanonicalStore) -> (PrincipalId, HistoryScope) {
     (owner, scope)
 }
 
+#[tokio::test]
+async fn unsealed_source_deadline_includes_the_writer_wait() {
+    use tokio::time::Instant;
+
+    let fixtures = StorageTestFixtures::load_required();
+    let local = TempDataRoot::new("archive-source-deadline");
+    let schema = fixtures.fresh_pg_schema();
+    let installation = sample_installation_id(241);
+    let sqlite = CanonicalConfig::local_default(installation.clone(), local.data_root());
+    let pg = fixtures.open_pg_s3_config(installation, &schema).await;
+    for (config, cloud) in [(sqlite, false), (pg, true)] {
+        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+        let (owner, scope) = archive_space(&store).await;
+        let namespace = ContentDigest::from_bytes([41; 32]);
+        let id = ArtifactId::from_bytes([41; 16]);
+        let ctx = owner_ctx(&scope, owner);
+        let reserve = async |remaining| {
+            let mut request = ctx.clone();
+            request.budget.remaining = remaining;
+            store
+                .reserve_archive_source_upload(&request, id.clone(), 1, namespace)
+                .await
+        };
+        assert_validation_err(
+            &reserve(Duration::MAX).await,
+            ValidationReason::InvalidLimit,
+        );
+        assert_validation_err(
+            &reserve(Duration::from_millis(i64::MAX as u64)).await,
+            ValidationReason::InvalidTimestamp,
+        );
+        assert!(matches!(
+            reserve(Duration::ZERO).await,
+            Err(PortError::DeadlineExceeded(_))
+        ));
+
+        let budget = ctx.budget.remaining;
+        let pause = store.acquire_writer_safe_point().await.unwrap();
+        let start = Instant::now();
+        let mut pending = Box::pin(reserve(budget));
+        tokio::select! {
+            _ = &mut pending => panic!("a paused writer reserved an upload"),
+            result = tokio::time::timeout(
+                Duration::from_secs(5), store.wait_for_writer_safe_point_block_for_test()
+            ) => result.unwrap().unwrap(),
+        }
+        let blocked = Instant::now();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let wait = blocked.elapsed();
+        drop(pause);
+        pending.await.unwrap();
+
+        // The reservation took at least the observed wait and at most the
+        // entire call. Use those bounds instead of comparing wall clocks.
+        let minimum = budget.saturating_sub(start.elapsed()).as_millis() as i64;
+        let maximum = (budget.as_millis() - wait.as_millis()) as i64;
+        let live = store
+            .take_abandoned_archive_uploads(&make_budget(), namespace, None)
+            .await
+            .unwrap();
+        assert!(live.uploads.is_empty());
+
+        // Age the row by the longest possible remaining lifetime. Move both
+        // timestamps together to preserve the interval chosen by the writer.
+        let table = if cloud {
+            format!("\"{schema}\".archive_uploads")
+        } else {
+            "archive_uploads".to_owned()
+        };
+        let age = sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET source_deadline_ms=source_deadline_ms-$1, created_at_ms=created_at_ms-$1
+             WHERE artifact_id=$2
+             RETURNING source_deadline_ms-created_at_ms"
+        ));
+        let lifetime: i64 = if cloud {
+            sqlx::query_scalar(age)
+                .bind(maximum)
+                .bind(id.as_str())
+                .fetch_one(&mut fixtures.open_raw_pg().await)
+                .await
+                .unwrap()
+        } else {
+            sqlx::query_scalar(age)
+                .bind(maximum)
+                .bind(id.as_str())
+                .fetch_one(&mut local.open_raw_sqlite().await)
+                .await
+                .unwrap()
+        };
+        assert!(
+            (minimum..=maximum).contains(&lifetime),
+            "{lifetime} outside {minimum}..={maximum}"
+        );
+        let expired = store
+            .take_abandoned_archive_uploads(&make_budget(), namespace, None)
+            .await
+            .unwrap();
+        assert_eq!(expired.uploads.len(), 1);
+        assert_eq!(expired.uploads[0].id, id);
+        runtime.shutdown().await.unwrap();
+    }
+    fixtures.drop_pg_schema(&schema).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_commit_rechecks_the_original_lease_at_admission() {
     let fixtures = StorageTestFixtures::load_required();

@@ -80,6 +80,49 @@ pub fn sqlite_migrations_applied(snapshot: &rusqlite::Connection) -> rusqlite::R
     Ok(rows.next()?.is_none())
 }
 
+/// Compare the installed Cloud ledger with the pinned migrator without running it.
+pub async fn postgres_migrations_applied(
+    conn: &mut sqlx::PgConnection,
+) -> Result<bool, sqlx::Error> {
+    use futures_util::TryStreamExt;
+
+    let ledger: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class
+         WHERE oid=to_regclass('v1_control._sqlx_migrations') AND relkind='r' AND relpersistence='p')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !ledger {
+        return Ok(false);
+    }
+    // One extra byte and row suffice to detect oversized values and unknown versions.
+    let checksum_limit = POSTGRES_MIGRATIONS
+        .iter()
+        .map(|migration| migration.checksum.len())
+        .max()
+        .unwrap_or_default()
+        + 1;
+    let mut rows = sqlx::query_as::<_, (i64, bool, Vec<u8>)>(
+        "SELECT version,success,substring(checksum FROM 1 FOR $1)
+         FROM v1_control._sqlx_migrations ORDER BY version LIMIT $2",
+    )
+    .bind(checksum_limit as i32)
+    .bind(POSTGRES_MIGRATIONS.iter().count() as i64 + 1)
+    .fetch(conn);
+    for migration in POSTGRES_MIGRATIONS
+        .iter()
+        .filter(|migration| !migration.migration_type.is_down_migration())
+    {
+        let Some((version, success, checksum)) = rows.try_next().await? else {
+            return Ok(false);
+        };
+        if version != migration.version || !success || checksum != migration.checksum.as_ref() {
+            return Ok(false);
+        }
+    }
+    Ok(rows.try_next().await?.is_none())
+}
+
 /// Every writer shares this cross-pod transaction lock with the backup owner.
 pub(crate) const BACKUP_LOCK: i64 = 0x4e54_4354_524c;
 pub(crate) const SQLITE_MAX_ACTIVE_WRITERS: usize = 1;

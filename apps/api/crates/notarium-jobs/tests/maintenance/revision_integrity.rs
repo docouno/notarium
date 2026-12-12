@@ -183,11 +183,16 @@ enum HistoryCase {
     BodyFormat(&'static str),
     FolderLifecycle,
     ModelBlobFormat,
+    PlainBlob(i64),
     NoteCutoff,
     NoteTitle,
+    NoteTitleKey,
+    MissingPayloadOwner,
     MissingPayload,
     MissingEvent,
     UnlinkedEvent,
+    EventEntity,
+    EventRevision,
     BinaryTitle,
     TitleMismatch,
     RoomEpoch(i64),
@@ -209,6 +214,14 @@ enum HistoryCase {
     WrongResource,
     WrongDigest,
     WrongRevision,
+}
+
+fn effect_note(data: &[u8]) -> Option<String> {
+    use notarium_canonical::{EffectBodyV1, EffectEnvelopeV1};
+    match EffectEnvelopeV1::decode(data).unwrap().body {
+        EffectBodyV1::Notes { notes } => notes.first().map(|note| note.note_id.to_string()),
+        _ => None,
+    }
 }
 
 fn with_secret_taint(bytes: &[u8]) -> Vec<u8> {
@@ -295,6 +308,19 @@ impl HistoryCase {
             BodyFormat(kind) => assert_eq!(db.execute(
                 "UPDATE chat_entries SET kind=?1,body_format=1", [kind],
             ).unwrap(), 1),
+            PlainBlob(size) => {
+                let seq: i64=db.query_row("SELECT min(created_space_seq) FROM chat_entries
+                    WHERE kind='human' AND inline_text IS NOT NULL",[],|row|row.get(0)).unwrap();
+                assert_eq!(db.execute("INSERT INTO blob_references
+                    SELECT e.space_id,'chat_entry',e.thread_id||':'||e.entry_seq,e.revision_id,
+                           'body',b.content_blake3,b.current_publication_id,e.created_space_seq
+                    FROM chat_entries e JOIN blob_catalog b USING(space_id)
+                    WHERE e.created_space_seq=?1 AND b.raw_size=?2",[seq,size]).unwrap(),1);
+                assert_eq!(db.execute("UPDATE chat_entries SET inline_text=NULL,payload_blake3=(
+                    SELECT content_blake3 FROM blob_catalog WHERE raw_size=?2)
+                    WHERE created_space_seq=?1",[seq,size]).unwrap(),1);
+                assert_eq!(db.execute("UPDATE blob_catalog SET ref_count=ref_count+1 WHERE raw_size=?1",[size]).unwrap(),1);
+            }
             ModelBlobFormat => {
                 let count = db.query_row("SELECT count(*) FROM chat_entries WHERE kind='model'
                     AND body_format=1 AND payload_blake3 IS NOT NULL", [], |row| row.get::<_,i64>(0)).unwrap();
@@ -306,12 +332,29 @@ impl HistoryCase {
                 WHERE slug='renamed-schema' AND updated_seq>created_seq",[]).unwrap(),1),
             NoteTitle => assert_eq!(db.execute("UPDATE note_heads SET title='Other', title_fold='other'
                 WHERE slug='renamed-schema'",[]).unwrap(),1),
+            NoteTitleKey => assert_eq!(db.execute("UPDATE note_heads SET title_fold='other'
+                WHERE slug='renamed-schema' AND title_fold<>'other'",[]).unwrap(),1),
+            MissingPayloadOwner => {
+                let mut data=db.prepare("SELECT space_id,payload_id,effect_msgpack FROM change_payloads
+                    WHERE codec='effect_v1' AND erased_by_purge=0").unwrap();
+                let (space,id,note)=data.query_map([], |r| Ok((
+                    r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,Vec<u8>>(2)?,
+                ))).unwrap().map(Result::unwrap).find_map(|(space,id,bytes)| {
+                    effect_note(&bytes).map(|note|(space,id,note))
+                }).expect("retained note effect");
+                assert_eq!(db.execute("DELETE FROM payload_owners
+                    WHERE space_id=?1 AND note_id=?2 AND payload_kind='change_payload' AND payload_id=?3",
+                    [space,note,id]).unwrap(),1);
+            }
             MissingPayload => assert_eq!(db.execute("DELETE FROM change_payloads WHERE payload_id=(
                 SELECT payload_id FROM change_log WHERE entity_type='note' AND payload_id IS NOT NULL
                 ORDER BY space_seq DESC LIMIT 1)",[]).unwrap(),1),
-            MissingEvent | UnlinkedEvent => {
-                let action = if self==MissingEvent {"DELETE FROM change_log"} else {
-                    "UPDATE change_log SET command_id='different'"
+            MissingEvent | UnlinkedEvent | EventEntity | EventRevision => {
+                let action = match self {
+                    MissingEvent => "DELETE FROM change_log",
+                    EventEntity => "UPDATE change_log SET entity_id=''",
+                    EventRevision => "UPDATE change_log SET rev_id=''",
+                    _ => "UPDATE change_log SET command_id='different'",
                 };
                 assert_eq!(db.execute(&format!("{action} WHERE space_seq=(
                     SELECT min(space_seq) FROM change_log WHERE entity_type='note')"),[]).unwrap(),1);
@@ -504,6 +547,53 @@ impl HistoryCase {
                 set_column(spool, "chat_entries", "kind", Text(kind.into()));
                 return set_column(spool, "chat_entries", "body_format", Int(1));
             }
+            PlainBlob(size) => {
+                let entry = table_rows(spool, "chat_entries")
+                    .into_iter()
+                    .find(|r| {
+                        matches!(&r[5],Text(kind) if kind=="human") && matches!(&r[9], Text(_))
+                    })
+                    .unwrap();
+                let blob = table_rows(spool, "blob_catalog")
+                    .into_iter()
+                    .find(|r| r[0] == entry[0] && r[2] == Int(size))
+                    .unwrap();
+                let (Text(thread), Int(seq)) = (&entry[1], &entry[2]) else {
+                    unreachable!()
+                };
+                change_table(spool, "blob_references", |rows| {
+                    let claim = vec![
+                        entry[0].clone(),
+                        Text("chat_entry".into()),
+                        Text(format!("{thread}:{seq}")),
+                        entry[4].clone(),
+                        Text("body".into()),
+                        blob[1].clone(),
+                        blob[5].clone(),
+                        entry[17].clone(),
+                    ];
+                    let id = |row: &Vec<PostgresSpoolValue>| {
+                        [0, 1, 3, 2, 4].map(|i| {
+                            let Text(value) = &row[i] else { unreachable!() };
+                            value.clone()
+                        })
+                    };
+                    let pos = rows.binary_search_by_key(&id(&claim), id).unwrap_err();
+                    rows.insert(pos, claim);
+                });
+                change_table(spool, "chat_entries", |rows| {
+                    let row = rows.iter_mut().find(|r| **r == entry).unwrap();
+                    row[9] = Null;
+                    row[10] = blob[1].clone();
+                });
+                return change_table(spool, "blob_catalog", |rows| {
+                    let row = rows.iter_mut().find(|r| **r == blob).unwrap();
+                    let Int(count) = &mut row[4] else {
+                        unreachable!()
+                    };
+                    *count += 1;
+                });
+            }
             ModelBlobFormat => {
                 return change_table(spool, "chat_entries", |rows| {
                     let mut models = rows.iter_mut().filter(|r| {
@@ -515,7 +605,7 @@ impl HistoryCase {
                     assert_eq!(models.next().unwrap()[21], Int(1));
                 });
             }
-            NoteCutoff | NoteTitle => {
+            NoteCutoff | NoteTitle | NoteTitleKey => {
                 return change_table(spool, "note_heads", |rows| {
                     let head = rows
                         .iter_mut()
@@ -525,9 +615,33 @@ impl HistoryCase {
                         assert_ne!(head[14], head[15]);
                         head[15] = head[14].clone();
                     } else {
-                        head[5] = Text("Other".into());
+                        if self == NoteTitle {
+                            head[5] = Text("Other".into());
+                        }
                         head[6] = Text("other".into());
                     }
+                });
+            }
+            MissingPayloadOwner => {
+                let (space, id, note) = table_rows(spool, "change_payloads")
+                    .into_iter()
+                    .find_map(|row| match (&row[2], &row[4]) {
+                        (Text(codec), Bytes(data)) if codec == "effect_v1" => effect_note(data)
+                            .map(|note| (row[0].clone(), row[1].clone(), Text(note))),
+                        _ => None,
+                    })
+                    .expect("retained note effect");
+                return change_table(spool, "payload_owners", |rows| {
+                    let owner = rows
+                        .iter()
+                        .position(|r| {
+                            r[0] == space
+                                && r[2] == id
+                                && r[3] == note
+                                && matches!(&r[1],Text(kind) if kind=="change_payload")
+                        })
+                        .unwrap();
+                    rows.remove(owner);
                 });
             }
             MissingPayload => {
@@ -546,16 +660,19 @@ impl HistoryCase {
                     rows.remove(index);
                 });
             }
-            MissingEvent | UnlinkedEvent => {
+            MissingEvent | UnlinkedEvent | EventEntity | EventRevision => {
                 return change_table(spool, "change_log", |rows| {
                     let index = rows
                         .iter()
                         .position(|r| matches!(&r[6], Text(kind) if kind=="note"))
                         .unwrap();
-                    if self == MissingEvent {
-                        rows.remove(index);
-                    } else {
-                        rows[index][3] = Text("different".into());
+                    match self {
+                        MissingEvent => {
+                            rows.remove(index);
+                        }
+                        EventEntity => rows[index][7] = Text(String::new()),
+                        EventRevision => rows[index][9] = Text(String::new()),
+                        _ => rows[index][3] = Text("different".into()),
                     }
                 });
             }
@@ -865,6 +982,15 @@ pub(super) async fn reject_archive(
     archive: Cursor<Vec<u8>>,
     case: impl std::fmt::Debug,
 ) {
+    reject_with_reason(target, archive, case, ValidationReason::InvalidArchive).await;
+}
+
+async fn reject_with_reason(
+    target: &RestoreTarget,
+    archive: Cursor<Vec<u8>>,
+    case: impl std::fmt::Debug,
+    reason: ValidationReason,
+) {
     let (options, keyring) = super::backup_parameters(target);
     let checked = run_fsck(
         authority(ServicePurpose::Fsck),
@@ -883,7 +1009,7 @@ pub(super) async fn reject_archive(
     for result in [checked.map(|_| ()), restored.map(|_| ())] {
         assert!(
             matches!(&result, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-            if diagnostic.reason == ValidationReason::InvalidArchive),
+            if diagnostic.reason == reason),
             "{case:?}: {result:?}"
         );
     }
@@ -914,12 +1040,38 @@ async fn assert_uninstalled(target: &RestoreTarget) {
 pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: &RestoreTarget) {
     use PostgresSpoolValue::{Bytes, Int, Text};
 
+    // Give a plain message a second claim on an existing note frame. The
+    // checksum, owner and count match in both cases. Only the size differs.
+    let max = notarium_core::ports::ChatInputBody::MAX_ENTRY_BYTES as i64;
+    let valid = HistoryCase::PlainBlob(max).archive(path, scratch, target, &[]);
+    let (options, keyring) = super::backup_parameters(target);
+    run_fsck(
+        authority(ServicePurpose::Fsck),
+        FsckInput::Archive(ArchiveInput::new(valid).unwrap()),
+        keyring,
+        options,
+    )
+    .await
+    .unwrap();
+    let large = HistoryCase::PlainBlob(max + 1);
+    reject_with_reason(
+        target,
+        large.archive(path, scratch, target, &[]),
+        large,
+        ValidationReason::BudgetExceeded,
+    )
+    .await;
+
     // This cut includes the non-root folder created for the skill carriers.
     for case in [
         HistoryCase::FolderLifecycle,
         HistoryCase::ModelBlobFormat,
         HistoryCase::NoteCutoff,
         HistoryCase::NoteTitle,
+        HistoryCase::NoteTitleKey,
+        HistoryCase::MissingPayloadOwner,
+        HistoryCase::EventEntity,
+        HistoryCase::EventRevision,
         HistoryCase::MissingPayload,
         HistoryCase::MissingEvent,
         HistoryCase::UnlinkedEvent,

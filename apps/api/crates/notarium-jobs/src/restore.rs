@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ArchiveInput, BackupOptions,
     backup_format::{CasRecord, MAX_BACKUP_METADATA_JSON_BYTES, copy_hash, invalid, io_error},
+    db_integrity::chat::{ChatCheck, SqliteChatChecks},
     fsck::{
         ArchiveRange, VerifiedArchive, canary_identity, verify_archive,
         verify_sqlite_canonical_epoch, verify_sqlite_control_epoch, verify_sqlite_operations,
@@ -482,7 +483,14 @@ fn materialize_local(
         file.sync_all().map_err(io_error)?;
         sync_dir(parent)?;
         // Verify the bytes read a second time before they can become live.
-        verify_local_blob(File::open(&blob).map_err(io_error)?, &record, budget)?;
+        // The archive verifier already checked the chat format for this
+        // database image. Its authenticated index pins the decoded bytes.
+        verify_local_blob(
+            File::open(&blob).map_err(io_error)?,
+            &record,
+            ChatCheck::Skip,
+            budget,
+        )?;
         rekey_publication(&tx, &record, &publication)?;
     }
     tx.commit().map_err(sql_error)?;
@@ -576,22 +584,16 @@ fn current_publication(
     Ok(publication)
 }
 
-fn verify_local_blob(file: File, record: &CasRecord, budget: &CallBudget) -> Result<(), PortError> {
+fn verify_local_blob(
+    file: File,
+    record: &CasRecord,
+    chat: ChatCheck,
+    budget: &CallBudget,
+) -> Result<(), PortError> {
     if file.metadata().map_err(io_error)?.len() != record.compressed {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
-    let mut decoder = zstd::stream::read::Decoder::new(file).map_err(io_error)?;
-    decoder.window_log_max(23).map_err(io_error)?;
-    let raw = copy_hash(
-        &mut decoder,
-        &mut std::io::sink(),
-        record.raw,
-        &budget.cancellation,
-    )?;
-    if raw.bytes != record.raw || raw.digest != record.digest {
-        return Err(invalid(ValidationReason::InvalidDigest));
-    }
-    Ok(())
+    crate::fsck::verify_frame(file, record, chat, &budget.cancellation)
 }
 
 fn provision_keys(
@@ -822,6 +824,7 @@ fn verify_pending(
         return Err(invalid(ValidationReason::InvalidState));
     }
     let mut publications = publication_by_digest(&db)?;
+    let mut chats = SqliteChatChecks::new(&db)?;
     for _ in 0..records {
         check_cancelled(&budget.cancellation)?;
         let record = CasRecord::read(&mut index)?;
@@ -831,7 +834,8 @@ fn verify_pending(
             .and_then(|space| space.open_dir_nofollow(local_blob_shard(&publication)))
             .map_err(io_error)?;
         let file = pending_file(&shard, &format!("{publication}.zst"))?;
-        verify_local_blob(file, &record, budget)?;
+        let chat = chats.get(record.space.as_str(), record.digest.as_bytes())?;
+        verify_local_blob(file, &record, chat, budget)?;
     }
     Ok(())
 }

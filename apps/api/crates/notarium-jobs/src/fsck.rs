@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -7,7 +7,6 @@ use notarium_canonical::{
     CanonicalStore,
     backup::{PostgresSpoolValue, scan_postgres_spool_v1_with_checkpoints, verify_schema_witness},
     blobs::{MAX_BLOB_DECODE_BYTES, MAX_LOCAL_COMPRESSED_READ_BYTES, valid_publication},
-    chats::verify_chat_body,
 };
 use notarium_control::{
     backup::{ControlBackup, SpoolReader},
@@ -20,7 +19,7 @@ use notarium_core::{
     ids::{ContentDigest, HistoryIncarnation, InstallationId, SpaceId, SpaceSeq},
     model::HistoryScope,
     ports::{
-        BackupArtifactKind, CallBudget, Cancellation, ChatInputBody, KeyCanary, MAX_BACKUP_KEYS,
+        BackupArtifactKind, CallBudget, Cancellation, KeyCanary, MAX_BACKUP_KEYS,
         MaintenanceContext, ServiceAuthority, ServicePurpose,
     },
     receipt::ChangeCursor,
@@ -37,8 +36,10 @@ use crate::{
         io_error,
     },
     db_integrity::{
-        Partition, PgRowChecks, Relations, check_rotation_counter, check_space_record,
-        check_sqlite_blob_owners, check_sqlite_canonical, check_sqlite_control,
+        Partition, PgRowChecks, Relations,
+        chat::{ChatCheck, SqliteChatChecks},
+        check_rotation_counter, check_space_record, check_sqlite_blob_owners,
+        check_sqlite_canonical, check_sqlite_control,
     },
     import::check_cancelled,
     range_source::RangeSource,
@@ -632,21 +633,15 @@ pub(crate) fn verify_sqlite_references(
         return Err(invalid(ValidationReason::InvalidState));
     }
     // The catalog has one row per digest. Probe its verified owners in place
-    // so shared turns are decoded once without sorting or buffering chat rows.
+    // so shared bodies are decoded once without sorting or buffering chat rows.
+    let mut chats = SqliteChatChecks::new(db)?;
     let mut query = db.prepare(
         "SELECT c.space_id,c.content_blake3,c.raw_size,c.ref_count,
             (SELECT count(*) FROM blob_references r WHERE r.space_id=c.space_id AND r.content_blake3=c.content_blake3),
-            c.current_publication_id,
-            CASE WHEN ?1 THEN EXISTS (
-              SELECT 1 FROM blob_references r INDEXED BY idx_blob_references_digest
-              CROSS JOIN chat_entries e
-              WHERE r.space_id=c.space_id AND r.content_blake3=c.content_blake3 AND r.owner_kind='chat_entry'
-                AND e.space_id=r.space_id AND e.thread_id=substr(r.owner_id,1,instr(r.owner_id,':')-1)
-                AND e.entry_seq=CAST(substr(r.owner_id,instr(r.owner_id,':')+1) AS INTEGER)
-                AND e.body_format=1) END
+            c.current_publication_id
          FROM blob_catalog c ORDER BY c.space_id,c.content_blake3",
     ).map_err(sql_error)?;
-    let mut rows = query.query([index.is_some()]).map_err(sql_error)?;
+    let mut rows = query.query([]).map_err(sql_error)?;
     let mut ordinal = 0;
     while let Some(row) = rows.next().map_err(sql_error)? {
         let ref_count: i64 = row.get(3).map_err(sql_error)?;
@@ -664,9 +659,7 @@ pub(crate) fn verify_sqlite_references(
             let raw: i64 = row.get(2).map_err(sql_error)?;
             let hash: Vec<u8> = row.get(1).map_err(sql_error)?;
             let record = index.expect(ordinal, &id, &hash, raw)?;
-            if row.get::<_, bool>(6).map_err(sql_error)? {
-                index.verify_model_turn(&record, cancellation)?;
-            }
+            index.verify_chat(&record, chats.get(&id, &hash)?, cancellation)?;
             ordinal += 1;
         }
     }
@@ -823,7 +816,6 @@ fn verify_canonical_spool(
     mut index: Option<&mut CasIndex>,
 ) -> Result<(Vec<ChangeCursor>, u64), PortError> {
     use PostgresSpoolValue::{Bytes, Int, Text};
-    let mut checked_turns = Vec::new();
     let mut histories = Vec::new();
     let mut revisions = 0;
     let mut schema_version = 0;
@@ -862,16 +854,6 @@ fn verify_canonical_spool(
                     verify_schema_witness(schema_version, checksum)?;
                 }
                 ("revisions", _) => revisions += 1,
-                ("chat_entries", [Text(space), ..]) if matches!(row[21], Int(1)) => {
-                    if let (Bytes(hash), Some(index)) = (&row[10], index.as_deref_mut()) {
-                        index.verify_spooled_turn(
-                            space,
-                            hash,
-                            &mut checked_turns,
-                            &budget.cancellation,
-                        )?;
-                    }
-                }
                 ("blob_catalog", [Text(space), Bytes(digest), Int(raw), _, Int(refs), ..]) => {
                     if *refs > 0
                         && let Some(index) = index.as_deref_mut()
@@ -889,7 +871,6 @@ fn verify_canonical_spool(
         },
         |_, _| check_cancelled(&budget.cancellation),
     )?;
-    drop(checked_turns);
     if schema_version == 0
         || schema_version != witness.schema_version
         || witness.installation != manifest.installation
@@ -899,7 +880,7 @@ fn verify_canonical_spool(
     {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    Relations::new(true)?.verify(&budget.cancellation, |keys| {
+    let chats = Relations::new(true)?.verify(&budget.cancellation, |keys| {
         scan_postgres_spool_v1_with_checkpoints(
             canonical.clone(),
             manifest.canonical.bytes,
@@ -923,7 +904,7 @@ fn verify_canonical_spool(
                     && *refs > 0
                     && keys.includes_publication(space, publication)
                 {
-                    let (_, record) = index.find(space, hash)?;
+                    let record = index.find(space, hash)?;
                     note_archived_parts(keys, &index.data, record, publication, budget)?;
                 }
                 checks.check(table, row, Some(keys))?;
@@ -933,6 +914,13 @@ fn verify_canonical_spool(
         )?;
         Ok(())
     })?;
+    if let Some(index) = index {
+        for (ordinal, chat) in chats.bodies() {
+            check_cancelled(&budget.cancellation)?;
+            let record = index.read(ordinal)?;
+            index.verify_chat(&record, chat, &budget.cancellation)?;
+        }
+    }
     Ok((histories, revisions))
 }
 
@@ -944,13 +932,26 @@ fn note_archived_parts(
     budget: &CallBudget,
 ) -> Result<(), PortError> {
     const CHUNK: u64 = notarium_canonical::blobs::S3_MAX_RAW_CHUNK_BYTES as u64;
+    // For a single part the whole-frame digest verified before the spool
+    // scans is also the part digest. This includes every valid chat body.
+    if record.raw <= CHUNK {
+        keys.note_part_digest(
+            record.space.as_str(),
+            publication,
+            0,
+            record.raw as i64,
+            record.digest.as_bytes(),
+            true,
+        );
+        return Ok(());
+    }
     let compressed = data
         .view(record.offset, record.compressed)
         .map_err(io_error)?;
     let mut decoder = zstd::stream::read::Decoder::new(compressed).map_err(io_error)?;
     decoder.window_log_max(23).map_err(io_error)?;
     let mut left = record.raw;
-    for part in 0..record.raw.div_ceil(CHUNK).max(1) {
+    for part in 0..record.raw.div_ceil(CHUNK) {
         let size = left.min(CHUNK);
         let actual = copy_hash(
             &mut (&mut decoder).take(size),
@@ -1030,7 +1031,7 @@ impl CasIndex {
         Ok(found)
     }
 
-    fn find(&mut self, space: &str, hash: &[u8]) -> Result<(u64, CasRecord), PortError> {
+    fn find(&mut self, space: &str, hash: &[u8]) -> Result<CasRecord, PortError> {
         let mut low = 0;
         let mut high = self.count;
         while low < high {
@@ -1039,56 +1040,28 @@ impl CasIndex {
             let key = (row.space.as_str(), row.digest.as_bytes().as_slice());
             match key.cmp(&(space, hash)) {
                 std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Equal => return Ok((mid, row)),
+                std::cmp::Ordering::Equal => return Ok(row),
                 std::cmp::Ordering::Greater => high = mid,
             }
         }
         Err(invalid(ValidationReason::InvalidDigest))
     }
 
-    // Only the first PostgreSQL scan decodes turns. The spool is ordered by
-    // thread, so track one bit per CAS record (at most 2,500,000 bytes).
-    fn verify_spooled_turn(
-        &mut self,
-        space: &str,
-        hash: &[u8],
-        checked: &mut Vec<u8>,
-        cancellation: &Cancellation,
-    ) -> Result<(), PortError> {
-        let (position, record) = self.find(space, hash)?;
-        if checked.is_empty() {
-            if self.count > BackupOptions::default().max_index_records {
-                return Err(invalid(ValidationReason::BudgetExceeded));
-            }
-            *checked = vec![0; self.count.div_ceil(8) as usize];
-        }
-        let byte = &mut checked[(position / 8) as usize];
-        let mask = 1 << (position % 8);
-        if *byte & mask == 0 {
-            self.verify_model_turn(&record, cancellation)?;
-            *byte |= mask;
-        }
-        Ok(())
-    }
-
-    fn verify_model_turn(
+    fn verify_chat(
         &self,
         record: &CasRecord,
+        chat: ChatCheck,
         cancellation: &Cancellation,
     ) -> Result<(), PortError> {
-        if record.raw > ChatInputBody::MAX_ENTRY_BYTES as u64 {
-            return Err(invalid(ValidationReason::BudgetExceeded));
+        if chat == ChatCheck::Skip {
+            return Ok(());
         }
+        chat.check_size(record.raw)?;
         let slice = self
             .data
             .view(record.offset, record.compressed)
             .map_err(io_error)?;
-        let mut body = Vec::with_capacity(record.raw as usize);
-        verify_frame(slice, record, &mut body, cancellation)?;
-        let text =
-            std::str::from_utf8(&body).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
-        verify_chat_body(1, "model", Some(text))
-            .map_err(|_| invalid(ValidationReason::InvalidArchive))
+        verify_frame(slice, record, chat, cancellation)
     }
 }
 
@@ -1143,7 +1116,7 @@ fn check_index_and_data(
             .data
             .view(record.offset, record.compressed)
             .map_err(io_error)?;
-        verify_frame(slice, &record, &mut io::sink(), &budget.cancellation)?;
+        verify_frame(slice, &record, ChatCheck::Skip, &budget.cancellation)?;
         offset += record.compressed;
         previous = Some(key);
     }
@@ -1153,17 +1126,27 @@ fn check_index_and_data(
     Ok((index.count, total_raw))
 }
 
-fn verify_frame(
+pub(crate) fn verify_frame(
     input: impl Read + Seek,
     record: &CasRecord,
-    output: &mut impl Write,
+    chat: ChatCheck,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
+    chat.check_size(record.raw)?;
     let mut decoder = zstd::stream::read::Decoder::new(input)
         .map_err(io_error)?
         .single_frame();
     decoder.window_log_max(23).map_err(io_error)?;
-    let raw = copy_hash(&mut decoder, output, record.raw, cancellation)?;
+    let mut body = Vec::with_capacity(if chat == ChatCheck::Skip {
+        0
+    } else {
+        record.raw as usize
+    });
+    let raw = if chat == ChatCheck::Skip {
+        copy_hash(&mut decoder, &mut io::sink(), record.raw, cancellation)?
+    } else {
+        copy_hash(&mut decoder, &mut body, record.raw, cancellation)?
+    };
     let mut source = decoder.finish();
     if raw.bytes != record.raw
         || raw.digest != record.digest
@@ -1171,7 +1154,7 @@ fn verify_frame(
     {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
-    Ok(())
+    chat.verify(&body)
 }
 
 fn cursor(space: &str, history: &[u8], seq: i64) -> Result<ChangeCursor, PortError> {
@@ -1291,9 +1274,10 @@ fn live_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notarium_core::ports::ChatInputBody;
 
     #[test]
-    fn shared_spooled_turn_is_bounded_and_decoded_once() {
+    fn archived_chat_checks_text_and_model_limits_before_decoding() {
         let mut body = br#"{"text":"reply","tool_calls":[]}"#.to_vec();
         body.resize(ChatInputBody::MAX_ENTRY_BYTES, b' ');
         let compressed = zstd::stream::encode_all(body.as_slice(), 3).unwrap();
@@ -1313,28 +1297,58 @@ mod tests {
             .unwrap()
             .source
             .with_cancellation(stop_data.clone());
-        let mut index = CasIndex::open(records, CAS_HEADER_BYTES + CAS_RECORD_BYTES, data).unwrap();
-        let mut checked = Vec::new();
-        let mut check = || {
-            index.verify_spooled_turn(
-                record.space.as_str(),
-                record.digest.as_bytes(),
-                &mut checked,
-                &Cancellation::default(),
-            )
-        };
-        check().unwrap();
+        let index = CasIndex::open(records, CAS_HEADER_BYTES + CAS_RECORD_BYTES, data).unwrap();
+        for chat in [ChatCheck::Text, ChatCheck::Model] {
+            index
+                .verify_chat(&record, chat, &Cancellation::default())
+                .unwrap();
+        }
         stop_data.cancel();
-        check().unwrap();
-        assert_eq!(checked.len(), 1);
+        index
+            .verify_chat(&record, ChatCheck::Skip, &Cancellation::default())
+            .unwrap();
         let oversized = CasRecord {
             raw: record.raw + 1,
             ..record
         };
-        assert_eq!(
-            index.verify_model_turn(&oversized, &Cancellation::default()),
-            Err(invalid(ValidationReason::BudgetExceeded))
-        );
+        for chat in [ChatCheck::Text, ChatCheck::Model] {
+            assert_eq!(
+                index.verify_chat(&oversized, chat, &Cancellation::default()),
+                Err(invalid(ValidationReason::BudgetExceeded))
+            );
+        }
+    }
+
+    #[test]
+    fn chat_frame_checks_reject_malformed_utf8_and_invalid_model_json() {
+        let check = |bytes: &[u8], chat| {
+            let compressed = zstd::stream::encode_all(bytes, 3).unwrap();
+            let record = CasRecord {
+                space: SpaceId::from_bytes([1; 16]),
+                digest: ContentDigest::from_bytes(*blake3::hash(bytes).as_bytes()),
+                offset: 0,
+                compressed: compressed.len() as u64,
+                raw: bytes.len() as u64,
+            };
+            verify_frame(
+                io::Cursor::new(compressed),
+                &record,
+                chat,
+                &Cancellation::default(),
+            )
+        };
+        check(&[0xff], ChatCheck::Skip).unwrap();
+        check(b"plain", ChatCheck::Text).unwrap();
+        for (bytes, chat) in [
+            (b"plain".as_slice(), ChatCheck::Model),
+            (&[0xff], ChatCheck::Text),
+            (&[0xff], ChatCheck::Model),
+        ] {
+            assert_eq!(
+                check(bytes, chat),
+                Err(invalid(ValidationReason::InvalidArchive))
+            );
+        }
     }
 
     #[test]

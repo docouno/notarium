@@ -39,7 +39,7 @@ pub(super) fn write_install_journal(
 
 fn prepare_install(
     root: &DataRoot,
-    source: &DataRoot,
+    keys: &Path,
     report: &RestoreReport,
     existing: bool,
 ) -> (DataRoot, RestoreKeyring, PathBuf) {
@@ -54,11 +54,11 @@ fn prepare_install(
         fs::hard_link(stage.restore_guard(), root.restore_guard()).unwrap();
         fs::rename(root.manifest(), stage.manifest()).unwrap();
         RestoreKeyring::ProvisionDefault {
-            separately_saved: source.keyring(),
+            separately_saved: keys.to_path_buf(),
         }
     } else {
         fs::rename(root.root(), stage.root()).unwrap();
-        RestoreKeyring::External(source.keyring())
+        RestoreKeyring::External(keys.to_path_buf())
     };
     let journal = write_install_journal(root, &stage, report, existing);
     (stage, keyring, journal)
@@ -146,7 +146,8 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
         let report = restore(open(&archive), &root, keyring).await.unwrap();
         let rotated = receipt(&root);
         assert_ne!(rotated, original);
-        let (stage, keyring, journal) = prepare_install(&root, &source, &report, existing);
+        let (stage, keyring, journal) =
+            prepare_install(&root, &source.keyring(), &report, existing);
         let pending = if existing { &root } else { &stage };
         update(
             &rusqlite::Connection::open(pending.control()).unwrap(),
@@ -170,6 +171,39 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
     }
 }
 
+pub(super) async fn resumed_model_bodies(
+    archive: &Path,
+    target: &RestoreTarget,
+    report: &RestoreReport,
+) {
+    let RestoreTarget::Local {
+        root,
+        keyring: RestoreKeyring::External(keys),
+    } = target
+    else {
+        return;
+    };
+    let (stage, _, journal) = prepare_install(root, keys, report, false);
+    let model = ability_history::ModelFixture::Sqlite(stage.canonical());
+    let retry = || {
+        run_restore(
+            authority(ServicePurpose::Restore),
+            open(archive),
+            target.clone(),
+            sqlite_backup_options(),
+        )
+    };
+    // The digest still matches the archived plain reply. Only the format
+    // selected by the database changed while publication was interrupted.
+    model.set_format(0, 1).await;
+    assert!(retry().await.is_err());
+    assert!(journal.exists());
+    assert!(!root.root().exists());
+    model.set_format(1, 0).await;
+    assert_eq!(retry().await.unwrap().histories, report.histories);
+    assert!(!journal.exists());
+}
+
 pub(super) async fn interrupted_install(
     root: &DataRoot,
     source: &DataRoot,
@@ -179,7 +213,7 @@ pub(super) async fn interrupted_install(
     existing: bool,
 ) {
     let parent = root.root().parent().unwrap();
-    let (stage, keyring, journal) = prepare_install(root, source, report, existing);
+    let (stage, keyring, journal) = prepare_install(root, &source.keyring(), report, existing);
     let install_journal = fs::read(&journal).unwrap();
     let data = if existing { root } else { &stage };
     let retry = || {

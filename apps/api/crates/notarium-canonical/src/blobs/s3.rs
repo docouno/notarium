@@ -10,7 +10,7 @@ use notarium_core::{
     model::HistoryScope,
 };
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use quick_xml::{events::Event, reader::Reader};
+use quick_xml::{events::Event, name::QName, reader::Reader};
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, macros::format_description};
 use url::Url;
@@ -1322,9 +1322,7 @@ impl S3BlobStore {
                 ));
             }
 
-            let xml_str = std::str::from_utf8(&resp.body)
-                .map_err(|err| internal_not_committed("s3_list_versions_utf8", err.to_string()))?;
-            let page = parse_list_object_versions_xml(xml_str)?;
+            let page = parse_list_object_versions_xml(response_xml(&resp)?)?;
 
             for entry in page.entries {
                 if entry.key == physical_key {
@@ -1333,19 +1331,11 @@ impl S3BlobStore {
             }
 
             if page.is_truncated {
-                let next_km = page.next_key_marker.ok_or_else(|| {
-                    internal_not_committed(
-                        "s3_list_versions_missing_marker",
-                        "IsTruncated=true without NextKeyMarker",
-                    )
-                })?;
+                let next_km = page.next_key_marker.ok_or_else(invalid_s3_xml)?;
                 if key_marker.as_ref() == Some(&next_km)
                     && version_id_marker == page.next_version_id_marker
                 {
-                    return Err(internal_not_committed(
-                        "s3_list_versions_repeated_marker",
-                        "ListObjectVersions repeated its continuation markers",
-                    ));
+                    return Err(invalid_s3_xml());
                 }
                 key_marker = Some(next_km);
                 version_id_marker = page.next_version_id_marker;
@@ -1471,11 +1461,9 @@ pub async fn resolve_bucket_mode(
 
     match resp.status {
         200 => {
-            let xml_str = std::str::from_utf8(&resp.body)
-                .map_err(|err| internal_not_committed("s3_versioning_xml_utf8", err.to_string()))?;
-            let status_opt = parse_bucket_versioning_xml(xml_str)?;
+            let status_opt = parse_bucket_versioning_xml(response_xml(&resp)?)?;
             match status_opt.as_deref() {
-                None | Some("") => match policy {
+                None => match policy {
                     S3BucketModePolicy::DetectFromBucket
                     | S3BucketModePolicy::ExplicitNeverVersioned => {
                         Ok(S3BucketMode::NeverVersioned)
@@ -1526,45 +1514,170 @@ pub async fn resolve_bucket_mode(
     }
 }
 
-fn parse_bucket_versioning_xml(xml: &str) -> Result<Option<String>, PortError> {
-    let mut reader = Reader::from_str(xml);
-    let mut in_status = false;
-    let mut status_val: Option<String> = None;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                if local_tag_name(e.name().as_ref()) == b"Status" {
-                    in_status = true;
-                }
-            }
-            Ok(Event::End(e)) => {
-                if local_tag_name(e.name().as_ref()) == b"Status" {
-                    in_status = false;
-                }
-            }
-            Ok(Event::Text(e)) if in_status => {
-                let decoded = e
-                    .decode()
-                    .map_err(|err| internal_not_committed("s3_xml_decode", err.to_string()))?;
-                let unescaped = quick_xml::escape::unescape(&decoded)
-                    .map_err(|err| internal_not_committed("s3_xml_unescape", err.to_string()))?;
-                status_val = Some(unescaped.trim().to_owned());
-            }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(err) => {
-                return Err(internal_not_committed(
-                    "s3_versioning_xml_parse",
-                    err.to_string(),
-                ));
-            }
+/// Verify the current keys and, in a versioned bucket, the full history
+/// before reserving a restore namespace. No conformance writes are allowed yet.
+pub async fn require_empty_prefix(
+    transport: &dyn S3Transport,
+    policy: S3BucketModePolicy,
+    prefix: &str,
+) -> Result<(), PortError> {
+    let list = |query| {
+        transport.send_bounded(
+            S3RawRequest {
+                method: Method::GET,
+                key: None,
+                query: vec![
+                    query,
+                    ("max-keys".into(), "1".into()),
+                    ("prefix".into(), prefix.to_owned()),
+                ],
+                headers: Vec::new(),
+                body: Bytes::new(),
+            },
+            64 * 1024,
+        )
+    };
+    let objects = list(("list-type".into(), "2".into())).await?;
+    if objects.status != 200 || !empty_object_listing(response_xml(&objects)?, prefix)? {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    if resolve_bucket_mode(transport, policy).await? == S3BucketMode::Enabled {
+        let versions = list(("versions".into(), String::new())).await?;
+        if versions.status != 200 {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
+        let page = parse_list_object_versions_xml(response_xml(&versions)?)?;
+        if page.prefix.as_deref() != Some(prefix) || page.is_truncated || !page.entries.is_empty() {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
     }
-    Ok(status_val)
+    Ok(())
+}
+
+// HTTP 200 can still carry an incomplete XML response. It proves neither
+// emptiness nor successful retirement and must leave the GC retry pending.
+fn invalid_s3_xml() -> PortError {
+    unavailable_retryable(
+        "s3_invalid_xml",
+        "invalid or incomplete S3 response",
+        Duration::from_millis(50),
+    )
+}
+
+fn response_xml(response: &S3RawResponse) -> Result<&str, PortError> {
+    std::str::from_utf8(&response.body).map_err(|_| invalid_s3_xml())
+}
+
+fn read_xml_fields(
+    reader: &mut Reader<&[u8]>,
+    mut visit: impl FnMut(&mut Reader<&[u8]>, QName<'_>) -> Result<(), PortError>,
+) -> Result<(), PortError> {
+    loop {
+        match reader.read_event().map_err(|_| invalid_s3_xml())? {
+            Event::Start(e) => visit(reader, e.name())?,
+            Event::End(_) => return Ok(()),
+            Event::Text(e) if e.iter().all(u8::is_ascii_whitespace) => {}
+            Event::Comment(_) | Event::PI(_) => {}
+            _ => return Err(invalid_s3_xml()),
+        }
+    }
+}
+
+fn read_s3_document(
+    xml: &str,
+    root: &[u8],
+    mut visit: impl FnMut(&mut Reader<&[u8]>, QName<'_>) -> Result<(), PortError>,
+) -> Result<(), PortError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut declared = false;
+    let mut complete = false;
+    loop {
+        match reader.read_event().map_err(|_| invalid_s3_xml())? {
+            Event::Decl(_) if !declared && !complete => declared = true,
+            Event::Start(e) if !complete && e.local_name().as_ref() == root => {
+                read_xml_fields(&mut reader, &mut visit)?;
+                complete = true;
+            }
+            Event::Text(e) if e.iter().all(u8::is_ascii_whitespace) => {}
+            Event::Comment(_) | Event::PI(_) => {}
+            Event::Eof if complete => return Ok(()),
+            _ => return Err(invalid_s3_xml()),
+        }
+    }
+}
+
+fn read_scalar(
+    reader: &mut Reader<&[u8]>,
+    tag: QName<'_>,
+    field: &mut Option<String>,
+) -> Result<(), PortError> {
+    // References split text events. Decode once, preserving spaces in keys and IDs.
+    let raw = reader.read_text(tag).map_err(|_| invalid_s3_xml())?;
+    if field.is_some() || raw.contains('<') {
+        return Err(invalid_s3_xml());
+    }
+    *field = Some(
+        quick_xml::escape::unescape(&raw)
+            .map_err(|_| invalid_s3_xml())?
+            .into_owned(),
+    );
+    Ok(())
+}
+
+fn parse_bool(field: Option<String>) -> Result<bool, PortError> {
+    field
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(invalid_s3_xml)
+}
+
+fn parse_bucket_versioning_xml(xml: &str) -> Result<Option<String>, PortError> {
+    let mut status = None;
+    let mut mfa_delete = None;
+    read_s3_document(xml, b"VersioningConfiguration", |reader, tag| {
+        let field = match tag.local_name().as_ref() {
+            b"Status" => &mut status,
+            b"MFADelete" | b"MfaDelete" => &mut mfa_delete,
+            _ => return Err(invalid_s3_xml()),
+        };
+        read_scalar(reader, tag, field)
+    })?;
+    if status.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Err(invalid_s3_xml());
+    }
+    Ok(status.map(|s| s.trim().to_owned()))
+}
+
+fn empty_object_listing(xml: &str, prefix: &str) -> Result<bool, PortError> {
+    let mut listed = None;
+    let mut count = None;
+    let mut truncated = None;
+    let mut next = None;
+    read_s3_document(xml, b"ListBucketResult", |reader, tag| {
+        let mut ignored = None;
+        let field = match tag.local_name().as_ref() {
+            b"Prefix" => &mut listed,
+            b"KeyCount" => &mut count,
+            b"IsTruncated" => &mut truncated,
+            b"NextContinuationToken" => &mut next,
+            b"Contents" | b"CommonPrefixes" => {
+                return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            }
+            b"Name" | b"MaxKeys" | b"Delimiter" | b"EncodingType" | b"StartAfter"
+            | b"ContinuationToken" => &mut ignored,
+            _ => return Err(invalid_s3_xml()),
+        };
+        read_scalar(reader, tag, field)
+    })?;
+    let truncated = parse_bool(truncated)?;
+    Ok(listed.as_deref() == Some(prefix)
+        && count.as_deref() == Some("0")
+        && !truncated
+        && next.is_none_or(|s| s.is_empty()))
 }
 
 struct ParsedVersionsPage {
+    prefix: Option<String>,
     is_truncated: bool,
     next_key_marker: Option<String>,
     next_version_id_marker: Option<String>,
@@ -1572,96 +1685,63 @@ struct ParsedVersionsPage {
 }
 
 fn parse_list_object_versions_xml(xml: &str) -> Result<ParsedVersionsPage, PortError> {
-    let invalid = || internal_not_committed("s3_versions_xml_parse", "invalid ListVersionsResult");
-    let parse_bool = |field: Option<String>| {
-        field
-            .and_then(|s| s.trim().parse::<bool>().ok())
-            .ok_or_else(invalid)
-    };
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().expand_empty_elements = true;
-    let mut started = false;
-    let mut complete = false;
+    let mut prefix = None;
     let mut is_truncated = None;
     let mut next_key_marker = None;
     let mut next_version_id_marker = None;
     let mut entries = Vec::new();
-    let mut in_entry = false;
-    let mut key = None;
-    let mut version_id = None;
-    let mut latest = None;
-
-    loop {
-        match reader.read_event().map_err(|_| invalid())? {
-            Event::Start(e) if !started => {
-                if local_tag_name(e.name().as_ref()) != b"ListVersionsResult" {
-                    return Err(invalid());
-                }
-                started = true;
-            }
-            Event::Start(e) if !complete => {
-                let tag = e.name();
-                let field = match (in_entry, local_tag_name(tag.as_ref())) {
-                    (false, b"Version" | b"DeleteMarker") => {
-                        in_entry = true;
-                        continue;
-                    }
-                    (false, b"IsTruncated") => &mut is_truncated,
-                    (false, b"NextKeyMarker") => &mut next_key_marker,
-                    (false, b"NextVersionIdMarker") => &mut next_version_id_marker,
-                    (true, b"Key") => &mut key,
-                    (true, b"VersionId") => &mut version_id,
-                    (true, b"IsLatest") => &mut latest,
-                    _ => {
-                        reader.read_to_end(tag).map_err(|_| invalid())?;
-                        continue;
-                    }
-                };
-                // A reference such as &amp; splits a scalar into multiple events.
-                // Decode the complete value once, preserving spaces in opaque keys and IDs.
-                let raw = reader.read_text(tag).map_err(|_| invalid())?;
-                if field.is_some() || raw.contains('<') {
-                    return Err(invalid());
-                }
-                *field = Some(
-                    quick_xml::escape::unescape(&raw)
-                        .map_err(|_| invalid())?
-                        .into_owned(),
-                );
-            }
-            Event::End(e) if in_entry => {
+    read_s3_document(xml, b"ListVersionsResult", |reader, tag| {
+        let mut ignored = None;
+        let field = match tag.local_name().as_ref() {
+            b"Version" | b"DeleteMarker" => {
+                let mut key = None;
+                let mut version_id = None;
+                let mut latest = None;
+                read_xml_fields(reader, |reader, tag| {
+                    let field = match tag.local_name().as_ref() {
+                        b"Key" => &mut key,
+                        b"VersionId" => &mut version_id,
+                        b"IsLatest" => &mut latest,
+                        _ => {
+                            reader.read_to_end(tag).map_err(|_| invalid_s3_xml())?;
+                            return Ok(());
+                        }
+                    };
+                    read_scalar(reader, tag, field)
+                })?;
                 entries.push(S3ObjectVersionEntry {
-                    key: key.take().filter(|s| !s.is_empty()).ok_or_else(invalid)?,
+                    key: key.filter(|s| !s.is_empty()).ok_or_else(invalid_s3_xml)?,
                     version_id: version_id
-                        .take()
                         .filter(|s| !s.is_empty())
-                        .ok_or_else(invalid)?,
-                    is_latest: parse_bool(latest.take())?,
-                    is_delete_marker: local_tag_name(e.name().as_ref()) == b"DeleteMarker",
+                        .ok_or_else(invalid_s3_xml)?,
+                    is_latest: parse_bool(latest)?,
+                    is_delete_marker: tag.local_name().as_ref() == b"DeleteMarker",
                 });
-                in_entry = false;
+                return Ok(());
             }
-            Event::End(_) => complete = true,
-            Event::Text(e) if e.iter().all(u8::is_ascii_whitespace) => {}
-            Event::Decl(_) | Event::Comment(_) | Event::PI(_) => {}
-            Event::Eof if complete => break,
-            _ => return Err(invalid()),
-        }
+            b"Prefix" => &mut prefix,
+            b"IsTruncated" => &mut is_truncated,
+            b"NextKeyMarker" => &mut next_key_marker,
+            b"NextVersionIdMarker" => &mut next_version_id_marker,
+            b"Name" | b"MaxKeys" | b"Delimiter" | b"EncodingType" | b"KeyMarker"
+            | b"VersionIdMarker" => &mut ignored,
+            _ => return Err(invalid_s3_xml()),
+        };
+        read_scalar(reader, tag, field)
+    })?;
+    let is_truncated = parse_bool(is_truncated)?;
+    let next_key_marker = next_key_marker.filter(|s| !s.is_empty());
+    let next_version_id_marker = next_version_id_marker.filter(|s| !s.is_empty());
+    if !is_truncated && (next_key_marker.is_some() || next_version_id_marker.is_some()) {
+        return Err(invalid_s3_xml());
     }
-
     Ok(ParsedVersionsPage {
-        is_truncated: parse_bool(is_truncated)?,
-        next_key_marker: next_key_marker.filter(|s| !s.is_empty()),
-        next_version_id_marker: next_version_id_marker.filter(|s| !s.is_empty()),
+        prefix,
+        is_truncated,
+        next_key_marker,
+        next_version_id_marker,
         entries,
     })
-}
-
-fn local_tag_name(qname: &[u8]) -> &[u8] {
-    match qname.iter().rposition(|b| *b == b':') {
-        Some(pos) => &qname[pos + 1..],
-        None => qname,
-    }
 }
 
 fn format_amz_date(now: OffsetDateTime) -> Result<String, PortError> {
@@ -2105,11 +2185,11 @@ mod tests {
                 <IsLatest>true</IsLatest>
                 <Owner><ID>unrelated</ID></Owner>
             </Version>
-            <DeleteMarker>
-                <Key> R&#38;D/spaces/sp_1/cas-v1/pub_1/0 </Key>
-                <VersionId>v &#x26; 1</VersionId>
-                <IsLatest>false</IsLatest>
-            </DeleteMarker>
+            <s:DeleteMarker xmlns:s="http://s3.amazonaws.com/doc/2006-03-01/">
+                <s:Key> R&#38;D/spaces/sp_1/cas-v1/pub_1/0 </s:Key>
+                <s:VersionId>v &#x26; 1</s:VersionId>
+                <s:IsLatest>false</s:IsLatest>
+            </s:DeleteMarker>
         </ListVersionsResult>"#;
         let parsed = parse_list_object_versions_xml(list_xml).unwrap();
         assert!(parsed.is_truncated);
@@ -2124,6 +2204,42 @@ mod tests {
         assert!(!parsed.entries[1].is_latest);
         assert!(parsed.entries[1].is_delete_marker);
         assert_eq!(parsed.entries[1].version_id, "v & 1");
+    }
+
+    #[test]
+    fn mode_and_prefix_checks_require_complete_s3_documents() {
+        for invalid in [
+            "",
+            "<Error/>",
+            "<VersioningConfiguration>",
+            "<VersioningConfiguration><Status>Enabled</Status>",
+            "<VersioningConfiguration/><Status>Enabled</Status>",
+            "<VersioningConfiguration><Status/></VersioningConfiguration>",
+            "<VersioningConfiguration><Status>Suspended</Status><Status>Enabled</Status></VersioningConfiguration>",
+        ] {
+            assert!(
+                matches!(
+                    parse_bucket_versioning_xml(invalid),
+                    Err(PortError::Unavailable(_))
+                ),
+                "{invalid}"
+            );
+        }
+        let page = r#"<s:ListBucketResult xmlns:s="http://s3.amazonaws.com/doc/2006-03-01/">
+            <s:Prefix>R&amp;D/</s:Prefix><s:KeyCount>0</s:KeyCount>
+            <s:IsTruncated>false</s:IsTruncated>"#;
+        let empty = format!("{page}</s:ListBucketResult>");
+        assert!(empty_object_listing(&empty, "R&D/").unwrap());
+        assert!(!empty_object_listing(&empty, "other/").unwrap());
+        for invalid in [
+            page.to_owned(),
+            format!("{empty}<Error/>"),
+            format!("{page}<KeyCount>1</KeyCount></s:ListBucketResult>"),
+            format!("{page}<s:Contents><Key>R&amp;D/key</Key></s:Contents></s:ListBucketResult>"),
+            format!("{page}<CommonPrefixes/></s:ListBucketResult>"),
+        ] {
+            assert!(empty_object_listing(&invalid, "R&D/").is_err(), "{invalid}");
+        }
     }
 
     #[test]
@@ -2145,7 +2261,7 @@ mod tests {
             "<ListVersionsResult><IsTruncated>false</IsTruncated><Version/></ListVersionsResult>",
         ] {
             assert!(
-                parse_list_object_versions_xml(invalid).is_err(),
+                matches!(parse_list_object_versions_xml(invalid), Err(PortError::Unavailable(f)) if matches!(f.retry(), RetryAdvice::After(_))),
                 "{invalid}"
             );
         }

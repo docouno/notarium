@@ -258,6 +258,11 @@ async fn s3_confirmation_recovers_missing_put_versions_and_pins_the_held_read() 
     drop(reused);
     assert_eq!(sweep().await.unwrap().quarantined, 1);
     mature(&store).await;
+    // The first HTTP 200 LIST ends before the versions. The same writer must
+    // finish the retirement without another sweep, lease takeover or restart.
+    audit
+        .truncate_next_versions_list
+        .store(true, Ordering::SeqCst);
     assert_eq!(sweep().await.unwrap().retirements, 1);
     tokio::time::timeout(Duration::from_secs(10), async {
         while !store.storage_cleanup_idle_for_test() {
@@ -266,6 +271,7 @@ async fn s3_confirmation_recovers_missing_put_versions_and_pins_the_held_read() 
     })
     .await
     .unwrap();
+    assert!(!audit.truncate_next_versions_list.load(Ordering::SeqCst));
     assert!(
         store
             .blob_publication_physically_removed_for_test(

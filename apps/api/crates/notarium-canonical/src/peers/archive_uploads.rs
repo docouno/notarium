@@ -92,20 +92,24 @@ impl CanonicalStore {
         bytes: u64,
         namespace: ContentDigest,
     ) -> Result<(), PortError> {
-        if !(1..=MAX_BYTES).contains(&bytes) {
+        if !(1..=MAX_BYTES).contains(&bytes) || ctx.budget.remaining.as_millis() > i64::MAX as u128
+        {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
-        let remaining = i64::try_from(ctx.budget.remaining.as_millis())
-            .map_err(|_| invalid(ValidationReason::InvalidLimit))?;
+        let deadline = CommandDeadline::start(&ctx.budget, "reserve_archive_source");
+        let budget = ctx.budget.clone();
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
         let inner = self.inner.clone();
-        let deadline = CommandDeadline::start(&ctx.budget, "reserve_archive_source");
         self.with_standalone_command(scope.space_id.clone(), Some((&ctx.budget, deadline)), Ok, move |tx| {
             Box::pin(async move {
                 let space = lock_peer_space(tx, &inner, &scope).await?;
                 super::authorize_job_write_on_space(&auth, &space.space, None)?;
                 let now = job_clock_ms(tx).await?;
+                // Charge the writer queue and clock read to the original request.
+                // Round a live fraction up to the database clock's precision.
+                let remaining = i64::try_from(deadline.remaining(&budget)?.as_nanos().div_ceil(1_000_000))
+                    .map_err(|_| invalid(ValidationReason::InvalidLimit))?;
                 let expires = now.checked_add(remaining).ok_or_else(|| invalid(ValidationReason::InvalidTimestamp))?;
                 const INSERT: &str = "INSERT INTO archive_uploads(space_id,artifact_id,history_incarnation,object_kind,object_bytes,state,created_at_ms,source_deadline_ms,object_namespace,source_owner)
                     VALUES($1,$2,$3,'input',$4,'pending',$5,$6,$7,$8)";

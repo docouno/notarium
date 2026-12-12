@@ -6,7 +6,7 @@ use super::*;
 use notarium_canonical::chats::{valid_chat_title, verify_chat_body};
 use notarium_canonical::codec::{
     FolderRevisionMetadata, chat_thread_kind_to_db, doc_class_to_db, lifecycle_to_db,
-    normalize_slug_key, verify_schema_descriptor,
+    normalize_slug_key, normalize_title_key, verify_schema_descriptor,
 };
 use notarium_core::{
     classes::DocClass,
@@ -233,6 +233,31 @@ fn note_head(
     timestamp(updated.0, updated.1)
 }
 
+fn note_lookup_keys(
+    note: &str,
+    slug: &str,
+    slug_fold: &str,
+    title: &str,
+    title_fold: &str,
+    purged: bool,
+) -> Result<(), PortError> {
+    let valid = if purged {
+        // The purge writer preserves the exact ID spelling, including legacy case.
+        slug.strip_prefix("purged-") == Some(note)
+            && slug_fold == slug
+            && title.is_empty()
+            && title_fold.is_empty()
+    } else {
+        // Historical titles and their keys can exceed the current write limit.
+        normalize_slug_key(slug).map_err(|_| invalid_history())? == slug_fold
+            && normalize_title_key(title) == title_fold
+    };
+    if !valid {
+        return Err(invalid_history());
+    }
+    Ok(())
+}
+
 // Both sequences must fit the Space cut. The initial root can start at zero.
 fn head_sequence(created: i64, updated: i64) -> Result<i64, PortError> {
     if created < 0 || created > updated {
@@ -407,8 +432,8 @@ fn sqlite_note_heads(db: &Connection, cancellation: &Cancellation) -> Result<(),
         .prepare(
             "SELECT note_id,parent_folder_id,head_rev_id,last_actor_id,settlement_successor_id,
                 created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,
-                visibility_mask,slug,slug_fold,title_fold,
-                (n.lifecycle_state='purged')<>EXISTS(SELECT 1 FROM revision_purge_fences p
+                visibility_mask,slug,slug_fold,title,title_fold,lifecycle_state,
+                EXISTS(SELECT 1 FROM revision_purge_fences p
                   WHERE p.space_id=n.space_id AND p.note_id=n.note_id)
          FROM note_heads n",
         )
@@ -433,12 +458,11 @@ fn sqlite_note_heads(db: &Connection, cancellation: &Cancellation) -> Result<(),
             (integer(7)?, integer(8)?),
         )?;
         row.get::<_, i32>(9).map_err(sql_error)?;
-        for column in 10..=12 {
-            text(column)?;
-        }
-        if row.get::<_, bool>(13).map_err(sql_error)? {
+        let purged = text(14)? == "purged";
+        if purged != row.get::<_, bool>(15).map_err(sql_error)? {
             return Err(invalid_history());
         }
+        note_lookup_keys(text(0)?, text(10)?, text(11)?, text(12)?, text(13)?, purged)?;
     }
     Ok(())
 }
@@ -571,7 +595,6 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 .map_err(|_| invalid_history())
         };
         if kind == "note" && text(6)? == "purged" {
-            text(14)?;
             continue;
         }
         let owner: String = row.get(2).map_err(sql_error)?;
@@ -692,6 +715,7 @@ struct Entity {
 pub(super) struct Histories {
     entities: BTreeMap<Key, Entity>,
     effects: BTreeMap<Key, changes::EffectSource>,
+    effect_owners: BTreeSet<(Key, Key)>,
     schemas: BTreeMap<Key, SchemaWitness>,
     threads: BTreeMap<Key, ThreadEntries>,
     thread_changes: BTreeMap<Key, ThreadChange>,
@@ -777,6 +801,7 @@ impl Histories {
     pub(super) fn len(&self) -> usize {
         self.entities.len()
             + self.effects.len()
+            + self.effect_owners.len()
             + self.schemas.len()
             + self.threads.len()
             + self.thread_changes.len()
@@ -873,7 +898,10 @@ impl Partition<'_> {
             "folder_heads" | "note_heads" | "chat_threads" => {
                 head_sequence(int(&row[column - 1])?, sequence)?;
             }
-            "change_log" => cut.event(int(&row[1])?, int(&row[4])?, sequence)?,
+            "change_log" => {
+                changes::check_event(row)?;
+                cut.event(int(&row[1])?, int(&row[4])?, sequence)?;
+            }
             "space_schema_clears" => cut.last_clear = cut.last_clear.max(sequence),
             "space_field_schemas" => {
                 cut.latest_schema = cut.latest_schema.max(sequence);
@@ -1186,8 +1214,17 @@ impl Partition<'_> {
                     (int(&row[16])?, int(&row[17])?),
                     (int(&row[18])?, int(&row[19])?),
                 )?;
+                let purged = string(&row[11])? == "purged";
+                note_lookup_keys(
+                    &owner,
+                    string(&row[3])?,
+                    string(&row[4])?,
+                    string(&row[5])?,
+                    string(&row[6])?,
+                    purged,
+                )?;
                 // A purge tombstone owns no carrier, including historical versions.
-                if string(&row[11])? == "purged" {
+                if purged {
                     return Ok(None);
                 }
             }
@@ -1237,6 +1274,7 @@ impl Partition<'_> {
     pub(super) fn check_histories(&self) -> Result<(), PortError> {
         if self.history.cuts.values().any(|cut| !cut.valid())
             || !self.history.effects.is_empty()
+            || !self.history.effect_owners.is_empty()
             || !self.history.schemas.is_empty()
             || self.history.threads.values().any(|thread| {
                 thread.missing_tip != 0 || thread.largest.checked_add(1) != Some(thread.next)
@@ -1262,6 +1300,36 @@ impl Partition<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_lookup_keys_follow_the_writer_for_historical_titles() {
+        let note = NoteId::from_bytes([1; 16]);
+        let check = |title: &str, folded: &str| {
+            note_lookup_keys(note.as_str(), "Straße", "strasse", title, folded, false)
+        };
+        check("Cafe\u{301}", "café").unwrap();
+        assert!(check("Report", "invoice").is_err());
+        assert!(
+            note_lookup_keys(note.as_str(), "Doc", "other", "Report", "report", false).is_err()
+        );
+
+        // Check the entire key beyond the indexed prefix, including case-fold expansion.
+        let count = notarium_canonical::codec::MAX_MSGPACK_DECODE_BYTES / 2 + 1;
+        let title = "İ".repeat(count);
+        let folded = "i\u{307}".repeat(count);
+        check(&title, &folded).unwrap();
+        assert!(check(&"İ".repeat(257), &"i\u{307}".repeat(256)).is_err());
+    }
+
+    #[test]
+    fn purged_note_keeps_only_the_literal_tombstone_key() {
+        let note = "AbCd01234567";
+        let slug = "purged-AbCd01234567";
+        note_lookup_keys(note, slug, slug, "", "", true).unwrap();
+        assert!(note_lookup_keys(note, slug, slug, "", "invoice", true).is_err());
+        assert!(note_lookup_keys(note, slug, slug, "Report", "report", true).is_err());
+        assert!(note_lookup_keys(note, "old", "old", "", "", true).is_err());
+    }
 
     #[test]
     fn thread_revision_keeps_large_titles_and_rejects_invalid_text() {

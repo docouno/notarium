@@ -205,6 +205,13 @@ pub(super) async fn exercise(
         .await
         .unwrap();
     assert_eq!(pending(&mut db, true).await, histories);
+    // A previously copied message may still have the right CAS digest but
+    // an incompatible decoder selected by the pending database.
+    let model = ability_history::ModelFixture::Postgres(&target.database);
+    model.set_format(0, 1).await;
+    assert!(retry().await.is_err());
+    assert_eq!(pending(&mut db, true).await, histories);
+    model.set_format(1, 0).await;
     // A lost historical revision can leave the entire current cut intact.
     sqlx::query(
         "CREATE TEMP TABLE saved_revision AS

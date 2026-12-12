@@ -1192,7 +1192,11 @@ mod tests {
                         cancel.cancel();
                         return std::future::pending().await;
                     }
-                    return Ok(response(200, None, b"<Status>Enabled</Status>"));
+                    return Ok(response(
+                        200,
+                        None,
+                        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+                    ));
                 }
                 let (method, version, reply) = self.exchanges.lock().unwrap().pop_front().unwrap();
                 assert_eq!(req.method, method);
