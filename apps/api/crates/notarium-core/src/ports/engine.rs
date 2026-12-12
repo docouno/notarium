@@ -1,5 +1,7 @@
 use super::{PortFuture, ServiceAuthority, SpaceContext, types::*};
-use crate::{DomainError, ids::*, model::*, query::*, receipt::CausalBasis};
+use crate::{
+    DomainError, classes::ClassifiedMetadata, ids::*, model::*, query::*, receipt::CausalBasis,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -60,19 +62,19 @@ pub trait NoteReadPort: Send + Sync {
         ctx: SpaceContext,
         request: GetNote,
     ) -> PortFuture<'_, NoteMetadataSnapshot>;
-    /// Read metadata snapshots for a batch of notes in one canonical read
-    /// transaction, returning `None` for missing, purged, or inaccessible notes
-    /// in input order.
+    /// Read only the classified facts needed for receipts, preserving input
+    /// order and duplicates. Missing, purged or inaccessible notes yield `None`.
+    /// The canonical adapter reads the batch in one transaction.
     fn get_note_metadata_batch(
         &self,
         ctx: SpaceContext,
         requests: Vec<GetNote>,
-    ) -> PortFuture<'_, Vec<Option<NoteMetadataSnapshot>>> {
+    ) -> PortFuture<'_, Vec<Option<ClassifiedMetadata>>> {
         Box::pin(async move {
             let mut out = Vec::with_capacity(requests.len());
             for request in requests {
                 match self.get_note_metadata(ctx.clone(), request).await {
-                    Ok(meta) => out.push(Some(meta)),
+                    Ok(meta) => out.push(Some(meta.metadata)),
                     Err(super::PortError::Domain(
                         DomainError::ResourceNotFound | DomainError::AccessDenied,
                     )) => out.push(None),

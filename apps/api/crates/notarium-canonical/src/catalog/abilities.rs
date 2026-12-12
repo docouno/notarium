@@ -22,7 +22,7 @@ use crate::{
         RevisionMetadataPayload, doc_class_from_db, internal_not_committed, lifecycle_from_db,
     },
     domain::common::{
-        FolderAncestryCache, NoteHeadRow, NoteRevisionMetaRow,
+        BatchNoteHead, FolderAncestryCache, NoteRevisionMetaRow,
         load_active_abilities_folders_batch_tx, load_folder_heads_batch_tx, load_note_head_row_tx,
         load_note_heads_batch_tx, load_note_revisions_batch_tx,
     },
@@ -101,7 +101,7 @@ async fn find_active_abilities_folder_tx(
 
 pub(super) struct PreloadedAbilityNotes {
     pub(super) fenced: std::collections::HashSet<NoteId>,
-    pub(super) heads: BTreeMap<NoteId, NoteHeadRow>,
+    pub(super) heads: BTreeMap<NoteId, BatchNoteHead>,
     pub(super) revs: BTreeMap<RevisionId, NoteRevisionMetaRow>,
 }
 

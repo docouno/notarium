@@ -360,7 +360,7 @@ impl CanonicalStore {
         &self,
         ctx: SpaceContext,
         requests: Vec<GetNote>,
-    ) -> Result<Vec<Option<notarium_core::ports::NoteMetadataSnapshot>>, PortError> {
+    ) -> Result<Vec<Option<notarium_core::classes::ClassifiedMetadata>>, PortError> {
         let auth = ctx.auth().clone();
         let budget = ctx.budget.clone();
         let deadline = common::CommandDeadline::start(&budget, "get_note_metadata_batch");

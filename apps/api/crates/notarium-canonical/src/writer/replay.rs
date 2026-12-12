@@ -359,7 +359,7 @@ impl CommandIdentitySpec {
                 struct LoadedReplaySpace {
                     space: notarium_core::auth::Space,
                     fenced: std::collections::BTreeSet<NoteId>,
-                    heads: std::collections::BTreeMap<NoteId, crate::domain::common::NoteHeadRow>,
+                    heads: std::collections::BTreeMap<NoteId, crate::domain::common::BatchNoteHead>,
                 }
                 let mut loaded_spaces: std::collections::BTreeMap<
                     notarium_core::ids::SpaceId,

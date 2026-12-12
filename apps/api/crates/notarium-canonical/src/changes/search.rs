@@ -9,7 +9,7 @@ use crate::{
     domain::common::{
         CommandDeadline, FolderAncestryCache, extract_note_preview, load_note_heads_batch_tx,
     },
-    projection_read::notes_at_batch,
+    projection_read::{map_notes_at_batch, notes_at_batch},
     runtime::{
         CanonicalStore, SpaceRecord, load_space_record, pg_read_error, purge_fenced_note_ids_tx,
         validate_snapshot_cutoff_tx,
@@ -903,10 +903,22 @@ async fn load_projected_search_rows(
     auth: &EngineAuthContext,
     rows: &mut BTreeMap<(SpaceSeq, NoteId), PendingNote>,
 ) -> Result<(), PortError> {
-    let revisions = notes_at_batch(tx, &space.scope, cutoff, notes).await?;
+    let revisions = map_notes_at_batch(tx, &space.scope, cutoff, notes, |revision| {
+        // Projected hits already have their card. Both recipient preflight
+        // and carrier hydration need only placement, identity and size.
+        // Exact receipt overlays load their own title and fields separately.
+        let mut meta = revision.metadata;
+        meta.title = String::new();
+        meta.slug = String::new();
+        meta.slug_fold = String::new();
+        meta.raw_fields = None;
+        meta.evaluated_fields.clear();
+        meta.diagnostics = Vec::new();
+        (meta, revision.revision_id, revision.revision_actor)
+    })
+    .await?;
     let mut historical = FolderAncestryCache::at_cut(&space.scope, cutoff);
-    for (note_id, revision) in revisions {
-        let meta = revision.metadata;
+    for (note_id, (meta, revision, actor)) in revisions {
         if meta.lifecycle != Lifecycle::Active || meta.doc_class == DocClass::EncryptedNote {
             continue;
         }
@@ -933,8 +945,8 @@ async fn load_projected_search_rows(
             (cutoff, note_id),
             PendingNote {
                 meta,
-                revision: revision.revision_id,
-                actor: revision.revision_actor,
+                revision,
+                actor,
                 digest,
                 facts,
                 project,
@@ -1061,5 +1073,124 @@ mod query_plan_tests {
                 .any(|step| step.contains("idx_chat_entries_redacted_change")),
             "{plan:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn projected_search_candidates_drop_carrier_fields_before_admission() {
+    use crate::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
+    use notarium_core::{
+        auth::{SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
+        epoch::DataRoot,
+        ids::{
+            CommandKey, GrantId, HistoryIncarnation, InstallationId, LeaseEpoch, RequestId, SpaceId,
+        },
+        ports::{Cancellation, CreateNote, Mutation, NoteWritePort, Preconditions},
+        receipt::CommandIdentity,
+    };
+
+    let id = crate::codec::csprng_16().unwrap();
+    let path = std::env::temp_dir().join(format!("notarium-search-candidates-{}", hex::encode(id)));
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(id),
+        DataRoot::new(&path),
+    ))
+    .await
+    .unwrap();
+    let space = store
+        .create_space(CreateSpaceSpec {
+            space_id: SpaceId::from_bytes(id),
+            incarnation: HistoryIncarnation::from_bytes(id),
+            root_folder_id: FolderId::from_bytes(id),
+            slug: "candidates".into(),
+            kind: SpaceKind::Personal,
+            owner: PrincipalId::from_bytes(id),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        space.owner.clone(),
+        GrantId::from_bytes(id),
+        BTreeMap::from([(
+            space.scope.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        )]),
+        true,
+    ));
+    let ctx = SpaceContext::new(
+        auth.clone(),
+        space.scope.clone(),
+        CallBudget {
+            request: RequestId::from_bytes(id),
+            remaining: Duration::from_secs(10),
+            cancellation: Cancellation::default(),
+        },
+    )
+    .unwrap();
+    // A 200-candidate window would retain 150 MiB in raw and evaluated
+    // summaries alone. Inspect the row shape with a small representative batch.
+    let carrier = format!("---\nsummary: {}\n---\n# Quartz\n", "x".repeat(384 * 1024));
+    let mut notes = Vec::new();
+    let mut cutoff = SpaceSeq::ZERO;
+    for seed in 1..=2 {
+        let note = NoteId::from_bytes([seed; 16]);
+        let committed = store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: space.scope.clone(),
+                        actor: space.owner.clone(),
+                        key: CommandKey::from_bytes([seed; 16]),
+                        hash: ContentDigest::from_bytes([seed; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: note.clone(),
+                        class: DocClass::UserDoc,
+                        parent: None,
+                        slug: format!("candidate-{seed}"),
+                        carrier: carrier.clone(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        cutoff = committed.receipt.seq();
+        notes.push(note);
+    }
+    let cards = store
+        .read_search_candidate_metadata(&ctx, cutoff, notes.clone())
+        .await
+        .unwrap();
+    let rows = store
+        .with_read_tx(|tx| {
+            Box::pin(async move {
+                let mut rows = BTreeMap::new();
+                load_projected_search_rows(tx, &space, cutoff, &notes, &auth, &mut rows).await?;
+                Ok(rows)
+            })
+        })
+        .await
+        .unwrap();
+    runtime.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&path);
+    assert_eq!(cards.len(), 2);
+    assert_eq!(rows.len(), 2);
+    for ((_, id), row) in rows {
+        assert_eq!(cards[&id].provenance().revision(), &row.revision);
+        assert_eq!(row.meta.byte_size, carrier.len() as u64);
+        assert!(row.meta.raw_fields.is_none());
+        assert!(row.meta.evaluated_fields.is_empty());
+        assert_eq!(row.meta.title.capacity(), 0);
     }
 }

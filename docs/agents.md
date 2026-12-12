@@ -61,10 +61,11 @@ read them. Folder disclosures count the encoded JSON for each requested
 occurrence. `get_my_projects` checks each Space's project list and the
 combined JSON result across Spaces against the same 128 MiB limit.
 
-For committed `link_many` items the receipt reader extracts the required
-metadata from each revision as it arrives. Raw and evaluated fields do
-not accumulate across the batch. Provider checks also retain only the
-fields needed to verify each source.
+For committed `link_many` items, both the change log reader and the
+receipt lookup extract the required facts from each revision as it
+arrives. Raw and evaluated fields do not accumulate across the batch.
+Provider checks also retain only the fields needed to verify each source.
+Checking a search candidate for provider access does not load the note body.
 
 `create_note` creates missing intermediate folders atomically with the note in
 one canonical command (`create_note_at`), requires an unused destination and
@@ -144,10 +145,19 @@ atomically on write, `edit_ability` separates canonical content edits from
 per-user `muted` toggles and applies combined rename-plus-edit updates in one
 atomic canonical `RenameNote` command, and `start_session` validates role
 activation budgets and persists `active_role` atomically inside `StartEpisode`.
-Once the episode is committed, optional catalog or index data can exceed
-the batch budget without losing the session ID. The response then marks
-the affected section with `role_unavailable`, `abilitiesTruncated` or
-`index.countsAvailable=false`. A later call can load the section again.
+After `start_session` commits, a batch budget failure in an optional
+section preserves the session ID. The response identifies the affected
+section through `profile.truncated`, `role_unavailable`, `abilitiesTruncated`,
+`project.index.truncated` for child folders or
+`project.index.countsAvailable=false` for counts. A later call can load
+the section again.
+
+An external caller can replay a committed `use_role` binding even if the
+catalog has grown too large to look up attached skills. The response includes
+the pinned role instructions and sets `skillsUnavailable=true`. The two
+skill lists are empty. Initial activation still checks the budget before
+binding the role.
+
 Effective precedence is project, Space, Instance, then System; runtime
 activation pins exact canonical note revisions. Under in-app provider execution,
 project-confined providers stay strictly inside their consented project (plus
@@ -327,13 +337,15 @@ Run rollback uses canonical mutation provenance to undo eligible note effects
 while preserving later manual edits. Retrying the same run and command key
 returns the original rollback receipt under current authorization. The writer checks every
 note named in the stored response against current access, including
-notes skipped because of manual edits or an active room. Purging a referenced
+notes skipped because of manual edits or an active room. This check reads
+current access data without collecting note titles. Purging a referenced
 note erases new receipt details. The remaining envelope contains the receipt
 token and empty result lists.
 
-Rollback allows 128 MiB for encoded note snapshots and the group keys of
-removed board ranks. A separate 128 MiB covers the resulting note revisions,
-rank removals and run record. Each rank counts once even if both endpoints
+Rollback allows 128 MiB for encoded note snapshots, the previous normalized
+titles needed for aliases and the group keys of removed board ranks.
+A separate 128 MiB covers the resulting note revisions, rank removals and
+the run record. Each rank counts once even if both endpoints
 are affected. The current schema can make the output larger than the input.
 If either budget is exceeded, the entire rollback fails with `BudgetExceeded` and no changes commit.
 This means a sufficiently large run can have no automatic rollback.

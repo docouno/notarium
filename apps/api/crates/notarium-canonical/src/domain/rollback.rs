@@ -138,7 +138,6 @@ pub(crate) enum CandidateAction {
         parent_folder_id: FolderId,
         prev_parent_folder_id: FolderId,
         prev_slug_fold: String,
-        prev_title_fold: String,
         content_digest: Option<ContentDigest>,
         needs_destination_auth: bool,
     },
@@ -149,7 +148,6 @@ pub(crate) enum CandidateAction {
         pre_updated_at: Option<Timestamp>,
         prev_parent_folder_id: FolderId,
         prev_slug_fold: String,
-        prev_title_fold: String,
         needs_note_mutation: bool,
         head_unchanged_placement: bool,
         current_cover_parent: Option<FolderId>,
@@ -831,7 +829,6 @@ async fn execute_unified_rollback_tx(
                     parent_folder_id,
                     prev_parent_folder_id: head.parent_folder_id,
                     prev_slug_fold: head.slug_fold,
-                    prev_title_fold: head.title_fold,
                     content_digest: head.content_digest,
                     needs_destination_auth,
                 }
@@ -852,7 +849,6 @@ async fn execute_unified_rollback_tx(
                     pre_updated_at,
                     prev_parent_folder_id: head.parent_folder_id,
                     prev_slug_fold: head.slug_fold,
-                    prev_title_fold: head.title_fold,
                     needs_note_mutation,
                     head_unchanged_placement,
                     current_cover_parent,
@@ -997,6 +993,13 @@ async fn execute_unified_rollback_tx(
     )
     .await?;
 
+    let previous_titles = load_rollback_alias_titles(
+        tx,
+        &scope_cl.space_id,
+        &final_eligible,
+        &mut input_remaining,
+    )
+    .await?;
     stage_rollback_fences(item_ctx, locked_fences, &req_id).map_err(map_planned_stale)?;
 
     let current_schema = if read_schema {
@@ -1131,7 +1134,6 @@ async fn execute_unified_rollback_tx(
             parent_folder_id,
             prev_parent_folder_id,
             prev_slug_fold,
-            prev_title_fold,
             content_digest,
             ..
         } = action
@@ -1163,7 +1165,9 @@ async fn execute_unified_rollback_tx(
                 &scope_cl.space_id,
                 prev_parent_folder_id,
                 prev_slug_fold,
-                prev_title_fold,
+                previous_titles
+                    .get(nid)
+                    .ok_or(DomainError::ResourceNotFound)?,
                 nid,
                 tseq,
             )
@@ -1235,7 +1239,6 @@ async fn execute_unified_rollback_tx(
             pre_updated_at,
             prev_parent_folder_id,
             prev_slug_fold,
-            prev_title_fold,
             needs_note_mutation,
             ..
         } = action
@@ -1257,6 +1260,9 @@ async fn execute_unified_rollback_tx(
         } else {
             normalize_title_key(&pre_meta.title)
         };
+        let prev_title_fold = previous_titles
+            .get(nid)
+            .ok_or(DomainError::ResourceNotFound)?;
         if pre_meta.parent_folder_id != *prev_parent_folder_id
             || pre_meta.slug_fold != *prev_slug_fold
             || title_fold != *prev_title_fold
@@ -1961,6 +1967,70 @@ struct DirectRollbackHistory {
     foreign_edit: bool,
     prior: Option<(RevisionId, Vec<u8>, Option<Timestamp>)>,
     current_metadata: Option<Vec<u8>>,
+}
+
+// A receipt can contain many skipped notes whose titles have since grown.
+// Only mutations that may create an alias need the previous title key.
+async fn load_rollback_alias_titles(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceId,
+    eligible: &BTreeMap<NoteId, CandidateAction>,
+    remaining: &mut usize,
+) -> Result<BTreeMap<NoteId, String>, PortError> {
+    let ids: Vec<_> = eligible
+        .iter()
+        .filter_map(|(id, action)| {
+            let needed = match action {
+                CandidateAction::RestorePreExisting {
+                    needs_note_mutation,
+                    ..
+                } => *needs_note_mutation,
+                CandidateAction::TrashCreated {
+                    metadata,
+                    prev_parent_folder_id,
+                    prev_slug_fold,
+                    current_lifecycle,
+                    doc_class,
+                    ..
+                } => {
+                    needs_trash_mutation(*current_lifecycle, *doc_class)
+                        && (metadata.parent_folder_id != *prev_parent_folder_id
+                            || metadata.slug_fold != *prev_slug_fold)
+                }
+            };
+            needed.then(|| id.as_str())
+        })
+        .collect();
+    let mut titles = BTreeMap::new();
+    let postgres = tx.is_postgres();
+    for chunk in ids.chunks(200) {
+        let mut rows = match tx {
+            BackendConn::Sqlite(conn) => {
+                let encoded = serde_json::to_string(chunk)
+                    .map_err(|error| internal_not_committed("rollback_alias_ids", error.to_string()))?;
+                sqlx::query_as::<_, (String, String)>(
+                    "SELECT note_id, title_fold FROM note_heads WHERE space_id = ?1
+                       AND note_id IN (SELECT value FROM json_each(?2))",
+                )
+                .bind(space.as_str()).bind(encoded).fetch(&mut **conn)
+            }
+            BackendConn::Postgres(conn) => sqlx::query_as::<_, (String, String)>(
+                "SELECT note_id, title_fold FROM note_heads WHERE space_id = $1 AND note_id = ANY($2)",
+            )
+            .bind(space.as_str()).bind(chunk).fetch(&mut **conn),
+        };
+        while let Some((id, title)) = rows.try_next().await.map_err(|error| {
+            if postgres {
+                crate::runtime::pg_read_error("pg_rollback_alias_titles", error)
+            } else {
+                internal_not_committed("sqlite_rollback_alias_titles", error.to_string())
+            }
+        })? {
+            charge_metadata(remaining, title.len())?;
+            titles.insert(NoteId::parse(&id)?, title);
+        }
+    }
+    Ok(titles)
 }
 
 async fn load_direct_rollback_histories(

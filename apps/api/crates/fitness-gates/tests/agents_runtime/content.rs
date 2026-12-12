@@ -669,6 +669,132 @@ async fn replay_keeps_forward_link_receipt(
 }
 
 #[tokio::test]
+async fn sqlite_session_profile_budget() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_session_profile_budget(false).await;
+}
+
+#[tokio::test]
+async fn postgres_session_profile_budget() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_session_profile_budget(true).await;
+}
+
+async fn exercise_session_profile_budget(pg: bool) {
+    use super::runtime_ability_cases::identity;
+
+    let fixture = RuntimeFixture::open_named(pg, "session_profile_budget").await;
+    let human = &fixture.human;
+    let personal = fixture.personal_scope().await;
+    let note = NoteRef {
+        space_id: personal.scope().space_id.clone(),
+        note_id: append_note(&fixture, &personal, 1).await,
+    };
+    // Control bounds the expanded set before deduplicating references. All
+    // 41 bundles are valid, but together they exceed the 8192-item limit.
+    let mut last = None;
+    for tag in 1..=41_u8 {
+        let set = fixture
+            .control
+            .put_context_set(
+                human.clone(),
+                AccountMutation {
+                    identity: identity(&fixture, human, tag).await,
+                    input: PutContextSet {
+                        id: ContextSetId::from_bytes([tag; 16]),
+                        home: note.space_id.clone(),
+                        name: format!("Bundle {tag}"),
+                        notes: vec![note.clone(); 200],
+                        expected: None,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .value;
+        let scope = fixture
+            .control
+            .context_scope(human.clone(), ContextScope::Personal)
+            .await
+            .unwrap();
+        let attachment = SetContextAttachment {
+            scope: scope.scope,
+            expected: scope.revision,
+            set: set.id,
+            set_revision: set.revision,
+            attached: true,
+        };
+        fixture
+            .control
+            .set_context_attachment(
+                human.clone(),
+                AccountMutation {
+                    identity: identity(&fixture, human, tag + 50).await,
+                    input: attachment.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        last = Some(attachment);
+    }
+
+    let writer = fixture.pat(BearerScope::Write, false).await;
+    let args = json!({"role": "system:research"});
+    let first = call(&fixture, &writer, 101, "start_session", args.clone())
+        .await
+        .unwrap()
+        .structured_content;
+    let id = EpisodeId::parse(first["session"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        first["profile"],
+        json!({"alwaysLoad": [], "favorites": [], "truncated": true})
+    );
+    assert_eq!(first["activeRole"]["name"], "research");
+    let resume = json!({"session": {"id": id}});
+    for (key, request) in [(101, args), (102, resume.clone())] {
+        let reply = call(&fixture, &writer, key, "start_session", request)
+            .await
+            .unwrap()
+            .structured_content;
+        assert_eq!(reply["session"]["id"], first["session"]["id"]);
+        assert_eq!(reply["activeRole"], first["activeRole"]);
+        assert_eq!(reply["profile"], first["profile"]);
+    }
+
+    let scope = fixture
+        .control
+        .context_scope(human.clone(), ContextScope::Personal)
+        .await
+        .unwrap();
+    fixture
+        .control
+        .set_context_attachment(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, human, 103).await,
+                input: SetContextAttachment {
+                    expected: scope.revision,
+                    attached: false,
+                    ..last.unwrap()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let recovered = call(&fixture, &writer, 104, "start_session", resume)
+        .await
+        .unwrap()
+        .structured_content;
+    assert_eq!(recovered["session"]["id"], first["session"]["id"]);
+    assert_eq!(recovered["profile"]["truncated"], false);
+    assert_eq!(
+        recovered["profile"]["alwaysLoad"][0]["noteId"],
+        json!(note.note_id)
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn sqlite_get_note_outline_limit() {
     let _guard = support::AUTH_TEST_LOCK.lock().await;
     exercise_get_note_outline_limit(false).await;

@@ -93,6 +93,12 @@ The store implements
 planning (`NoteReadPort::list_notes`), `ViewGraphPort` and `SearchPort` remain
 owned by downstream projection and search crates.
 
+`get_note_metadata_batch` returns classified revision facts in input order,
+including repeated requests. Missing and inaccessible entries produce empty
+slots. The batch reads neither note bodies nor a list of display titles.
+Use `get_note_metadata` for the full provenance, parent and byte size of a
+single revision.
+
 Path creation admits an authorized parent and commits missing components
 together. Replaying a creation command returns its folder within the original
 base subject to current visibility. Reads resolve exact active paths before

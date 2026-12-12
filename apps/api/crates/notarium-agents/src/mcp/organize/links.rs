@@ -784,16 +784,13 @@ async fn render_batch(
                         let Some(current) = maybe_meta else {
                             continue;
                         };
-                        if current.metadata.reference().space_id != scope.scope().space_id
-                            || current.metadata.reference().note_id != target_id
-                            || super::super::note_tools::is_note_metadata_hidden(
-                                &current.metadata,
-                                true,
-                            )
+                        if current.reference().space_id != scope.scope().space_id
+                            || current.reference().note_id != target_id
+                            || super::super::note_tools::is_note_metadata_hidden(&current, true)
                         {
                             continue;
                         }
-                        match corpus::note_metadata(call, scope, &current.metadata).await {
+                        match corpus::note_metadata(call, scope, &current).await {
                             Ok(()) => {
                                 witnessed_targets.insert(target_id);
                             }
@@ -847,18 +844,15 @@ async fn render_batch(
                         continue;
                     };
                     if !target_ok
-                        || current.metadata.reference().space_id != scope.scope().space_id
-                        || current.metadata.reference().note_id != prepared.plan.source
-                        || current.metadata.revision() != &exact_rev
-                        || super::super::note_tools::is_note_metadata_hidden(
-                            &current.metadata,
-                            true,
-                        )
+                        || current.reference().space_id != scope.scope().space_id
+                        || current.reference().note_id != prepared.plan.source
+                        || current.revision() != &exact_rev
+                        || super::super::note_tools::is_note_metadata_hidden(&current, true)
                     {
                         results[index] = Some(json!({"index": index, "ok": true}));
                         continue;
                     }
-                    match corpus::note_metadata(call, scope, &current.metadata).await {
+                    match corpus::note_metadata(call, scope, &current).await {
                         Ok(()) => {
                             results[index] = Some(json!({
                                 "index": index,

@@ -7954,6 +7954,23 @@ async fn exercise_session_role_catalog_budget(pg: bool) {
     );
     let resume = json!({"session":{"id":first["session"]["id"]}});
 
+    // Bind through use_role so a lost response must replay a committed change.
+    let unbound = call(&fixture, &writer, 6, "start_session", json!({}))
+        .await
+        .unwrap()
+        .structured_content;
+    let activate = json!({"session":unbound["session"]["id"], "role":"system:research"});
+    let full = call(&fixture, &writer, 7, "use_role", activate.clone())
+        .await
+        .unwrap()
+        .structured_content;
+    assert_eq!(full["skills"][0]["name"], "research-evidence");
+    assert!(full.get("skillsUnavailable").is_none());
+    // A separate command for the same active role is a pure read.
+    call(&fixture, &writer, 8, "use_role", activate.clone())
+        .await
+        .unwrap();
+
     // Only the attached skill lookup now exceeds the catalog budget.
     let original = fixture.registry.clone();
     fixture.registry = Arc::new(ToolRegistry::new(
@@ -7991,7 +8008,39 @@ async fn exercise_session_role_catalog_budget(pg: bool) {
         assert!(limited.get("activeRole").is_none());
     }
 
+    for key in [8, 9] {
+        assert!(matches!(
+            call(&fixture, &writer, key, "use_role", activate.clone()).await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ));
+    }
+    let limited = call(&fixture, &writer, 7, "use_role", activate.clone())
+        .await
+        .unwrap();
+    let role_tokens: usize = ["name", "description", "instructions"]
+        .iter()
+        .map(|&field| {
+            notarium_core::document::estimate_conservative_tokens(full[field].as_str().unwrap())
+        })
+        .sum();
+    let mut expected = full.clone();
+    expected["skillsUnavailable"] = json!(true);
+    expected["skills"] = json!([]);
+    expected["omittedSkills"] = json!([]);
+    expected["usedTokens"] = json!(role_tokens);
+    assert_eq!(limited.structured_content, expected);
+    let text = &limited.content[0].text;
+    assert!(text.contains(full["instructions"].as_str().unwrap()));
+    assert!(text.contains(r#""skillsUnavailable": true"#));
+    assert!(!text.contains("research-evidence"));
+    assert!(!text.contains(full["skills"][0]["instructions"].as_str().unwrap()));
+
     fixture.registry = original;
+    let recovered = call(&fixture, &writer, 7, "use_role", activate)
+        .await
+        .unwrap();
+    assert_eq!(recovered.structured_content, full);
     let restored = call(&fixture, &writer, 4, "start_session", resume)
         .await
         .unwrap()

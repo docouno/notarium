@@ -1,7 +1,7 @@
 //! Search admission for active chat entries and bounded historical seed pages.
 
 use super::{
-    ThreadHeadRow, entry_effective_taint_mask, jump_to_ancestor_at_depth_tx, load_entry_depth_tx,
+    ThreadAccessRow, entry_effective_taint_mask, jump_to_ancestor_at_depth_tx, load_entry_depth_tx,
     load_thread_heads_batch_tx,
 };
 use crate::{
@@ -851,7 +851,7 @@ impl CanonicalStore {
     ) -> Result<
         (
             Space,
-            Vec<(ThreadHeadRow, Entry)>,
+            Vec<(ThreadAccessRow, Entry)>,
             Option<((ChatThreadId, ThreadEntrySeq), u32)>,
         ),
         PortError,
@@ -1114,7 +1114,7 @@ struct HydratedChatPage {
 struct PlannedChatHits {
     space: Space,
     head: SpaceSeq,
-    rows: Vec<(ThreadHeadRow, Entry)>,
+    rows: Vec<(ThreadAccessRow, Entry)>,
     remaining: Vec<(ChatThreadId, ThreadEntrySeq)>,
     verified_tips: BTreeMap<(ChatThreadId, ThreadEntrySeq), ThreadEntrySeq>,
     blob_reads: HashMap<ContentDigest, crate::blobs::PreparedBlobRead>,
@@ -1132,7 +1132,7 @@ async fn load_chat_candidates_batch_tx(
     candidates: &[(ChatThreadId, ThreadEntrySeq)],
 ) -> Result<
     (
-        BTreeMap<ChatThreadId, ThreadHeadRow>,
+        BTreeMap<ChatThreadId, ThreadAccessRow>,
         BTreeMap<ChatThreadId, BTreeMap<ThreadEntrySeq, Entry>>,
     ),
     PortError,
@@ -1165,11 +1165,11 @@ async fn load_chat_candidates_batch_tx(
 fn prefilter_chat_candidate(
     space: &Space,
     auth: &notarium_core::auth::EngineAuthContext,
-    heads: &BTreeMap<ChatThreadId, ThreadHeadRow>,
+    heads: &BTreeMap<ChatThreadId, ThreadAccessRow>,
     entries_by_thread: &BTreeMap<ChatThreadId, BTreeMap<ThreadEntrySeq, Entry>>,
     verified_tips: Option<&BTreeMap<(ChatThreadId, ThreadEntrySeq), ThreadEntrySeq>>,
     candidate: &(ChatThreadId, ThreadEntrySeq),
-) -> Result<Option<(ThreadHeadRow, Entry, ReachCheck)>, PortError> {
+) -> Result<Option<(ThreadAccessRow, Entry, ReachCheck)>, PortError> {
     let (thread, seq) = candidate;
     let Some(head) = heads.get(thread) else {
         return Ok(None);

@@ -910,20 +910,8 @@ fn parse_thread_head_row(
         raw_epoch,
         active_run_generation,
     ) = raw;
-    let kind = chat_thread_kind_from_db(&kind_raw)?;
-    let owner = PrincipalId::parse(&owner_raw)
-        .map_err(|_| internal_not_committed("corrupt_thread_owner", "invalid owner_id"))?;
-    let project_folder = match proj_opt {
-        Some(s) => Some(
-            FolderId::parse(&s)
-                .map_err(|_| internal_not_committed("corrupt_thread_proj", "invalid FolderId"))?,
-        ),
-        None => None,
-    };
-    let head_leaf_seq = ThreadEntrySeq::new(
-        u64::try_from(head_leaf_raw)
-            .map_err(|_| internal_not_committed("corrupt_head_leaf", "negative head_leaf_seq"))?,
-    )?;
+    let (kind, owner, project_folder, head_leaf_seq) =
+        parse_thread_access(&kind_raw, &owner_raw, proj_opt.as_deref(), head_leaf_raw)?;
     let head_rev_id = RevisionId::parse(&head_rev_raw)
         .map_err(|_| internal_not_committed("corrupt_thread_rev", "invalid head_rev_id"))?;
     let updated_seq = crate::codec::i64_to_space_seq(updated_seq_raw)?;
@@ -958,142 +946,104 @@ fn parse_thread_head_row(
     })
 }
 
+/// Search, change seeds and provider admission only need visibility and the live branch tip.
+#[derive(Clone, Debug)]
+pub(crate) struct ThreadAccessRow {
+    pub(crate) thread_id: ChatThreadId,
+    pub(crate) kind: ChatThreadKind,
+    pub(crate) owner: PrincipalId,
+    pub(crate) project_folder: Option<FolderId>,
+    head_leaf_seq: ThreadEntrySeq,
+    tainted_mask: i64,
+}
+
+impl ThreadAccessRow {
+    pub(crate) fn taint_mask(&self) -> u32 {
+        decode_chat_taint_mask(self.tainted_mask)
+    }
+}
+
+fn parse_thread_access(
+    kind_raw: &str,
+    owner_raw: &str,
+    proj_opt: Option<&str>,
+    head_leaf_raw: i64,
+) -> Result<
+    (
+        ChatThreadKind,
+        PrincipalId,
+        Option<FolderId>,
+        ThreadEntrySeq,
+    ),
+    PortError,
+> {
+    let kind = chat_thread_kind_from_db(kind_raw)?;
+    let owner = PrincipalId::parse(owner_raw)
+        .map_err(|_| internal_not_committed("corrupt_thread_owner", "invalid owner_id"))?;
+    let project_folder = match proj_opt {
+        Some(s) => Some(
+            FolderId::parse(s)
+                .map_err(|_| internal_not_committed("corrupt_thread_proj", "invalid FolderId"))?,
+        ),
+        None => None,
+    };
+    let head_leaf_seq = ThreadEntrySeq::new(
+        u64::try_from(head_leaf_raw)
+            .map_err(|_| internal_not_committed("corrupt_head_leaf", "negative head_leaf_seq"))?,
+    )?;
+    Ok((kind, owner, project_folder, head_leaf_seq))
+}
+
 pub(crate) async fn load_thread_heads_batch_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     thread_ids: &[ChatThreadId],
-) -> Result<std::collections::BTreeMap<ChatThreadId, ThreadHeadRow>, PortError> {
-    let mut out = std::collections::BTreeMap::new();
-    if thread_ids.is_empty() {
-        return Ok(out);
-    }
-    #[allow(clippy::type_complexity)]
-    let rows: Vec<(
-        String,
-        String,
-        String,
-        Option<String>,
-        String,
-        i64,
-        String,
-        i64,
-        i64,
-        Option<String>,
-        i64,
-        Option<i64>,
-        Option<String>,
-    )> = match tx {
-        BackendConn::Sqlite(conn) => {
-            let mut acc = Vec::with_capacity(thread_ids.len());
-            for chunk in thread_ids.chunks(200) {
-                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                    "SELECT thread_id, kind, owner_id, project_folder_id, title, head_leaf_seq,
-                            head_rev_id, updated_seq, next_entry_seq, active_run_id, ext_space_tainted_mask,
-                            active_run_epoch, active_run_generation
-                     FROM chat_threads WHERE space_id = ",
-                );
-                qb.push_bind(space_id.as_str());
-                qb.push(" AND thread_id IN (");
-                let mut sep = qb.separated(", ");
-                for id in chunk {
-                    sep.push_bind(id.as_str());
-                }
-                qb.push(")");
-                let part = qb.build().fetch_all(&mut **conn).await.map_err(|err| {
-                    internal_not_committed("sqlite_load_threads_batch", err.to_string())
-                })?;
-                for row in part {
-                    acc.push((
-                        row.get("thread_id"),
-                        row.get("kind"),
-                        row.get("owner_id"),
-                        row.get("project_folder_id"),
-                        row.get("title"),
-                        row.get("head_leaf_seq"),
-                        row.get("head_rev_id"),
-                        row.get("updated_seq"),
-                        row.get("next_entry_seq"),
-                        row.get("active_run_id"),
-                        row.get("ext_space_tainted_mask"),
-                        row.get("active_run_epoch"),
-                        row.get("active_run_generation"),
-                    ));
-                }
-            }
-            acc
-        }
-        BackendConn::Postgres(conn) => {
-            let mut acc = Vec::with_capacity(thread_ids.len());
-            for chunk in thread_ids.chunks(200) {
-                let id_strs: Vec<&str> = chunk.iter().map(ChatThreadId::as_str).collect();
-                let part = sqlx::query(
-                    "SELECT thread_id, kind, owner_id, project_folder_id, title, head_leaf_seq,
-                            head_rev_id, updated_seq, next_entry_seq, active_run_id, ext_space_tainted_mask::BIGINT AS tainted_mask,
-                            active_run_epoch, active_run_generation
-                     FROM chat_threads WHERE space_id = $1 AND thread_id = ANY($2)",
+) -> Result<BTreeMap<ChatThreadId, ThreadAccessRow>, PortError> {
+    type RawAccess = (String, String, String, Option<String>, i64, i64);
+    let mut out = BTreeMap::new();
+    for chunk in thread_ids.chunks(200) {
+        let ids: Vec<_> = chunk.iter().map(ChatThreadId::as_str).collect();
+        let rows = match tx {
+            BackendConn::Sqlite(conn) => {
+                let json = serde_json::to_string(&ids)
+                    .map_err(|err| internal_not_committed("encode_thread_ids", err.to_string()))?;
+                sqlx::query_as::<_, RawAccess>(
+                    "SELECT thread_id, kind, owner_id, project_folder_id, head_leaf_seq, ext_space_tainted_mask
+                     FROM chat_threads WHERE space_id = ?1 AND thread_id IN (SELECT value FROM json_each(?2))",
                 )
                 .bind(space_id.as_str())
-                .bind(&id_strs)
+                .bind(json)
                 .fetch_all(&mut **conn)
                 .await
-                .map_err(|err| crate::runtime::pg_read_error("pg_load_threads_batch", err))?;
-                for row in part {
-                    acc.push((
-                        row.get("thread_id"),
-                        row.get("kind"),
-                        row.get("owner_id"),
-                        row.get("project_folder_id"),
-                        row.get("title"),
-                        row.get("head_leaf_seq"),
-                        row.get("head_rev_id"),
-                        row.get("updated_seq"),
-                        row.get("next_entry_seq"),
-                        row.get("active_run_id"),
-                        row.get("tainted_mask"),
-                        row.get("active_run_epoch"),
-                        row.get("active_run_generation"),
-                    ));
-                }
+                .map_err(|err| internal_not_committed("sqlite_load_threads_batch", err.to_string()))?
             }
-            acc
+            BackendConn::Postgres(conn) => sqlx::query_as::<_, RawAccess>(
+                "SELECT thread_id, kind, owner_id, project_folder_id, head_leaf_seq, ext_space_tainted_mask::BIGINT
+                 FROM chat_threads WHERE space_id = $1 AND thread_id = ANY($2)",
+            )
+            .bind(space_id.as_str())
+            .bind(&ids)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_load_threads_batch", err))?,
+        };
+        for (id, kind, owner, project, tip, tainted_mask) in rows {
+            let thread_id = ChatThreadId::parse(&id)
+                .map_err(|_| internal_not_committed("corrupt_thread_id", "invalid thread_id"))?;
+            let (kind, owner, project_folder, head_leaf_seq) =
+                parse_thread_access(&kind, &owner, project.as_deref(), tip)?;
+            out.insert(
+                thread_id.clone(),
+                ThreadAccessRow {
+                    thread_id,
+                    kind,
+                    owner,
+                    project_folder,
+                    head_leaf_seq,
+                    tainted_mask,
+                },
+            );
         }
-    };
-    for (
-        thread_raw,
-        kind_raw,
-        owner_raw,
-        proj_opt,
-        title,
-        head_leaf_raw,
-        head_rev_raw,
-        updated_seq_raw,
-        next_entry_raw,
-        run_opt,
-        tainted_mask,
-        raw_epoch,
-        active_run_generation,
-    ) in rows
-    {
-        let thread_id = ChatThreadId::parse(&thread_raw)
-            .map_err(|_| internal_not_committed("corrupt_thread_id", "invalid thread_id"))?;
-        let head = parse_thread_head_row(
-            thread_id.clone(),
-            (
-                kind_raw,
-                owner_raw,
-                proj_opt,
-                title,
-                head_leaf_raw,
-                head_rev_raw,
-                updated_seq_raw,
-                next_entry_raw,
-                run_opt,
-                tainted_mask,
-                raw_epoch,
-                active_run_generation,
-            ),
-        )?;
-        out.insert(thread_id, head);
     }
     Ok(out)
 }
@@ -2866,7 +2816,7 @@ async fn append_chat_tx(
     struct LoadedRefSpace {
         space: Space,
         fenced: BTreeSet<NoteId>,
-        heads: BTreeMap<NoteId, crate::domain::common::NoteHeadRow>,
+        heads: BTreeMap<NoteId, crate::domain::common::BatchNoteHead>,
     }
     let mut loaded_ref_spaces: BTreeMap<SpaceId, LoadedRefSpace> = BTreeMap::new();
 
@@ -5650,6 +5600,63 @@ mod tests {
         receipt::CommandIdentity,
     };
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn thread_access_batch_reads_only_admission_fields() {
+        use notarium_core::auth::TAINT_SECRET_CONTENT;
+        use sqlx::Connection;
+
+        let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        // Keep titles and run state out of the batch used by search, egress and change seeds.
+        sqlx::query(
+            "CREATE TEMP TABLE chat_threads (
+                space_id TEXT, thread_id TEXT, kind TEXT, owner_id TEXT, project_folder_id TEXT,
+                head_leaf_seq INTEGER, ext_space_tainted_mask INTEGER,
+                PRIMARY KEY (space_id, thread_id)
+            )",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let space = SpaceId::from_bytes([1; 16]);
+        let owner = PrincipalId::from_bytes([2; 16]);
+        let project = FolderId::from_bytes([3; 16]);
+        let thread = ChatThreadId::from_bytes([4; 16]);
+        sqlx::query("INSERT INTO chat_threads VALUES (?, ?, 'space_group', ?, ?, 37, ?)")
+            .bind(space.as_str())
+            .bind(thread.as_str())
+            .bind(owner.as_str())
+            .bind(project.as_str())
+            .bind(i64::from(TAINT_SECRET_CONTENT))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+
+        // The only matching thread is in the second chunk.
+        let mut ids = vec![ChatThreadId::from_bytes([5; 16]); 200];
+        ids.push(thread.clone());
+        let mut tx = BackendConn::Sqlite(&mut conn);
+        let heads = load_thread_heads_batch_tx(&mut tx, &space, &ids)
+            .await
+            .unwrap();
+        assert_eq!(heads.len(), 1);
+        let head = &heads[&thread];
+        assert_eq!(head.thread_id, thread);
+        assert_eq!(head.kind, ChatThreadKind::SpaceGroup);
+        assert_eq!(head.owner, owner);
+        assert_eq!(head.project_folder, Some(project));
+        assert_eq!(head.head_leaf_seq.get(), 37);
+        assert_eq!(head.taint_mask(), TAINT_SECRET_CONTENT);
+        let other = SpaceId::from_bytes([6; 16]);
+        assert!(
+            load_thread_heads_batch_tx(&mut tx, &other, &ids)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[tokio::test]
     async fn validate_compaction_cut_enforces_hop_cap_and_allows_exact_depth_control() {

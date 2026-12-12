@@ -902,7 +902,7 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
         if let Some(project) = &episode.project_hint {
             project_for_folder(call, project).await?;
         }
-        let context = call
+        let (current, pinned, favorite_refs, truncated) = match call
             .registry
             .control
             .bootstrap_context(
@@ -911,25 +911,47 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
                 None,
                 ControlPageRequest::new(20, None)?,
             )
-            .await?;
-        if context.episode.project_hint != episode.project_hint {
+            .await
+        {
+            Ok(context) => (
+                context.episode,
+                context.selection.pinned,
+                context.selection.favorites,
+                context.continuation.is_some(),
+            ),
+            Err(error) if optional_catalog_overflow(call, &error) => {
+                // Control can reject the expanded profile before it returns the
+                // live episode. Recheck access and its current bindings separately.
+                let current = call
+                    .registry
+                    .control
+                    .get_episode(call.account(), episode.id.clone())
+                    .await?;
+                (current, Vec::new(), Vec::new(), true)
+            }
+            Err(error) => return Err(error),
+        };
+
+        if current.id != episode.id
+            || current.owner != episode.owner
+            || current.project_hint != episode.project_hint
+        {
             return Err(invalid(ValidationReason::ScopeMismatch));
         }
         let is_read_only_preview =
             call.auth.bearer_scope() == Some(BearerScope::Read) && plan.role.is_some();
         let role_ref = if plan_replayed || is_read_only_preview {
-            plan.role.as_ref().or(context.episode.active_role.as_ref())
+            plan.role.as_ref().or(current.active_role.as_ref())
         } else {
-            context.episode.active_role.as_ref()
+            current.active_role.as_ref()
         };
         // The requested binding was validated before StartEpisode. Its optional
         // rendering may need a fresh catalog scan to resolve attached skills.
-        let role = match ability_tools::render_session_role(call, &context.episode, role_ref).await {
+        let role = match ability_tools::render_session_role(call, &current, role_ref).await {
             Err(error) if optional_catalog_overflow(call, &error) => None,
             result => result?,
         };
-        let abilities = match ability_tools::session_ability_summaries(call, &context.episode).await
-        {
+        let abilities = match ability_tools::session_ability_summaries(call, &current).await {
             Ok(abilities) => abilities,
             Err(error) if optional_catalog_overflow(call, &error) => {
                 ability_tools::SessionAbilities {
@@ -941,52 +963,19 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
             Err(error) => return Err(error),
         };
 
-        let mut selection = Vec::new();
-        let mut favorites = Vec::new();
-        let mut remaining = match args.response_format {
-            Format::Concise => 12 * 1024,
-            Format::Detailed => 32 * 1024,
+        let profile = match session_profile(
+            call,
+            &pinned,
+            &favorite_refs,
+            truncated,
+            args.response_format,
+        )
+        .await
+        {
+            Err(error) if optional_catalog_overflow(call, &error) => empty_profile(true),
+            result => result?,
         };
-        for reference in &context.selection.pinned {
-            if remaining == 0 {
-                if let Some(note) = bootstrap_note_metadata(call, reference).await? {
-                    selection.push(json!({
-                        "noteId": reference.note_id,
-                        "spaceId": reference.space_id,
-                        "revision": note.metadata.revision(),
-                        "title": note.provenance.as_ref().map(|facts| &facts.title),
-                        "content": "",
-                        "truncated": note.byte_size > 0,
-                    }));
-                }
-                continue;
-            }
-            if let Some(note) = bootstrap_note(call, reference).await? {
-                let body = ClassEgressFence::mcp_note(&note.document, call.account().auth())?;
-                let summary = bounded_text(body, remaining.min(4096));
-                remaining -= summary.len();
-                selection.push(json!({
-                    "noteId": reference.note_id,
-                    "spaceId": reference.space_id,
-                    "revision": note.document.revision(),
-                    "title": note.provenance.as_ref().map(|facts| &facts.title),
-                    "content": summary,
-                    "truncated": summary.len() < body.len(),
-                }));
-            }
-        }
-        for reference in &context.selection.favorites {
-            if let Some(note) = bootstrap_note_metadata(call, reference).await? {
-                favorites.push(json!({
-                    "noteId": reference.note_id,
-                    "spaceId": reference.space_id,
-                    "revision": note.metadata.revision(),
-                    "title": note.provenance.as_ref().map(|facts| &facts.title),
-                }));
-            }
-        }
-        let mut diagnostics: Vec<&str> = context
-            .episode
+        let mut diagnostics: Vec<&str> = current
             .diagnostics
             .iter()
             .filter(|diag| !matches!(diag, EpisodeDiagnostic::RoleUnavailable))
@@ -997,8 +986,7 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
             .collect();
         if (role_ref.is_some() && role.is_none())
             || (role_ref.is_none()
-                && context
-                    .episode
+                && current
                     .diagnostics
                     .contains(&EpisodeDiagnostic::RoleUnavailable))
         {
@@ -1014,10 +1002,10 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
         }
         let mut output = json!({
             "session": session,
-            "profile": { "alwaysLoad": selection, "favorites": favorites, "truncated": context.continuation.is_some() },
             "abilities": abilities.items,
             "abilitiesTruncated": abilities.truncated,
         });
+        output["profile"] = profile;
         if let Some(next_cursor) = abilities.next_cursor {
             output["abilitiesNextCursor"] = json!(next_cursor);
         }
@@ -1031,6 +1019,118 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
     }
     .await
     .map_err(|error| super::note_tools::post_commit_error(SESSION_LABEL, error))
+}
+
+fn empty_profile(truncated: bool) -> Value {
+    json!({"alwaysLoad": [], "favorites": [], "truncated": truncated})
+}
+
+fn push_session_item(
+    items: &mut Vec<Value>,
+    remaining: &mut usize,
+    item: Value,
+) -> Result<(), PortError> {
+    // Count JSON escaping and the separator before retaining the item.
+    let separator = usize::from(!items.is_empty());
+    notarium_core::document::charge_metadata(remaining, item.to_string().len() + separator)?;
+    items.push(item);
+    Ok(())
+}
+
+async fn session_profile(
+    call: &ToolCallContext<'_>,
+    pinned: &[NoteRef],
+    favorite_refs: &[NoteRef],
+    truncated: bool,
+    format: Format,
+) -> Result<Value, PortError> {
+    let mut profile = empty_profile(truncated);
+    let mut bytes = notarium_core::document::MAX_BATCH_METADATA_BYTES;
+    notarium_core::document::charge_metadata(&mut bytes, profile.to_string().len())?;
+    let mut selection = Vec::new();
+    let mut favorites = Vec::new();
+    let mut remaining = match format {
+        Format::Concise => 12 * 1024,
+        Format::Detailed => 32 * 1024,
+    };
+    for reference in pinned {
+        if remaining == 0 {
+            if let Some(note) = bootstrap_note_metadata(call, reference).await? {
+                push_session_item(
+                    &mut selection,
+                    &mut bytes,
+                    json!({
+                        "noteId": reference.note_id,
+                        "spaceId": reference.space_id,
+                        "revision": note.metadata.revision(),
+                        "title": note.provenance.as_ref().map(|facts| &facts.title),
+                        "content": "",
+                        "truncated": note.byte_size > 0,
+                    }),
+                )?;
+            }
+            continue;
+        }
+        if let Some(note) = bootstrap_note(call, reference).await? {
+            let body = ClassEgressFence::mcp_note(&note.document, call.account().auth())?;
+            let summary = bounded_text(body, remaining.min(4096));
+            remaining -= summary.len();
+            push_session_item(
+                &mut selection,
+                &mut bytes,
+                json!({
+                    "noteId": reference.note_id,
+                    "spaceId": reference.space_id,
+                    "revision": note.document.revision(),
+                    "title": note.provenance.as_ref().map(|facts| &facts.title),
+                    "content": summary,
+                    "truncated": summary.len() < body.len(),
+                }),
+            )?;
+        }
+    }
+    for reference in favorite_refs {
+        if let Some(note) = bootstrap_note_metadata(call, reference).await? {
+            push_session_item(
+                &mut favorites,
+                &mut bytes,
+                json!({
+                    "noteId": reference.note_id,
+                    "spaceId": reference.space_id,
+                    "revision": note.metadata.revision(),
+                    "title": note.provenance.as_ref().map(|facts| &facts.title),
+                }),
+            )?;
+        }
+    }
+    profile["alwaysLoad"] = Value::Array(selection);
+    profile["favorites"] = Value::Array(favorites);
+    Ok(profile)
+}
+
+#[test]
+fn session_profile_budget_counts_escaped_titles_across_lists() {
+    let pinned = json!({"title": "a\u{1}"});
+    let favorite = json!({"title": "a\"b"});
+    let expected = json!({
+        "alwaysLoad": [pinned, pinned],
+        "favorites": [favorite],
+        "truncated": false,
+    });
+    let mut remaining = expected.to_string().len() - empty_profile(false).to_string().len();
+    let mut pins = Vec::new();
+    let mut favorites = Vec::new();
+    push_session_item(&mut pins, &mut remaining, pinned.clone()).unwrap();
+    push_session_item(&mut pins, &mut remaining, pinned).unwrap();
+    let mut short = remaining - 1;
+    assert!(matches!(
+        push_session_item(&mut favorites, &mut short, favorite.clone()),
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    ));
+    assert!(favorites.is_empty());
+    push_session_item(&mut favorites, &mut remaining, favorite).unwrap();
+    assert_eq!(remaining, 0);
 }
 
 fn optional_catalog_overflow(call: &ToolCallContext<'_>, error: &PortError) -> bool {
@@ -1136,26 +1236,36 @@ async fn project_bundle(
             None,
             PageLimit::new(50)?,
         )
-        .await?;
-    if children.items.len() > 50 {
-        return Err(invalid(ValidationReason::InvalidState));
-    }
-    let folders: Vec<_> = children
-        .items
-        .into_iter()
-        .map(|child| {
-            json!({
-                "folderId": child.reference.folder_id, "path": child.path, "name": child.name,
-            })
-        })
-        .collect();
+        .await
+        .and_then(|children| {
+            use notarium_core::document::MAX_BATCH_METADATA_BYTES;
+
+            if children.items.len() > 50 {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            // Escaping can expand a page that fit in the catalog's raw budget.
+            let mut remaining = MAX_BATCH_METADATA_BYTES - 2; // JSON array brackets
+            let mut folders = Vec::with_capacity(children.items.len());
+            for child in children.items {
+                let item = json!({
+                    "folderId": child.reference.folder_id, "path": child.path, "name": child.name,
+                });
+                push_session_item(&mut folders, &mut remaining, item)?;
+            }
+            Ok((folders, children.next.is_some()))
+        });
+    let (folders, truncated) = match children {
+        Err(error) if optional_catalog_overflow(call, &error) => (Vec::new(), true),
+        result => result?,
+    };
     let mut output = json!({
         "id": reference.folder_id,
         "spaceId": reference.space_id,
         "slug": project.project_slug,
         "name": project.name,
-        "index": { "folders": folders, "truncated": children.next.is_some() },
+        "index": { "truncated": truncated },
     });
+    output["index"]["folders"] = Value::Array(folders);
     match call
         .registry
         .engine

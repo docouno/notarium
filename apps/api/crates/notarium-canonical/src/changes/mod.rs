@@ -1062,242 +1062,17 @@ impl CanonicalStore {
                             });
                         }
 
-                        // Fetch up to `limit + 1` rows so we know deterministically whether `complete` is true.
-                        let fetch_cap = i64::from(limit.get()) + 1;
-                        let after_i64 = after.after.get() as i64;
-                        let through_i64 = validated_through.get() as i64;
-
-                        let preload_revisions = space_auth_in.is_some() || with_provenance;
                         let space_auth = space_auth_in;
-                        let raw_rows: Vec<RawChangeLogRow> = match tx {
-                            BackendConn::Sqlite(conn) => {
-                                let sql = if preload_revisions {
-                                    "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
-                                    cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
-                                    cl.lifecycle_state, cl.doc_class, cl.payload_id,
-                                    cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
-                                    cp.effect_msgpack AS cp_msgpack,
-                                    r.rev_id AS rev_hit_id, r.space_seq AS rev_space_seq,
-                                    r.visibility_seq AS rev_vis_seq,
-                                    r.content_blake3 AS rev_blake3,
-                                    r.metadata_msgpack AS rev_meta,
-                                    r.actor_id AS rev_actor,
-                                    r.agent_run_id AS rev_run_id,
-                                    r.restored_from_rev_id AS rev_restored,
-                                    r.created_at_sec AS rev_sec,
-                                    r.created_at_nsec AS rev_nsec
-                             FROM change_log cl
-                             LEFT JOIN change_payloads cp
-                               ON cp.space_id = cl.space_id AND cp.payload_id = cl.payload_id
-                             LEFT JOIN revisions r
-                               ON r.space_id = cl.space_id AND r.rev_id = cl.rev_id
-                              AND cl.entity_type = 'note'
-                              AND r.entity_type = 'note' AND r.entity_key = cl.entity_id
-                              AND r.visibility_seq = cl.command_last_seq
-                              AND r.space_seq = cl.command_last_seq
-                             WHERE cl.space_id = ? AND cl.history_incarnation = ?
-                               AND cl.space_seq > ? AND cl.space_seq <= ?
-                             ORDER BY cl.space_seq ASC
-                             LIMIT ?"
-                                } else {
-                                    "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
-                                    cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
-                                    cl.lifecycle_state, cl.doc_class, cl.payload_id,
-                                    cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
-                                    cp.effect_msgpack AS cp_msgpack,
-                                    CAST(NULL AS TEXT) AS rev_hit_id,
-                                    CAST(NULL AS INTEGER) AS rev_space_seq,
-                                    CAST(NULL AS INTEGER) AS rev_vis_seq,
-                                    CAST(NULL AS BLOB) AS rev_blake3,
-                                    CAST(NULL AS BLOB) AS rev_meta,
-                                    CAST(NULL AS TEXT) AS rev_actor,
-                                    CAST(NULL AS TEXT) AS rev_run_id,
-                                    CAST(NULL AS TEXT) AS rev_restored,
-                                    CAST(NULL AS INTEGER) AS rev_sec,
-                                    CAST(NULL AS INTEGER) AS rev_nsec
-                             FROM change_log cl
-                             LEFT JOIN change_payloads cp
-                               ON cp.space_id = cl.space_id AND cp.payload_id = cl.payload_id
-                             WHERE cl.space_id = ? AND cl.history_incarnation = ?
-                               AND cl.space_seq > ? AND cl.space_seq <= ?
-                             ORDER BY cl.space_seq ASC
-                             LIMIT ?"
-                                };
-                                let rows = sqlx::query(sql)
-                                    .bind(after.scope.space_id.as_str())
-                                    .bind(after.scope.incarnation.as_bytes().as_slice())
-                                    .bind(after_i64)
-                                    .bind(through_i64)
-                                    .bind(fetch_cap)
-                                    .fetch_all(&mut **conn)
-                                    .await
-                                    .map_err(|err| {
-                                        internal_not_committed(
-                                            "sqlite_read_change_log",
-                                            err.to_string(),
-                                        )
-                                    })?;
-
-                                rows.into_iter()
-                                    .map(|r| {
-                                        let payload =
-                                            r.get::<Option<String>, _>("cp_codec").map(|codec| {
-                                                RawChangePayload {
-                                                    codec,
-                                                    erased_by_purge: r
-                                                        .get::<Option<i64>, _>("cp_erased")
-                                                        .unwrap_or(0)
-                                                        as i32,
-                                                    effect_msgpack: r.get("cp_msgpack"),
-                                                }
-                                            });
-                                        let preloaded_rev = r
-                                            .get::<Option<String>, _>("rev_hit_id")
-                                            .map(|rev_id| RawRevisionHit {
-                                                rev_id,
-                                                space_seq: r.get("rev_space_seq"),
-                                                visibility_seq: r.get("rev_vis_seq"),
-                                                content_blake3: r.get("rev_blake3"),
-                                                metadata_msgpack: r.get("rev_meta"),
-                                                actor_id: r.get("rev_actor"),
-                                                agent_run_id: r.get("rev_run_id"),
-                                                restored_from_rev_id: r.get("rev_restored"),
-                                                created_at_sec: r.get("rev_sec"),
-                                                created_at_nsec: r.get::<i64, _>("rev_nsec") as i32,
-                                            });
-                                        RawChangeLogRow {
-                                            space_seq: r.get("space_seq"),
-                                            command_first_seq: r.get("command_first_seq"),
-                                            command_last_seq: r.get("command_last_seq"),
-                                            entity_type: r.get("entity_type"),
-                                            entity_id: r.get("entity_id"),
-                                            op_kind: r.get("op_kind"),
-                                            rev_id: r.get("rev_id"),
-                                            lifecycle_state: r.get("lifecycle_state"),
-                                            doc_class: r.get("doc_class"),
-                                            payload_id: r.get("payload_id"),
-                                            payload,
-                                            preloaded_rev,
-                                        }
-                                    })
-                                    .collect()
-                            }
-                            BackendConn::Postgres(conn) => {
-                                let sql = if preload_revisions {
-                                    "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
-                                    cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
-                                    cl.lifecycle_state, cl.doc_class, cl.payload_id,
-                                    cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
-                                    cp.effect_msgpack AS cp_msgpack,
-                                    r.rev_id AS rev_hit_id, r.space_seq AS rev_space_seq,
-                                    r.visibility_seq AS rev_vis_seq,
-                                    r.content_blake3 AS rev_blake3,
-                                    r.metadata_msgpack AS rev_meta,
-                                    r.actor_id AS rev_actor,
-                                    r.agent_run_id AS rev_run_id,
-                                    r.restored_from_rev_id AS rev_restored,
-                                    r.created_at_sec AS rev_sec,
-                                    r.created_at_nsec AS rev_nsec
-                             FROM change_log cl
-                             LEFT JOIN change_payloads cp
-                               ON cp.space_id = cl.space_id AND cp.payload_id = cl.payload_id
-                             LEFT JOIN revisions r
-                               ON r.space_id = cl.space_id AND r.rev_id = cl.rev_id
-                              AND cl.entity_type = 'note'
-                              AND r.entity_type = 'note' AND r.entity_key = cl.entity_id
-                              AND r.visibility_seq = cl.command_last_seq
-                              AND r.space_seq = cl.command_last_seq
-                             WHERE cl.space_id = $1 AND cl.history_incarnation = $2
-                               AND cl.space_seq > $3 AND cl.space_seq <= $4
-                             ORDER BY cl.space_seq ASC
-                             LIMIT $5"
-                                } else {
-                                    "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
-                                    cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
-                                    cl.lifecycle_state, cl.doc_class, cl.payload_id,
-                                    cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
-                                    cp.effect_msgpack AS cp_msgpack,
-                                    NULL::TEXT AS rev_hit_id,
-                                    NULL::BIGINT AS rev_space_seq,
-                                    NULL::BIGINT AS rev_vis_seq,
-                                    NULL::BYTEA AS rev_blake3,
-                                    NULL::BYTEA AS rev_meta,
-                                    NULL::TEXT AS rev_actor,
-                                    NULL::TEXT AS rev_run_id,
-                                    NULL::TEXT AS rev_restored,
-                                    NULL::BIGINT AS rev_sec,
-                                    NULL::INTEGER AS rev_nsec
-                             FROM change_log cl
-                             LEFT JOIN change_payloads cp
-                               ON cp.space_id = cl.space_id AND cp.payload_id = cl.payload_id
-                             WHERE cl.space_id = $1 AND cl.history_incarnation = $2
-                               AND cl.space_seq > $3 AND cl.space_seq <= $4
-                             ORDER BY cl.space_seq ASC
-                             LIMIT $5"
-                                };
-                                let rows = sqlx::query(sql)
-                                    .bind(after.scope.space_id.as_str())
-                                    .bind(after.scope.incarnation.as_bytes().as_slice())
-                                    .bind(after_i64)
-                                    .bind(through_i64)
-                                    .bind(fetch_cap)
-                                    .fetch_all(&mut **conn)
-                                    .await
-                                    .map_err(|err| {
-                                        crate::runtime::pg_read_error("pg_read_change_log", err)
-                                    })?;
-
-                                rows.into_iter()
-                                    .map(|r| {
-                                        let payload =
-                                            r.get::<Option<String>, _>("cp_codec").map(|codec| {
-                                                RawChangePayload {
-                                                    codec,
-                                                    erased_by_purge: r
-                                                        .get::<Option<i32>, _>("cp_erased")
-                                                        .unwrap_or(0),
-                                                    effect_msgpack: r.get("cp_msgpack"),
-                                                }
-                                            });
-                                        let preloaded_rev = r
-                                            .get::<Option<String>, _>("rev_hit_id")
-                                            .map(|rev_id| RawRevisionHit {
-                                                rev_id,
-                                                space_seq: r.get("rev_space_seq"),
-                                                visibility_seq: r.get("rev_vis_seq"),
-                                                content_blake3: r.get("rev_blake3"),
-                                                metadata_msgpack: r.get("rev_meta"),
-                                                actor_id: r.get("rev_actor"),
-                                                agent_run_id: r.get("rev_run_id"),
-                                                restored_from_rev_id: r.get("rev_restored"),
-                                                created_at_sec: r.get("rev_sec"),
-                                                created_at_nsec: r.get("rev_nsec"),
-                                            });
-                                        RawChangeLogRow {
-                                            space_seq: r.get("space_seq"),
-                                            command_first_seq: r.get("command_first_seq"),
-                                            command_last_seq: r.get("command_last_seq"),
-                                            entity_type: r.get("entity_type"),
-                                            entity_id: r.get("entity_id"),
-                                            op_kind: r.get("op_kind"),
-                                            rev_id: r.get("rev_id"),
-                                            lifecycle_state: r.get("lifecycle_state"),
-                                            doc_class: r.get("doc_class"),
-                                            payload_id: r.get("payload_id"),
-                                            payload,
-                                            preloaded_rev,
-                                        }
-                                    })
-                                    .collect()
-                            }
-                        };
-
-                        let has_more = raw_rows.len() > usize::from(limit.get());
-                        let page_rows = if has_more {
-                            &raw_rows[..usize::from(limit.get())]
-                        } else {
-                            &raw_rows[..]
-                        };
+                        let (rows, has_more) = load_log_rows(
+                            tx,
+                            &after,
+                            validated_through,
+                            limit,
+                            space_auth.is_some(),
+                            with_provenance,
+                        )
+                        .await?;
+                        let page_rows = rows.as_slice();
 
                         let mut access = if let Some(auth) = space_auth.as_ref() {
                             let vis = crate::domain::change_visibility::ChangeVisibility::new(
@@ -1440,30 +1215,20 @@ impl CanonicalStore {
                                 effect,
                                 provenance: None,
                             };
+                            // Preserve row and payload error precedence even though the
+                            // full revision bytes were released while reading the page.
                             let preloaded_rev = row
                                 .preloaded_rev
                                 .as_ref()
-                                .map(|hit| {
-                                    crate::runtime::decode_stored_revision_row(
-                                        &hit.rev_id,
-                                        hit.space_seq,
-                                        hit.visibility_seq,
-                                        hit.content_blake3.clone(),
-                                        &hit.metadata_msgpack,
-                                        &hit.actor_id,
-                                        hit.agent_run_id.as_deref(),
-                                        hit.restored_from_rev_id.as_deref(),
-                                        hit.created_at_sec,
-                                        hit.created_at_nsec,
-                                    )
-                                })
-                                .transpose()?;
+                                .map(Result::as_ref)
+                                .transpose()
+                                .map_err(Clone::clone)?;
                             if let Some(access) = &mut access {
                                 let Some(change_taint) = access
                                     .filter_page_change(
                                         tx,
                                         &mut change,
-                                        preloaded_rev.as_ref(),
+                                        preloaded_rev,
                                         with_provenance,
                                     )
                                     .await?
@@ -2181,17 +1946,63 @@ struct RawChangePayload {
     effect_msgpack: Option<Vec<u8>>,
 }
 
-struct RawRevisionHit {
-    rev_id: String,
-    space_seq: i64,
-    visibility_seq: i64,
-    content_blake3: Option<Vec<u8>>,
-    metadata_msgpack: Vec<u8>,
-    actor_id: String,
-    agent_run_id: Option<String>,
-    restored_from_rev_id: Option<String>,
-    created_at_sec: i64,
-    created_at_nsec: i32,
+/// Only activity responses need the title and path components. The ordinary
+/// change feed uses the revision identity, class and placement for authorization.
+pub(crate) struct LogRevision {
+    pub(crate) revision_id: RevisionId,
+    pub(crate) space_seq: SpaceSeq,
+    pub(crate) visibility_seq: SpaceSeq,
+    pub(crate) note: Option<(FolderId, DocClass)>,
+    attribution: Option<LogAttribution>,
+}
+
+struct LogAttribution {
+    slug: String,
+    title: String,
+    actor: notarium_core::ids::PrincipalId,
+    updated_at: notarium_core::value::Timestamp,
+}
+
+impl LogRevision {
+    pub(crate) fn project(
+        record: crate::runtime::StoredRevisionRecord,
+        with_provenance: bool,
+    ) -> Self {
+        let (note, attribution) = match record.metadata.payload {
+            RevisionMetadataPayload::Note(meta) => (
+                Some((meta.parent_folder_id, meta.doc_class)),
+                with_provenance.then(|| LogAttribution {
+                    slug: meta.slug,
+                    title: meta.title,
+                    actor: record.actor_id,
+                    updated_at: meta.logical_updated_at.unwrap_or(record.created_at),
+                }),
+            ),
+            _ => (None, None),
+        };
+        Self {
+            revision_id: record.revision_id,
+            space_seq: record.space_seq,
+            visibility_seq: record.visibility_seq,
+            note,
+            attribution,
+        }
+    }
+
+    pub(crate) fn provenance(
+        &self,
+        ancestry: &crate::domain::common::FolderAncestryFacts,
+        note: &NoteId,
+    ) -> Option<notarium_core::ports::NoteProvenance> {
+        let details = self.attribution.as_ref()?;
+        Some(ancestry.note_provenance(
+            note,
+            &details.slug,
+            details.title.clone(),
+            details.actor.clone(),
+            details.updated_at,
+        ))
+    }
 }
 
 struct RawChangeLogRow {
@@ -2206,7 +2017,130 @@ struct RawChangeLogRow {
     doc_class: Option<String>,
     payload_id: Option<String>,
     payload: Option<RawChangePayload>,
-    preloaded_rev: Option<RawRevisionHit>,
+    preloaded_rev: Option<Result<LogRevision, PortError>>,
+}
+
+async fn load_log_rows(
+    tx: &mut BackendConn<'_>,
+    after: &ChangeCursor,
+    through: SpaceSeq,
+    limit: PageLimit,
+    preload_revisions: bool,
+    with_provenance: bool,
+) -> Result<(Vec<RawChangeLogRow>, bool), PortError> {
+    use futures_util::TryStreamExt;
+
+    let sql = if preload_revisions {
+        "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
+                cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
+                cl.lifecycle_state, cl.doc_class, cl.payload_id,
+                cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
+                cp.effect_msgpack AS cp_msgpack,
+                r.rev_id AS rev_hit_id, r.space_seq AS rev_space_seq,
+                r.visibility_seq AS rev_vis_seq, r.content_blake3 AS rev_blake3,
+                r.metadata_msgpack AS rev_meta, r.actor_id AS rev_actor,
+                r.agent_run_id AS rev_run_id, r.restored_from_rev_id AS rev_restored,
+                r.created_at_sec AS rev_sec, r.created_at_nsec AS rev_nsec
+         FROM change_log cl
+         LEFT JOIN change_payloads cp
+           ON cp.space_id = cl.space_id AND cp.payload_id = cl.payload_id
+         LEFT JOIN revisions r
+           ON r.space_id = cl.space_id AND r.rev_id = cl.rev_id
+          AND cl.entity_type = 'note'
+          AND r.entity_type = 'note' AND r.entity_key = cl.entity_id
+          AND r.visibility_seq = cl.command_last_seq
+          AND r.space_seq = cl.command_last_seq
+         WHERE cl.space_id = $1 AND cl.history_incarnation = $2
+           AND cl.space_seq > $3 AND cl.space_seq <= $4
+         ORDER BY cl.space_seq ASC
+         LIMIT $5"
+    } else {
+        "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
+                cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
+                cl.lifecycle_state, cl.doc_class, cl.payload_id,
+                cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
+                cp.effect_msgpack AS cp_msgpack
+         FROM change_log cl
+         LEFT JOIN change_payloads cp
+           ON cp.space_id = cl.space_id AND cp.payload_id = cl.payload_id
+         WHERE cl.space_id = $1 AND cl.history_incarnation = $2
+           AND cl.space_seq > $3 AND cl.space_seq <= $4
+         ORDER BY cl.space_seq ASC
+         LIMIT $5"
+    };
+    let size = usize::from(limit.get());
+    let mut rows = Vec::with_capacity(size);
+    let mut has_more = false;
+    macro_rules! read_rows {
+        ($conn:expr, $int:ty, $error:expr) => {{
+            let mut stream = sqlx::query(sql)
+                .bind(after.scope.space_id.as_str())
+                .bind(after.scope.incarnation.as_bytes().as_slice())
+                .bind(after.after.get() as i64)
+                .bind(through.get() as i64)
+                .bind(i64::from(limit.get()) + 1)
+                .fetch($conn);
+            while let Some(row) = stream.try_next().await.map_err($error)? {
+                if rows.len() == size {
+                    // The lookahead only indicates whether there is another page.
+                    has_more = true;
+                    continue;
+                }
+                // Effects are writer-bounded to 64 KiB. Keep their original decode
+                // order, but never retain whole immutable snapshots across rows.
+                let payload =
+                    row.get::<Option<String>, _>("cp_codec")
+                        .map(|codec| RawChangePayload {
+                            codec,
+                            erased_by_purge: row.get::<Option<$int>, _>("cp_erased").unwrap_or(0)
+                                as i32,
+                            effect_msgpack: row.get("cp_msgpack"),
+                        });
+                let preloaded_rev = if preload_revisions {
+                    row.get::<Option<&str>, _>("rev_hit_id").map(|rev_id| {
+                        crate::runtime::decode_stored_revision_row(
+                            rev_id,
+                            row.get("rev_space_seq"),
+                            row.get("rev_vis_seq"),
+                            row.get("rev_blake3"),
+                            row.get("rev_meta"),
+                            row.get("rev_actor"),
+                            row.get("rev_run_id"),
+                            row.get("rev_restored"),
+                            row.get("rev_sec"),
+                            row.get::<$int, _>("rev_nsec") as i32,
+                        )
+                        .map(|record| LogRevision::project(record, with_provenance))
+                    })
+                } else {
+                    None
+                };
+                rows.push(RawChangeLogRow {
+                    space_seq: row.get("space_seq"),
+                    command_first_seq: row.get("command_first_seq"),
+                    command_last_seq: row.get("command_last_seq"),
+                    entity_type: row.get("entity_type"),
+                    entity_id: row.get("entity_id"),
+                    op_kind: row.get("op_kind"),
+                    rev_id: row.get("rev_id"),
+                    lifecycle_state: row.get("lifecycle_state"),
+                    doc_class: row.get("doc_class"),
+                    payload_id: row.get("payload_id"),
+                    payload,
+                    preloaded_rev,
+                });
+            }
+        }};
+    }
+    match tx {
+        BackendConn::Sqlite(conn) => read_rows!(&mut **conn, i64, |err| {
+            internal_not_committed("sqlite_read_change_log", err.to_string())
+        }),
+        BackendConn::Postgres(conn) => read_rows!(&mut **conn, i32, |err| {
+            crate::runtime::pg_read_error("pg_read_change_log", err)
+        }),
+    }
+    Ok((rows, has_more))
 }
 
 fn parse_change_entity(entity_type: &str, entity_id: &str) -> Result<EntityId, PortError> {
@@ -2748,5 +2682,106 @@ pub(crate) async fn list_thread_keys_at_or_below_cutoff_tx(
             .fetch_all(&mut **conn)
             .await
             .map_err(|err| crate::runtime::pg_read_error("pg_seed_thread_keys", err)),
+    }
+}
+
+#[tokio::test]
+async fn change_log_projects_receipts_and_defers_revision_errors() {
+    use crate::codec::RevisionMetadataEnvelope;
+    use notarium_core::ids::PrincipalId;
+    use sqlx::Connection;
+
+    let after = ChangeCursor {
+        scope: HistoryScope {
+            space_id: SpaceId::from_bytes([1; 16]),
+            incarnation: HistoryIncarnation::from_bytes([2; 16]),
+        },
+        after: SpaceSeq::ZERO,
+    };
+    let note = NoteId::from_bytes([3; 16]);
+    let folder = FolderId::from_bytes([4; 16]);
+    let metadata =
+        RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(NoteRevisionMetadata {
+            folder_page: false,
+            note_id: note.clone(),
+            parent_folder_id: folder.clone(),
+            is_root_child: true,
+            slug: "note".into(),
+            slug_fold: "note".into(),
+            title: "Short".into(),
+            doc_class: DocClass::UserDoc,
+            lifecycle: Lifecycle::Active,
+            visibility_mask: 0,
+            byte_size: 10,
+            content_digest: Some(ContentDigest::from_bytes([5; 32])),
+            schema_revision: None,
+            raw_fields: Some(BTreeMap::new()),
+            evaluated_fields: BTreeMap::from([("k".repeat(4096), FieldObservation::Absent)]),
+            diagnostics: Vec::new(),
+            logical_updated_at: None,
+        }))
+        .encode()
+        .unwrap();
+    let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE change_log AS
+         SELECT ?1 AS space_id, ?2 AS history_incarnation, n AS space_seq, n AS command_first_seq,
+                n AS command_last_seq, 'note' AS entity_type, ?3 AS entity_id, 'edit' AS op_kind,
+                CASE n WHEN 1 THEN ?4 ELSE ?5 END AS rev_id, 'active' AS lifecycle_state,
+                'user-doc' AS doc_class, NULL AS payload_id
+         FROM (SELECT 1 AS n UNION ALL SELECT 2)",
+    )
+    .bind(after.scope.space_id.as_str())
+    .bind(after.scope.incarnation.as_bytes().as_slice())
+    .bind(note.as_str())
+    .bind(RevisionId::from_bytes([6; 16]).as_str())
+    .bind(RevisionId::from_bytes([7; 16]).as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TABLE revisions AS
+         SELECT space_id, rev_id, space_seq, space_seq AS visibility_seq, entity_type,
+                entity_id AS entity_key, NULL AS content_blake3, ?1 AS actor_id,
+                CASE space_seq WHEN 1 THEN ?2 ELSE X'ff' END AS metadata_msgpack,
+                NULL AS agent_run_id, NULL AS restored_from_rev_id, 0 AS created_at_sec,
+                0 AS created_at_nsec FROM change_log",
+    )
+    .bind(PrincipalId::from_bytes([8; 16]).as_str())
+    .bind(metadata)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TABLE change_payloads(space_id, payload_id, codec, erased_by_purge, effect_msgpack)")
+        .execute(&mut conn).await.unwrap();
+
+    let mut tx = BackendConn::Sqlite(&mut conn);
+    let through = SpaceSeq::new(2).unwrap();
+    // Row two is only a lookahead on the first read. When included, its error
+    // must reach the consumer in order without dropping the first revision.
+    for activity in [false, true] {
+        let limit = PageLimit::new(if activity { 2 } else { 1 }).unwrap();
+        let (rows, more) = load_log_rows(&mut tx, &after, through, limit, true, activity)
+            .await
+            .unwrap();
+        assert_eq!(more, !activity);
+        assert_eq!(rows.len(), usize::from(limit.get()));
+        let hit = rows[0].preloaded_rev.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(
+            hit.note.as_ref(),
+            Some(&(folder.clone(), DocClass::UserDoc))
+        );
+        assert_eq!(
+            hit.attribution.as_ref().map(|a| a.title.as_str()),
+            activity.then_some("Short")
+        );
+        if activity {
+            assert!(matches!(
+                rows[1].preloaded_rev.as_ref(),
+                Some(Err(PortError::Internal(_)))
+            ));
+        }
     }
 }

@@ -908,27 +908,37 @@ pub(crate) async fn notes_at_batch(
     cutoff: SpaceSeq,
     ids: &[NoteId],
 ) -> Result<HashMap<NoteId, ProjectionNote>, PortError> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
+    map_notes_at_batch(tx, scope, cutoff, ids, std::convert::identity).await
+}
+
+/// Validate each snapshot before reducing it, so callers that only need
+/// historical facts never accumulate the full encoded or decoded batch.
+pub(crate) async fn map_notes_at_batch<T>(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    cutoff: SpaceSeq,
+    ids: &[NoteId],
+    project: impl Fn(ProjectionNote) -> T,
+) -> Result<HashMap<NoteId, T>, PortError> {
+    use futures_util::TryStreamExt;
+
     let space = scope.space_id.as_str();
     let incarnation = scope.incarnation.as_bytes().as_slice();
     let cut = cutoff.get() as i64;
-    let records: Vec<NoteRow> = match tx {
-        BackendConn::Postgres(conn) => {
-            let id_strs: Vec<&str> = ids.iter().map(NoteId::as_str).collect();
-            sqlx::query_as::<_, NoteRow>(concat!(note_snapshot_sql!(), " h.note_id = ANY($4)"))
-                .bind(space)
-                .bind(incarnation)
-                .bind(cut)
-                .bind(&id_strs)
-                .fetch_all(&mut **conn)
-                .await
-                .map_err(|err| pg_read_error("pg_projection_notes_batch", err))?
-        }
-        BackendConn::Sqlite(conn) => {
-            let mut acc = Vec::with_capacity(ids.len());
-            for chunk in ids.chunks(200) {
+    let postgres = tx.is_postgres();
+    let mut out = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(200) {
+        let mut rows = match &mut *tx {
+            BackendConn::Postgres(conn) => {
+                let id_strs: Vec<&str> = chunk.iter().map(NoteId::as_str).collect();
+                sqlx::query_as::<_, NoteRow>(concat!(note_snapshot_sql!(), " h.note_id = ANY($4)"))
+                    .bind(space)
+                    .bind(incarnation)
+                    .bind(cut)
+                    .bind(id_strs)
+                    .fetch(&mut **conn)
+            }
+            BackendConn::Sqlite(conn) => {
                 let sql = sqlite_selected_note_sql(chunk.len());
                 let mut query = sqlx::query_as::<_, NoteRow>(sqlx::AssertSqlSafe(sql))
                     .bind(space)
@@ -937,18 +947,19 @@ pub(crate) async fn notes_at_batch(
                 for id in chunk {
                     query = query.bind(id.as_str());
                 }
-                let part = query.fetch_all(&mut **conn).await.map_err(|err| {
-                    internal_not_committed("sqlite_projection_notes_batch", err.to_string())
-                })?;
-                acc.extend(part);
+                query.fetch(&mut **conn)
             }
-            acc
+        };
+        while let Some(record) = rows.try_next().await.map_err(|err| {
+            if postgres {
+                pg_read_error("pg_projection_notes_batch", err)
+            } else {
+                internal_not_committed("sqlite_projection_notes_batch", err.to_string())
+            }
+        })? {
+            let note = note_from_row(scope, cutoff, record)?;
+            out.insert(note.metadata.note_id.clone(), project(note));
         }
-    };
-    let mut out = HashMap::with_capacity(records.len());
-    for record in records {
-        let note = note_from_row(scope, cutoff, record)?;
-        out.insert(note.metadata.note_id.clone(), note);
     }
     Ok(out)
 }

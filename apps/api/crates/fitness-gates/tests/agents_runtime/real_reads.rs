@@ -240,24 +240,38 @@ async fn exercise_project_scoped_mcp_reads_follow_committed_changes(pg: bool) {
     *fixture.projections.fail_next_project_counts.lock().unwrap() = Some(DomainError::validation(
         notarium_core::error::ValidationReason::BudgetExceeded,
     ));
-    let start = || {
+    let start = |key| {
         call(
             &fixture,
             &scoped,
-            15,
+            key,
             "start_session",
             json!({"project":project}),
         )
     };
-    let limited = start().await.unwrap().structured_content;
+    let limited = start(15).await.unwrap().structured_content;
     assert!(limited["session"]["id"].is_string());
     assert_eq!(limited["project"]["id"], json!(project_id));
     assert_eq!(limited["project"]["index"]["countsAvailable"], false);
     assert!(limited["project"]["index"].get("noteCount").is_none());
     assert!(limited["project"].get("knownValues").is_none());
-    let replay = start().await.unwrap().structured_content;
+    let replay = start(15).await.unwrap().structured_content;
     assert_eq!(replay["session"]["id"], limited["session"]["id"]);
     assert_eq!(replay["project"]["index"]["noteCount"], 2);
+
+    // A folder page can exceed its own budget independently of the counts.
+    *fixture.projections.fail_next_child_folders.lock().unwrap() = Some(DomainError::validation(
+        notarium_core::error::ValidationReason::BudgetExceeded,
+    ));
+    let limited = start(16).await.unwrap().structured_content;
+    assert!(limited["session"]["id"].is_string());
+    let index = &limited["project"]["index"];
+    assert_eq!(index["folders"], json!([]));
+    assert_eq!(index["truncated"], true);
+    assert_eq!(index["noteCount"], 2);
+    let replay = start(16).await.unwrap().structured_content;
+    assert_eq!(replay["session"]["id"], limited["session"]["id"]);
+    assert_eq!(replay["project"]["index"]["truncated"], false);
 
     let directory = call(
         &fixture,

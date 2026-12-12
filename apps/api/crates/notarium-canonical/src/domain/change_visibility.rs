@@ -1,11 +1,10 @@
 //! Authority for log metadata and bounded overlay versions at one command boundary.
-use super::common::{FolderAncestryCache, NoteHeadRow, combine_lifecycle};
+use super::common::{BatchNoteHead, FolderAncestryCache, combine_lifecycle};
 use crate::{
     CanonicalStore, SpaceRecord,
+    changes::LogRevision,
     codec::{RevisionMetadataEnvelope, RevisionMetadataPayload},
-    runtime::{
-        StoredRevisionRecord, load_space_record, read_immutable_revision_tx, require_command_end_tx,
-    },
+    runtime::{load_space_record, read_immutable_revision_tx, require_command_end_tx},
     sql_exec::BackendConn,
 };
 use notarium_core::{
@@ -30,7 +29,7 @@ pub(crate) struct ChangePagePreload {
     pub(crate) folder_cuts: Vec<i64>,
     pub(crate) preloaded_notes: HashSet<NoteId>,
     pub(crate) fenced_notes: HashSet<NoteId>,
-    pub(crate) note_heads: Option<BTreeMap<NoteId, NoteHeadRow>>,
+    pub(crate) note_heads: Option<BTreeMap<NoteId, BatchNoteHead>>,
 }
 
 pub(crate) struct ChangeVisibility<'a> {
@@ -43,7 +42,7 @@ pub(crate) struct ChangeVisibility<'a> {
     historical_epoch: Option<usize>,
     preloaded_notes: Option<HashSet<NoteId>>,
     fenced_notes: Option<HashSet<NoteId>>,
-    preloaded_heads: Option<BTreeMap<NoteId, NoteHeadRow>>,
+    preloaded_heads: Option<BTreeMap<NoteId, BatchNoteHead>>,
     all_notes_visible: bool,
     live_notes: HashMap<NoteId, bool>,
     #[allow(clippy::type_complexity)]
@@ -162,7 +161,7 @@ impl<'a> ChangeVisibility<'a> {
         &mut self,
         tx: &mut BackendConn<'_>,
         note: &NoteId,
-        preloaded_rev: Option<&StoredRevisionRecord>,
+        preloaded_rev: Option<&LogRevision>,
         want_provenance: bool,
     ) -> Result<(Option<RevisionId>, Option<NoteProvenance>, PendingTaint), PortError> {
         if !want_provenance && let Some(known) = self.visible_versions.get(note) {
@@ -197,10 +196,11 @@ impl<'a> ChangeVisibility<'a> {
                     self.cut,
                 )
                 .await?
+                .map(|record| LogRevision::project(record, want_provenance))
                 .ok_or(DomainError::ResourceNotFound)?;
                 &owned_rev
             };
-            let RevisionMetadataPayload::Note(meta) = &revision.metadata.payload else {
+            let Some((parent, class)) = &revision.note else {
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
             };
             let (facts, ancestry) = self
@@ -208,22 +208,18 @@ impl<'a> ChangeVisibility<'a> {
                 .build_resource_facts_tx(
                     tx,
                     &self.space.space,
-                    &meta.parent_folder_id,
-                    meta.doc_class,
+                    parent,
+                    *class,
                     Some(note.clone()),
                     false,
                 )
                 .await?;
             let taint = self.auth.check_read(&facts)?;
-            let provenance = want_provenance.then(|| {
-                ancestry.note_provenance(
-                    note,
-                    &meta.slug,
-                    meta.title.clone(),
-                    revision.actor_id.clone(),
-                    meta.logical_updated_at.unwrap_or(revision.created_at),
-                )
-            });
+            let provenance = if want_provenance {
+                revision.provenance(&ancestry, note)
+            } else {
+                None
+            };
             Ok((revision.revision_id.clone(), provenance, taint))
         }
         .await;
@@ -301,7 +297,7 @@ impl<'a> ChangeVisibility<'a> {
         &mut self,
         tx: &mut BackendConn<'_>,
         change: &mut Change,
-        preloaded_rev: Option<&StoredRevisionRecord>,
+        preloaded_rev: Option<&LogRevision>,
         with_provenance: bool,
     ) -> Result<Option<PendingTaint>, PortError> {
         let cut = change.command_range.last_seq;
@@ -494,31 +490,20 @@ impl<'a> ChangeVisibility<'a> {
                             return Ok(None);
                         }
                         result => {
-                            owned_rev = result?;
+                            owned_rev = result?.map(|record| LogRevision::project(record, true));
                             owned_rev.as_ref()
                         }
                     }
                 };
                 if let Some(revision) = revision
                     && revision.revision_id == change.revision
-                    && let RevisionMetadataPayload::Note(meta) = &revision.metadata.payload
+                    && let Some((parent, _)) = &revision.note
                 {
                     let ancestry = self
                         .historical
-                        .load_ancestry_tx(
-                            tx,
-                            &self.space.scope.space_id,
-                            &meta.parent_folder_id,
-                            false,
-                        )
+                        .load_ancestry_tx(tx, &self.space.scope.space_id, parent, false)
                         .await?;
-                    change.provenance = Some(ancestry.note_provenance(
-                        note,
-                        &meta.slug,
-                        meta.title.clone(),
-                        revision.actor_id.clone(),
-                        meta.logical_updated_at.unwrap_or(revision.created_at),
-                    ));
+                    change.provenance = revision.provenance(&ancestry, note);
                 }
             }
         }

@@ -2,7 +2,7 @@ use notarium_agents::revocation::RevocationHub;
 use notarium_canonical::CanonicalStore;
 use notarium_core::{
     DomainError,
-    classes::{ClassEgressFence, ContentPart},
+    classes::{ClassEgressFence, ClassifiedMetadata, ContentPart},
     document::ChunkDescriptor,
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::*,
@@ -77,6 +77,7 @@ pub struct ProjectionFixtures {
     pub admitted_sql_effects: AtomicUsize,
     pub(super) get_note_calls: AtomicUsize,
     pub(super) fail_next_project_counts: Mutex<Option<DomainError>>,
+    pub(super) fail_next_child_folders: Mutex<Option<DomainError>>,
     seed: Mutex<Option<ProjectionFixture>>,
     directory: Mutex<BTreeMap<EffectiveReadId, NoteQuery>>,
     before_note_read: Mutex<Option<MutationPause>>,
@@ -870,6 +871,9 @@ impl NoteReadPort for TestEngine {
         at_seq: Option<SpaceSeq>,
         limit: PageLimit,
     ) -> PortFuture<'_, ChildFolders> {
+        if let Some(error) = self.1.fail_next_child_folders.lock().unwrap().take() {
+            return Box::pin(async move { Err(error.into()) });
+        }
         Box::pin(self.0.list_child_folders(ctx, base, after, at_seq, limit))
     }
 
@@ -944,7 +948,7 @@ impl NoteReadPort for TestEngine {
         &self,
         ctx: SpaceContext,
         requests: Vec<GetNote>,
-    ) -> PortFuture<'_, Vec<Option<NoteMetadataSnapshot>>> {
+    ) -> PortFuture<'_, Vec<Option<ClassifiedMetadata>>> {
         if let Some(real) = self.1.real.get() {
             return real.notes.get_note_metadata_batch(ctx, requests);
         }

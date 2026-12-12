@@ -2465,7 +2465,7 @@ impl NoteReadPort for ProjectedNoteReadPort {
         &self,
         ctx: SpaceContext,
         requests: Vec<GetNote>,
-    ) -> PortFuture<'_, Vec<Option<NoteMetadataSnapshot>>> {
+    ) -> PortFuture<'_, Vec<Option<ClassifiedMetadata>>> {
         Box::pin(self.0.canonical.get_note_metadata_batch(ctx, requests))
     }
     fn list_notes(

@@ -299,9 +299,9 @@ impl PayloadRow {
     fn group_author(
         &self,
         auth: &EngineAuthContext,
-        thread: &ThreadHeadRow,
+        kind: ChatThreadKind,
     ) -> Result<Option<PrincipalId>, PortError> {
-        if thread.kind != ChatThreadKind::SpaceGroup
+        if kind != ChatThreadKind::SpaceGroup
             || self.kind != "human"
             || self.author_id == auth.principal().as_str()
         {
@@ -497,7 +497,7 @@ fn transcript(
         thread.project_folder.clone(),
     );
     content = content.with_egress_scope(row.resolve_egress_scope(anchors, empty_scope)?);
-    if let Some(author) = row.group_author(auth, thread)? {
+    if let Some(author) = row.group_author(auth, thread.kind)? {
         content = content.with_group_author(author);
     }
     Ok(content)
@@ -616,7 +616,7 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
                 anchor_seq: row.egress_anchor_seq,
                 digest: row.digest()?,
                 entry_taint_mask,
-                group_author: row.group_author(auth, thread)?,
+                group_author: row.group_author(auth, thread.kind)?,
                 derived,
             });
         }

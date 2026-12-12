@@ -3308,15 +3308,26 @@ async fn replay_pinned_role_payload(
                     Err(invalid(ValidationReason::BudgetExceeded))
                 };
             }
-            let attached =
+            let (attached, skills_unavailable) =
                 match resolve_attached_skills(call, &pinned_summary, &mutes, &mut err_witnesses)
                     .await
                 {
-                    Ok(skills) => skills,
+                    Ok(skills) => (skills, false),
                     Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                         if diagnostic.reason == ValidationReason::InvalidState =>
                     {
-                        Vec::new()
+                        (Vec::new(), false)
+                    }
+                    // A larger catalog can prevent a fresh skill lookup after Control
+                    // has confirmed the binding. Keep the pinned role on replay.
+                    Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                        if diagnostic.reason == ValidationReason::BudgetExceeded
+                            && call.tool == ToolName::UseRole
+                            && call.has_real_commit()
+                            && !call.is_in_app()
+                            && !call.egress_overflowed() =>
+                    {
+                        (Vec::new(), true)
                     }
                     Err(err) => return Err(err),
                 };
@@ -3329,7 +3340,7 @@ async fn replay_pinned_role_payload(
                 &mut err_witnesses,
             )
             .await?;
-            Ok(Some(json!({
+            let mut payload = json!({
                 "ref": saved.role.identity.mute_key(),
                 "versionToken": saved.role.revision,
                 "kind": "role",
@@ -3341,7 +3352,11 @@ async fn replay_pinned_role_payload(
                 "omittedSkills": omitted_skills,
                 "budgetTokens": effective_budget,
                 "usedTokens": used_tokens,
-            })))
+            });
+            if skills_unavailable {
+                payload["skillsUnavailable"] = Value::Bool(true);
+            }
+            Ok(Some(payload))
         }
         .await;
     if let Err(error) = outcome {

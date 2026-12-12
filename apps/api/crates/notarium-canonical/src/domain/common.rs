@@ -1317,19 +1317,27 @@ pub(crate) async fn load_note_head_row_tx(
         .ok_or_else(|| DomainError::ResourceNotFound.into())
 }
 
-#[allow(clippy::type_complexity)]
+/// Shared batch projection for authorization, catalog reads and rollback planning.
+/// Titles and title keys can be large even when all referenced revisions were small.
+#[derive(Clone, Debug)]
+pub(crate) struct BatchNoteHead {
+    pub note_id: NoteId,
+    pub parent_folder_id: FolderId,
+    pub slug: String,
+    pub slug_fold: String,
+    pub doc_class: DocClass,
+    pub head_rev_id: RevisionId,
+    pub content_digest: Option<ContentDigest>,
+    pub lifecycle: Lifecycle,
+    pub updated_seq: SpaceSeq,
+}
+
 pub(crate) async fn load_note_heads_batch_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     note_ids: &[NoteId],
-) -> Result<BTreeMap<NoteId, NoteHeadRow>, PortError> {
-    let mut out = BTreeMap::new();
-    if note_ids.is_empty() {
-        return Ok(out);
-    }
-    type RawBatchTuple = (
-        String,
-        String,
+) -> Result<BTreeMap<NoteId, BatchNoteHead>, PortError> {
+    type RawHead = (
         String,
         String,
         String,
@@ -1337,187 +1345,73 @@ pub(crate) async fn load_note_heads_batch_tx(
         String,
         String,
         Option<Vec<u8>>,
-        i64,
         String,
-        i32,
-        Option<String>,
         i64,
-        i64,
-        i64,
-        i32,
-        i64,
-        i32,
-        String,
     );
+    let mut out = BTreeMap::new();
     for chunk in note_ids.chunks(200) {
-        let rows: Vec<RawBatchTuple> = match tx {
+        let ids: Vec<_> = chunk.iter().map(NoteId::as_str).collect();
+        let rows = match tx {
             BackendConn::Sqlite(conn) => {
-                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                    "SELECT note_id, parent_folder_id, slug, slug_fold, title, title_fold, doc_class,
-                            head_rev_id, content_blake3, byte_size, lifecycle_state,
-                            visibility_mask, settlement_successor_id, created_seq, updated_seq,
-                            created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
-                     FROM note_heads WHERE space_id = ",
-                );
-                qb.push_bind(space_id.as_str()).push(" AND note_id IN (");
-                let mut sep = qb.separated(", ");
-                for nid in chunk {
-                    sep.push_bind(nid.as_str());
-                }
-                sep.push_unseparated(")");
-                let fetched = qb.build().fetch_all(&mut **conn).await.map_err(|err| {
-                    internal_not_committed("sqlite_load_note_heads_batch", err.to_string())
+                let encoded = serde_json::to_string(&ids).map_err(|err| {
+                    internal_not_committed("encode_note_head_ids", err.to_string())
                 })?;
-                fetched
-                    .into_iter()
-                    .map(|r| {
-                        (
-                            r.get("note_id"),
-                            r.get("parent_folder_id"),
-                            r.get("slug"),
-                            r.get("slug_fold"),
-                            r.get("title"),
-                            r.get("title_fold"),
-                            r.get("doc_class"),
-                            r.get("head_rev_id"),
-                            r.get("content_blake3"),
-                            r.get("byte_size"),
-                            r.get("lifecycle_state"),
-                            r.get::<i64, _>("visibility_mask") as i32,
-                            r.get("settlement_successor_id"),
-                            r.get("created_seq"),
-                            r.get("updated_seq"),
-                            r.get("created_at_sec"),
-                            r.get::<i64, _>("created_at_nsec") as i32,
-                            r.get("updated_at_sec"),
-                            r.get::<i64, _>("updated_at_nsec") as i32,
-                            r.get("last_actor_id"),
-                        )
-                    })
-                    .collect()
-            }
-            BackendConn::Postgres(conn) => {
-                let note_strs: Vec<&str> = chunk.iter().map(NoteId::as_str).collect();
-                let fetched = sqlx::query(
-                    "SELECT note_id, parent_folder_id, slug, slug_fold, title, title_fold, doc_class,
-                            head_rev_id, content_blake3, byte_size, lifecycle_state,
-                            visibility_mask, settlement_successor_id, created_seq, updated_seq,
-                            created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
-                     FROM note_heads WHERE space_id = $1 AND note_id = ANY($2)",
+                sqlx::query_as::<_, RawHead>(
+                    "SELECT note_id, parent_folder_id, slug, slug_fold, doc_class,
+                            head_rev_id, content_blake3, lifecycle_state, updated_seq
+                     FROM note_heads WHERE space_id = ?1
+                       AND note_id IN (SELECT value FROM json_each(?2))",
                 )
                 .bind(space_id.as_str())
-                .bind(note_strs)
+                .bind(encoded)
                 .fetch_all(&mut **conn)
                 .await
                 .map_err(|err| {
-                    crate::runtime::pg_read_error("pg_load_note_heads_batch", err)
-                })?;
-                fetched
-                    .into_iter()
-                    .map(|r| {
-                        (
-                            r.get("note_id"),
-                            r.get("parent_folder_id"),
-                            r.get("slug"),
-                            r.get("slug_fold"),
-                            r.get("title"),
-                            r.get("title_fold"),
-                            r.get("doc_class"),
-                            r.get("head_rev_id"),
-                            r.get("content_blake3"),
-                            r.get("byte_size"),
-                            r.get("lifecycle_state"),
-                            r.get("visibility_mask"),
-                            r.get("settlement_successor_id"),
-                            r.get("created_seq"),
-                            r.get("updated_seq"),
-                            r.get("created_at_sec"),
-                            r.get("created_at_nsec"),
-                            r.get("updated_at_sec"),
-                            r.get("updated_at_nsec"),
-                            r.get("last_actor_id"),
-                        )
-                    })
-                    .collect()
+                    internal_not_committed("sqlite_load_note_heads_batch", err.to_string())
+                })?
             }
+            BackendConn::Postgres(conn) => sqlx::query_as::<_, RawHead>(
+                "SELECT note_id, parent_folder_id, slug, slug_fold, doc_class,
+                        head_rev_id, content_blake3, lifecycle_state, updated_seq
+                 FROM note_heads WHERE space_id = $1 AND note_id = ANY($2)",
+            )
+            .bind(space_id.as_str())
+            .bind(&ids)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_load_note_heads_batch", err))?,
         };
-        for (
-            nid_raw,
-            parent_raw,
-            slug,
-            slug_fold,
-            title,
-            title_fold,
-            class_raw,
-            head_rev_raw,
-            digest_raw,
-            byte_size_raw,
-            lc_raw,
-            visibility_mask,
-            succ_raw,
-            created_seq_raw,
-            updated_seq_raw,
-            c_sec,
-            c_nsec,
-            u_sec,
-            u_nsec,
-            actor_raw,
-        ) in rows
+        for (nid_raw, parent_raw, slug, slug_fold, class_raw, rev_raw, digest, state, updated) in
+            rows
         {
-            let nid = NoteId::parse(&nid_raw)
+            let note_id = NoteId::parse(&nid_raw)
                 .map_err(|_| internal_not_committed("corrupt_note_id", "invalid note_id"))?;
             let parent_folder_id = FolderId::parse(&parent_raw).map_err(|_| {
                 internal_not_committed("corrupt_note_parent", "invalid parent_folder_id")
             })?;
-            let doc_class = doc_class_from_db(&class_raw)?;
-            let head_rev_id = RevisionId::parse(&head_rev_raw)
+            let head_rev_id = RevisionId::parse(&rev_raw)
                 .map_err(|_| internal_not_committed("corrupt_note_rev", "invalid head_rev_id"))?;
-            let content_digest = match digest_raw {
-                Some(b) => {
-                    let arr: [u8; 32] = b.try_into().map_err(|_| {
+            let content_digest = match digest {
+                Some(bytes) => {
+                    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
                         internal_not_committed("corrupt_note_digest", "content_blake3 != 32B")
                     })?;
                     Some(ContentDigest::from_bytes(arr))
                 }
                 None => None,
             };
-            let byte_size = u64::try_from(byte_size_raw)
-                .map_err(|_| internal_not_committed("corrupt_byte_size", "negative byte_size"))?;
-            let lifecycle = lifecycle_from_db(&lc_raw)?;
-            let settlement_successor_id = match succ_raw {
-                Some(s) => Some(NoteId::parse(&s).map_err(|_| {
-                    internal_not_committed("corrupt_successor_id", "invalid successor")
-                })?),
-                None => None,
-            };
-            let created_seq = i64_to_space_seq(created_seq_raw)?;
-            let updated_seq = i64_to_space_seq(updated_seq_raw)?;
-            let created_at = decode_timestamp_parts(c_sec, c_nsec)?;
-            let updated_at = decode_timestamp_parts(u_sec, u_nsec)?;
-            let last_actor_id = PrincipalId::parse(&actor_raw).map_err(|_| {
-                internal_not_committed("corrupt_last_actor", "invalid last_actor_id")
-            })?;
             out.insert(
-                nid.clone(),
-                NoteHeadRow {
-                    note_id: nid,
+                note_id.clone(),
+                BatchNoteHead {
+                    note_id,
                     parent_folder_id,
                     slug,
                     slug_fold,
-                    title,
-                    title_fold,
-                    doc_class,
+                    doc_class: doc_class_from_db(&class_raw)?,
                     head_rev_id,
                     content_digest,
-                    byte_size,
-                    lifecycle,
-                    visibility_mask,
-                    settlement_successor_id,
-                    created_seq,
-                    updated_seq,
-                    created_at,
-                    updated_at,
-                    last_actor_id,
+                    lifecycle: lifecycle_from_db(&state)?,
+                    updated_seq: i64_to_space_seq(updated)?,
                 },
             );
         }
@@ -1579,7 +1473,7 @@ pub(crate) async fn load_purge_fenced_notes_batch_tx(
 }
 
 #[allow(clippy::type_complexity)]
-type RawFolderTuple = (
+pub(super) type RawFolderTuple = (
     String,
     Option<String>,
     i32,
@@ -1597,7 +1491,7 @@ type RawFolderTuple = (
     i64,
 );
 
-fn decode_folder_head_tuple(
+pub(super) fn decode_folder_head_tuple(
     raw: RawFolderTuple,
     remaining: &mut usize,
 ) -> Result<crate::runtime::FolderHeadRow, PortError> {
@@ -1787,9 +1681,6 @@ pub(crate) struct NoteRevisionMetaRow {
     pub entity_key: String,
     pub raw_metadata: Vec<u8>,
     pub visibility_seq: i64,
-    pub actor_id: String,
-    pub created_at_sec: i64,
-    pub created_at_nsec: i32,
 }
 
 #[cfg(feature = "test-support")]
@@ -1798,28 +1689,33 @@ pub const NOTE_REVISIONS_BATCH_WITH_INC_SQLITE_SQL: &str = NOTE_REVISIONS_BATCH_
 pub const NOTE_REVISIONS_BATCH_SQLITE_SQL: &str = NOTE_REVISIONS_BATCH_SQLITE;
 
 const NOTE_REVISIONS_BATCH_WITH_INC_SQLITE: &str =
-    "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
-            created_at_sec, created_at_nsec
+    "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq
      FROM revisions
      WHERE space_id = ?1 AND history_incarnation = ?2
        AND +entity_type = 'note'
        AND rev_id IN (SELECT value FROM json_each(?3))";
 
 const NOTE_REVISIONS_BATCH_SQLITE: &str =
-    "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
-            created_at_sec, created_at_nsec
+    "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq
      FROM revisions
      WHERE space_id = ?1 AND +entity_type = 'note'
        AND rev_id IN (SELECT value FROM json_each(?2))";
 
-pub(crate) struct NoteRevisionFacts<T> {
-    pub entity_key: String,
-    pub visibility_seq: i64,
-    snapshot: Result<Option<T>, PortError>,
+pub(crate) struct NoteVisibilitySnapshot {
+    pub parent_folder_id: FolderId,
+    pub doc_class: DocClass,
+    pub lifecycle: Lifecycle,
+    pub content_digest: Option<ContentDigest>,
 }
 
-impl<T> NoteRevisionFacts<T> {
-    pub fn snapshot(&self) -> Result<Option<&T>, PortError> {
+pub(crate) struct NoteRevisionFacts {
+    pub entity_key: String,
+    pub visibility_seq: i64,
+    snapshot: Result<Option<NoteVisibilitySnapshot>, PortError>,
+}
+
+impl NoteRevisionFacts {
+    pub fn snapshot(&self) -> Result<Option<&NoteVisibilitySnapshot>, PortError> {
         self.snapshot
             .as_ref()
             .map(Option::as_ref)
@@ -1827,19 +1723,23 @@ impl<T> NoteRevisionFacts<T> {
     }
 }
 
-pub(crate) async fn load_note_revision_facts_batch_tx<T>(
+pub(crate) async fn load_note_revision_facts_batch_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     rev_ids: &[RevisionId],
     incarnation: Option<&[u8]>,
-    project: impl Fn(crate::codec::NoteRevisionMetadata, &NoteRevisionMetaRow) -> T,
-) -> Result<BTreeMap<RevisionId, NoteRevisionFacts<T>>, PortError> {
+) -> Result<BTreeMap<RevisionId, NoteRevisionFacts>, PortError> {
     map_note_revisions_batch_tx(tx, space_id, rev_ids, incarnation, |row| {
-        // Drop schema fields on each iteration. Report decode and payload errors only
+        // Drop titles and schema fields per row. Report decode and payload errors only
         // after the caller has checked live access and matched the requested note.
         let snapshot =
             RevisionMetadataEnvelope::decode(&row.raw_metadata).map(|env| match env.payload {
-                RevisionMetadataPayload::Note(note) => Some(project(note, &row)),
+                RevisionMetadataPayload::Note(note) => Some(NoteVisibilitySnapshot {
+                    parent_folder_id: note.parent_folder_id,
+                    doc_class: note.doc_class,
+                    lifecycle: note.lifecycle,
+                    content_digest: note.content_digest,
+                }),
                 _ => None,
             });
         Ok(NoteRevisionFacts {
@@ -1876,7 +1776,7 @@ async fn map_note_revisions_batch_tx<T>(
     if rev_ids.is_empty() {
         return Ok(out);
     }
-    type RawRev = (String, String, Vec<u8>, i64, String, i64, i32);
+    type RawRev = (String, String, Vec<u8>, i64);
     let postgres = tx.is_postgres();
     for chunk in rev_ids.chunks(200) {
         let ids: Vec<&str> = chunk.iter().map(RevisionId::as_str).collect();
@@ -1899,8 +1799,7 @@ async fn map_note_revisions_batch_tx<T>(
                     .fetch(&mut **conn)
             }
             (BackendConn::Postgres(conn), Some(inc)) => sqlx::query_as::<_, RawRev>(
-                "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
-                            created_at_sec, created_at_nsec
+                "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq
                      FROM revisions
                      WHERE space_id = $1 AND history_incarnation = $2
                        AND entity_type = 'note'
@@ -1911,8 +1810,7 @@ async fn map_note_revisions_batch_tx<T>(
             .bind(&ids)
             .fetch(&mut **conn),
             (BackendConn::Postgres(conn), None) => sqlx::query_as::<_, RawRev>(
-                "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
-                            created_at_sec, created_at_nsec
+                "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq
                      FROM revisions
                      WHERE space_id = $1 AND entity_type = 'note'
                        AND rev_id = ANY($2::text[])",
@@ -1921,28 +1819,19 @@ async fn map_note_revisions_batch_tx<T>(
             .bind(&ids)
             .fetch(&mut **conn),
         };
-        while let Some((
-            rev_raw,
-            entity_key,
-            raw_metadata,
-            visibility_seq,
-            actor_id,
-            created_at_sec,
-            created_at_nsec,
-        )) = rows.try_next().await.map_err(|error| {
-            if postgres {
-                crate::runtime::pg_read_error("pg_note_revs_batch", error)
-            } else {
-                internal_not_committed("sqlite_note_revs_batch", error.to_string())
-            }
-        })? {
+        while let Some((rev_raw, entity_key, raw_metadata, visibility_seq)) =
+            rows.try_next().await.map_err(|error| {
+                if postgres {
+                    crate::runtime::pg_read_error("pg_note_revs_batch", error)
+                } else {
+                    internal_not_committed("sqlite_note_revs_batch", error.to_string())
+                }
+            })?
+        {
             let projected = project(NoteRevisionMetaRow {
                 entity_key,
                 raw_metadata,
                 visibility_seq,
-                actor_id,
-                created_at_sec,
-                created_at_nsec,
             })?;
             let rev_id = RevisionId::parse(&rev_raw)
                 .map_err(|_| internal_not_committed("corrupt_note_rev_batch", "invalid rev_id"))?;
@@ -4232,6 +4121,54 @@ mod room_fence_bounds_tests {
 }
 
 #[tokio::test]
+async fn batch_note_heads_read_only_placement_and_revision_fields() {
+    use sqlx::Connection;
+
+    let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let space = SpaceId::from_bytes([1; 16]);
+    let note = NoteId::from_bytes([2; 16]);
+    let parent = FolderId::from_bytes([3; 16]);
+    let revision = RevisionId::from_bytes([4; 16]);
+    let digest = ContentDigest::from_bytes([5; 32]);
+    // A replay can reference many notes whose titles grew after the command.
+    // The visibility check must work without fetching titles or their folded keys.
+    sqlx::query(
+        "CREATE TEMP TABLE note_heads AS SELECT ?1 AS space_id, ?2 AS note_id,
+                ?3 AS parent_folder_id, 'Test' AS slug, 'test' AS slug_fold,
+                'user-doc' AS doc_class, ?4 AS head_rev_id, ?5 AS content_blake3,
+                'active' AS lifecycle_state, 9 AS updated_seq",
+    )
+    .bind(space.as_str())
+    .bind(note.as_str())
+    .bind(parent.as_str())
+    .bind(revision.as_str())
+    .bind(digest.as_bytes().as_slice())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let mut tx = BackendConn::Sqlite(&mut conn);
+    let mut ids = vec![NoteId::from_bytes([6; 16]); 200];
+    ids.push(note.clone());
+    let heads = load_note_heads_batch_tx(&mut tx, &space, &ids)
+        .await
+        .unwrap();
+    assert_eq!(heads.len(), 1);
+    let head = &heads[&note];
+    assert_eq!(head.note_id, note);
+    assert_eq!(head.parent_folder_id, parent);
+    assert_eq!(head.slug, "Test");
+    assert_eq!(head.slug_fold, "test");
+    assert_eq!(head.doc_class, DocClass::UserDoc);
+    assert_eq!(head.head_rev_id, revision);
+    assert_eq!(head.content_digest, Some(digest));
+    assert_eq!(head.lifecycle, Lifecycle::Active);
+    assert_eq!(head.updated_seq.get(), 9);
+}
+
+#[tokio::test]
 async fn batch_metadata_survives_revision_query_boundaries() {
     use sqlx::Connection;
 
@@ -4243,7 +4180,7 @@ async fn batch_metadata_survives_revision_query_boundaries() {
     sqlx::query(
         "CREATE TABLE revisions AS SELECT ?1 AS space_id, ?2 AS rev_id,
                  'note' AS entity_type, 'n' AS entity_key, x'0102' AS metadata_msgpack,
-                 1 AS visibility_seq, 'a' AS actor_id, 0 AS created_at_sec, 0 AS created_at_nsec",
+                 1 AS visibility_seq",
     )
     .bind(space.as_str())
     .bind(rev.as_str())
@@ -4315,7 +4252,7 @@ async fn receipt_and_egress_metadata_survive_large_evaluated_fields() {
     sqlx::query(
         "CREATE TABLE snapshot AS SELECT ?1 AS space_id, ?2 AS history_incarnation,
                  'note' AS entity_type, ?3 AS entity_key, ?4 AS metadata_msgpack,
-                 1 AS visibility_seq, 'a' AS actor_id, 0 AS created_at_sec, 0 AS created_at_nsec",
+                 1 AS visibility_seq",
     )
     .bind(space.as_str())
     .bind(incarnation.as_slice())
@@ -4341,16 +4278,18 @@ async fn receipt_and_egress_metadata_survive_large_evaluated_fields() {
         .unwrap();
     let mut tx = BackendConn::Sqlite(&mut conn);
     for scope in [None, Some(incarnation.as_slice())] {
-        let rows = load_note_revision_facts_batch_tx(&mut tx, &space, &revs, scope, |note, _| {
-            note.content_digest
-        })
-        .await
-        .unwrap();
+        let rows = load_note_revision_facts_batch_tx(&mut tx, &space, &revs, scope)
+            .await
+            .unwrap();
         assert_eq!(rows.len(), revs.len());
         assert_eq!(rows[&revs[0]].entity_key, note.as_str());
+        let facts = rows[&revs[0]].snapshot().unwrap().unwrap();
+        assert_eq!(facts.parent_folder_id, FolderId::from_bytes([4; 16]));
+        assert_eq!(facts.doc_class, DocClass::UserDoc);
+        assert_eq!(facts.lifecycle, Lifecycle::Active);
         assert_eq!(
-            rows[&revs[0]].snapshot().unwrap(),
-            Some(&Some(ContentDigest::from_bytes([5; 32])))
+            facts.content_digest,
+            Some(ContentDigest::from_bytes([5; 32]))
         );
     }
 }

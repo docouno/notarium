@@ -8001,20 +8001,6 @@ pub(super) async fn get_note_metadata_impl(
     ))
 }
 
-struct BatchNoteMetadata {
-    parent_folder_id: notarium_core::ids::FolderId,
-    slug: String,
-    title: String,
-    doc_class: DocClass,
-    lifecycle: Lifecycle,
-    content_digest: Option<ContentDigest>,
-    byte_size: u64,
-    logical_updated_at: Option<notarium_core::value::Timestamp>,
-    actor_id: String,
-    created_at_sec: i64,
-    created_at_nsec: i32,
-}
-
 pub(super) async fn get_note_metadata_batch_impl(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
@@ -8022,7 +8008,7 @@ pub(super) async fn get_note_metadata_batch_impl(
     deadline: &super::common::CommandDeadline,
 ) -> Result<
     (
-        Vec<Option<notarium_core::ports::NoteMetadataSnapshot>>,
+        Vec<Option<ClassifiedMetadata>>,
         notarium_core::auth::PendingTaint,
     ),
     PortError,
@@ -8037,28 +8023,7 @@ pub(super) async fn get_note_metadata_batch_impl(
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
     ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-    #[allow(clippy::type_complexity)]
-    let (tx_result, boundary): (
-        Result<
-            Vec<
-                Option<(
-                    NoteId,
-                    RevisionId,
-                    notarium_core::auth::ResourceFacts,
-                    notarium_core::auth::ResourceFacts,
-                    Lifecycle,
-                    Lifecycle,
-                    ContentDigest,
-                    u64,
-                    Option<notarium_core::ids::FolderId>,
-                    notarium_core::ports::NoteProvenance,
-                    notarium_core::auth::PendingTaint,
-                )>,
-            >,
-            PortError,
-        >,
-        notarium_core::auth::PendingTaint,
-    ) = store
+    let (tx_result, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space_rec = load_space_record(tx, &scope.space_id).await?;
@@ -8068,7 +8033,7 @@ pub(super) async fn get_note_metadata_batch_impl(
                 }
                 let boundary = auth.check_space_boundary(&space_rec.space)?;
 
-                let inner = async {
+                let inner: Result<_, PortError> = async {
                     // Validate every causal cut in one batched query across the batch.
                     let mut exact_seqs = std::collections::BTreeSet::new();
                     let mut max_required = SpaceSeq::ZERO;
@@ -8146,19 +8111,6 @@ pub(super) async fn get_note_metadata_batch_impl(
                         &scope.space_id,
                         &rev_ids,
                         None,
-                        |note, row| BatchNoteMetadata {
-                            parent_folder_id: note.parent_folder_id,
-                            slug: note.slug,
-                            title: note.title,
-                            doc_class: note.doc_class,
-                            lifecycle: note.lifecycle,
-                            content_digest: note.content_digest,
-                            byte_size: note.byte_size,
-                            logical_updated_at: note.logical_updated_at,
-                            actor_id: row.actor_id.clone(),
-                            created_at_sec: row.created_at_sec,
-                            created_at_nsec: row.created_at_nsec,
-                        },
                     )
                     .await?;
 
@@ -8312,19 +8264,6 @@ pub(super) async fn get_note_metadata_batch_impl(
                                 }
                             }
                         }
-                        let provenance = ancestry.note_provenance(
-                            &req.note,
-                            &nm.slug,
-                            nm.title.clone(),
-                            notarium_core::ids::PrincipalId::parse(&nm.actor_id)?,
-                            nm.logical_updated_at
-                                .unwrap_or(crate::codec::decode_timestamp_parts(
-                                    nm.created_at_sec,
-                                    nm.created_at_nsec,
-                                )?),
-                        );
-                        let parent_opt = (nm.parent_folder_id != space_rec.root_folder_id)
-                            .then(|| nm.parent_folder_id.clone());
                         out.push(Some((
                             req.note,
                             target_rev_id,
@@ -8333,9 +8272,6 @@ pub(super) async fn get_note_metadata_batch_impl(
                             effective_lc,
                             live_effective_lc,
                             digest,
-                            nm.byte_size,
-                            parent_opt,
-                            provenance,
                             item_taint,
                         )));
                     }
@@ -8370,9 +8306,6 @@ pub(super) async fn get_note_metadata_batch_impl(
             recorded_lifecycle,
             live_lifecycle,
             digest,
-            byte_size,
-            parent_opt,
-            provenance,
             item_taint,
         )) = entry
         else {
@@ -8391,12 +8324,7 @@ pub(super) async fn get_note_metadata_batch_impl(
         )?;
         metadata.bind_current(live_facts, live_lifecycle)?;
         pending_taint.merge(item_taint);
-        snapshots.push(Some(notarium_core::ports::NoteMetadataSnapshot {
-            metadata,
-            parent: parent_opt,
-            byte_size,
-            provenance: Some(provenance),
-        }));
+        snapshots.push(Some(metadata));
     }
     deadline.remaining(&ctx.budget)?;
     Ok((snapshots, pending_taint))

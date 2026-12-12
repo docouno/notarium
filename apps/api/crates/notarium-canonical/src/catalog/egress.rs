@@ -12,7 +12,7 @@ use crate::{
     chats::DerivedChatEntryMeta,
     codec::{cancelled_not_committed, deadline_not_committed, i64_to_space_seq},
     dialect::postgres::StorePgConnection,
-    domain::common::FolderAncestryCache,
+    domain::common::{FolderAncestryCache, NoteRevisionFacts},
     runtime::{SqlDriverState, pg_read_error, taint::BoundaryTaint},
 };
 
@@ -799,7 +799,7 @@ async fn verify_approved_abilities_tx(
         BTreeMap::new();
     let mut preloaded_heads: BTreeMap<
         SpaceId,
-        BTreeMap<NoteId, crate::domain::common::NoteHeadRow>,
+        BTreeMap<NoteId, crate::domain::common::BatchNoteHead>,
     > = BTreeMap::new();
     let mut remaining = notarium_core::document::MAX_BATCH_METADATA_BYTES;
     for (space_id, mut note_ids) in notes_by_space {
@@ -1135,9 +1135,9 @@ async fn verify_disclosure_origins_tx(
 
     let mut preloaded_note_heads: BTreeMap<
         SpaceId,
-        BTreeMap<NoteId, crate::domain::common::NoteHeadRow>,
+        BTreeMap<NoteId, crate::domain::common::BatchNoteHead>,
     > = BTreeMap::new();
-    let mut preloaded_note_revs: BTreeMap<SpaceId, BTreeMap<RevisionId, DisclosureNoteRevision>> =
+    let mut preloaded_note_revs: BTreeMap<SpaceId, BTreeMap<RevisionId, NoteRevisionFacts>> =
         BTreeMap::new();
     for (space_id, (mut note_ids, mut rev_ids)) in notes_by_space {
         let record = disclosure_spaces
@@ -1166,12 +1166,6 @@ async fn verify_disclosure_origins_tx(
             &space_id,
             &rev_ids,
             Some(record.scope.incarnation.as_bytes().as_slice()),
-            |note, _| DisclosureNoteSnapshot {
-                parent_folder_id: note.parent_folder_id,
-                doc_class: note.doc_class,
-                lifecycle: note.lifecycle,
-                content_digest: note.content_digest,
-            },
         )
         .await?;
         preloaded_note_heads.insert(space_id.clone(), heads);
@@ -1586,7 +1580,7 @@ async fn verify_exact_witnesses_live_tx(
             .or_default()
             .push(witness.reference.note_id.clone());
     }
-    let mut witness_heads: BTreeMap<(&SpaceId, NoteId), crate::domain::common::NoteHeadRow> =
+    let mut witness_heads: BTreeMap<(&SpaceId, NoteId), crate::domain::common::BatchNoteHead> =
         BTreeMap::new();
     let mut witness_folders_by_space: BTreeMap<&SpaceId, Vec<FolderId>> = BTreeMap::new();
     for (space_id, mut note_ids) in witness_notes_by_space {
@@ -2114,15 +2108,6 @@ async fn verify_derived_chat_redacted_ancestors_tx(
     Ok(())
 }
 
-struct DisclosureNoteSnapshot {
-    parent_folder_id: FolderId,
-    doc_class: DocClass,
-    lifecycle: Lifecycle,
-    content_digest: Option<ContentDigest>,
-}
-
-type DisclosureNoteRevision = crate::domain::common::NoteRevisionFacts<DisclosureNoteSnapshot>;
-
 #[allow(clippy::too_many_arguments)]
 async fn note_current_batched(
     tx: &mut BackendConn<'_>,
@@ -2130,8 +2115,8 @@ async fn note_current_batched(
     space: &SpaceRecord,
     reference: &NoteRef,
     revision: &RevisionId,
-    heads: Option<&BTreeMap<NoteId, crate::domain::common::NoteHeadRow>>,
-    revs: Option<&BTreeMap<RevisionId, DisclosureNoteRevision>>,
+    heads: Option<&BTreeMap<NoteId, crate::domain::common::BatchNoteHead>>,
+    revs: Option<&BTreeMap<RevisionId, NoteRevisionFacts>>,
     live_ancestry: &mut FolderAncestryCache,
     historical_ancestry: &mut crate::domain::common::HistoricalFolderCache,
     taint: &mut notarium_core::auth::TaintScope<'_>,

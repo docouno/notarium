@@ -1,9 +1,11 @@
 use std::collections::BTreeSet;
 
+use futures_util::TryStreamExt;
 use notarium_core::{
     DomainError,
     auth::EngineAuthContext,
     classes::DocClass,
+    document::MAX_BATCH_METADATA_BYTES,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
     model::{FolderRef, Lifecycle, PathTarget},
@@ -36,9 +38,10 @@ use crate::{
 
 use super::{
     common::{
-        CommandDeadline, FolderAncestryCache, MAX_FOLDER_DEPTH, StoredCommittedFolderRefV1,
-        derive_command_identity_spec, extract_agent_run_from_auth, load_current_space_schema_tx,
-        load_note_head_row_tx, require_empty_preconditions,
+        CommandDeadline, FolderAncestryCache, MAX_FOLDER_DEPTH, RawFolderTuple,
+        StoredCommittedFolderRefV1, decode_folder_head_tuple, derive_command_identity_spec,
+        extract_agent_run_from_auth, load_current_space_schema_tx, load_note_head_row_tx,
+        require_empty_preconditions,
     },
     folders::{folder_mutation_class, is_note_live_readable_tx, resolve_folder_component_tx},
 };
@@ -286,111 +289,47 @@ pub(super) async fn list_children(
                 let sql_sqlite = "SELECT folder_id, parent_folder_id, CAST(is_root AS INTEGER), slug,
                         slug_fold, display_name, CAST(is_project AS INTEGER), project_slug,
                         project_slug_fold, description, cover_note_id, write_lock_json,
-                        lifecycle_state, head_rev_id
+                        lifecycle_state, head_rev_id, updated_seq
                     FROM folder_heads
                     WHERE space_id=$1 AND parent_folder_id=$2 AND folder_id>$3 AND lifecycle_state='active'
                     ORDER BY folder_id LIMIT $4";
                 let sql_pg = "SELECT folder_id, parent_folder_id, CAST(is_root AS INTEGER), slug,
                         slug_fold, display_name, CAST(is_project AS INTEGER), project_slug,
                         project_slug_fold, description, cover_note_id, write_lock_json,
-                        lifecycle_state, head_rev_id
+                        lifecycle_state, head_rev_id, updated_seq
                     FROM folder_heads
                     WHERE space_id=$1 AND parent_folder_id=$2 AND folder_id COLLATE \"C\" > $3 AND lifecycle_state='active'
                     ORDER BY folder_id COLLATE \"C\" LIMIT $4";
                 let after = after.as_ref().map_or("", FolderId::as_str);
                 let size = usize::from(limit.get());
-                #[allow(clippy::type_complexity)]
-                let raw: Vec<(
-                    String,
-                    Option<String>,
-                    i32,
-                    String,
-                    String,
-                    String,
-                    i32,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    String,
-                    String,
-                )> = match tx {
-                    BackendConn::Sqlite(conn) => sqlx::query_as(sql_sqlite)
+                let mut stream = match tx {
+                    BackendConn::Sqlite(conn) => sqlx::query_as::<_, RawFolderTuple>(sql_sqlite)
                         .bind(scope.space_id.as_str()).bind(base.as_str()).bind(after)
-                        .bind(i64::from(limit.get()) + 1).fetch_all(&mut **conn).await,
-                    BackendConn::Postgres(conn) => sqlx::query_as(sql_pg)
+                        .bind(i64::from(limit.get()) + 1).fetch(&mut **conn),
+                    BackendConn::Postgres(conn) => sqlx::query_as::<_, RawFolderTuple>(sql_pg)
                         .bind(scope.space_id.as_str()).bind(base.as_str()).bind(after)
-                        .bind(i64::from(limit.get()) + 1).fetch_all(&mut **conn).await,
-                }.map_err(|err| crate::runtime::pg_read_error("list_child_folders", err))?;
-
-                let has_more = raw.len() > size;
-                let mut rows = Vec::with_capacity(raw.len().min(size));
+                        .bind(i64::from(limit.get()) + 1).fetch(&mut **conn),
+                };
+                let mut remaining = MAX_BATCH_METADATA_BYTES;
+                let mut rows = Vec::with_capacity(size);
                 let mut cover_ids = Vec::new();
-                for (
-                    folder_raw,
-                    parent_raw,
-                    is_root_raw,
-                    slug,
-                    slug_fold,
-                    display_name,
-                    is_proj_raw,
-                    project_slug,
-                    project_slug_fold,
-                    description,
-                    cover_raw,
-                    write_lock_json,
-                    lc_raw,
-                    head_rev_raw,
-                ) in raw.into_iter().take(size)
+                let mut has_more = false;
+                while let Some(raw) = stream.try_next().await
+                    .map_err(|err| crate::runtime::pg_read_error("list_child_folders", err))?
                 {
-                    let folder_id = FolderId::parse(&folder_raw)?;
-                    let parent_folder_id = match parent_raw {
-                        Some(s) => Some(FolderId::parse(&s).map_err(|_| {
-                            internal_not_committed(
-                                "corrupt_parent_folder",
-                                "invalid parent_folder_id",
-                            )
-                        })?),
-                        None => None,
-                    };
-                    let cover_note_id = match cover_raw {
-                        Some(s) => {
-                            let id = NoteId::parse(&s).map_err(|_| {
-                                internal_not_committed(
-                                    "corrupt_cover_note",
-                                    "invalid cover_note_id",
-                                )
-                            })?;
-                            cover_ids.push(id.clone());
-                            Some(id)
-                        }
-                        None => None,
-                    };
-                    let head_rev_id = RevisionId::parse(&head_rev_raw).map_err(|_| {
-                        internal_not_committed("corrupt_folder_rev", "invalid head_rev_id")
-                    })?;
-                    let lifecycle = lifecycle_from_db(&lc_raw)?;
-                    let row = FolderHeadRow {
-                        folder_id,
-                        parent_folder_id,
-                        is_root: is_root_raw != 0,
-                        slug,
-                        slug_fold,
-                        display_name,
-                        is_project: is_proj_raw != 0,
-                        project_slug,
-                        project_slug_fold,
-                        description,
-                        cover_note_id,
-                        write_locked: write_lock_json.is_some(),
-                        lifecycle,
-                        head_rev_id,
-                        updated_seq: None,
-                    };
+                    // The lookahead belongs to the next page's budget.
+                    if rows.len() == size {
+                        has_more = true;
+                        break;
+                    }
+                    let row = decode_folder_head_tuple(raw, &mut remaining)?;
+                    if let Some(id) = &row.cover_note_id {
+                        cover_ids.push(id.clone());
+                    }
                     folders.insert_preloaded_row(scope.space_id.clone(), row.clone());
                     rows.push(row);
                 }
+                drop(stream);
 
                 let mut resolved_children = Vec::with_capacity(rows.len());
                 for row in rows {

@@ -3658,7 +3658,7 @@ async fn run_purge_and_mint_suite(
     );
 
     // Dual-DB parity on `provenance.modified_at` after `rollback_agent_run`:
-    // SQLite fast path, PG16 path, pinned-revision reads, and metadata/batch reads all agree on T1.
+    // Head, pinned revision and single metadata reads must all agree on T1.
     let rb_note = sample_note_id(79);
     let rb_carrier = "# Rollback TS\nInitial.\n";
     let rb_created = store
@@ -3780,16 +3780,30 @@ async fn run_purge_and_mint_suite(
         revision: Some(head_doc.document.revision().clone()),
         causal: causal_rb,
     };
-    let meta_batch = store
+    let edited = GetNote {
+        revision: Some(rb_edited.value.revision.clone()),
+        ..pinned.clone()
+    };
+    let edited_one = store
+        .get_note_metadata(ctx.clone(), edited.clone())
+        .await
+        .expect("metadata for the agent revision before rollback");
+    // A receipt needs only classified facts, even for repeated historical revisions.
+    let meta_batch: Vec<Option<notarium_core::classes::ClassifiedMetadata>> = store
         .get_note_metadata_batch(
             ctx.clone(),
             vec![
-                pinned.clone(),
+                edited.clone(),
                 GetNote {
-                    revision: Some(rb_edited.value.revision.clone()),
+                    revision: None,
+                    ..pinned.clone()
+                },
+                GetNote {
+                    note: sample_note_id(80),
                     ..pinned.clone()
                 },
                 pinned,
+                edited,
             ],
         )
         .await
@@ -3799,22 +3813,21 @@ async fn run_purge_and_mint_suite(
     assert_eq!(pinned_doc.provenance.unwrap().modified_at, t1_modified);
     let provenance = meta_one.provenance.as_ref().unwrap();
     assert_eq!(provenance.modified_at, t1_modified);
-    assert_eq!(meta_batch.len(), 3);
-    assert_eq!(
-        meta_batch[1].as_ref().unwrap().metadata.revision(),
-        &rb_edited.value.revision
-    );
-    for index in [0, 2] {
+    assert_eq!(meta_batch.len(), 5);
+    assert!(meta_batch[2].is_none());
+    assert_eq!(edited_one.metadata.revision(), &rb_edited.value.revision);
+    for (index, expected) in [
+        (0, &edited_one.metadata),
+        (1, &meta_one.metadata),
+        (3, &meta_one.metadata),
+        (4, &edited_one.metadata),
+    ] {
         let actual = meta_batch[index].as_ref().unwrap();
-        assert_eq!(actual.metadata.revision(), meta_one.metadata.revision());
-        assert_eq!(actual.metadata.digest(), meta_one.metadata.digest());
-        assert_eq!(actual.parent, meta_one.parent);
-        assert_eq!(actual.byte_size, meta_one.byte_size);
-        let source = actual.provenance.as_ref().unwrap();
-        assert_eq!(source.modified_at, provenance.modified_at);
-        assert_eq!(source.principal, provenance.principal);
-        assert_eq!(source.path, provenance.path);
-        assert_eq!(source.title, provenance.title);
+        assert_eq!(actual.origin(), expected.origin());
+        assert_eq!(actual.lifecycle(), expected.lifecycle());
+        assert_eq!(actual.current_lifecycle(), expected.current_lifecycle());
+        assert_eq!(actual.current_class(), expected.current_class());
+        assert_eq!(actual.current_project(), expected.current_project());
     }
     let ChangeReadResult::Log(rb_log) = store
         .recent_activity(
