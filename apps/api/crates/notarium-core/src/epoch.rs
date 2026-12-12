@@ -7,6 +7,17 @@ pub const SUPPORTED_V1_EPOCH: u32 = 1;
 pub const CLOUD_CONTROL_SCHEMA: &str = "v1_control";
 pub const CLOUD_CANONICAL_SCHEMA: &str = "v1_canonical";
 
+/// Deterministic two-hex-digit local CAS shard derived from a publication ID.
+pub fn local_blob_shard(publication_id: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in publication_id.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let folded = ((hash ^ (hash >> 8) ^ (hash >> 16) ^ (hash >> 24)) & 0xff) as u8;
+    format!("{folded:02x}")
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DataRoot(PathBuf);
 impl DataRoot {
@@ -26,13 +37,12 @@ impl DataRoot {
     pub fn manifest(&self) -> PathBuf {
         self.0.join("v1-epoch.json")
     }
-    pub fn blob(&self, space: &SpaceId, digest: ContentDigest) -> PathBuf {
-        let hex = digest.to_hex();
+    pub fn blob(&self, space: &SpaceId, publication_id: &str) -> PathBuf {
         self.0
             .join("blobs")
             .join(space.as_str())
-            .join(&hex[..2])
-            .join(format!("{hex}.zst"))
+            .join(local_blob_shard(publication_id))
+            .join(format!("{publication_id}.zst"))
     }
     pub fn derived(&self, generation: ProjectionGeneration) -> PathBuf {
         self.0

@@ -91,14 +91,6 @@ impl CheckpointRange {
         }
     }
 
-    pub(crate) fn current(scope: &HistoryScope, through: SpaceSeq) -> Self {
-        Self {
-            scope: scope.clone(),
-            through,
-            include_replaced: true,
-        }
-    }
-
     fn includes(&self, history: &[u8], seq: SpaceSeq) -> bool {
         if history == self.scope.incarnation.as_bytes() {
             seq < self.through
@@ -1789,10 +1781,10 @@ impl MappedFastIndex {
             .map_or_else(Bitmap::new, |view| view.to_bitmap()))
     }
 
-    pub(crate) fn visit_posting_keys(
-        &self,
-        prefix: &[u8],
-        visit: impl FnMut(&[u8]) -> bool,
+    pub(crate) fn visit_posting_keys<'a>(
+        &'a self,
+        prefix: &'a [u8],
+        visit: impl FnMut(&'a [u8]) -> bool,
     ) -> bool {
         self.catalog(false).with_prefix(prefix).all(visit)
     }

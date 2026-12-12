@@ -254,6 +254,7 @@ pub(super) struct ModelProvider {
     pub(super) part_started: Notify,
     pub(super) release_part: Notify,
     pub(super) project_parts: Mutex<Vec<FolderRef>>,
+    pub(super) embedded_texts: Mutex<Vec<String>>,
     pub(super) block_project: Mutex<Option<FolderRef>>,
     pub(super) first_project_batch: Notify,
     pub(super) release_first_project_batch: Notify,
@@ -292,6 +293,14 @@ impl EmbeddingProviderPort for ModelProvider {
                 }
             } else {
                 self.parts.fetch_add(request.inputs.len(), Ordering::SeqCst);
+                {
+                    let mut texts = self.embedded_texts.lock().unwrap();
+                    for input in &request.inputs {
+                        if let EmbeddingInput::Part(part) = input {
+                            texts.push(part.text().to_owned());
+                        }
+                    }
+                }
                 if self.block_next_part.swap(false, Ordering::SeqCst) {
                     self.part_started.notify_one();
                     tokio::select! {
@@ -1305,7 +1314,11 @@ pub async fn model_epochs_and_repair(store: Arc<CanonicalStore>, root: DataRoot)
                 notarium_core::ids::AgentRunId::from_bytes([7; 16]),
                 space.scope.space_id.clone(),
                 Some(project.clone()),
-                [notarium_core::ids::AbilityId::from_bytes([8; 16])].into(),
+                [notarium_core::model::NoteRef {
+                    space_id: space.scope.space_id.clone(),
+                    note_id: notarium_core::ids::NoteId::from_bytes([8; 16]),
+                }]
+                .into(),
             )
             .unwrap(),
         space.scope.clone(),
@@ -1440,6 +1453,26 @@ pub async fn scoped_backfill_recovers_and_rechecks_selection(
             "P note",
             "source from project P",
         ),
+        notarium_canonical::changes::SyntheticNoteSpec {
+            note_id: sample_note_id(tag + 4),
+            parent_folder: Some(first.folder_id.clone()),
+            slug: "secret-encrypted-remote-q".to_owned(),
+            title: "Secret Encrypted Remote".to_owned(),
+            doc_class: DocClass::EncryptedNote,
+            lifecycle: notarium_core::model::Lifecycle::Active,
+            carrier: crate::ARMOR.to_owned(),
+            fields: BTreeMap::new(),
+        },
+        notarium_canonical::changes::SyntheticNoteSpec {
+            note_id: sample_note_id(tag + 5),
+            parent_folder: Some(next.folder_id.clone()),
+            slug: "secret-encrypted-remote-p".to_owned(),
+            title: "Secret Encrypted Remote".to_owned(),
+            doc_class: DocClass::EncryptedNote,
+            lifecycle: notarium_core::model::Lifecycle::Active,
+            carrier: crate::ARMOR.to_owned(),
+            fields: BTreeMap::new(),
+        },
     ];
     let mut live = BTreeSet::new();
     for row in &notes {
@@ -1515,8 +1548,83 @@ pub async fn scoped_backfill_recovers_and_rechecks_selection(
     await_model(resolver.current_target()).await;
     assert_eq!(
         *provider.project_parts.lock().unwrap(),
-        [first.clone(), next]
+        [first.clone(), next.clone()]
     );
+    // Active remote indexing embedded UserDoc notes in both projects (positive control)
+    // while sending ZERO EncryptedNote titles or ciphertext bytes to ModelProvider::embed.
+    {
+        let embedded = provider.embedded_texts.lock().unwrap();
+        assert!(
+            embedded.iter().any(|t| t.contains("source from project Q"))
+                && embedded.iter().any(|t| t.contains("source from project P")),
+            "positive control: UserDoc notes must be remotely embedded, got: {embedded:?}"
+        );
+        assert!(
+            embedded
+                .iter()
+                .all(|t| !t.contains("Secret Encrypted Remote") && !t.contains("BEGIN AGE")),
+            "EncryptedNote content or title leaked to remote embedder: {embedded:?}"
+        );
+    }
+    // Use an authorized project-scoped query targeting active remote project `next` (P)
+    // so vector search actually invokes the remote embedder instead of falling back to lexical.
+    let ctx_enc_check = context_with_grant(
+        &space.scope,
+        &owner,
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: Some(next.folder_id.clone()),
+        },
+    );
+    let p_user_note = sample_note_id(tag + 3);
+    let q_enc_note = sample_note_id(tag + 4);
+    let p_enc_note = sample_note_id(tag + 5);
+    {
+        let before = provider.queries.lock().unwrap().len();
+        let mut q = query("source from project P");
+        q.classes.clear();
+        q.folder = Some(next.folder_id.clone());
+        let res = engine.search(ctx_enc_check.clone(), q).await.unwrap();
+        assert!(
+            provider.queries.lock().unwrap().len() > before,
+            "positive control must actually invoke the remote query embedder"
+        );
+        assert!(
+            res.hits
+                .iter()
+                .any(|h| h.card.document.provenance().reference().note_id == p_user_note),
+            "positive control must return the eligible UserDoc hit in project P, got: {:?}",
+            res.hits
+        );
+        assert!(
+            res.hits.iter().all(|h| {
+                let id = &h.card.document.provenance().reference().note_id;
+                id != &p_enc_note && id != &q_enc_note
+            }),
+            "EncryptedNote must never appear in remote search results"
+        );
+    }
+    for secret_q in ["Secret Encrypted Remote", "BEGIN AGE"] {
+        let before = provider.queries.lock().unwrap().len();
+        let mut q = query(secret_q);
+        q.classes.clear();
+        q.folder = Some(next.folder_id.clone());
+        let res = engine.search(ctx_enc_check.clone(), q).await.unwrap();
+        assert!(
+            provider.queries.lock().unwrap().len() > before,
+            "remote search for `{secret_q}` must invoke the remote embedder rather than lexical fallback"
+        );
+        assert!(
+            res.hits.iter().all(|h| {
+                let id = &h.card.document.provenance().reference().note_id;
+                id != &p_enc_note && id != &q_enc_note
+            }),
+            "EncryptedNote must never appear in active remote search for `{secret_q}`, got: {:?}",
+            res.hits
+        );
+    }
 
     // A cap too small for notes outside the selected project is irrelevant:
     // the empty corpus is complete and may replace a ready previous epoch.
@@ -1595,6 +1703,7 @@ impl SearchModelResolverPort for Resolver {
 struct SlowProvider {
     calls: AtomicUsize,
     cancelled: Notify,
+    observed_taint: std::sync::Mutex<Option<notarium_core::auth::BranchTaint>>,
 }
 
 impl EmbeddingProviderPort for SlowProvider {
@@ -1619,6 +1728,7 @@ impl EmbeddingProviderPort for SlowProvider {
                 matches!(&request.inputs[..], [EmbeddingInput::Query(input)] if input.classes == BTreeSet::from([DocClass::UserDoc]))
             );
             assert!(ctx.budget.remaining <= Duration::from_millis(150));
+            *self.observed_taint.lock().unwrap() = Some(ctx.auth().taint().clone());
             self.calls.fetch_add(1, Ordering::SeqCst);
             ctx.budget.cancellation.cancelled().await;
             self.cancelled.notify_one();
@@ -1668,24 +1778,39 @@ pub async fn lexical_fallback(store: Arc<CanonicalStore>, root: DataRoot) {
             .unwrap();
     }
     let source = sample_note_id(0x61);
+    let secret_note = sample_note_id(0xef);
+    let encrypted_spec = notarium_canonical::changes::SyntheticNoteSpec {
+        note_id: secret_note.clone(),
+        parent_folder: Some(folder.clone()),
+        slug: "secret-encrypted-remote".to_owned(),
+        title: "Secret Encrypted Remote".to_owned(),
+        doc_class: DocClass::EncryptedNote,
+        lifecycle: notarium_core::model::Lifecycle::Active,
+        carrier: crate::ARMOR.to_owned(),
+        fields: BTreeMap::new(),
+    };
     let (range, _) = store
         .commit_synthetic_note_batch_for_test(
             &space.scope,
             lease,
             &owner,
-            vec![note(&source, &folder, "Local result", "evidencekeyword")],
+            vec![
+                note(&source, &folder, "Local result", "evidencekeyword"),
+                encrypted_spec,
+            ],
         )
         .await
         .unwrap();
     let mut view = View::new(space.scope.clone(), folder.clone());
     view.folder(home.clone(), folder.clone());
     view.folder(foreign.clone(), folder.clone());
-    view.index(source.clone(), folder);
+    view.index(source.clone(), folder.clone());
+    view.index(secret_note.clone(), folder);
     view.advance(range.last_seq);
     let projection = Arc::new(Projection {
         store: store.clone(),
         snapshot: RwLock::new(view),
-        live: RwLock::new(BTreeSet::from([source])),
+        live: RwLock::new(BTreeSet::from([source, secret_note.clone()])),
     });
     let provider = Arc::new(SlowProvider::default());
     let mut deps = SearchDependencies::new(store.clone(), projection);
@@ -1746,7 +1871,12 @@ pub async fn lexical_fallback(store: Arc<CanonicalStore>, root: DataRoot) {
         "search-fallback-elapsed-us {}",
         started.elapsed().as_micros()
     );
+    assert_eq!(hits.hits.len(), 1);
     assert_eq!(hits.hits[0].card.title, "Local result");
+    assert_ne!(
+        hits.hits[0].card.document.provenance().reference().note_id,
+        secret_note
+    );
     assert!(matches!(
         hits.degraded,
         Some(SearchDegradation::BudgetExceeded)
@@ -1755,12 +1885,38 @@ pub async fn lexical_fallback(store: Arc<CanonicalStore>, root: DataRoot) {
         .await
         .unwrap();
     ctx.auth().taint().mark_external_read();
+    assert!(
+        provider
+            .observed_taint
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("slow provider must have observed caller taint")
+            .is_tainted(),
+        "remote embedding query must share live caller BranchTaint rather than a detached staged clone"
+    );
     let hits = engine.search(ctx, query("evidencekeyword")).await.unwrap();
+    assert_eq!(hits.hits.len(), 1);
     assert_eq!(hits.hits[0].card.title, "Local result");
+    assert_ne!(
+        hits.hits[0].card.document.provenance().reference().note_id,
+        secret_note
+    );
     assert!(matches!(
         hits.degraded,
         Some(SearchDegradation::ProviderUnavailable)
     ));
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    let ctx_secret = context(&space.scope, &owner);
+    ctx_secret.auth().taint().mark_external_read();
+    for secret_q in ["Secret Encrypted Remote", "BEGIN AGE"] {
+        let mut q = query(secret_q);
+        q.classes.clear();
+        let res = engine.search(ctx_secret.clone(), q).await.unwrap();
+        assert!(
+            res.hits.is_empty(),
+            "lexical fallback must never return EncryptedNote for `{secret_q}`"
+        );
+    }
     engine.shutdown().await;
 }

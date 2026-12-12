@@ -56,12 +56,14 @@ impl FolderDictionary {
     pub fn len(&self) -> usize {
         self.folders.len()
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_empty(&self) -> bool {
         self.folders.is_empty()
     }
     pub fn get(&self, folder: &FolderId) -> Option<FolderOrd> {
         self.ordinals.get(folder).copied()
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn folder(&self, ord: FolderOrd) -> Option<&FolderId> {
         self.folders.get(ord.get() as usize - 1)
     }
@@ -197,6 +199,7 @@ pub struct RemoteVectorModel {
 }
 
 impl VectorModel {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn local(profile: ModelProfileId, dimension: u32) -> Self {
         Self {
             profile,

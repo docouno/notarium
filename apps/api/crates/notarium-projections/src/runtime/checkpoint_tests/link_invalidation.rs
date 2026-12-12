@@ -2,7 +2,7 @@ use super::*;
 use notarium_canonical::CreateFolderSpec;
 use notarium_core::{
     patch::CarrierEditOrigin,
-    ports::{EditNote, RenameNote},
+    ports::{EditNote, NoteLinkDirection, PageLimit, RenameNote},
 };
 use std::sync::atomic::Ordering;
 
@@ -130,6 +130,7 @@ async fn edits_reuse_folder_catalog_and_rename_reads_only_dependent_links() {
                         note: target.note.clone(),
                         slug: "renamed".into(),
                         title: Some("Renamed".into()),
+                        plan: None,
                     },
                 },
             )
@@ -165,4 +166,109 @@ async fn edits_reuse_folder_catalog_and_rename_reads_only_dependent_links() {
         assert_eq!(links[0].resolved_dense_id, Some(target_dense));
         canonical_runtime.shutdown().await.unwrap();
     }
+}
+
+async fn long_link_keys(canonical: &CanonicalStore, derived: &DerivedStore, root: &DataRoot) {
+    let ctx = owner(canonical).await;
+    // The full names exceed PostgreSQL's B-tree tuple limit even after compression.
+    let mut bytes = [0; 4096];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    let prefix = hex::encode(bytes);
+    let old = format!("{prefix}a");
+    let live = format!("{prefix}b");
+    let original = create(canonical, &ctx, "before", format!("# {old}\n")).await;
+    let renamed = canonical
+        .rename_note(
+            ctx.clone(),
+            Mutation {
+                identity: command_identity(&ctx),
+                preconditions: Preconditions {
+                    revision: Some(original.value.revision),
+                    ..Default::default()
+                },
+                input: RenameNote {
+                    note: original.value.note,
+                    slug: "after".into(),
+                    title: Some("Short title".into()),
+                    plan: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let active = create(canonical, &ctx, "active", format!("# {live}\n")).await;
+    let body = format!("[[{old}]] [[{live}]] [[{prefix}c]] [[{prefix}/active]]\n");
+    let cold = create(canonical, &ctx, "cold", body.clone()).await;
+    let runtime = start(canonical, derived, root).await;
+    let engine = runtime.engine();
+    let check = async |source: Committed<NoteRevision>| {
+        let seq = source.receipt.seq();
+        engine
+            .wait_for_projected(ctx.scope(), seq, &budget())
+            .await
+            .unwrap();
+        let page = engine
+            .note_links(
+                ctx.clone(),
+                &source.value.note,
+                NoteLinkDirection::Outgoing,
+                None,
+                PageLimit::new(8).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.cut.projected_seq, seq);
+        assert_eq!(page.links.len(), 4);
+        assert_eq!(page.links[0].raw_target, old);
+        assert_eq!(page.links[0].target.as_ref(), Some(&renamed.value.note));
+        assert_eq!(page.links[1].raw_target, live);
+        assert_eq!(page.links[1].target.as_ref(), Some(&active.value.note));
+        assert_eq!(page.links[2].target, None);
+        assert_eq!(page.links[3].target, None);
+    };
+    check(cold).await;
+    // Resolve the same targets against persisted candidates and historical aliases.
+    check(create(canonical, &ctx, "incremental", body).await).await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn long_link_keys_survive_cold_seed_and_replay_sqlite() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let installation = InstallationId::from_bytes(entropy());
+    let config = CanonicalConfig::local_default(installation, root.clone());
+    let (canonical, writer) = CanonicalRuntime::open(config).await.unwrap();
+    let derived = DerivedStore::open_sqlite(&root, ProjectionGeneration::new(GENERATION).unwrap())
+        .await
+        .unwrap();
+    long_link_keys(&canonical, &derived, &root).await;
+    writer.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn long_link_keys_survive_cold_seed_and_replay_postgres() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (config, pool, canonical_schema, prefix) = postgres_fixture(&root).await;
+    let (canonical, writer) = CanonicalRuntime::open(config).await.unwrap();
+    let generation = ProjectionGeneration::new(GENERATION).unwrap();
+    let derived = DerivedStore::open_postgres(pool.clone(), &prefix, generation)
+        .await
+        .unwrap();
+    long_link_keys(&canonical, &derived, &root).await;
+    writer.shutdown().await.unwrap();
+    for schema in [
+        canonical_schema,
+        format!("{prefix}_g1"),
+        format!("{prefix}_ctrl"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {schema} CASCADE"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    pool.close().await;
 }

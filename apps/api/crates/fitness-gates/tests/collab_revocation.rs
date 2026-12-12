@@ -29,41 +29,41 @@ use notarium_core::{
     auth::{SecretString, SpaceKind, SpaceLifecycle},
     epoch::DataRoot,
     error::PortError,
-    ids::{AuthSessionId, CommandKey, ControlRevision, InstallationId, SpaceId},
+    ids::{CommandKey, ControlRevision, InstallationId, SpaceId},
+    model::HistoryScope,
     ports::{
         AccountContext, AccountMutation, AuthEvidenceKind, BootstrapAccount, Cancellation,
-        CreateSpace, IssuedSession, MaintenanceContext, PasswordLogin, RevocationSelector,
-        ServiceAuthority, ServicePurpose, SessionRevocationPort, SpaceContext,
-        SpaceLifecycleChange, control::RunLimits,
+        CreateSpace, IssuedSession, MaintenanceContext, PasswordLogin, ServiceAuthority,
+        ServicePurpose, SessionRevocationPort, SpaceContext, SpaceLifecycleChange,
+        control::RunLimits,
     },
 };
 use tokio::time::{Instant, timeout};
 
 async fn session_auth(
     registry: &Arc<dyn SessionRevocationPort>,
-    session: &AuthSessionId,
-    space: &SpaceId,
+    ctx: &SpaceContext,
 ) -> CollabSessionAuth {
-    session_auth_until(registry, session, space, None).await
+    session_auth_until(registry, ctx, None).await
 }
 
 async fn session_auth_until(
     registry: &Arc<dyn SessionRevocationPort>,
-    session: &AuthSessionId,
-    space: &SpaceId,
+    ctx: &SpaceContext,
     expires_at: Option<Instant>,
 ) -> CollabSessionAuth {
     let cancellation = Cancellation::default();
+    let selectors = ctx
+        .auth()
+        .selectors_for_revocation([&ctx.scope().space_id])
+        .unwrap();
     let lease = registry
-        .register_provider(
+        .register(
             MaintenanceContext {
                 authority: ServiceAuthority::admit(ServicePurpose::Revocation),
                 budget: budget(),
             },
-            vec![
-                RevocationSelector::Session(session.clone()),
-                RevocationSelector::Space(space.clone()),
-            ],
+            selectors,
             cancellation.clone(),
         )
         .await
@@ -77,7 +77,7 @@ async fn archive_space_with_open_room(
     hub: &CollabHub,
     registry: &Arc<dyn SessionRevocationPort>,
     session: &IssuedSession,
-) {
+) -> (HistoryScope, ControlRevision, Duration) {
     let account = || async {
         AccountContext::new(
             control
@@ -109,7 +109,7 @@ async fn archive_space_with_open_room(
         .await
         .unwrap();
     let seed = create_note(store, &owner, 86, "Open space.\n", None).await;
-    let auth = session_auth(registry, &session.id, &shared.space_id).await;
+    let auth = session_auth(registry, &owner).await;
     let mut writer = Client::new(
         hub.connect(owner.clone(), seed.note.clone(), auth)
             .await
@@ -133,7 +133,7 @@ async fn archive_space_with_open_room(
     departed_cfg.periodic_checkpoint = until_archive;
     departed_cfg.idle_unload = until_archive;
     let departed_hub = CollabHub::new(store.clone(), departed_cfg).unwrap();
-    let auth = session_auth(registry, &session.id, &shared.space_id).await;
+    let auth = session_auth(registry, &owner).await;
     let mut departed_writer = Client::new(
         departed_hub
             .connect(owner.clone(), orphan_seed.note.clone(), auth)
@@ -204,7 +204,7 @@ async fn archive_space_with_open_room(
         .admit_space_management(account().await, shared.clone())
         .await
         .unwrap();
-    control
+    let reactivated = control
         .change_space_lifecycle(
             owner,
             SpaceLifecycleChange {
@@ -215,14 +215,148 @@ async fn archive_space_with_open_room(
         )
         .await
         .unwrap();
-    let owner = SpaceContext::new(account().await.auth().clone(), shared, budget()).unwrap();
+    let owner_ctx =
+        SpaceContext::new(account().await.auth().clone(), shared.clone(), budget()).unwrap();
     assert_eq!(
-        note_head(store, &owner, &seed.note).await.1,
+        note_head(store, &owner_ctx, &seed.note).await.1,
         "Open space.\nConfirmed before closing. 🧾\n",
     );
     assert_eq!(
-        note_head(store, &owner, &orphan_seed.note).await.1,
+        note_head(store, &owner_ctx, &orphan_seed.note).await.1,
         "Departed room.\nConfirmed before fencing. 🧾\n",
+    );
+
+    (shared, reactivated.revision, until_archive)
+}
+
+#[inline(never)]
+async fn verify_archive_retry_after_delivered_at(
+    control: &ControlService,
+    store: &CanonicalStore,
+    registry: &Arc<dyn SessionRevocationPort>,
+    session: &IssuedSession,
+    shared: HistoryScope,
+    expected_revision: ControlRevision,
+    until_archive: Duration,
+) {
+    let account = || async {
+        AccountContext::new(
+            control
+                .resolve(evidence(AuthEvidenceKind::Session, session.token.expose()))
+                .await
+                .unwrap(),
+            budget(),
+        )
+    };
+    let owner_ctx =
+        SpaceContext::new(account().await.auth().clone(), shared.clone(), budget()).unwrap();
+
+    // Retry of a pending Space archive whose `revocation_events.delivered_at`
+    // was already stamped while an unsubscribed pod still held an active room
+    // MUST still drive `CollabHub::revoke` on replay so newly fenced rooms are
+    // settled before `catalog.change_lifecycle(..., Archived)`.
+    let retry_seed = create_note(store, &owner_ctx, 204, "Retry archive.\n", None).await;
+    let mut departed_cfg_2 = CollabConfig::default();
+    departed_cfg_2.idle_checkpoint = until_archive;
+    departed_cfg_2.periodic_checkpoint = until_archive;
+    departed_cfg_2.idle_unload = until_archive;
+    let departed_hub_2 = CollabHub::new(store.clone(), departed_cfg_2).unwrap();
+    let retry_auth = session_auth(registry, &owner_ctx).await;
+    let mut departed_writer_2 = Client::new(
+        departed_hub_2
+            .connect(owner_ctx.clone(), retry_seed.note.clone(), retry_auth)
+            .await
+            .unwrap(),
+        309,
+    );
+    departed_writer_2.ready(LineageHello::Fresh).await;
+    departed_writer_2.sync().await;
+    departed_writer_2
+        .send_update(&departed_writer_2.append("Recovered on archive retry.\n"))
+        .await;
+    departed_writer_2.ack().await;
+
+    let archive_owner_1 = control
+        .admit_space_management(account().await, shared.clone())
+        .await
+        .unwrap();
+    let first_archive_err = control
+        .change_space_lifecycle(
+            archive_owner_1,
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([89; 16]),
+                lifecycle: SpaceLifecycle::Archived,
+                expected: expected_revision,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(first_archive_err, PortError::Unavailable(_)),
+        "archive attempt while unsubscribed pod still owns an active room must fail Unavailable (leaving Space in closing with delivered_at stamped), got {first_archive_err:?}"
+    );
+    let dirty_retry = store
+        .read_collab_session(None, &shared, &retry_seed.note)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .fence_collab_session(
+            &budget(),
+            FenceCollabSession {
+                scope: shared.clone(),
+                note: retry_seed.note.clone(),
+                owner_id: dirty_retry.session.owner_id.unwrap(),
+                expected_lease: dirty_retry.session.lease_epoch,
+                expected_lineage: dirty_retry.session.lineage_epoch,
+            },
+        )
+        .await
+        .unwrap();
+    drop((departed_hub_2, departed_writer_2));
+
+    let archive_owner_2 = control
+        .admit_space_management(account().await, shared.clone())
+        .await
+        .unwrap();
+    let archived_2 = control
+        .change_space_lifecycle(
+            archive_owner_2,
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([89; 16]),
+                lifecycle: SpaceLifecycle::Archived,
+                expected: expected_revision,
+            },
+        )
+        .await
+        .expect("replaying pending archive after fencing remote room must settle it and complete archiving");
+    assert_eq!(archived_2.value.space.lifecycle, SpaceLifecycle::Archived);
+    let settled_retry = store
+        .read_collab_session(None, &shared, &retry_seed.note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled_retry.session.room_state, CollabRoomState::Closed);
+    let reactivate_owner = control
+        .admit_space_management(account().await, shared.clone())
+        .await
+        .unwrap();
+    control
+        .change_space_lifecycle(
+            reactivate_owner,
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([90; 16]),
+                lifecycle: SpaceLifecycle::Active,
+                expected: archived_2.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let final_owner_ctx =
+        SpaceContext::new(account().await.auth().clone(), shared, budget()).unwrap();
+    assert_eq!(
+        note_head(store, &final_owner_ctx, &retry_seed.note).await.1,
+        "Retry archive.\nRecovered on archive retry.\n",
     );
 }
 
@@ -249,7 +383,8 @@ async fn logout_with_open_collaboration_session(pg: bool) {
     hub_cfg.idle_unload = settle_timer;
     let hub = CollabHub::new(store.clone(), hub_cfg).unwrap();
     hub.register().unwrap();
-    let revocations = hub.revocations(fixture.revoker.clone());
+    hub.subscribe_revocations(fixture.revoker.as_ref());
+    let revocations: Arc<dyn SessionRevocationPort> = fixture.revoker.clone();
     let control = Arc::new(
         ControlService::open(
             fixture.store.clone(),
@@ -320,7 +455,7 @@ async fn logout_with_open_collaboration_session(pg: bool) {
         hub.connect(
             writer.clone(),
             seed.note.clone(),
-            session_auth(&revocations, &active.id, &scope.space_id).await,
+            session_auth(&revocations, &writer).await,
         )
         .await
         .unwrap(),
@@ -330,7 +465,7 @@ async fn logout_with_open_collaboration_session(pg: bool) {
         .connect(
             writer.clone(),
             seed.note.clone(),
-            session_auth(&revocations, &active.id, &scope.space_id).await,
+            session_auth(&revocations, &writer).await,
         )
         .await
         .unwrap();
@@ -338,7 +473,7 @@ async fn logout_with_open_collaboration_session(pg: bool) {
         hub.connect(
             still_allowed.clone(),
             seed.note.clone(),
-            session_auth(&revocations, &other.id, &scope.space_id).await,
+            session_auth(&revocations, &still_allowed).await,
         )
         .await
         .unwrap(),
@@ -391,16 +526,16 @@ async fn logout_with_open_collaboration_session(pg: bool) {
         .expect("revocation cannot wait for a database operation under the session lease")
         .unwrap()
         .forget();
-    assert_eq!(close_code(&mut connected.peer).await, 1008);
-    assert_eq!(close_code(&mut awaiting_hello).await, 1008);
     assert!(matches!(
         control
             .resolve(evidence(AuthEvidenceKind::Session, active.token.expose()))
             .await,
         Err(PortError::Domain(DomainError::AuthenticationFailed))
     ));
-    release_wal.send(()).unwrap();
     registry.release.add_permits(1);
+    assert_eq!(close_code(&mut connected.peer).await, 1008);
+    assert_eq!(close_code(&mut awaiting_hello).await, 1008);
+    release_wal.send(()).unwrap();
     timeout(Duration::from_secs(5), logout)
         .await
         .unwrap()
@@ -408,8 +543,8 @@ async fn logout_with_open_collaboration_session(pg: bool) {
         .unwrap();
 
     let expected = format!("Seed.\n{draft}");
-    // Two-phase revocation must settle the room before `logout` returns, even
-    // though phase-1 `fence_provider` already evicted the peer registration.
+    // Post-commit revocation must settle the room before `logout` returns, even
+    // though local cancellation already closed the peer registrations.
     let saved = store
         .read_collab_session(None, &scope, &seed.note)
         .await
@@ -430,7 +565,7 @@ async fn logout_with_open_collaboration_session(pg: bool) {
     // An absolute deadline is enforced at the same queued writer boundary.
     // An unrelated authorization must continue reaching durable ACKs.
     let expires_at = Instant::now() + Duration::from_secs(2);
-    let auth = session_auth_until(&revocations, &other.id, &scope.space_id, Some(expires_at)).await;
+    let auth = session_auth_until(&revocations, &still_allowed, Some(expires_at)).await;
     let mut expiring = Client::new(
         hub.connect(still_allowed.clone(), seed.note.clone(), auth)
             .await
@@ -465,7 +600,24 @@ async fn logout_with_open_collaboration_session(pg: bool) {
     assert!(saved.updates.len() <= 1);
 
     registry.gate.store(false, Ordering::SeqCst);
-    archive_space_with_open_room(&control, &store, &hub, &revocations, &other).await;
+    let (shared, reactivated_revision, until_archive) = Box::pin(archive_space_with_open_room(
+        &control,
+        &store,
+        &hub,
+        &revocations,
+        &other,
+    ))
+    .await;
+    Box::pin(verify_archive_retry_after_delivered_at(
+        &control,
+        &store,
+        &revocations,
+        &other,
+        shared,
+        reactivated_revision,
+        until_archive,
+    ))
+    .await;
     retained.sync().await;
     assert_eq!(retained.text(), expected);
     assert_eq!(hub.active_room_count(), 1);
@@ -493,4 +645,734 @@ async fn sqlite_logout_drains_admitted_session_leases_and_preserves_durable_edit
 #[tokio::test]
 async fn postgres_logout_drains_admitted_session_leases_and_preserves_durable_edits() {
     logout_with_open_collaboration_session(true).await;
+}
+
+#[tokio::test]
+async fn sqlite_aborted_logout_after_commit_still_closes_open_collab_session() {
+    let mut fixture = Fixture::new(false, "collab_revocation_aborted_logout").await;
+    let installation = InstallationId::from_bytes([2; 16]);
+    let config =
+        CanonicalConfig::local_default(installation, DataRoot::new(fixture.root.as_ref().unwrap()));
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let settle_timer = Duration::from_secs(120);
+    let mut hub_cfg = CollabConfig::default();
+    hub_cfg.idle_checkpoint = settle_timer;
+    hub_cfg.periodic_checkpoint = settle_timer;
+    hub_cfg.idle_unload = settle_timer;
+    let hub = CollabHub::new(store.clone(), hub_cfg).unwrap();
+    hub.register().unwrap();
+    hub.subscribe_revocations(fixture.revoker.as_ref());
+    let revocations: Arc<dyn SessionRevocationPort> = fixture.revoker.clone();
+    let control = Arc::new(
+        ControlService::open(
+            fixture.store.clone(),
+            Arc::new(store.clone()),
+            revocations.clone(),
+            fixture.clock.clone(),
+            ControlConfig {
+                authentication: AuthenticationMode::Password,
+                resource_uri: "https://resource.example/".into(),
+                max_auth_spaces: 100,
+                schedule_limits: RunLimits::HARD_CEILING,
+            },
+            budget(),
+        )
+        .await
+        .unwrap(),
+    );
+    let password = || SecretString::new("fixture owner password".to_owned());
+    let bootstrapped = control
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "owner".into(),
+                email: None,
+                display_name: "Owner".into(),
+                password: Some(password()),
+            },
+        )
+        .await
+        .unwrap();
+    let active = bootstrapped.session.unwrap();
+    let other = control
+        .login(
+            budget(),
+            PasswordLogin {
+                identifier: "owner".into(),
+                password: password(),
+            },
+        )
+        .await
+        .unwrap();
+    let scope = store
+        .read_space(bootstrapped.account.personal_space.as_ref().unwrap())
+        .await
+        .unwrap()
+        .scope;
+    let writer = SpaceContext::new(
+        control
+            .resolve(evidence(AuthEvidenceKind::Session, active.token.expose()))
+            .await
+            .unwrap(),
+        scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    let still_allowed = SpaceContext::new(
+        control
+            .resolve(evidence(AuthEvidenceKind::Session, other.token.expose()))
+            .await
+            .unwrap(),
+        scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    let seed = create_note(&store, &writer, 29, "Seed.\n", None).await;
+    let mut connected = Client::new(
+        hub.connect(
+            writer.clone(),
+            seed.note.clone(),
+            session_auth(&revocations, &writer).await,
+        )
+        .await
+        .unwrap(),
+        311,
+    );
+    let mut retained = Client::new(
+        hub.connect(
+            still_allowed.clone(),
+            seed.note.clone(),
+            session_auth(&revocations, &still_allowed).await,
+        )
+        .await
+        .unwrap(),
+        312,
+    );
+    connected.ready(LineageHello::Fresh).await;
+    connected.sync().await;
+    retained.ready(LineageHello::Fresh).await;
+    retained.sync().await;
+
+    // Gate delivery immediately after SQLite COMMIT, then ABORT/DROP the caller's
+    // logout task before releasing the revoker. The detached outbox task must
+    // still deliver the revocation, close the open collab session, and mark
+    // `delivered_at` without a second logout or service restart.
+    let registry = &fixture.revoker;
+    registry.gate.store(true, Ordering::SeqCst);
+    let logout = tokio::spawn({
+        let control = control.clone();
+        let token = active.token.expose().to_owned();
+        async move {
+            control
+                .logout(evidence(AuthEvidenceKind::Session, &token))
+                .await
+        }
+    });
+    timeout(Duration::from_secs(5), registry.entered.acquire())
+        .await
+        .expect("revocation delivery must enter after SQLite COMMIT")
+        .unwrap()
+        .forget();
+    // Confirm the logout SQL transaction already committed durably.
+    assert!(matches!(
+        control
+            .resolve(evidence(AuthEvidenceKind::Session, active.token.expose()))
+            .await,
+        Err(PortError::Domain(DomainError::AuthenticationFailed))
+    ));
+    // Capture the exact pending revocation event ID before aborting the caller task.
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM revocation_events WHERE delivered_at IS NULL")
+            .await,
+        1,
+        "logout must have persisted exactly one undelivered revocation event"
+    );
+    let pending_event_id = fixture
+        .observer
+        .text("SELECT event_id FROM revocation_events WHERE delivered_at IS NULL LIMIT 1")
+        .await;
+    // Drop the caller future completely before revoker finishes and confirm cancellation!
+    logout.abort();
+    let join_err = logout
+        .await
+        .expect_err("aborted logout task must finish with JoinError::is_cancelled");
+    assert!(
+        join_err.is_cancelled(),
+        "expected cancelled JoinError, got {join_err:?}"
+    );
+
+    // Unblock local revoker: detached delivery must close the open collab client
+    // and stamp `delivered_at` on the exact same row (not delete it).
+    registry.release.add_permits(1);
+    assert_eq!(close_code(&mut connected.peer).await, 1008);
+
+    // Wait for the detached task to stamp `delivered_at IS NOT NULL` on the exact event row.
+    let marked = timeout(Duration::from_secs(5), async {
+        loop {
+            let delivered = match &mut fixture.observer {
+                control_support::Observer::Sqlite(c) => sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT delivered_at FROM revocation_events WHERE event_id = ?",
+                )
+                .bind(&pending_event_id)
+                .fetch_optional(c)
+                .await
+                .unwrap(),
+                control_support::Observer::Postgres(c) => sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT delivered_at FROM revocation_events WHERE event_id = $1",
+                )
+                .bind(&pending_event_id)
+                .fetch_optional(c)
+                .await
+                .unwrap(),
+            };
+            if matches!(delivered, Some(Some(_))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        marked.is_ok(),
+        "detached SQLite revocation delivery must stamp delivered_at on event {pending_event_id} without deleting it"
+    );
+    // Exact retry of logout with the same session token must succeed cleanly.
+    control
+        .logout(evidence(AuthEvidenceKind::Session, active.token.expose()))
+        .await
+        .expect("idempotent retry of logout after detached delivery must succeed");
+
+    // The remaining valid editor still writes and syncs normally.
+    retained
+        .send_update(&retained.append("After revoked peer closed.\n"))
+        .await;
+    assert_eq!(retained.ack().await.room_update_seq, 1);
+
+    drop((connected, retained, control, revocations, hub));
+    runtime.shutdown().await.unwrap();
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_pruned_revocation_event_resumes_pending_archive_and_avoids_double_delivery() {
+    use std::sync::atomic::AtomicUsize;
+
+    use notarium_core::ports::{PortFuture, RevocationNotice, RevocationSubscriber};
+
+    struct CountingSubscriber(Arc<AtomicUsize>);
+    impl RevocationSubscriber for CountingSubscriber {
+        fn on_revocation(
+            &self,
+            _ctx: MaintenanceContext,
+            _notice: RevocationNotice,
+        ) -> PortFuture<'_, ()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let mut fixture = Fixture::new(false, "collab_revocation_pruned_archive").await;
+    let installation = InstallationId::from_bytes([3; 16]);
+    let config =
+        CanonicalConfig::local_default(installation, DataRoot::new(fixture.root.as_ref().unwrap()));
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let settle_timer = Duration::from_secs(120);
+    let mut hub_cfg = CollabConfig::default();
+    hub_cfg.idle_checkpoint = settle_timer;
+    hub_cfg.periodic_checkpoint = settle_timer;
+    hub_cfg.idle_unload = settle_timer;
+    let hub = CollabHub::new(store.clone(), hub_cfg.clone()).unwrap();
+    hub.register().unwrap();
+    hub.subscribe_revocations(fixture.revoker.as_ref());
+    let deliveries = Arc::new(AtomicUsize::new(0));
+    fixture
+        .revoker
+        .subscribe(Arc::new(CountingSubscriber(Arc::clone(&deliveries))));
+    let revocations: Arc<dyn SessionRevocationPort> = fixture.revoker.clone();
+    let open_control = || {
+        let store = store.clone();
+        let control_store = fixture.store.clone();
+        let revocations = revocations.clone();
+        let clock = fixture.clock.clone();
+        async move {
+            ControlService::open(
+                control_store,
+                Arc::new(store),
+                revocations,
+                clock,
+                ControlConfig {
+                    authentication: AuthenticationMode::Password,
+                    resource_uri: "https://resource.example/".into(),
+                    max_auth_spaces: 100,
+                    schedule_limits: RunLimits::HARD_CEILING,
+                },
+                budget(),
+            )
+            .await
+        }
+    };
+    let control = open_control().await.unwrap();
+    let password = || SecretString::new("fixture owner password".to_owned());
+    let bootstrapped = control
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "owner".into(),
+                email: None,
+                display_name: "Owner".into(),
+                password: Some(password()),
+            },
+        )
+        .await
+        .unwrap();
+    let session = bootstrapped.session.unwrap();
+    let account = || async {
+        AccountContext::new(
+            control
+                .resolve(evidence(AuthEvidenceKind::Session, session.token.expose()))
+                .await
+                .unwrap(),
+            budget(),
+        )
+    };
+    let shared = control
+        .create_space(
+            account().await,
+            AccountMutation {
+                identity: command(
+                    &session.account.id,
+                    &session.account.id,
+                    91,
+                    session.account.revision,
+                ),
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([91; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Pruned archive fixture".to_owned(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .history;
+    let owner_ctx =
+        SpaceContext::new(account().await.auth().clone(), shared.clone(), budget()).unwrap();
+
+    // 1. Create a live room on an unsubscribed pod so the initial archive
+    //    commits `control_operations(pending)` and stamps `delivered_at`,
+    //    then fails `Unavailable` on `catalog.change_lifecycle`.
+    let seed = create_note(&store, &owner_ctx, 210, "Pruned base.\n", None).await;
+    let departed_hub = CollabHub::new(store.clone(), hub_cfg.clone()).unwrap();
+    let auth = session_auth(&revocations, &owner_ctx).await;
+    let mut departed_writer = Client::new(
+        departed_hub
+            .connect(owner_ctx.clone(), seed.note.clone(), auth)
+            .await
+            .unwrap(),
+        310,
+    );
+    departed_writer.ready(LineageHello::Fresh).await;
+    departed_writer.sync().await;
+    departed_writer
+        .send_update(&departed_writer.append("Survived 7d cleanup.\n"))
+        .await;
+    departed_writer.ack().await;
+
+    let manage_1 = control
+        .admit_space_management(account().await, shared.clone())
+        .await
+        .unwrap();
+    let err = control
+        .change_space_lifecycle(
+            manage_1,
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([92; 16]),
+                lifecycle: SpaceLifecycle::Archived,
+                expected: ControlRevision::ZERO,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PortError::Unavailable(_)));
+
+    // 2. Advance clock >7 days and run `cleanup_telemetry` so the delivered
+    //    `revocation_events` row is pruned while `control_operations(pending)`
+    //    and 30-day `control_commands` receipts remain.
+    fixture
+        .clock
+        .0
+        .fetch_add(8 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+    let _cleaned = control
+        .cleanup_telemetry(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+                budget: budget(),
+            },
+            200,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM revocation_events")
+            .await,
+        0,
+        "7-day telemetry cleanup must prune the delivered revocation_events row"
+    );
+
+    // Fence and drop the unsubscribed pod, then reopen ControlService:
+    // `resume_pending_lifecycles` MUST succeed even though `revocation_events`
+    // was pruned, redriving local `SpaceClosed` to settle the fenced room.
+    let dirty = store
+        .read_collab_session(None, &shared, &seed.note)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .fence_collab_session(
+            &budget(),
+            FenceCollabSession {
+                scope: shared.clone(),
+                note: seed.note.clone(),
+                owner_id: dirty.session.owner_id.unwrap(),
+                expected_lease: dirty.session.lease_epoch,
+                expected_lineage: dirty.session.lineage_epoch,
+            },
+        )
+        .await
+        .unwrap();
+    drop((departed_hub, departed_writer, control));
+
+    let resumed = open_control().await.expect(
+        "ControlService::open must resume pending archive after 7d revocation_events cleanup",
+    );
+    let settled = store
+        .read_collab_session(None, &shared, &seed.note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.session.room_state, CollabRoomState::Closed);
+
+    // Replaying the committed archive command (within its 30-day receipt window)
+    // after 7-day `revocation_events` cleanup MUST also succeed cleanly.
+    let replay_acct = AccountContext::new(
+        resumed
+            .resolve(evidence(AuthEvidenceKind::Session, session.token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let manage_replay = resumed
+        .admit_space_management(replay_acct, shared.clone())
+        .await
+        .unwrap();
+    let replayed = resumed
+        .change_space_lifecycle(
+            manage_replay,
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([92; 16]),
+                lifecycle: SpaceLifecycle::Archived,
+                expected: ControlRevision::ZERO,
+            },
+        )
+        .await
+        .expect("idempotent replay of committed archive command after 7d revocation cleanup must succeed");
+    assert_eq!(replayed.value.space.lifecycle, SpaceLifecycle::Archived);
+
+    // Reactivate Space and confirm the recovered edit is durable.
+    let reactivate_acct = AccountContext::new(
+        resumed
+            .resolve(evidence(AuthEvidenceKind::Session, session.token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let manage_reactivate = resumed
+        .admit_space_management(reactivate_acct, shared.clone())
+        .await
+        .unwrap();
+    let reactivated = resumed
+        .change_space_lifecycle(
+            manage_reactivate,
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([93; 16]),
+                lifecycle: SpaceLifecycle::Active,
+                expected: ControlRevision::new(1).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reactivated.value.space.lifecycle, SpaceLifecycle::Active);
+    let owner_ctx_2 = SpaceContext::new(
+        resumed
+            .resolve(evidence(AuthEvidenceKind::Session, session.token.expose()))
+            .await
+            .unwrap(),
+        shared.clone(),
+        budget(),
+    )
+    .unwrap();
+    assert_eq!(
+        note_head(&store, &owner_ctx_2, &seed.note).await.1,
+        "Pruned base.\nSurvived 7d cleanup.\n"
+    );
+
+    // 3. When a pending archive replays with `revocation_events.delivered_at IS NULL`,
+    //    `finish_lifecycle` must deliver `SpaceClosed` exactly ONCE (no double delivery).
+    let seed_2 = create_note(&store, &owner_ctx_2, 211, "Single delivery.\n", None).await;
+    let departed_hub_2 = CollabHub::new(store.clone(), hub_cfg).unwrap();
+    let auth_2 = session_auth(&revocations, &owner_ctx_2).await;
+    let mut departed_writer_2 = Client::new(
+        departed_hub_2
+            .connect(owner_ctx_2.clone(), seed_2.note.clone(), auth_2)
+            .await
+            .unwrap(),
+        311,
+    );
+    departed_writer_2.ready(LineageHello::Fresh).await;
+    departed_writer_2.sync().await;
+    departed_writer_2
+        .send_update(&departed_writer_2.append("Once.\n"))
+        .await;
+    departed_writer_2.ack().await;
+
+    let acct_2 = AccountContext::new(
+        resumed
+            .resolve(evidence(AuthEvidenceKind::Session, session.token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let manage_2 = resumed
+        .admit_space_management(acct_2, shared.clone())
+        .await
+        .unwrap();
+    let err_2 = resumed
+        .change_space_lifecycle(
+            manage_2,
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([94; 16]),
+                lifecycle: SpaceLifecycle::Archived,
+                expected: reactivated.revision,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_2, PortError::Unavailable(_)));
+    let dirty_2 = store
+        .read_collab_session(None, &shared, &seed_2.note)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .fence_collab_session(
+            &budget(),
+            FenceCollabSession {
+                scope: shared.clone(),
+                note: seed_2.note.clone(),
+                owner_id: dirty_2.session.owner_id.unwrap(),
+                expected_lease: dirty_2.session.lease_epoch,
+                expected_lineage: dirty_2.session.lineage_epoch,
+            },
+        )
+        .await
+        .unwrap();
+    drop((departed_hub_2, departed_writer_2));
+
+    // Simulate a crash before `delivered_at` was stamped on the pending archive event.
+    fixture
+        .observer
+        .execute(
+            "UPDATE revocation_events SET delivered_at = NULL WHERE authority_version = (SELECT MAX(authority_version) FROM revocation_events)",
+        )
+        .await;
+    deliveries.store(0, Ordering::SeqCst);
+    let acct_3 = AccountContext::new(
+        resumed
+            .resolve(evidence(AuthEvidenceKind::Session, session.token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let manage_3 = resumed
+        .admit_space_management(acct_3, shared.clone())
+        .await
+        .unwrap();
+    let archived_2 = resumed
+        .change_space_lifecycle(
+            manage_3,
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([94; 16]),
+                lifecycle: SpaceLifecycle::Archived,
+                expected: reactivated.revision,
+            },
+        )
+        .await
+        .expect("replaying pending archive with delivered_at IS NULL must settle and archive");
+    assert_eq!(archived_2.value.space.lifecycle, SpaceLifecycle::Archived);
+    assert_eq!(
+        deliveries.load(Ordering::SeqCst),
+        1,
+        "finish_lifecycle must deliver SpaceClosed exactly once when flush_event delivered it"
+    );
+
+    // 4. Advance clock >7 days AFTER `create_space` (now Day 16) and `archived_2`
+    //    (now Day 8 post-commit), run `cleanup_telemetry`, and verify both
+    //    committed `control_operations` rows survive for the full 30-day
+    //    `control_commands` replay window so replays of both `create_space`
+    //    and `change_space_lifecycle` succeed.
+    fixture
+        .clock
+        .0
+        .fetch_add(8 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+    let _ = resumed
+        .cleanup_telemetry(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+                budget: budget(),
+            },
+            200,
+        )
+        .await
+        .unwrap();
+    let replay_create_acct = AccountContext::new(
+        resumed
+            .resolve(evidence(AuthEvidenceKind::Session, session.token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let replayed_create = resumed
+        .create_space(
+            replay_create_acct,
+            AccountMutation {
+                identity: command(
+                    &session.account.id,
+                    &session.account.id,
+                    91,
+                    session.account.revision,
+                ),
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([91; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Pruned archive fixture".to_owned(),
+                },
+            },
+        )
+        .await
+        .expect("replaying create_space after >7d cleanup within 30d window must succeed");
+    assert_eq!(replayed_create.value.history, shared);
+    let replay_arch_acct = AccountContext::new(
+        resumed
+            .resolve(evidence(AuthEvidenceKind::Session, session.token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let manage_replay_arch = resumed
+        .admit_space_management(replay_arch_acct, shared.clone())
+        .await
+        .unwrap();
+    let replayed_arch_2 = resumed
+        .change_space_lifecycle(
+            manage_replay_arch,
+            SpaceLifecycleChange {
+                command: CommandKey::from_bytes([94; 16]),
+                lifecycle: SpaceLifecycle::Archived,
+                expected: reactivated.revision,
+            },
+        )
+        .await
+        .expect("replaying committed archive after >7d cleanup within 30d window must succeed");
+    assert_eq!(
+        replayed_arch_2.value.space.lifecycle,
+        SpaceLifecycle::Archived
+    );
+
+    // 5. Pending `control_operations` row (`command_key = request_...`) must keep
+    //    its referencing `control_commands` receipt (`command_key = cmd_...`) alive
+    //    past 30 days, and once committed past 30 days both rows must prune cleanly.
+    let pending_op_id = fixture
+        .observer
+        .text("SELECT operation_id FROM control_operations WHERE kind = 'lifecycle' ORDER BY updated_at DESC LIMIT 1")
+        .await;
+    let control_support::Observer::Sqlite(obs_conn) = &mut fixture.observer else {
+        unreachable!("sqlite test")
+    };
+    sqlx::query("UPDATE control_operations SET state = 'pending' WHERE operation_id = ?")
+        .bind(&pending_op_id)
+        .execute(&mut *obs_conn)
+        .await
+        .unwrap();
+    fixture
+        .clock
+        .0
+        .fetch_add(31 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+    let _ = resumed
+        .cleanup_telemetry(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+                budget: budget(),
+            },
+            200,
+        )
+        .await
+        .unwrap();
+    let live_cmd_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM control_commands WHERE operation_id = ?")
+            .bind(&pending_op_id)
+            .fetch_one(&mut *obs_conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        live_cmd_count, 1,
+        "expired control_commands receipt must survive while its referenced control_operations row is pending"
+    );
+    sqlx::query(
+        "UPDATE control_operations SET state = 'committed', updated_at = 1000 WHERE operation_id = ?",
+    )
+    .bind(&pending_op_id)
+    .execute(&mut *obs_conn)
+    .await
+    .unwrap();
+    let _ = resumed
+        .cleanup_telemetry(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+                budget: budget(),
+            },
+            200,
+        )
+        .await
+        .unwrap();
+    let pruned_cmd_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM control_commands WHERE operation_id = ?")
+            .bind(&pending_op_id)
+            .fetch_one(&mut *obs_conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        pruned_cmd_count, 0,
+        "expired control_commands receipt must prune once its operation commits"
+    );
+    let pruned_op_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM control_operations WHERE operation_id = ?")
+            .bind(&pending_op_id)
+            .fetch_one(&mut *obs_conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        pruned_op_count, 0,
+        "committed control_operations row older than 30d must prune once its control_commands receipt is gone"
+    );
+
+    drop((resumed, revocations, hub));
+    runtime.shutdown().await.unwrap();
+    fixture.close().await;
 }

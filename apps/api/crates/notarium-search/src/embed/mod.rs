@@ -75,6 +75,7 @@ pub(super) fn normalize(values: &[f32]) -> Option<Vec<f32>> {
     )
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn deterministic_embedding(text: &str, dimension: u32) -> Option<Vec<f32>> {
     use crate::vector::{MAX_DIMENSION, MIN_DIMENSION};
     let dimension = dimension as usize;
@@ -99,6 +100,7 @@ impl EmbeddingError {
     /// Returns `true` when retrying the same document input cannot succeed
     /// (egress policy denial or permanently unembeddable/oversized input),
     /// as opposed to a transient network, rate-limit, budget, or provider error.
+    #[cfg(test)]
     pub fn is_permanent_note_rejection(&self) -> bool {
         matches!(self, Self::IndexingDenied | Self::PermanentInputRejected)
     }

@@ -11,19 +11,18 @@ fn every_local_blob_component_requires_a_real_directory_or_file() {
     let frame = encode_zstd_level3(raw).unwrap();
     let digest = ContentDigest::from_bytes(*blake3::hash(raw).as_bytes());
     let space = sample_space_id(5);
+    let pub_id = "pub_0123456789abcdef0123456789abcdef";
     for warm_cache in [true, false] {
         for component in 0..4 {
             let temp = TempDataRoot::new("cas-components");
             let root = temp.data_root();
             let store = LocalBlobStore::open(&root).unwrap();
-            let pending = store
-                .stage_physical_file(&space, digest, raw.len() as u64, &frame)
-                .unwrap();
+            let pending = store.stage_physical_file(&space, pub_id, &frame).unwrap();
             store.flush_dir_syncs(&pending).unwrap();
             if !warm_cache {
                 store.clear_cached_dirs();
             }
-            let blob = root.blob(&space, digest);
+            let blob = root.blob(&space, pub_id);
             let name = blob.ancestors().nth(component).unwrap();
             let original = name.with_extension("original");
             fs::rename(name, &original).unwrap();
@@ -31,22 +30,17 @@ fn every_local_blob_component_requires_a_real_directory_or_file() {
 
             assert!(
                 store
-                    .read_verified(&space, digest, raw.len() as u64)
+                    .read_verified(&space, pub_id, digest, raw.len() as u64)
                     .is_err()
             );
-            assert!(store.has_physical_file(&space, digest).is_err());
-            assert!(
-                store
-                    .stage_physical_file(&space, digest, raw.len() as u64, &frame)
-                    .is_err()
-            );
-            assert!(store.delete_physical_file(&space, digest).is_err());
+            assert!(store.stage_physical_file(&space, pub_id, &frame).is_err());
+            assert!(store.delete_physical_file(&space, pub_id).is_err());
 
             fs::remove_file(name).unwrap();
             fs::rename(original, name).unwrap();
             assert_eq!(
                 store
-                    .read_verified(&space, digest, raw.len() as u64)
+                    .read_verified(&space, pub_id, digest, raw.len() as u64)
                     .unwrap(),
                 raw
             );
@@ -61,12 +55,12 @@ fn deferred_publication_retains_its_directory_and_rejects_a_replaced_binding() {
     let store = LocalBlobStore::open(&root).unwrap();
     let raw = b"deferred blob";
     let frame = encode_zstd_level3(raw).unwrap();
-    let digest = ContentDigest::from_bytes(*blake3::hash(raw).as_bytes());
     let space = sample_space_id(6);
+    let pub_id = "pub_fedcba9876543210fedcba9876543210";
     let (pending, staged) = store
-        .stage_physical_file_deferred(&space, digest, raw.len() as u64, &frame)
+        .stage_physical_file_deferred(&space, pub_id, &frame)
         .unwrap();
-    let blob = root.blob(&space, digest);
+    let blob = root.blob(&space, pub_id);
     let shard = blob.parent().unwrap();
     let original = shard.with_extension("original");
     fs::rename(shard, &original).unwrap();
@@ -81,13 +75,11 @@ fn deferred_publication_retains_its_directory_and_rejects_a_replaced_binding() {
 }
 
 #[test]
-fn bootstrap_rejects_linked_staging_and_quarantine_directories() {
-    for name in [".staging", ".quarantine"] {
-        let temp = TempDataRoot::new("cas-bootstrap-directories");
-        let root = temp.data_root();
-        let blobs = root.root().join("blobs");
-        fs::create_dir_all(blobs.join("diagnostic")).unwrap();
-        symlink("diagnostic", blobs.join(name)).unwrap();
-        assert!(LocalBlobStore::open(&root).is_err());
-    }
+fn bootstrap_rejects_linked_staging_directory() {
+    let temp = TempDataRoot::new("cas-bootstrap-directories");
+    let root = temp.data_root();
+    let blobs = root.root().join("blobs");
+    fs::create_dir_all(blobs.join("diagnostic")).unwrap();
+    symlink("diagnostic", blobs.join(".staging")).unwrap();
+    assert!(LocalBlobStore::open(&root).is_err());
 }

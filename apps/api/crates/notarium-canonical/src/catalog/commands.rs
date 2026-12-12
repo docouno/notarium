@@ -69,6 +69,11 @@ async fn execute(
     let deadline = CommandDeadline::start(&budget, "catalog_write");
     deadline.remaining(&budget)?;
     let hash = command.fingerprint(&id)?;
+    let space_id = match &command {
+        Command::Provision { space, .. } => &space.id,
+        Command::Lifecycle { scope, .. } => &scope.space_id,
+    }
+    .clone();
     let inner = store.inner.clone();
     let grants = store.inner.clone();
     let work_budget = budget.clone();
@@ -77,12 +82,16 @@ async fn execute(
         Command::Provision { .. } => None,
     };
     store
-        .with_auxiliary_visibility_command(
+        .with_standalone_visibility_command(
+            space_id,
             visible_space,
             Some((&budget, deadline)),
-            move |(result, grant): (CatalogSpace, Option<(SpaceId, LeaseEpoch)>)| {
-                if let Some((space, epoch)) = grant {
-                    grants.grant_writer_epoch(&space, epoch);
+            move |(result, grant): (
+                CatalogSpace,
+                Option<crate::runtime::PendingWriterEpochGuard>,
+            )| {
+                if let Some(guard) = grant {
+                    guard.grant_and_finish();
                 }
                 grants
                     .broadcast_hub
@@ -134,6 +143,7 @@ async fn execute(
                         return Ok((
                             CatalogSpace {
                                 space,
+                                slug: current.slug,
                                 history,
                                 last_seq,
                             },
@@ -171,14 +181,30 @@ async fn execute(
                                 .ok_or(DomainError::ResourceNotFound)?;
                             rec.scope.check(&scope)?;
                             inner.check_writer_epoch(&scope.space_id, rec.active_epoch)?;
-                            if rec.space.kind == SpaceKind::Personal
+                            if matches!(rec.space.kind, SpaceKind::Personal | SpaceKind::Instance)
                                 && lifecycle != SpaceLifecycle::Active
                             {
                                 return Err(DomainError::AccessDenied.into());
                             }
                             let state = match lifecycle {
                                 SpaceLifecycle::Active => "active",
-                                SpaceLifecycle::Archived => "archived",
+                                SpaceLifecycle::Archived => {
+                                    let unclosed_collab: bool = db!(
+                                        write tx,
+                                        sqlx::query_scalar(
+                                            "SELECT EXISTS(SELECT 1 FROM collab_sessions WHERE space_id=$1 AND room_state!='closed')"
+                                        ),
+                                        fetch_one,
+                                        scope.space_id.as_str()
+                                    )?;
+                                    if unclosed_collab {
+                                        return Err(DomainError::validation(
+                                            ValidationReason::InvalidState,
+                                        )
+                                        .into());
+                                    }
+                                    "archived"
+                                }
                                 SpaceLifecycle::Closing => {
                                     return Err(DomainError::validation(
                                         ValidationReason::InvalidState,
@@ -207,7 +233,9 @@ async fn execute(
                         id.actor.as_str(),
                         id.key.as_str()
                     )?;
-                    Ok((catalog_space(record), grant))
+                    let pending_grant = grant
+                        .map(|(space, epoch)| inner.begin_pending_writer_epoch(&space, epoch));
+                    Ok((catalog_space(record), pending_grant))
                 })
             },
         )

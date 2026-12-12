@@ -1,8 +1,8 @@
 //! Durable reference preferences, separate from content ownership and permission.
 mod favorites;
 mod scopes;
-mod selection;
-mod sets;
+pub(in super::super) mod selection;
+pub(in super::super) mod sets;
 use super::{
     ControlService,
     authority::*,
@@ -88,6 +88,7 @@ impl ControlService {
         ctx: &AccountContext,
     ) -> Result<UsersRow, PortError> {
         ctx.auth().authorize_human_management()?;
+        require_unpinned_human(ctx.auth())?;
         let owner = user(tx, ctx.auth().principal().as_str()).await?;
         self.live_human(tx, ctx.auth(), &owner).await?;
         Ok(owner)
@@ -100,6 +101,9 @@ impl ControlService {
         let mut kinds = BTreeMap::new();
         for space in required.keys() {
             let catalog = self.catalog_space(ctx, space).await?;
+            if catalog.space.kind == SpaceKind::Instance {
+                return Err(access_denied());
+            }
             kinds.insert(space.clone(), catalog.space.kind);
         }
         Ok(kinds)
@@ -143,6 +147,9 @@ impl ControlService {
                 .get(space)
                 .copied()
                 .ok_or(DomainError::ResourceNotFound)?;
+            if kind == SpaceKind::Instance {
+                return Err(access_denied());
+            }
             if kind == SpaceKind::Personal
                 && owner.personal_space_id.as_deref() != Some(space.as_str())
             {
@@ -173,11 +180,28 @@ impl ControlService {
     ) -> Result<ControlRevision, PortError> {
         for (space, writable) in spaces {
             if *writable {
-                let row = super::spaces::admission(tx, space, false).await?;
-                execute!(tx,"UPDATE space_admission SET revision=$1 WHERE space_id=$2","UPDATE v1_control.space_admission SET revision=$1 WHERE space_id=$2";next(row.revision)?,space.as_str())?;
+                super::spaces::invalidate_active_space(tx, space).await?;
             }
         }
         bump_owner(tx, owner).await
+    }
+    pub(self) fn context_scope_grant_ok(
+        auth: &notarium_core::auth::EngineAuthContext,
+        scope: &ContextScope,
+        key: &ScopeKey,
+    ) -> Result<(), PortError> {
+        let allowed = match scope {
+            ContextScope::Personal | ContextScope::Space(_) => {
+                auth.can_access_space_wide(&key.space)
+            }
+            ContextScope::Project(project) => {
+                auth.can_access_project(&key.space, &project.folder_id)
+            }
+        };
+        if !allowed {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        Ok(())
     }
     async fn context_scope_read(
         &self,
@@ -185,14 +209,7 @@ impl ControlService {
         scope: &ContextScope,
         key: &ScopeKey,
     ) -> Result<(), PortError> {
-        let grant = ctx
-            .auth()
-            .spaces()
-            .get(&key.space)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if grant.read_classes.is_empty() {
-            return Err(DomainError::ResourceNotFound.into());
-        }
+        Self::context_scope_grant_ok(ctx.auth(), scope, key)?;
         self.catalog_space(ctx, &key.space).await?;
         if let ContextScope::Project(project) = scope {
             self.catalog_project(ctx, project).await?;
@@ -215,6 +232,7 @@ impl ControlService {
                     let owner =
                         user_read(tx.inner_mut(), current.auth().principal().as_str()).await?;
                     let key = scope_key(&owner, &scope)?;
+                    Self::context_scope_grant_ok(current.auth(), &scope, &key)?;
                     let revision = self
                         .context_scope_revision(tx.inner_mut(), &owner, &key)
                         .await?;

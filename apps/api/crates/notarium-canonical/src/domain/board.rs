@@ -4,19 +4,18 @@ use notarium_core::{
     DomainError,
     classes::{DocClass, authorize_field_key},
     error::{Diagnostic, PortError, ValidationReason},
-    ids::{AgentRunId, ContentDigest, NoteId, PrincipalId, RevisionId, SpaceId, SpaceSeq, ViewKey},
+    ids::{AgentRunId, NoteId, PrincipalId, RevisionId, SpaceId, SpaceSeq, ViewKey},
     model::{HistoryScope, Lifecycle},
     ports::{
         BoardMoveFacts, BoardMoveResult, ClosedRoomReservation, Committed, EvaluatedBoardRow,
         GroupKey, InterceptedMutation, InterceptedOutcome, InterceptedPayload, InterceptionResult,
-        MoveBoardCard, Mutation, NoteRevision, Preconditions, RankExpectation, SemanticPlacement,
-        SpaceContext, ViewRef,
+        MoveBoardCard, Mutation, NoteRevision, Preconditions, RankExpectation, SpaceContext,
+        ViewRef,
     },
     receipt::{CommandIdentity, MutationReceiptToken},
     value::Timestamp,
 };
 use notarium_syntax::frontmatter::FieldEdit;
-use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
 use crate::{
@@ -34,13 +33,12 @@ use crate::{
     domain::{
         common::{
             CommandDeadline, StoredCommittedBoardMoveV1, build_resource_facts_tx,
-            check_collab_preconditions_tx, derive_command_identity_spec,
-            extract_agent_run_from_auth, is_note_room_active_tx, load_current_space_schema_tx,
-            load_note_head_row_tx, note_rank_version_digest, upsert_agent_run_head_tx,
+            check_collab_preconditions_tx, derive_command_identity_spec, is_note_room_active_tx,
+            load_current_space_schema_tx, load_note_head_row_tx, note_rank_version_digest,
             validate_mutation_identity,
         },
         notes::{
-            PreparedCarrierInfo, RoomCommandSettlement, analyze_and_prepare_carrier,
+            PreparedCarrierInfo, RoomCommandSettlement, analyze_and_prepare_carrier_async,
             changed_revision_fields_tx, prepare_room_command, replay_command,
             try_replay_completed_receipt,
         },
@@ -258,59 +256,23 @@ pub fn compute_rank_placement(
     }
 }
 
-/// Adjacently-tagged MessagePack mirror of `notarium_core::ports::SemanticPlacement`
-/// (`notarium_core`'s `SemanticPlacement` is internally tagged for JSON/utoipa).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "placement", content = "data", rename_all = "snake_case")]
-pub(crate) enum StoredSemanticPlacementV1 {
-    Ineligible,
-    InGroup {
-        group: GroupKey,
-        predecessor: Option<NoteId>,
-        successor: Option<NoteId>,
-    },
+#[derive(Clone, Debug)]
+pub(crate) struct OverlayRow {
+    pub group: GroupKey,
+    pub sort_rank_lexo: String,
+    pub rank_rev_id: RevisionId,
+    pub placement_revision: RevisionId,
+    pub placement_actor_id: PrincipalId,
+    pub placement_run_id: Option<AgentRunId>,
+    #[cfg(feature = "test-support")]
+    pub updated_seq: SpaceSeq,
 }
 
-impl From<&SemanticPlacement> for StoredSemanticPlacementV1 {
-    fn from(value: &SemanticPlacement) -> Self {
-        match value {
-            SemanticPlacement::OutsideView => Self::Ineligible,
-            SemanticPlacement::InGroup {
-                group,
-                predecessor,
-                successor,
-            } => Self::InGroup {
-                group: group.clone(),
-                predecessor: predecessor.clone(),
-                successor: successor.clone(),
-            },
-        }
-    }
-}
-
-impl From<StoredSemanticPlacementV1> for SemanticPlacement {
-    fn from(value: StoredSemanticPlacementV1) -> Self {
-        match value {
-            StoredSemanticPlacementV1::Ineligible => Self::OutsideView,
-            StoredSemanticPlacementV1::InGroup {
-                group,
-                predecessor,
-                successor,
-            } => Self::InGroup {
-                group,
-                predecessor,
-                successor,
-            },
-        }
-    }
-}
-
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 #[derive(Clone, Debug)]
-pub struct OverlayRow {
-    pub target_note_id: NoteId,
+pub struct TestOverlayRow {
     pub group: GroupKey,
-    pub group_key_hex: String,
     pub sort_rank_lexo: String,
     pub rank_rev_id: RevisionId,
     pub placement_revision: RevisionId,
@@ -325,73 +287,33 @@ impl CanonicalStore {
         &self,
         space_id: &SpaceId,
         view: &ViewRef,
-    ) -> Result<HashMap<NoteId, OverlayRow>, PortError> {
+    ) -> Result<HashMap<NoteId, TestOverlayRow>, PortError> {
         let sid = space_id.clone();
         let vw = view.clone();
-        self.with_read_tx(|tx| Box::pin(async move { load_view_overlays_tx(tx, &sid, &vw).await }))
-            .await
-    }
-
-    #[cfg(feature = "test-support")]
-    pub async fn inspect_agent_run_revision_for_test(
-        &self,
-        space_id: &SpaceId,
-        run: &AgentRunId,
-    ) -> Result<Option<RevisionId>, PortError> {
-        self.inspect_agent_run_revision_with_budget_for_test(space_id, run, None)
-            .await
-    }
-
-    #[cfg(feature = "test-support")]
-    pub async fn inspect_agent_run_revision_with_budget_for_test(
-        &self,
-        space_id: &SpaceId,
-        run: &AgentRunId,
-        budget: Option<&notarium_core::ports::CallBudget>,
-    ) -> Result<Option<RevisionId>, PortError> {
-        let sid = space_id.clone();
-        let rid = run.clone();
-        self.with_read_tx_budget(budget, |tx| {
-            Box::pin(async move {
-                let raw: Option<String> = match tx {
-                    BackendConn::Sqlite(conn) => sqlx::query_scalar(
-                        "SELECT run_revision FROM agent_run_heads WHERE space_id = ? AND run_id = ?",
-                    )
-                    .bind(sid.as_str())
-                    .bind(rid.as_str())
-                    .fetch_optional(&mut **conn)
-                    .await
-                    .map_err(|err| internal_not_committed("sqlite_load_run_rev", err.to_string()))?,
-                    BackendConn::Postgres(conn) => sqlx::query_scalar(
-                        "SELECT run_revision FROM agent_run_heads WHERE space_id = $1 AND run_id = $2",
-                    )
-                    .bind(sid.as_str())
-                    .bind(rid.as_str())
-                    .fetch_optional(&mut **conn)
-                    .await
-                    .map_err(|err| internal_not_committed("pg_load_run_rev", err.to_string()))?,
-                };
-                match raw {
-                    Some(s) => Ok(Some(RevisionId::parse(&s)?)),
-                    None => Ok(None),
-                }
+        let rows = self
+            .with_read_tx(|tx| Box::pin(async move { load_view_overlays_tx(tx, &sid, &vw).await }))
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(note, row)| {
+                (
+                    note,
+                    TestOverlayRow {
+                        group: row.group,
+                        sort_rank_lexo: row.sort_rank_lexo,
+                        rank_rev_id: row.rank_rev_id,
+                        placement_revision: row.placement_revision,
+                        placement_actor_id: row.placement_actor_id,
+                        placement_run_id: row.placement_run_id,
+                        updated_seq: row.updated_seq,
+                    },
+                )
             })
-        })
-        .await
+            .collect())
     }
 }
 
-type RawOverlayTuple = (
-    Vec<u8>,
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    i64,
-);
-
+#[cfg(feature = "test-support")]
 type RawViewOverlayTuple = (
     String,
     Vec<u8>,
@@ -404,86 +326,7 @@ type RawViewOverlayTuple = (
     i64,
 );
 
-pub(crate) async fn load_overlay_row_opt_tx(
-    tx: &mut BackendConn<'_>,
-    space_id: &SpaceId,
-    view: &ViewRef,
-    target_note: &NoteId,
-) -> Result<Option<OverlayRow>, PortError> {
-    let raw: Option<RawOverlayTuple> = match tx {
-        BackendConn::Sqlite(conn) => {
-            let row = sqlx::query(
-                    "SELECT group_key_msgpack, group_key_hex, sort_rank_lexo, rank_rev_id,
-                            placement_revision, placement_actor_id, placement_run_id, updated_seq
-                     FROM view_rank_overlays
-                     WHERE space_id = ? AND view_note_id = ? AND view_key = ? AND target_note_id = ?",
-                )
-                .bind(space_id.as_str())
-                .bind(view.note.as_str())
-                .bind(view.key.as_str())
-                .bind(target_note.as_str())
-                .fetch_optional(&mut **conn)
-                .await
-                .map_err(|err| internal_not_committed("sqlite_load_overlay_row", err.to_string()))?;
-            row.map(|r| {
-                (
-                    r.get("group_key_msgpack"),
-                    r.get("group_key_hex"),
-                    r.get("sort_rank_lexo"),
-                    r.get("rank_rev_id"),
-                    r.get("placement_revision"),
-                    r.get("placement_actor_id"),
-                    r.get("placement_run_id"),
-                    r.get("updated_seq"),
-                )
-            })
-        }
-        BackendConn::Postgres(conn) => {
-            let row = sqlx::query(
-                    "SELECT group_key_msgpack, group_key_hex, sort_rank_lexo, rank_rev_id,
-                            placement_revision, placement_actor_id, placement_run_id, updated_seq
-                     FROM view_rank_overlays
-                     WHERE space_id = $1 AND view_note_id = $2 AND view_key = $3 AND target_note_id = $4",
-                )
-                .bind(space_id.as_str())
-                .bind(view.note.as_str())
-                .bind(view.key.as_str())
-                .bind(target_note.as_str())
-                .fetch_optional(&mut **conn)
-                .await
-                .map_err(|err| crate::runtime::pg_read_error("pg_load_overlay_row", err))?;
-            row.map(|r| {
-                (
-                    r.get("group_key_msgpack"),
-                    r.get("group_key_hex"),
-                    r.get("sort_rank_lexo"),
-                    r.get("rank_rev_id"),
-                    r.get("placement_revision"),
-                    r.get("placement_actor_id"),
-                    r.get("placement_run_id"),
-                    r.get("updated_seq"),
-                )
-            })
-        }
-    };
-
-    let Some((gk_bytes, gk_hex, rank_lexo, rrev, prev, pactor, prun, useq)) = raw else {
-        return Ok(None);
-    };
-    decode_overlay_tuple(
-        target_note.clone(),
-        gk_bytes,
-        gk_hex,
-        rank_lexo,
-        rrev,
-        prev,
-        pactor,
-        prun,
-        useq,
-    )
-    .map(Some)
-}
-
+#[cfg(feature = "test-support")]
 pub(crate) async fn load_view_overlays_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
@@ -572,11 +415,132 @@ pub(crate) async fn load_view_overlays_tx(
     Ok(map)
 }
 
+type RawNoteOverlayTuple = (
+    String,
+    Vec<u8>,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+);
+
+/// Point-loads `view_rank_overlays` strictly for the requested `note_ids` by primary key,
+/// avoiding full-view scans and diagnostic `updated_seq` decoding under the writer lock.
+pub(crate) async fn load_view_overlays_for_notes_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    view: &ViewRef,
+    note_ids: &[NoteId],
+) -> Result<HashMap<NoteId, OverlayRow>, PortError> {
+    const CHUNK: usize = 200;
+    let mut map = HashMap::with_capacity(note_ids.len());
+    if note_ids.is_empty() {
+        return Ok(map);
+    }
+    let mut unique: Vec<&str> = note_ids.iter().map(NoteId::as_str).collect();
+    unique.sort_unstable();
+    unique.dedup();
+    for chunk in unique.chunks(CHUNK) {
+        let rows: Vec<RawNoteOverlayTuple> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let ids_json = serde_json::to_string(chunk).map_err(|err| {
+                    internal_not_committed("sqlite_overlay_ids_json", err.to_string())
+                })?;
+                let fetched = sqlx::query(
+                    "SELECT o.target_note_id, o.group_key_msgpack, o.group_key_hex,
+                            o.sort_rank_lexo, o.rank_rev_id, o.placement_revision,
+                            o.placement_actor_id, o.placement_run_id
+                     FROM json_each(?) AS req
+                     CROSS JOIN view_rank_overlays AS o
+                       ON o.space_id = ? AND o.view_note_id = ? AND o.view_key = ?
+                      AND o.target_note_id = req.value",
+                )
+                .bind(&ids_json)
+                .bind(space_id.as_str())
+                .bind(view.note.as_str())
+                .bind(view.key.as_str())
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_load_view_overlays_pk", err.to_string())
+                })?;
+                fetched
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get("target_note_id"),
+                            r.get("group_key_msgpack"),
+                            r.get("group_key_hex"),
+                            r.get("sort_rank_lexo"),
+                            r.get("rank_rev_id"),
+                            r.get("placement_revision"),
+                            r.get("placement_actor_id"),
+                            r.get("placement_run_id"),
+                        )
+                    })
+                    .collect()
+            }
+            BackendConn::Postgres(conn) => {
+                let ids: Vec<String> = chunk.iter().map(|s| (*s).to_owned()).collect();
+                let fetched = sqlx::query(
+                    "SELECT target_note_id, group_key_msgpack, group_key_hex,
+                            sort_rank_lexo, rank_rev_id, placement_revision,
+                            placement_actor_id, placement_run_id
+                     FROM view_rank_overlays
+                     WHERE space_id = $1 AND view_note_id = $2 AND view_key = $3
+                       AND target_note_id = ANY($4::text[])",
+                )
+                .bind(space_id.as_str())
+                .bind(view.note.as_str())
+                .bind(view.key.as_str())
+                .bind(&ids)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_load_view_overlays_pk", err))?;
+                fetched
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get("target_note_id"),
+                            r.get("group_key_msgpack"),
+                            r.get("group_key_hex"),
+                            r.get("sort_rank_lexo"),
+                            r.get("rank_rev_id"),
+                            r.get("placement_revision"),
+                            r.get("placement_actor_id"),
+                            r.get("placement_run_id"),
+                        )
+                    })
+                    .collect()
+            }
+        };
+        for (tn_raw, gk_bytes, gk_hex, rank_lexo, rrev, prev, pactor, prun) in rows {
+            let target_note_id = NoteId::parse(&tn_raw)
+                .map_err(|_| internal_not_committed("corrupt_overlay_target", "invalid NoteId"))?;
+            let decoded = decode_overlay_tuple(
+                target_note_id.clone(),
+                gk_bytes,
+                gk_hex,
+                rank_lexo,
+                rrev,
+                prev,
+                pactor,
+                prun,
+                0,
+            )?;
+            map.insert(target_note_id, decoded);
+        }
+    }
+    Ok(map)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_overlay_tuple(
-    target_note_id: NoteId,
+    _target_note_id: NoteId,
     gk_bytes: Vec<u8>,
-    group_key_hex: String,
+    _group_key_hex: String,
     sort_rank_lexo: String,
     rrev: String,
     prev: String,
@@ -599,17 +563,16 @@ fn decode_overlay_tuple(
         ),
         None => None,
     };
-    let updated_seq = crate::codec::i64_to_space_seq(useq)?;
+    let _updated_seq = crate::codec::i64_to_space_seq(useq)?;
     Ok(OverlayRow {
-        target_note_id,
         group,
-        group_key_hex,
         sort_rank_lexo,
         rank_rev_id,
         placement_revision,
         placement_actor_id,
         placement_run_id,
-        updated_seq,
+        #[cfg(feature = "test-support")]
+        updated_seq: _updated_seq,
     })
 }
 
@@ -627,7 +590,6 @@ pub(crate) async fn upsert_overlay_and_rank_revision_tx(
     placement_actor_id: &PrincipalId,
     placement_run_id: Option<&AgentRunId>,
     mutation_actor_id: &PrincipalId,
-    mutation_run_id: Option<&AgentRunId>,
     is_pma_normalization: bool,
     space_seq: SpaceSeq,
     visibility_seq: SpaceSeq,
@@ -722,15 +684,6 @@ pub(crate) async fn upsert_overlay_and_rank_revision_tx(
         }))
         .encode()?;
 
-    // NOTE: For pure PMA neighbor normalizations, we pass `None` as `agent_run_id` on the rank
-    // revision row (while preserving `placement_run_id` inside `view_rank_overlays` and metadata)
-    // so run-history queries never misattribute a neighbor's placement to a normalizing run.
-    let recorded_run = if is_pma_normalization {
-        None
-    } else {
-        mutation_run_id
-    };
-
     insert_revision_row(
         tx,
         scope,
@@ -744,7 +697,7 @@ pub(crate) async fn upsert_overlay_and_rank_revision_tx(
         None,
         &rank_meta,
         mutation_actor_id,
-        recorded_run,
+        None,
         now_ts,
     )
     .await
@@ -798,6 +751,9 @@ fn verify_board_move_request(
     ctx: &SpaceContext,
     request: &Mutation<MoveBoardCard>,
 ) -> Result<crate::writer::CommandIdentitySpec, PortError> {
+    if !ctx.auth().is_external_principal() {
+        return Err(DomainError::AccessDenied.into());
+    }
     validate_mutation_identity(ctx, &request.identity)?;
     for (field_key, opt_val) in &request.input.fields {
         authorize_field_key(field_key)?;
@@ -821,10 +777,10 @@ fn verify_board_move_request(
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
 
-    let mut idemp = build_move_board_card_identity_spec(request)?.with_policy(
+    let mut idemp = build_move_board_card_identity_spec(ctx, request)?.with_policy(
         ctx.auth(),
         crate::writer::replay::ReplayPolicy::Documents(vec![
-            crate::writer::replay::ReplayResource::Write(request.input.note.clone()),
+            crate::writer::replay::ReplayResource::WriteUnpurged(request.input.note.clone()),
             crate::writer::replay::ReplayResource::View(request.input.view.note.clone()),
         ]),
     );
@@ -888,7 +844,7 @@ pub(crate) async fn move_board_card_impl(
         })
         .await??
     {
-        return Ok(replayed.into_committed());
+        return Ok(replayed.into_committed(true));
     }
 
     let (board_authority, provider) = store.board_facts_provider()?;
@@ -905,6 +861,7 @@ pub(crate) async fn move_board_card_impl(
                 Box::pin(async move {
                     let srec = load_space_record(tx, &ctx_read.scope().space_id).await?;
                     srec.scope.check(ctx_read.scope())?;
+                    ctx_read.auth().authorize_space_write(&srec.space)?;
                     if is_note_purge_fenced_tx(tx, &srec.scope.space_id, target_id.as_str()).await?
                     {
                         return Err(DomainError::ResourceNotFound.into());
@@ -918,12 +875,14 @@ pub(crate) async fn move_board_card_impl(
                         &srec.space,
                         &head.parent_folder_id,
                         head.doc_class,
-                        head.ability_id.clone(),
+                        Some(head.note_id.clone()),
                         true,
                     )
                     .await?;
                     ctx_read.auth().authorize_direct_write(&rfacts, &rfacts)?;
-                    authorized_view_head(tx, &srec.space, ctx_read.auth(), &view_id).await?;
+                    let (_, preflight_view_taint) =
+                        authorized_view_head(tx, &srec.space, ctx_read.auth(), &view_id).await?;
+                    preflight_view_taint.discard();
                     if prec_read
                         .revision
                         .as_ref()
@@ -948,7 +907,7 @@ pub(crate) async fn move_board_card_impl(
                     replay_command::<StoredCommittedBoardMoveV1>(store, &ctx, deadline, &idemp)
                         .await?
                 {
-                    return Ok(replayed.into_committed());
+                    return Ok(replayed.into_committed(true));
                 }
                 return Err(error);
             }
@@ -958,7 +917,7 @@ pub(crate) async fn move_board_card_impl(
             && let Some(replayed) =
                 replay_command::<StoredCommittedBoardMoveV1>(store, &ctx, deadline, &idemp).await?
         {
-            return Ok(replayed.into_committed());
+            return Ok(replayed.into_committed(true));
         }
 
         if base_head.doc_class == DocClass::EncryptedNote {
@@ -992,7 +951,7 @@ pub(crate) async fn move_board_card_impl(
                         replay_command::<StoredCommittedBoardMoveV1>(store, &ctx, deadline, &idemp)
                             .await?
                 {
-                    return Ok(replayed.into_committed());
+                    return Ok(replayed.into_committed(true));
                 }
                 if matches!(
                     &error,
@@ -1064,7 +1023,7 @@ pub(crate) async fn move_board_card_impl(
                         )
                         .await?
                     {
-                        return Ok(replayed.into_committed());
+                        return Ok(replayed.into_committed(true));
                     }
                     if cursor_stale && attempt + 1 < MAX_PLANNER_RETRIES {
                         continue;
@@ -1085,7 +1044,7 @@ pub(crate) async fn move_board_card_impl(
             if let Some(replayed) =
                 replay_command::<StoredCommittedBoardMoveV1>(store, &ctx, deadline, &idemp).await?
             {
-                return Ok(replayed.into_committed());
+                return Ok(replayed.into_committed(true));
             }
             return Err(conflict.into());
         }
@@ -1131,13 +1090,16 @@ pub(crate) async fn move_board_card_impl(
 
         let carrier_changed = new_carrier != base_carrier;
         let prepared_info_opt = if carrier_changed {
-            let info = analyze_and_prepare_carrier(
+            let info = analyze_and_prepare_carrier_async(
+                deadline,
+                &ctx.budget,
                 &new_carrier,
                 base_head.doc_class,
-                &request.input.note,
                 &base_head.slug,
                 store.blob_codec(),
-            )?;
+                None,
+            )
+            .await?;
             let ticket = deadline
                 .wait(&ctx.budget, || {
                     store.stage_blob_for_batch(
@@ -1164,19 +1126,15 @@ pub(crate) async fn move_board_card_impl(
 
         ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
         match store
-            .submit_write_command_until::<StoredCommittedBoardMoveV1>(
+            .submit_write_command_until_with_replay::<StoredCommittedBoardMoveV1>(
                 &ctx.budget,
                 deadline.at,
                 intent,
                 None,
-                None,
-                None,
             )
             .await
         {
-            Ok(decoded) => {
-                return Ok(decoded.into_committed());
-            }
+            Ok((decoded, replayed)) => return Ok(decoded.into_committed(replayed)),
             Err(PortError::Domain(DomainError::ValidationFailed {
                 diagnostic:
                     Diagnostic {
@@ -1232,7 +1190,7 @@ impl CanonicalStore {
             })
             .await?
         {
-            return Ok(replayed.into_committed());
+            return Ok(replayed.into_committed(true));
         }
         let (authority, _) = self.board_facts_provider()?;
         verify_board_move_facts(&authority, &ctx, &request.input, &facts)?;
@@ -1253,17 +1211,15 @@ impl CanonicalStore {
             prepared,
             BoardRoomWrite::Accepted(work.transition),
         );
-        let stored: StoredCommittedBoardMoveV1 = self
-            .submit_write_command_until(
+        let (stored, replayed) = self
+            .submit_write_command_until_with_replay::<StoredCommittedBoardMoveV1>(
                 &ctx.budget,
                 deadline.at,
                 intent,
-                None,
-                None,
                 Some(active_op),
             )
             .await?;
-        Ok(stored.into_committed())
+        Ok(stored.into_committed(replayed))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1301,6 +1257,7 @@ impl CanonicalStore {
             execute: Box::new(move |tx, item_ctx| {
                 Box::pin(async move {
                     // Re-verify target note, view note, auth, and Space schema under writer lock.
+                    auth.authorize_space_write(&item_ctx.space)?;
                     let head = load_note_head_row_tx(tx, &scope_cl.space_id, &input.note).await?;
                     if head.lifecycle != Lifecycle::Active {
                         return Err(DomainError::ResourceNotFound.into());
@@ -1310,20 +1267,22 @@ impl CanonicalStore {
                         &item_ctx.space,
                         &head.parent_folder_id,
                         head.doc_class,
-                        head.ability_id.clone(),
+                        Some(head.note_id.clone()),
                         true,
                     )
                     .await?;
                     auth.authorize_direct_write(&rfacts, &rfacts)?;
-                    let view_head =
+                    let mut commit_taint = notarium_core::auth::PendingTaint::CLEAN;
+                    let (view_head, view_taint) =
                         authorized_view_head(tx, &item_ctx.space, &auth, &input.view.note).await?;
+                    commit_taint.merge(view_taint);
                     let eval_group_rows = destination_group_rows(&facts_cl, &input)?;
                     check_collab_preconditions_tx(tx, &scope_cl.space_id, &input.note, &req_prec)
                         .await?;
                     let settlement = match room_write {
                         BoardRoomWrite::Direct(Some(res)) => {
-                            let g = room_fences
-                                .consume_reservation(&scope_cl, &input.note, res, &req_id)
+                            room_fences
+                                .stage_reservation(item_ctx, &scope_cl, &input.note, res, &req_id)
                                 .await?;
                             crate::domain::common::durable_note_room_state_tx(
                                 tx,
@@ -1332,7 +1291,6 @@ impl CanonicalStore {
                             )
                             .await?
                             .require_writable()?;
-                            item_ctx.retain_until_batch_commit(g);
                             None
                         }
                         BoardRoomWrite::Direct(None) => {
@@ -1381,9 +1339,27 @@ impl CanonicalStore {
                         return Err(DomainError::validation(ValidationReason::CursorStale).into());
                     }
 
-                    // Load existing overlays on this view and check caller + planner rank preconditions.
-                    let mut overlays =
-                        load_view_overlays_tx(tx, &scope_cl.space_id, &input.view).await?;
+                    // Load existing overlays strictly for the target note, destination group
+                    // members, and caller neighbor preconditions via primary-key lookup.
+                    let mut overlay_note_ids = Vec::with_capacity(
+                        1 + eval_group_rows.len()
+                            + usize::from(input.before.is_some())
+                            + usize::from(input.after.is_some()),
+                    );
+                    overlay_note_ids.push(input.note.clone());
+                    for row in eval_group_rows {
+                        overlay_note_ids.push(row.note.clone());
+                    }
+                    for neighbor in input.before.iter().chain(&input.after) {
+                        overlay_note_ids.push(neighbor.note.clone());
+                    }
+                    let mut overlays = load_view_overlays_for_notes_tx(
+                        tx,
+                        &scope_cl.space_id,
+                        &input.view,
+                        &overlay_note_ids,
+                    )
+                    .await?;
 
                     verify_rank_expectation(
                         &input.expected_rank,
@@ -1394,7 +1370,7 @@ impl CanonicalStore {
                     let mut verified_neighbors = HashMap::with_capacity(eval_group_rows.len());
                     let mut folder_cache = super::common::FolderAncestryCache::default();
                     for row in eval_group_rows {
-                        let rhead = verified_board_row_tx(
+                        let (rhead, row_taint) = verified_board_row_tx(
                             tx,
                             &item_ctx.space,
                             &auth,
@@ -1402,6 +1378,7 @@ impl CanonicalStore {
                             row,
                         )
                         .await?;
+                        commit_taint.merge(row_taint);
                         verified_neighbors.insert(&row.note, (&row.expected_note, rhead.doc_class));
                         verify_rank_expectation(
                             &row.expected_rank,
@@ -1557,21 +1534,10 @@ impl CanonicalStore {
                         neighbor_final_ranks.insert(nid, (r, was_already_overlay));
                     }
                     for (nid, r) in placement.pma_neighbor_updates {
-                        neighbor_final_ranks.insert(nid, (r, true));
+                        let was_already_overlay =
+                            overlays.get(&nid).is_some_and(|o| o.group == input.group);
+                        neighbor_final_ranks.insert(nid, (r, was_already_overlay));
                     }
-
-                    let predecessor = if insert_index == 0 {
-                        None
-                    } else {
-                        Some(existing_ranked[insert_index - 1].note_id.clone())
-                    };
-                    let successor = if insert_index >= existing_ranked.len() {
-                        None
-                    } else {
-                        Some(existing_ranked[insert_index].note_id.clone())
-                    };
-
-                    let run_opt = extract_agent_run_from_auth(&auth);
 
                     // Count total SpaceSeq allocations for this atomic command:
                     // (optional 1 for carrier revision) + (N neighbor rank revisions) + (1 target rank revision).
@@ -1672,6 +1638,19 @@ impl CanonicalStore {
                             }
                         }
 
+                        if info.title_fold != head.title_fold {
+                            crate::domain::common::insert_note_alias_tx(
+                                tx,
+                                &scope_cl.space_id,
+                                &head.parent_folder_id,
+                                &head.slug_fold,
+                                &head.title_fold,
+                                &input.note,
+                                visibility_seq,
+                            )
+                            .await?;
+                        }
+
                         let eval_fields = evaluate_fields_with_schema(
                             info.raw_fields.as_ref(),
                             info.diagnostics.first(),
@@ -1688,6 +1667,7 @@ impl CanonicalStore {
                         }
                         let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
                             NoteRevisionMetadata {
+                                folder_page: anc.cover_note.as_ref() == Some(&input.note),
                                 note_id: input.note.clone(),
                                 parent_folder_id: head.parent_folder_id.clone(),
                                 is_root_child: anc.is_root_child,
@@ -1695,7 +1675,6 @@ impl CanonicalStore {
                                 slug_fold: head.slug_fold.clone(),
                                 title: info.title,
                                 doc_class: head.doc_class,
-                                ability_id: head.ability_id.clone(),
                                 lifecycle: Lifecycle::Active,
                                 visibility_mask: head.visibility_mask,
                                 byte_size: info.byte_size,
@@ -1706,6 +1685,7 @@ impl CanonicalStore {
                                 raw_fields: info.raw_fields,
                                 evaluated_fields: eval_fields,
                                 diagnostics: info.diagnostics,
+                                logical_updated_at: None,
                             },
                         ))
                         .encode()?;
@@ -1723,7 +1703,7 @@ impl CanonicalStore {
                             Some(digest),
                             &meta,
                             auth.principal(),
-                            run_opt.as_ref(),
+                            None,
                             now_ts,
                         )
                         .await?;
@@ -1748,12 +1728,12 @@ impl CanonicalStore {
                         let nbr_rank_rev = new_revision_id()?;
                         let existing_ov = overlays.get(nbr_id);
                         let (pl_rev, pl_actor, pl_run) = match existing_ov {
-                            Some(ov) => (
+                            Some(ov) if ov.group == input.group => (
                                 ov.placement_revision.clone(),
                                 ov.placement_actor_id.clone(),
                                 ov.placement_run_id.clone(),
                             ),
-                            None => (nbr_rank_rev.clone(), auth.principal().clone(), None),
+                            _ => (nbr_rank_rev.clone(), auth.principal().clone(), None),
                         };
                         upsert_overlay_and_rank_revision_tx(
                             tx,
@@ -1768,7 +1748,6 @@ impl CanonicalStore {
                             &pl_actor,
                             pl_run.as_ref(),
                             auth.principal(),
-                            run_opt.as_ref(),
                             *is_pma,
                             nbr_seq,
                             visibility_seq,
@@ -1811,9 +1790,6 @@ impl CanonicalStore {
                     let target_rank_rev = new_revision_id()?;
                     let target_placement_rev = new_revision_id()?;
                     let prior_target_ov = overlays.remove(&input.note);
-                    let before_placement_rev = prior_target_ov
-                        .as_ref()
-                        .map(|o| o.placement_revision.clone());
 
                     upsert_overlay_and_rank_revision_tx(
                         tx,
@@ -1826,9 +1802,8 @@ impl CanonicalStore {
                         prior_target_ov.as_ref().map(|o| &o.rank_rev_id),
                         &target_placement_rev,
                         auth.principal(),
-                        run_opt.as_ref(),
+                        None,
                         auth.principal(),
-                        run_opt.as_ref(),
                         false,
                         target_rank_seq,
                         visibility_seq,
@@ -1845,71 +1820,7 @@ impl CanonicalStore {
                         doc_class: Some(head.doc_class),
                     });
 
-                    // 4. Bump `agent_run_heads` if executed by an agent run (at `visibility_seq` in `revisions`).
-                    if let Some(ref run_id) = run_opt {
-                        upsert_agent_run_head_tx(
-                            tx,
-                            &scope_cl,
-                            run_id,
-                            auth.principal(),
-                            visibility_seq,
-                            visibility_seq,
-                            now_ts,
-                        )
-                        .await?;
-                    }
-
-                    // 5. Append semantic `board_move_history` + `payload_owners` for Purge erasure & Rollback replay.
-                    let before_stored =
-                        StoredSemanticPlacementV1::from(facts_cl.before_placement());
-                    let after_stored = StoredSemanticPlacementV1::InGroup {
-                        group: input.group.clone(),
-                        predecessor,
-                        successor,
-                    };
-                    let before_msgpack = encode_msgpack(&before_stored)?;
-                    let after_msgpack = encode_msgpack(&after_stored)?;
-                    let before_json = input
-                        .before
-                        .as_ref()
-                        .map(|n| (n.note.as_str(), &n.expected_rank));
-                    let after_json = input
-                        .after
-                        .as_ref()
-                        .map(|n| (n.note.as_str(), &n.expected_rank));
-                    let phys_prec_json = serde_json::json!({
-                        "expected_note": input.expected_note.as_str(),
-                        "expected_view": input.expected_view.as_str(),
-                        "expected_rank": &input.expected_rank,
-                        "before": before_json,
-                        "after": after_json,
-                    })
-                    .to_string();
-
-                    insert_board_move_history_tx(
-                        tx,
-                        &scope_cl,
-                        visibility_seq,
-                        0,
-                        facts_cl.cutoff(),
-                        auth.principal(),
-                        run_opt.as_ref(),
-                        &input.view,
-                        &input.expected_view,
-                        facts_cl.schema_revision(),
-                        &facts_cl.descriptor_fingerprint(),
-                        &input.note,
-                        before_placement_rev.as_ref(),
-                        &target_placement_rev,
-                        &target_rank_rev,
-                        &phys_prec_json,
-                        &before_msgpack,
-                        &after_msgpack,
-                        &facts_cl.base_order_binding(),
-                    )
-                    .await?;
-
-                    // 6. Build receipt & change effect payload.
+                    // 4. Build receipt & change effect payload.
                     let command_id = new_prefixed_hex_id("cmd_")?;
                     let extra_digest = format!(
                         "{}:{}:{}",
@@ -1977,6 +1888,7 @@ impl CanonicalStore {
                         Some(resp_bytes.clone())
                     };
 
+                    commit_taint.commit(&auth);
                     Ok(ItemCommitArtifacts {
                         command_id,
                         command_kind: "move_board_card".to_owned(),
@@ -1999,7 +1911,13 @@ pub(crate) async fn verified_board_row_tx(
     auth: &notarium_core::auth::EngineAuthContext,
     folders: &mut super::common::FolderAncestryCache,
     row: &EvaluatedBoardRow,
-) -> Result<super::common::NoteHeadRow, PortError> {
+) -> Result<
+    (
+        super::common::NoteHeadRow,
+        notarium_core::auth::PendingTaint,
+    ),
+    PortError,
+> {
     let head = load_note_head_row_tx(tx, &space.id, &row.note).await?;
     if head.lifecycle != Lifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
@@ -2010,19 +1928,20 @@ pub(crate) async fn verified_board_row_tx(
             space,
             &head.parent_folder_id,
             head.doc_class,
-            head.ability_id.clone(),
+            Some(head.note_id.clone()),
             true,
         )
         .await?;
-    auth.authorize_read(&facts)?;
+    let taint = auth.check_read(&facts)?;
     if head.head_rev_id != row.expected_note {
+        taint.discard();
         return Err(DomainError::RevisionConflict {
             current: head.head_rev_id,
             lineage: None,
         }
         .into());
     }
-    Ok(head)
+    Ok((head, taint))
 }
 
 pub(crate) async fn authorized_view_head(
@@ -2030,7 +1949,13 @@ pub(crate) async fn authorized_view_head(
     space: &notarium_core::auth::Space,
     auth: &notarium_core::auth::EngineAuthContext,
     view: &NoteId,
-) -> Result<super::common::NoteHeadRow, PortError> {
+) -> Result<
+    (
+        super::common::NoteHeadRow,
+        notarium_core::auth::PendingTaint,
+    ),
+    PortError,
+> {
     let head = load_note_head_row_tx(tx, &space.id, view).await?;
     if head.lifecycle != Lifecycle::Active
         || is_note_purge_fenced_tx(tx, &space.id, view.as_str()).await?
@@ -2042,33 +1967,24 @@ pub(crate) async fn authorized_view_head(
         space,
         &head.parent_folder_id,
         head.doc_class,
-        head.ability_id.clone(),
+        Some(head.note_id.clone()),
         true,
     )
     .await?;
-    auth.authorize_read(&facts)?;
-    Ok(head)
+    let taint = auth.check_read(&facts)?;
+    Ok((head, taint))
 }
 
 fn build_move_board_card_identity_spec(
+    ctx: &SpaceContext,
     request: &Mutation<MoveBoardCard>,
 ) -> Result<crate::writer::replay::UnboundCommand, PortError> {
     let (group, _) = group_key_hex(&request.input.group)?;
-    let current = move_identity_for_group(request, &group)?;
-    if matches!(
-        request.input.group,
-        GroupKey::Value(notarium_core::value::ScalarValue::Number(_))
-    ) {
-        // v6 persisted the caller's original MessagePack number representation.
-        let original = crate::codec::encode_msgpack(&request.input.group)?;
-        if original != group {
-            return Ok(current.with_previous_encoding(move_identity_for_group(request, &original)?));
-        }
-    }
-    Ok(current)
+    move_identity_for_group(ctx, request, &group)
 }
 
 fn move_identity_for_group(
+    ctx: &SpaceContext,
     request: &Mutation<MoveBoardCard>,
     group: &[u8],
 ) -> Result<crate::writer::replay::UnboundCommand, PortError> {
@@ -2102,141 +2018,12 @@ fn move_identity_for_group(
     .map_err(|err| internal_not_committed("board_move_fp_json", err.to_string()))?;
     fp.update(&prec_bytes);
     Ok(derive_command_identity_spec(
+        ctx,
         &request.identity,
         "move_board_card",
         fp.finalize().as_bytes(),
     )
-    .with_preconditions(&request.preconditions, "note", request.input.note.as_str())
-    .with_known_base(&request.input.expected_note))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn insert_board_move_history_tx(
-    tx: &mut BackendConn<'_>,
-    scope: &HistoryScope,
-    command_end_seq: SpaceSeq,
-    ordinal: i32,
-    facts_cutoff_seq: SpaceSeq,
-    actor_id: &PrincipalId,
-    agent_run_id: Option<&AgentRunId>,
-    view: &ViewRef,
-    view_rev_id: &RevisionId,
-    schema_rev_id: Option<&RevisionId>,
-    descriptor_fingerprint: &ContentDigest,
-    target_note_id: &NoteId,
-    before_placement_revision: Option<&RevisionId>,
-    after_placement_revision: &RevisionId,
-    after_rank_rev_id: &RevisionId,
-    physical_precondition_json: &str,
-    before_placement_msgpack: &[u8],
-    after_placement_msgpack: &[u8],
-    base_order_binding: &ContentDigest,
-) -> Result<(), PortError> {
-    let end_i64 = command_end_seq.get() as i64;
-    let cut_i64 = facts_cutoff_seq.get() as i64;
-    let run_str = agent_run_id.map(AgentRunId::as_str);
-    let schema_str = schema_rev_id.map(RevisionId::as_str);
-    let before_prev_str = before_placement_revision.map(RevisionId::as_str);
-    let payload_id = format!("{}:{ordinal}", command_end_seq.get());
-
-    match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query(
-                "INSERT INTO board_move_history (
-                    space_id, history_incarnation, command_end_seq, ordinal, facts_cutoff_seq,
-                    actor_id, agent_run_id, view_note_id, view_key, view_rev_id, schema_rev_id,
-                    descriptor_fingerprint, target_note_id, before_placement_revision,
-                    after_placement_revision, after_rank_rev_id, physical_precondition_json,
-                    before_placement_msgpack, after_placement_msgpack, base_order_binding
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(scope.incarnation.as_bytes().as_slice())
-            .bind(end_i64)
-            .bind(i64::from(ordinal))
-            .bind(cut_i64)
-            .bind(actor_id.as_str())
-            .bind(run_str)
-            .bind(view.note.as_str())
-            .bind(view.key.as_str())
-            .bind(view_rev_id.as_str())
-            .bind(schema_str)
-            .bind(descriptor_fingerprint.as_bytes().as_slice())
-            .bind(target_note_id.as_str())
-            .bind(before_prev_str)
-            .bind(after_placement_revision.as_str())
-            .bind(after_rank_rev_id.as_str())
-            .bind(physical_precondition_json)
-            .bind(before_placement_msgpack)
-            .bind(after_placement_msgpack)
-            .bind(base_order_binding.as_bytes().as_slice())
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_insert_bmh", err.to_string()))?;
-
-            for owner in [target_note_id, &view.note] {
-                sqlx::query(
-                    "INSERT OR IGNORE INTO payload_owners (space_id, payload_kind, payload_id, note_id)
-                     VALUES (?, 'board_move_history', ?, ?)",
-                )
-                .bind(scope.space_id.as_str())
-                .bind(&payload_id)
-                .bind(owner.as_str())
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| internal_not_committed("sqlite_insert_bmh_owner", err.to_string()))?;
-            }
-        }
-        BackendConn::Postgres(conn) => {
-            sqlx::query(
-                "INSERT INTO board_move_history (
-                    space_id, history_incarnation, command_end_seq, ordinal, facts_cutoff_seq,
-                    actor_id, agent_run_id, view_note_id, view_key, view_rev_id, schema_rev_id,
-                    descriptor_fingerprint, target_note_id, before_placement_revision,
-                    after_placement_revision, after_rank_rev_id, physical_precondition_json,
-                    before_placement_msgpack, after_placement_msgpack, base_order_binding
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(scope.incarnation.as_bytes().as_slice())
-            .bind(end_i64)
-            .bind(ordinal)
-            .bind(cut_i64)
-            .bind(actor_id.as_str())
-            .bind(run_str)
-            .bind(view.note.as_str())
-            .bind(view.key.as_str())
-            .bind(view_rev_id.as_str())
-            .bind(schema_str)
-            .bind(descriptor_fingerprint.as_bytes().as_slice())
-            .bind(target_note_id.as_str())
-            .bind(before_prev_str)
-            .bind(after_placement_revision.as_str())
-            .bind(after_rank_rev_id.as_str())
-            .bind(physical_precondition_json)
-            .bind(before_placement_msgpack)
-            .bind(after_placement_msgpack)
-            .bind(base_order_binding.as_bytes().as_slice())
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_insert_bmh", err.to_string()))?;
-
-            for owner in [target_note_id, &view.note] {
-                sqlx::query(
-                    "INSERT INTO payload_owners (space_id, payload_kind, payload_id, note_id)
-                     VALUES ($1, 'board_move_history', $2, $3)
-                     ON CONFLICT DO NOTHING",
-                )
-                .bind(scope.space_id.as_str())
-                .bind(&payload_id)
-                .bind(owner.as_str())
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| internal_not_committed("pg_insert_bmh_owner", err.to_string()))?;
-            }
-        }
-    }
-    Ok(())
+    .with_preconditions(&request.preconditions))
 }
 
 #[cfg(test)]

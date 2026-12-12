@@ -1,4 +1,4 @@
-//! Control snapshots, bounded stable spools, and offline cursor rebinding.
+//! Control snapshots and bounded stable spools.
 mod artifacts;
 mod postgres;
 mod protocol;
@@ -11,15 +11,14 @@ pub use spool::SpoolReader;
 use crate::{
     error::{invalid, unavailable},
     keyring::Keyring,
-    store::{
-        Backend, ControlStore, lease::OperationBudget, statements::execute,
-        target::TARGET_SCHEMA_VERSION,
-    },
+    store::{Backend, ControlStore, lease::OperationBudget, target::TARGET_SCHEMA_VERSION},
 };
 use notarium_core::{
     DomainError,
     epoch::DataRoot,
-    error::{BudgetKind, CommitEffect, PortError, ValidationReason},
+    error::{
+        BudgetKind, CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason,
+    },
     ids::*,
     ports::*,
     receipt::ChangeCursor,
@@ -28,11 +27,27 @@ use std::{
     collections::BTreeSet,
     fs::File,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::sync::Semaphore;
 fn failure() -> PortError {
     unavailable("control backup operation", CommitEffect::NotCommitted)
+}
+
+// A paired restore rotates Space histories. An unfinished operation may still
+// need a catalog receipt bound to the old history to finish in Control.
+fn pending_space_operation() -> PortError {
+    let label = b"control backup pending space operation";
+    let digest = ContentDigest::from_bytes(*blake3::hash(label).as_bytes());
+    PortError::Unavailable(
+        OperationalFailure::new(
+            digest,
+            CommitEffect::NotCommitted,
+            RetryAdvice::After(Duration::from_millis(100)),
+            true,
+        )
+        .expect("a failed pin publishes no snapshot"),
+    )
 }
 
 /// Operator ceilings. Each coordinator request may lower these limits.
@@ -261,27 +276,8 @@ impl BackupParticipantPort for ControlBackup {
                     return Err(invalid(ValidationReason::DuplicateKey));
                 }
             }
-            let now = i64::try_from(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| failure())?
-                    .as_millis(),
-            )
-            .map_err(|_| failure())?;
-            let mut transaction = self.store.write(budget.clone()).await?;
-            budget.run(async{
-   for cursor in restored {
-    budget.check(CommitEffect::NotCommitted)?;
-    let ceiling=i64::try_from(cursor.after.get()).map_err(|_|invalid(ValidationReason::InvalidLimit))?;
-    let history=cursor.scope.incarnation.as_bytes().as_slice();let space=cursor.scope.space_id.as_str();
-    execute!(transaction.inner_mut(),"UPDATE mcp_delta_owner_cursors SET acked_space_seq=MIN(acked_space_seq,$1),history_incarnation=$2,updated_at=$3 WHERE space_id=$4","UPDATE v1_control.mcp_delta_owner_cursors SET acked_space_seq=LEAST(acked_space_seq,$1),history_incarnation=$2,updated_at=$3 WHERE space_id=$4";ceiling,history,now,space)?;
-    execute!(transaction.inner_mut(),"UPDATE mcp_delta_session_cursors SET acked_space_seq=MIN(acked_space_seq,$1),history_incarnation=$2,updated_at=$3 WHERE space_id=$4","UPDATE v1_control.mcp_delta_session_cursors SET acked_space_seq=LEAST(acked_space_seq,$1),history_incarnation=$2,updated_at=$3 WHERE space_id=$4";ceiling,history,now,space)?;
-   }
-   Ok(())
-  },CommitEffect::NotCommitted).await?;
-            budget
-                .run(transaction.commit(), CommitEffect::Unknown)
-                .await
+            // Control no longer stores per-Space delta acknowledgement cursors.
+            Ok(())
         })
     }
 }

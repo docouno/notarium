@@ -494,14 +494,11 @@ async fn l3_sqlite_writer_batch_savepoints_idempotency_and_clean_drain() {
 async fn l3_postgres_and_s3_writer_cross_space_independence_and_epoch_takeover() {
     let fixtures = StorageTestFixtures::load_required();
 
-    // 1. PostgreSQL + Local CAS: full L3 suite + cross-Space independence + mid-batch epoch takeover!
+    // 1. PostgreSQL + S3 CAS: full L3 suite + cross-Space independence + mid-batch epoch takeover!
     let pg_schema = fixtures.fresh_pg_schema();
-    let blob_root = TempDataRoot::new("l3-pg-local");
-    let pg_cfg = fixtures.pg_local_config(
-        sample_installation_id(70),
-        &pg_schema,
-        blob_root.data_root(),
-    );
+    let pg_cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(70), &pg_schema)
+        .await;
     let (pg_store, pg_rt) = CanonicalRuntime::open(pg_cfg).await.unwrap();
 
     run_core_writer_batch_suite(&pg_store, 70).await;
@@ -645,12 +642,9 @@ async fn l3_postgres_and_s3_writer_cross_space_independence_and_epoch_takeover()
 
     // A different runtime must obtain its own grant. Reading spaces.active_epoch does
     // not authorize the original process to continue using NoteWritePort after takeover.
-    let other_root = TempDataRoot::new("l3-pg-takeover");
-    let mut successor_cfg = fixtures.pg_local_config(
-        sample_installation_id(70),
-        &pg_schema,
-        other_root.data_root(),
-    );
+    let mut successor_cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(70), &pg_schema)
+        .await;
     let notarium_canonical::SqlBackendConfig::Postgres { pool_size, .. } = &mut successor_cfg.sql
     else {
         unreachable!()
@@ -689,6 +683,7 @@ async fn l3_postgres_and_s3_writer_cross_space_independence_and_epoch_takeover()
             hash: ContentDigest::from_bytes([201; 32]),
         },
         input: CreateNote {
+            folder_page: false,
             note: NoteId::from_bytes([201; 16]),
             parent: None,
             slug: "successor".into(),

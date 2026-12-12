@@ -46,7 +46,6 @@ impl Fixture {
                 trashed_ancestor: false,
                 fields: &Default::default(),
                 tags: &["tag".to_owned()],
-                ability: None,
             })
             .unwrap();
         builder

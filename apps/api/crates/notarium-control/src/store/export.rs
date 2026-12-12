@@ -16,11 +16,11 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-/// A single-store read cut. A watchdog releases the transaction on cancellation,
-/// expiry or retention overflow, even if the consumer never requests another page.
+/// A single-store read cut. Dropping the handle or aborting an active page
+/// operation releases the database snapshot and export slot immediately.
 pub struct TargetExport {
     lease: TransactionLease,
     exported_bytes: Arc<AtomicU64>,
@@ -68,9 +68,12 @@ impl ControlStore {
                         }
                         Backend::Postgres { pool, .. } => Ok((
                             Transaction::Postgres(
-                                pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                                    .await
-                                    .map_err(database)?,
+                                super::PgTransaction::begin_pool(
+                                    pool,
+                                    "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+                                )
+                                .await
+                                .map_err(database)?,
                             ),
                             None,
                         )),
@@ -141,7 +144,6 @@ impl ControlStore {
                 operation,
                 retention,
                 Some(slot),
-                Some(Duration::from_millis(20)),
             ),
             exported_bytes,
         })
@@ -154,39 +156,39 @@ impl TargetExport {
         after: Option<target::TargetPosition>,
         limit: u16,
     ) -> Result<target::TargetPage, PortError> {
-        let operation = self.lease.operation();
-        let result = self
-            .lease
-            .budget
+        let mut active = self.lease.take_for_operation().await?;
+        let budget = self.lease.budget.clone();
+        let checker = self.lease.checker();
+        let exported_bytes = self.exported_bytes.clone();
+        let result = budget
             .run(
                 async {
-                    let mut state = self.lease.state.lock().await;
-                    self.lease.check()?;
-                    let tx = state
-                        .as_mut()
-                        .ok_or_else(|| invalid(ValidationReason::InvalidState))?
-                        .inner();
-                    let page = target::read_page(tx, table, after, limit).await?;
+                    let page = target::read_page(active.tx.inner(), table, after, limit).await?;
                     let bytes = page.records.iter().try_fold(0u64, |total, record| {
                         encoded_size(record).map(|size| total.saturating_add(size as u64))
                     })?;
-                    self.exported_bytes
+                    exported_bytes
                         .try_update(Ordering::SeqCst, Ordering::SeqCst, |total| {
                             Some(total.saturating_add(bytes))
                         })
                         .expect("always updates");
-                    self.lease.check()?;
+                    checker.check()?;
                     Ok(page)
                 },
                 CommitEffect::NotCommitted,
             )
             .await;
-        if result.is_err() {
-            self.lease.close().await?;
-        } else {
-            operation.complete();
+        match result {
+            Ok(page) => {
+                self.lease.restore(active).await?;
+                Ok(page)
+            }
+            Err(err) => {
+                self.lease.mark_closed();
+                let _ = active.rollback_bounded().await;
+                Err(err)
+            }
         }
-        result
     }
     pub async fn close(mut self) -> Result<(), PortError> {
         self.lease.close().await

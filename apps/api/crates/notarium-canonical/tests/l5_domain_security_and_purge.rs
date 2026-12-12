@@ -10,6 +10,10 @@ mod conflict_authority;
 mod folder_authority;
 #[path = "l5_domain_security_and_purge/folder_depth.rs"]
 mod folder_depth;
+#[path = "l5_domain_security_and_purge/folder_pages.rs"]
+mod folder_pages;
+#[path = "l5_domain_security_and_purge/memory_writes.rs"]
+mod memory_writes;
 #[path = "l5_domain_security_and_purge/observations.rs"]
 mod observations;
 #[path = "l5_domain_security_and_purge/preconditions.rs"]
@@ -37,18 +41,19 @@ use notarium_core::{
     classes::{AbilityKind, DocClass},
     error::{CommitEffect, PortError, ValidationReason},
     ids::{
-        AbilityId, AgentRunId, CommandKey, ContentDigest, FolderId, GrantId, HistoryIncarnation,
-        LeaseEpoch, NoteId, PrincipalId, ProjectionGeneration, RequestId, RevisionId, SpaceId,
-        SpaceSeq,
+        AgentRunId, CommandKey, ContentDigest, FolderId, GrantId, HistoryIncarnation, LeaseEpoch,
+        NoteId, PrincipalId, ProjectionGeneration, RequestId, RevisionId, SpaceId, SpaceSeq,
     },
-    model::{AbilityResourceName, FolderRef, HistoryScope, NoteRef, SnapshotCut},
+    model::{FolderRef, HistoryScope, NoteRef, SnapshotCut},
     ports::{
-        AbilityFile, AcceptBatch, AppendMemory, BatchItem, CallBudget, Cancellation, ChangeRead,
-        ChangeReadResult, Committed, CreateNote, DeleteDisposition, DeleteNote, EditNote,
-        ExternalObservation, ExternalObservationResult, GetNote, Link, LinkBatch, LinkTarget,
-        MemoryTarget, MintAndPurge, MoveFolder, MoveNote, Mutation, NoteRevision, NoteWritePort,
-        ObservedContent, PageLimit, Preconditions, PublishAbilityPackage, ReadAbilityResource,
-        RenameFolder, RenameNote, RenameProject, ResolvedMemoryTarget, SpaceContext,
+        AbilityIdentity, AbilityRef, AbilityScope, AcceptBatch, AppendMemory, BatchItem,
+        CallBudget, Cancellation, ChangeRead, ChangeReadResult, Committed, ControlCatalogPort,
+        CreateNote, CreateNoteAt, DeleteDisposition, DeleteNote, EditNote, ExternalObservation,
+        ExternalObservationResult, GetNote, Link, LinkBatch, LinkTarget, MemoryTarget,
+        MemoryWriteMode, MintAndPurge, MoveFolder, MoveNote, Mutation, NoteDestination,
+        NoteRevision, NoteWritePort, ObservedContent, PageLimit, Preconditions,
+        ProviderEgressCatalogPort, ProviderEgressRequest, RenameFolder, RenameNote, RenameProject,
+        ResolvedMemoryTarget, SpaceContext,
     },
     query::{FieldObservation, FieldSchema, FieldType, FieldValue, ScalarType},
     receipt::{
@@ -172,6 +177,114 @@ async fn seed_default_space(
     (rec.scope, root_folder_id)
 }
 
+async fn check_encrypted_field_budget(store: &CanonicalStore) {
+    use notarium_core::{patch::CarrierEditOrigin, span::ByteSpan};
+    use notarium_syntax::{carrier::Carrier, encrypted, patch};
+
+    let owner = sample_principal_id(1);
+    let (scope, _) = seed_default_space(
+        store,
+        sample_space_id(1),
+        sample_incarnation(1),
+        owner.clone(),
+    )
+    .await;
+    let ctx = owner_ctx(&scope, owner.clone(), false, false);
+    let note = sample_note_id(1);
+    let create = |carrier| {
+        next_mutation(
+            &scope,
+            &owner,
+            CreateNote {
+                note: note.clone(),
+                parent: None,
+                slug: "secret".to_owned(),
+                class: DocClass::EncryptedNote,
+                carrier,
+                folder_page: false,
+            },
+        )
+    };
+
+    // The root, three keys, two scalar values and the list account for seven nodes.
+    let exact = valid_encrypted_carrier("Vault Key").replacen(
+        "title:",
+        &format!("items: [{}]\ntitle:", "a,".repeat(8185)),
+        1,
+    );
+    let at = exact.find(']').unwrap();
+    let insert = ByteSpan::new(at, at).unwrap();
+    let plan = patch::plan(
+        &exact,
+        Carrier::scan(&exact).unwrap().body,
+        vec![(CarrierEditOrigin::Header, insert, "a,".to_owned())],
+    )
+    .unwrap();
+    let over = patch::apply(&exact, &plan).unwrap();
+    // Existing carriers must remain readable regardless of the write limit.
+    encrypted::validate(&over).unwrap();
+
+    let rejected = store.create_note(ctx.clone(), create(over)).await;
+    assert_validation_err(&rejected, ValidationReason::BudgetExceeded);
+    let created = store
+        .create_note(ctx.clone(), create(exact.clone()))
+        .await
+        .unwrap();
+    let edit = next_mutation_rev(
+        &scope,
+        &owner,
+        created.value.revision.clone(),
+        EditNote {
+            note: note.clone(),
+            plan,
+        },
+    );
+    let rejected = store.edit_note(ctx.clone(), edit).await;
+    assert_validation_err(&rejected, ValidationReason::BudgetExceeded);
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        created.receipt.seq()
+    );
+    let saved = store
+        .get_note(
+            ctx.clone(),
+            GetNote {
+                note,
+                revision: None,
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.document.revision(), &created.value.revision);
+    assert_eq!(saved.document.class(), DocClass::EncryptedNote);
+    assert!(saved.document.explicit_read(ctx.auth()).unwrap() == exact);
+    assert!(saved.fields.is_empty());
+    assert_eq!(saved.provenance.unwrap().title, "secret");
+}
+
+#[tokio::test]
+async fn sqlite_encrypted_field_budget() {
+    let root = TempDataRoot::new("encrypted-field-budget");
+    let cfg = CanonicalConfig::local_default(sample_installation_id(1), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    check_encrypted_field_budget(&store).await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_encrypted_field_budget() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(2), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    check_encrypted_field_budget(&store).await;
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
 /// Stops one real object GET after receiving its bytes, before the reader can return them.
 #[derive(Debug)]
 struct PausedObjectRead {
@@ -234,22 +347,13 @@ impl S3Transport for PausedObjectRead {
     }
 }
 
-async fn run_domain_and_security_suite(
+async fn check_folder_and_note_history(
     store: &CanonicalStore,
-    gate: Option<&PausedObjectRead>,
-    local: Option<&TempDataRoot>,
-) {
-    let owner = sample_principal_id(10);
-    let viewer = sample_principal_id(11);
-    let (scope, _root_folder) = seed_default_space(
-        store,
-        sample_space_id(1),
-        sample_incarnation(1),
-        owner.clone(),
-    )
-    .await;
-    let epoch = LeaseEpoch::new(1).expect("epoch 1");
-    let ctx = owner_ctx(&scope, owner.clone(), true, true);
+    ctx: &SpaceContext,
+    epoch: LeaseEpoch,
+) -> (FolderId, FolderId, NoteId) {
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
 
     // 1. Folder & project invariants: root-child project check, depth <= 256, cycle check, O(1) subtree move.
     let proj_a = sample_folder_id(10);
@@ -325,8 +429,8 @@ async fn run_domain_and_security_suite(
         .move_folder(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 MoveFolder {
                     folder: docs_folder.clone(),
                     new_parent: Some(sub_folder.clone()),
@@ -358,8 +462,8 @@ async fn run_domain_and_security_suite(
         .move_folder(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 MoveFolder {
                     folder: proj_a.clone(),
                     new_parent: Some(archive_root.clone()),
@@ -416,8 +520,8 @@ async fn run_domain_and_security_suite(
         .move_folder(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 MoveFolder {
                     folder: docs_folder.clone(),
                     new_parent: Some(tip),
@@ -432,12 +536,12 @@ async fn run_domain_and_security_suite(
         .rename_project(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 RenameProject {
                     folder: proj_a.clone(),
                     name: "alpha-prime".to_owned(),
-                    display_name: "Alpha Prime".to_owned(),
+                    display_name: Some("Alpha Prime".to_owned()),
                 },
             ),
         )
@@ -448,12 +552,12 @@ async fn run_domain_and_security_suite(
         .rename_project(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 RenameProject {
                     folder: docs_folder.clone(),
                     name: "not-a-proj".to_owned(),
-                    display_name: "Not A Project".to_owned(),
+                    display_name: Some("Not A Project".to_owned()),
                 },
             ),
         )
@@ -467,9 +571,10 @@ async fn run_domain_and_security_suite(
         .create_note(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 CreateNote {
+                    folder_page: false,
                     note: note_1.clone(),
                     parent: Some(sub_folder.clone()),
                     slug: "arch-overview".to_owned(),
@@ -500,9 +605,10 @@ async fn run_domain_and_security_suite(
             .create_note(
                 ctx.clone(),
                 next_mutation(
-                    &scope,
-                    &owner,
+                    scope,
+                    owner,
                     CreateNote {
+                        folder_page: false,
                         note: note.clone(),
                         parent: parent.clone(),
                         slug: format!("parent-{id}"),
@@ -562,8 +668,8 @@ async fn run_domain_and_security_suite(
         .move_folder(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 MoveFolder {
                     folder: docs_folder.clone(),
                     new_parent: Some(archive_root.clone()),
@@ -660,7 +766,7 @@ async fn run_domain_and_security_suite(
     let live_origin = ProviderCurrentContent::Note(current);
     for root in [&proj_a, &archive_root] {
         let pinned = make_human_ctx(
-            &scope,
+            scope,
             owner.clone(),
             SpaceGrant {
                 role: SpaceRole::Viewer,
@@ -765,8 +871,8 @@ async fn run_domain_and_security_suite(
         .rename_folder(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 RenameFolder {
                     folder: docs_folder.clone(),
                     name: "handbook".to_owned(),
@@ -801,8 +907,8 @@ async fn run_domain_and_security_suite(
         .edit_note(
             ctx.clone(),
             next_mutation_rev(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 rev_1.clone(),
                 EditNote {
                     note: note_1.clone(),
@@ -859,8 +965,8 @@ async fn run_domain_and_security_suite(
         .move_note(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 MoveNote {
                     note: note_1.clone(),
                     parent: Some(proj_a.clone()),
@@ -875,12 +981,13 @@ async fn run_domain_and_security_suite(
         .rename_note(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 RenameNote {
                     note: note_1.clone(),
                     slug: "arch-final".to_owned(),
                     title: Some("Architecture Final".to_owned()),
+                    plan: None,
                 },
             ),
         )
@@ -900,18 +1007,13 @@ async fn run_domain_and_security_suite(
     assert_eq!(alias_from_proj.map(|r| r.note_id), Some(note_1.clone()));
 
     // Trash & Restore + `is_live_visible`.
-    assert!(
-        store
-            .is_live_visible(&ctx, &note_1)
-            .await
-            .expect("live vis")
-    );
+    assert!(store.is_live_visible(ctx, &note_1).await.expect("live vis"));
     store
         .delete_note(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 DeleteNote {
                     note: note_1.clone(),
                     disposition: DeleteDisposition::Trash,
@@ -974,7 +1076,7 @@ async fn run_domain_and_security_suite(
 
     assert!(
         !store
-            .is_live_visible(&ctx, &note_1)
+            .is_live_visible(ctx, &note_1)
             .await
             .expect("trashed vis")
     );
@@ -983,8 +1085,8 @@ async fn run_domain_and_security_suite(
         .delete_note(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 DeleteNote {
                     note: note_1.clone(),
                     disposition: DeleteDisposition::Restore,
@@ -995,10 +1097,23 @@ async fn run_domain_and_security_suite(
         .expect("restore note_1");
     assert!(
         store
-            .is_live_visible(&ctx, &note_1)
+            .is_live_visible(ctx, &note_1)
             .await
             .expect("restored vis")
     );
+
+    (proj_a, archive_root, note_1)
+}
+
+async fn check_batch_and_document_mutations(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    proj_a: &FolderId,
+    note_1: &NoteId,
+    postgres: bool,
+) -> RevisionId {
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
 
     // 3. EncryptedNote validation & hydrate_cards non-leakage + order preservation.
     let enc_note = sample_note_id(21);
@@ -1010,9 +1125,10 @@ async fn run_domain_and_security_suite(
         .create_note(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 CreateNote {
+                    folder_page: false,
                     note: enc_note.clone(),
                     parent: Some(proj_a.clone()),
                     slug: "secret-bad".to_owned(),
@@ -1033,9 +1149,10 @@ async fn run_domain_and_security_suite(
         .create_note(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 CreateNote {
+                    folder_page: false,
                     note: enc_note.clone(),
                     parent: Some(proj_a.clone()),
                     slug: "secret-ok".to_owned(),
@@ -1083,9 +1200,10 @@ async fn run_domain_and_security_suite(
     let idemp_note_b = sample_note_id(23);
 
     let mut m_first = next_mutation(
-        &scope,
-        &owner,
+        scope,
+        owner,
         CreateNote {
+            folder_page: false,
             note: idemp_note_a.clone(),
             parent: Some(proj_a.clone()),
             slug: "idemp-a".to_owned(),
@@ -1105,12 +1223,15 @@ async fn run_domain_and_security_suite(
         .await
         .expect("exact retry replay");
     assert_eq!(first_ok.value, replay_ok.value);
+    assert!(!first_ok.replayed);
+    assert!(replay_ok.replayed);
     assert_eq!(first_ok.receipt, replay_ok.receipt);
 
     let mut m_forged = next_mutation(
-        &scope,
-        &owner,
+        scope,
+        owner,
         CreateNote {
+            folder_page: false,
             note: idemp_note_b,
             parent: Some(proj_a.clone()),
             slug: "idemp-b".to_owned(),
@@ -1129,7 +1250,7 @@ async fn run_domain_and_security_suite(
         "forged identical caller hash on distinct input must trigger IdempotencyKeyReused, got {forged_res:?}"
     );
 
-    batch::check(store, &ctx, &scope, &owner, gate.is_some()).await;
+    batch::check(store, ctx, scope, owner, postgres).await;
 
     // 5. `accept_batch`: intra-batch `Create(N) -> Edit(N)` + per-item savepoint isolation.
     let batch_note = sample_note_id(24);
@@ -1151,9 +1272,10 @@ async fn run_domain_and_security_suite(
             AcceptBatch {
                 items: vec![
                     next_mutation(
-                        &scope,
-                        &owner,
+                        scope,
+                        owner,
                         BatchItem::Create(CreateNote {
+                            folder_page: false,
                             note: batch_note.clone(),
                             parent: Some(proj_a.clone()),
                             slug: "batch-seq".to_owned(),
@@ -1163,8 +1285,8 @@ async fn run_domain_and_security_suite(
                     ),
                     // Bad middle item: edits non-existent note -> rolls back ONLY its savepoint!
                     next_mutation(
-                        &scope,
-                        &owner,
+                        scope,
+                        owner,
                         BatchItem::Edit(EditNote {
                             note: sample_note_id(98),
                             plan: batch_plan.clone(),
@@ -1172,8 +1294,8 @@ async fn run_domain_and_security_suite(
                     ),
                     // Subsequent item in SAME batch sees `batch_note` created by item 0!
                     next_mutation(
-                        &scope,
-                        &owner,
+                        scope,
+                        owner,
                         BatchItem::Edit(EditNote {
                             note: batch_note.clone(),
                             plan: batch_plan,
@@ -1234,9 +1356,11 @@ async fn run_domain_and_security_suite(
         .append_memory(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 AppendMemory {
+                    summary: None,
+                    mode: MemoryWriteMode::RequireExisting,
                     target: memory,
                     text: "Canonical store owns CAS references.".to_owned(),
                 },
@@ -1250,9 +1374,11 @@ async fn run_domain_and_security_suite(
         .append_memory(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 AppendMemory {
+                    summary: None,
+                    mode: MemoryWriteMode::RequireExisting,
                     target: ResolvedMemoryTarget {
                         target: MemoryTarget::Project {
                             folder: FolderRef {
@@ -1278,9 +1404,10 @@ async fn run_domain_and_security_suite(
         .link(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 Link {
+                    target_title: None,
                     source: note_1.clone(),
                     target: LinkTarget::Note(batch_note.clone()),
                     relation: "related".to_owned(),
@@ -1296,18 +1423,20 @@ async fn run_domain_and_security_suite(
             LinkBatch {
                 items: vec![
                     next_mutation(
-                        &scope,
-                        &owner,
+                        scope,
+                        owner,
                         Link {
+                            target_title: None,
                             source: note_1.clone(),
                             target: LinkTarget::Folder(proj_a.clone()),
                             relation: "belongs_to".to_owned(),
                         },
                     ),
                     next_mutation(
-                        &scope,
-                        &owner,
+                        scope,
+                        owner,
                         Link {
+                            target_title: None,
                             source: note_1.clone(),
                             target: LinkTarget::Note(sample_note_id(97)), // missing target
                             relation: "broken".to_owned(),
@@ -1343,8 +1472,8 @@ async fn run_domain_and_security_suite(
         .accept_external_observation(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 ExternalObservation {
                     note: batch_note.clone(),
                     observed_digest: ext_digest,
@@ -1365,8 +1494,8 @@ async fn run_domain_and_security_suite(
         .accept_external_observation(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 ExternalObservation {
                     note: batch_note.clone(),
                     observed_digest: ext_digest,
@@ -1389,8 +1518,8 @@ async fn run_domain_and_security_suite(
         .accept_external_observation(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 ExternalObservation {
                     note: batch_note.clone(),
                     observed_digest: notarium_syntax::content_digest(diverged_carrier),
@@ -1426,10 +1555,10 @@ async fn run_domain_and_security_suite(
         expected_schema_revision: None,
     };
     let schema_committed =
-        collab_schema::write_and_reconcile_schema(store, &ctx, &scope, &owner, schema_input).await;
+        collab_schema::write_and_reconcile_schema(store, ctx, scope, owner, schema_input).await;
     let resolved_eff = store
         .resolve_receipt_effects(
-            &scope,
+            scope,
             &ReceiptSet::new([schema_committed.receipt.clone()]).expect("receipt set"),
         )
         .await
@@ -1448,9 +1577,10 @@ async fn run_domain_and_security_suite(
         .create_note(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 CreateNote {
+                    folder_page: false,
                     note: typed_note.clone(),
                     parent: Some(proj_a.clone()),
                     slug: "typed-prio".to_owned(),
@@ -1479,21 +1609,66 @@ async fn run_domain_and_security_suite(
         )))
     );
 
-    // 7. `publish_ability_package` & `read_ability_resource` (Cap::AbilityWrite + exact revision pinning).
-    let ability_id = AbilityId::from_bytes([0x31; 16]);
-    let skill_entry_note = sample_note_id(28);
-    let skill_md_v1 = "---\nclass: skill\ntitle: Audit Skill\n---\n# Audit Skill\n\nVersion 1.\n";
-    let helper_v1 = "print('helper v1')\n";
+    schema_committed.value.schema_revision
+}
 
-    store
-        .create_note(
+async fn check_ability_notes_and_instance_space(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    proj_a: &FolderId,
+    viewer: &PrincipalId,
+    gate: Option<&PausedObjectRead>,
+    local: Option<&TempDataRoot>,
+    epoch: LeaseEpoch,
+) -> NoteId {
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
+
+    // 7. Plain `.abilities/*.md` `DocClass::Skill` notes + Cap::AbilityWrite + ControlCatalogPort ability queries.
+    let skill_entry_note = sample_note_id(28);
+    let skill_md_v1 = "---\nclass: skill\nkind: skill\nname: audit-skill\ndescription: Audit helper\n---\n# Audit Skill\n\nVersion 1.\n";
+
+    // Both independent attestations are required to create a DocClass::Skill note.
+    for (ability_write, human_management) in [(false, true), (true, false)] {
+        let denied = store
+            .create_note_at(
+                owner_ctx(scope, owner.clone(), ability_write, human_management),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNoteAt {
+                        folder_page: false,
+                        note: skill_entry_note.clone(),
+                        destination: NoteDestination::EnsureSuffix {
+                            base: Some(proj_a.clone()),
+                            suffix: ".abilities".to_owned(),
+                        },
+                        slug: "audit-skill".to_owned(),
+                        class: DocClass::Skill,
+                        carrier: skill_md_v1.to_owned(),
+                    },
+                ),
+            )
+            .await;
+        assert!(matches!(
+            denied,
+            Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+        ));
+    }
+
+    let created = store
+        .create_note_at(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
-                CreateNote {
+                scope,
+                owner,
+                CreateNoteAt {
+                    folder_page: false,
                     note: skill_entry_note.clone(),
-                    parent: Some(proj_a.clone()),
+                    destination: NoteDestination::EnsureSuffix {
+                        base: Some(proj_a.clone()),
+                        suffix: ".abilities".to_owned(),
+                    },
                     slug: "audit-skill".to_owned(),
                     class: DocClass::Skill,
                     carrier: skill_md_v1.to_owned(),
@@ -1501,87 +1676,44 @@ async fn run_domain_and_security_suite(
             ),
         )
         .await
-        .expect("create DocClass::Skill entrypoint note");
+        .expect("create DocClass::Skill note in .abilities/");
 
-    staging::verify_write_admission(
-        store,
-        &scope,
-        &owner,
-        &skill_entry_note,
-        &ability_id,
-        gate,
-        local,
-    )
-    .await;
+    staging::verify_write_admission(store, scope, owner, gate, local).await;
 
-    // Both independent attestations are required to publish an ability.
-    for (ability_write, human_management) in [(false, true), (true, false)] {
-        let denied_pub = store
-            .publish_ability_package(
-                owner_ctx(&scope, owner.clone(), ability_write, human_management),
-                next_mutation(
-                    &scope,
-                    &owner,
-                    PublishAbilityPackage {
-                        ability: ability_id.clone(),
-                        kind: AbilityKind::Skill,
-                        entrypoint: skill_entry_note.clone(),
-                        files: vec![],
-                        expected_package_revision: None,
-                    },
-                ),
-            )
-            .await;
-        assert!(matches!(
-            denied_pub,
-            Err(PortError::Domain(DomainError::AbilityWriteForbidden))
-        ));
-    }
-
-    // Path traversal in auxiliary file must be rejected!
-    let traversal_pub = store
-        .publish_ability_package(
-            ctx.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                PublishAbilityPackage {
-                    ability: ability_id.clone(),
-                    kind: AbilityKind::Skill,
-                    entrypoint: skill_entry_note.clone(),
-                    files: vec![AbilityFile {
-                        path: "../escape.py".to_owned(),
-                        content: helper_v1.to_owned(),
-                        digest: notarium_syntax::content_digest(helper_v1),
-                    }],
-                    expected_package_revision: None,
-                },
-            ),
-        )
-        .await;
-    assert!(traversal_pub.is_err(), "path traversal aux file must fail");
-
-    let pkg_v1 = store
-        .publish_ability_package(
-            ctx.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                PublishAbilityPackage {
-                    ability: ability_id.clone(),
-                    kind: AbilityKind::Skill,
-                    entrypoint: skill_entry_note.clone(),
-                    files: vec![AbilityFile {
-                        path: "scripts/helper.py".to_owned(),
-                        content: helper_v1.to_owned(),
-                        digest: notarium_syntax::content_digest(helper_v1),
-                    }],
-                    expected_package_revision: None,
-                },
-            ),
-        )
+    let account = |reader: &SpaceContext| {
+        notarium_core::ports::AccountContext::new(reader.auth().clone(), make_budget())
+    };
+    let listed = store
+        .list_space_abilities(ctx.clone(), Some(proj_a.clone()))
         .await
-        .expect("publish_ability_package v1");
+        .expect("list_space_abilities");
+    let expected_identity = AbilityIdentity::Note {
+        note: NoteRef {
+            space_id: scope.space_id.clone(),
+            note_id: skill_entry_note.clone(),
+        },
+    };
+    let expected_ref = AbilityRef {
+        identity: expected_identity.clone(),
+        scope: AbilityScope::Project(FolderRef {
+            space_id: scope.space_id.clone(),
+            folder_id: proj_a.clone(),
+        }),
+        revision: created.value.revision.clone(),
+    };
+    assert!(listed.iter().any(|item| {
+        item.reference == expected_ref
+            && item.kind == AbilityKind::Skill
+            && item.name == "audit-skill"
+            && item.healthy
+    }));
+
+    let summary = store
+        .ability_summary(account(ctx), expected_identity.clone())
+        .await
+        .expect("ability_summary");
+    assert_eq!(summary.name, "audit-skill");
+    assert!(summary.healthy);
 
     let project_b = sample_folder_id(95);
     store
@@ -1599,25 +1731,10 @@ async fn run_domain_and_security_suite(
         })
         .await
         .unwrap();
-    let relocate = |parent: &FolderId| {
-        store.move_note(
-            ctx.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                MoveNote {
-                    note: skill_entry_note.clone(),
-                    parent: Some(parent.clone()),
-                    slug: "audit-skill".into(),
-                },
-            ),
-        )
-    };
-    relocate(&project_b).await.unwrap();
 
     let project_reader = |project: &FolderId| {
         make_human_ctx(
-            &scope,
+            scope,
             viewer.clone(),
             SpaceGrant {
                 role: SpaceRole::Viewer,
@@ -1630,141 +1747,406 @@ async fn run_domain_and_security_suite(
         )
     };
     let b_reader = project_reader(&project_b);
-    let placed = |revision: &RevisionId| notarium_core::ports::AbilityRef {
-        id: ability_id.clone(),
-        revision: revision.clone(),
-        placement: notarium_core::ports::AbilityPlacement::OwnedProject(FolderRef {
-            space_id: scope.space_id.clone(),
-            folder_id: project_b.clone(),
-        }),
-    };
-    let account = |reader: &SpaceContext| {
-        notarium_core::ports::AccountContext::new(reader.auth().clone(), make_budget())
-    };
-    let historical_resource = ReadAbilityResource {
-        ability: ability_id.clone(),
-        package_revision: pkg_v1.value.revision.clone(),
-        resource: AbilityResourceName::Auxiliary("scripts/helper.py".into()),
-    };
-    let authorized = store
-        .read_ability_resource(ctx.clone(), historical_resource.clone())
-        .await
-        .unwrap();
-    assert_eq!(authorized.explicit_read(ctx.auth()).unwrap(), helper_v1);
-    for reader in [project_reader(&proj_a), b_reader.clone()] {
-        let descriptor = notarium_core::ports::ControlCatalogPort::ability(
-            store,
-            account(&reader),
-            placed(&pkg_v1.value.revision),
-        )
-        .await;
-        assert!(matches!(
-            descriptor,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ));
-        let denied = store
-            .read_ability_resource(reader.clone(), historical_resource.clone())
-            .await;
-        assert!(matches!(
-            denied,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ));
-        assert!(matches!(
-            authorized.explicit_read(reader.auth()),
-            Err(DomainError::ResourceNotFound)
-        ));
-    }
+    assert!(matches!(
+        store
+            .ability_summary(account(&b_reader), expected_identity.clone())
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    let a_reader = project_reader(proj_a);
+    assert_eq!(
+        store
+            .ability_summary(account(&a_reader), expected_identity.clone())
+            .await
+            .expect("project A reader sees project A ability")
+            .reference,
+        expected_ref
+    );
 
-    let pkg_v2 = store
-        .publish_ability_package(
+    let keeper_auth = ctx
+        .auth()
+        .for_keeper(
+            AgentRunId::from_bytes([0x41; 16]),
+            scope.space_id.clone(),
+            Some(proj_a.clone()),
+            BTreeSet::from([NoteRef {
+                space_id: scope.space_id.clone(),
+                note_id: skill_entry_note.clone(),
+            }]),
+        )
+        .expect("keeper auth");
+    let lease = store
+        .pin_schedule_abilities(
+            notarium_core::ports::AccountContext::new(keeper_auth, make_budget()),
+            vec![expected_ref.clone()],
+            BTreeSet::new(),
+        )
+        .await
+        .expect("pin_schedule_abilities");
+    assert_eq!(lease.abilities().len(), 1);
+    assert_eq!(lease.abilities()[0].reference, expected_ref);
+    drop(lease);
+
+    // Space-root approved ability pinned for a project-scoped Keeper:
+    // - When Space-wide approved pins are permitted (`!readonly_abilities_in_project_only()`),
+    //   `list_space_abilities` surfaces the pinned Space-root ability alongside project abilities
+    //   and `pin_schedule_abilities` checks `<root>/.abilities/` for shadowing.
+    // - When narrowed to project-only (`restrict_to_project`), `<root>/.abilities/` is neither
+    //   listed nor scanned for shadowing.
+    let space_root_skill = sample_note_id(0xD6);
+    let space_root_skill_created = store
+        .create_note_at(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
-                PublishAbilityPackage {
-                    ability: ability_id.clone(),
-                    kind: AbilityKind::Skill,
-                    entrypoint: skill_entry_note.clone(),
-                    files: vec![],
-                    expected_package_revision: Some(pkg_v1.value.revision.clone()),
+                scope,
+                owner,
+                CreateNoteAt {
+                    folder_page: false,
+                    note: space_root_skill.clone(),
+                    destination: NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".to_owned(),
+                    },
+                    slug: "space-wide-skill".to_owned(),
+                    class: DocClass::Skill,
+                    carrier: "---\nclass: skill\nkind: skill\nname: space-wide-skill\ndescription: Space wide approved skill\n---\n# Space Wide Skill\n".to_owned(),
                 },
             ),
         )
         .await
-        .expect("publish_ability_package v2 without helper.py");
-
-    notarium_core::ports::ControlCatalogPort::ability(
-        store,
-        account(&b_reader),
-        placed(&pkg_v2.value.revision),
+        .expect("create Space-root DocClass::Skill note in .abilities/");
+    let space_root_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: scope.space_id.clone(),
+                note_id: space_root_skill.clone(),
+            },
+        },
+        scope: AbilityScope::Space(scope.space_id.clone()),
+        revision: space_root_skill_created.value.revision.clone(),
+    };
+    let proj_role_note = sample_note_id(0xD7);
+    let proj_role_created = store
+        .create_note_at(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNoteAt {
+                    folder_page: false,
+                    note: proj_role_note.clone(),
+                    destination: NoteDestination::EnsureSuffix {
+                        base: Some(proj_a.clone()),
+                        suffix: ".abilities".to_owned(),
+                    },
+                    slug: "proj-shadow-role".to_owned(),
+                    class: DocClass::Skill,
+                    carrier: "---\nclass: skill\nkind: role\nname: proj-shadow-role\ndescription: Role with slug link\nskills:\n  - space-wide-skill\n---\n# Role\n".to_owned(),
+                },
+            ),
+        )
+        .await
+        .expect("create project-scoped Role note in .abilities/");
+    let proj_role_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: scope.space_id.clone(),
+                note_id: proj_role_note.clone(),
+            },
+        },
+        scope: AbilityScope::Project(FolderRef {
+            space_id: scope.space_id.clone(),
+            folder_id: proj_a.clone(),
+        }),
+        revision: proj_role_created.value.revision.clone(),
+    };
+    let space_pin_keeper_auth = ctx
+        .auth()
+        .for_keeper(
+            AgentRunId::from_bytes([0x42; 16]),
+            scope.space_id.clone(),
+            Some(proj_a.clone()),
+            BTreeSet::from([
+                NoteRef {
+                    space_id: scope.space_id.clone(),
+                    note_id: skill_entry_note.clone(),
+                },
+                NoteRef {
+                    space_id: scope.space_id.clone(),
+                    note_id: space_root_skill.clone(),
+                },
+                NoteRef {
+                    space_id: scope.space_id.clone(),
+                    note_id: proj_role_note.clone(),
+                },
+            ]),
+        )
+        .expect("space-pin keeper auth");
+    let space_pin_keeper_ctx =
+        SpaceContext::new(space_pin_keeper_auth.clone(), scope.clone(), make_budget())
+            .expect("space-pin keeper space ctx");
+    let keeper_listed = store
+        .list_space_abilities(space_pin_keeper_ctx, Some(proj_a.clone()))
+        .await
+        .expect("project-scoped keeper with space-wide pin must list approved space-root skill");
+    assert!(
+        keeper_listed
+            .iter()
+            .any(|item| item.reference == expected_ref)
+            && keeper_listed
+                .iter()
+                .any(|item| item.reference == space_root_ref),
+        "project-scoped keeper with space-wide pins must see both project and approved space-root abilities, got: {keeper_listed:?}"
+    );
+    match store
+        .pin_schedule_abilities_checked(
+            notarium_core::ports::AccountContext::new(space_pin_keeper_auth.clone(), make_budget()),
+            vec![proj_role_ref.clone()],
+            BTreeSet::new(),
+        )
+        .await
+        .expect("space-pin keeper pin_schedule_abilities_checked")
+    {
+        notarium_core::ports::ScheduleAbilityPin::Mismatched(mut lease) => {
+            lease.close().await.unwrap();
+        }
+        notarium_core::ports::ScheduleAbilityPin::Ready(mut lease) => {
+            lease.close().await.unwrap();
+            panic!(
+                "visible Space-root ability must shadow matching slug during pin_schedule_abilities_checked"
+            );
+        }
+        notarium_core::ports::ScheduleAbilityPin::ProjectUnavailable(mut lease) => {
+            lease.close().await.unwrap();
+            panic!("unexpected ProjectUnavailable");
+        }
+    }
+    let project_only_keeper_auth = space_pin_keeper_auth
+        .restrict_to_project(&FolderRef {
+            space_id: scope.space_id.clone(),
+            folder_id: proj_a.clone(),
+        })
+        .expect("restrict keeper to project");
+    let project_only_keeper_ctx = SpaceContext::new(
+        project_only_keeper_auth.clone(),
+        scope.clone(),
+        make_budget(),
     )
-    .await
-    .unwrap();
-    let current = store
-        .read_ability_resource(
-            b_reader.clone(),
-            ReadAbilityResource {
-                ability: ability_id.clone(),
-                package_revision: pkg_v2.value.revision.clone(),
-                resource: AbilityResourceName::Entrypoint,
-            },
-        )
+    .expect("project-only keeper space ctx");
+    let restricted_listed = store
+        .list_space_abilities(project_only_keeper_ctx, Some(proj_a.clone()))
         .await
-        .unwrap();
-    assert_eq!(current.explicit_read(b_reader.auth()).unwrap(), skill_md_v1);
-    relocate(&proj_a).await.unwrap();
-
-    // Exact package_revision read: v1 serves Entrypoint + `scripts/helper.py`, while v2 returns `ResourceNotFound` for `scripts/helper.py`!
-    let res_v1_entry = store
-        .read_ability_resource(
-            ctx.clone(),
-            ReadAbilityResource {
-                ability: ability_id.clone(),
-                package_revision: pkg_v1.value.revision.clone(),
-                resource: AbilityResourceName::Entrypoint,
-            },
-        )
-        .await
-        .expect("read v1 Entrypoint");
-    assert_eq!(
-        res_v1_entry.digest(),
-        notarium_syntax::content_digest(skill_md_v1)
+        .expect("project-only keeper list_space_abilities");
+    assert!(
+        restricted_listed
+            .iter()
+            .any(|item| item.reference == expected_ref)
+            && restricted_listed
+                .iter()
+                .all(|item| item.reference != space_root_ref),
+        "project-only keeper must exclude Space-root abilities, got: {restricted_listed:?}"
     );
-
-    let res_v1_aux = store
-        .read_ability_resource(
-            ctx.clone(),
-            ReadAbilityResource {
-                ability: ability_id.clone(),
-                package_revision: pkg_v1.value.revision.clone(),
-                resource: AbilityResourceName::Auxiliary("scripts/helper.py".to_owned()),
-            },
+    match store
+        .pin_schedule_abilities_checked(
+            notarium_core::ports::AccountContext::new(project_only_keeper_auth, make_budget()),
+            vec![proj_role_ref],
+            BTreeSet::new(),
         )
         .await
-        .expect("read v1 helper.py");
-    assert_eq!(
-        res_v1_aux.digest(),
-        notarium_syntax::content_digest(helper_v1)
-    );
+        .expect("project-only keeper pin_schedule_abilities_checked")
+    {
+        notarium_core::ports::ScheduleAbilityPin::Ready(mut lease) => {
+            lease.close().await.unwrap();
+        }
+        notarium_core::ports::ScheduleAbilityPin::Mismatched(mut lease) => {
+            lease.close().await.unwrap();
+            panic!("project-only keeper shadowing check must skip hidden Space-root .abilities");
+        }
+        notarium_core::ports::ScheduleAbilityPin::ProjectUnavailable(mut lease) => {
+            lease.close().await.unwrap();
+            panic!("unexpected ProjectUnavailable");
+        }
+    }
 
-    let res_v2_missing_aux = store
-        .read_ability_resource(
-            ctx.clone(),
-            ReadAbilityResource {
-                ability: ability_id.clone(),
-                package_revision: pkg_v2.value.revision,
-                resource: AbilityResourceName::Auxiliary("scripts/helper.py".to_owned()),
-            },
+    // Instance Space enforces DocClass::Skill-only writes and exposes Instance-scoped abilities.
+    let instance_space_id = sample_space_id(99);
+    let instance_scope = HistoryScope {
+        space_id: instance_space_id.clone(),
+        incarnation: sample_incarnation(99),
+    };
+    let instance_root = sample_folder_id(99);
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: instance_space_id.clone(),
+            incarnation: instance_scope.incarnation,
+            root_folder_id: instance_root,
+            slug: "instance".into(),
+            kind: SpaceKind::Instance,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .expect("create singleton Instance Space");
+    let inst_admin = SpaceContext::new(
+        EngineAuthContext::for_human(
+            VerifiedHuman::attest(
+                owner.clone(),
+                GrantId::from_bytes([99; 16]),
+                BTreeMap::from([(
+                    instance_space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Editor,
+                        read_classes: BTreeSet::from([DocClass::Skill]),
+                        write_classes: BTreeSet::from([DocClass::Skill]),
+                        project_root: None,
+                    },
+                )]),
+                true,
+            )
+            .with_human_management(true)
+            .with_instance_space(Some(instance_space_id.clone())),
+        ),
+        instance_scope.clone(),
+        make_budget(),
+    )
+    .expect("instance admin ctx");
+    let bad_user_doc = store
+        .create_note(
+            inst_admin.clone(),
+            next_mutation(
+                &instance_scope,
+                owner,
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(98),
+                    parent: None,
+                    slug: "not-allowed".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Not Allowed\n".into(),
+                },
+            ),
         )
         .await;
     assert!(matches!(
-        res_v2_missing_aux,
-        Err(PortError::Domain(DomainError::ResourceNotFound))
+        bad_user_doc,
+        Err(PortError::Domain(DomainError::SpaceReadOnly))
     ));
+    let inst_skill = sample_note_id(97);
+    let inst_created = store
+        .create_note_at(
+            inst_admin.clone(),
+            next_mutation(
+                &instance_scope,
+                owner,
+                CreateNoteAt {
+                    folder_page: false,
+                    note: inst_skill.clone(),
+                    destination: NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".to_owned(),
+                    },
+                    slug: "shared-rule".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nclass: skill\nkind: skill\nname: shared-rule\ndescription: Global rule\n---\n# Global Rule\n".into(),
+                },
+            ),
+        )
+        .await
+        .expect("create skill in Instance Space");
+    let inst_listed = store
+        .list_space_abilities(inst_admin.clone(), None)
+        .await
+        .expect("list Instance Space abilities");
+    assert!(inst_listed.iter().any(|item| {
+        item.reference.scope == AbilityScope::Instance
+            && item.reference.revision == inst_created.value.revision
+            && item.name == "shared-rule"
+            && item.healthy
+    }));
+
+    // Verify ProviderEgressCatalogPort accepts a DocClass::Skill note from Instance Space under project scope.
+    let doc = store
+        .get_note(
+            inst_admin.clone(),
+            GetNote {
+                note: inst_skill,
+                revision: None,
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            },
+        )
+        .await
+        .expect("read Instance skill note")
+        .document;
+    let combined_auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([98; 16]),
+            BTreeMap::from([
+                (
+                    scope.space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Owner,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root: None,
+                    },
+                ),
+                (
+                    instance_space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Viewer,
+                        read_classes: BTreeSet::from([DocClass::Skill]),
+                        write_classes: BTreeSet::new(),
+                        project_root: None,
+                    },
+                ),
+            ]),
+            false,
+        )
+        .with_instance_space(Some(instance_space_id)),
+    );
+    let current_project = FolderRef {
+        space_id: scope.space_id.clone(),
+        folder_id: project_b,
+    };
+    assert!(doc.in_project(&current_project));
+    let egress = store
+        .acquire_egress(
+            notarium_core::ports::AccountContext::new(combined_auth, make_budget()),
+            ProviderEgressRequest {
+                origins: vec![doc.origin()],
+                primary: scope.clone(),
+                project: Some(current_project.clone()),
+                project_folders: BTreeSet::new(),
+                extra_spaces: BTreeSet::new(),
+                approved_abilities: None,
+            },
+            Cancellation::default(),
+        )
+        .await
+        .expect("acquire egress for Instance skill note");
+    assert!(egress.current()[0].in_project(&current_project));
+    drop(egress);
+
+    skill_entry_note
+}
+
+async fn check_mutation_authority(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    viewer: &PrincipalId,
+    proj_a: &FolderId,
+    archive_root: &FolderId,
+    schema_revision: &RevisionId,
+) -> SpaceContext {
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
 
     // 8. Authorization fences: Viewer role, folder_write_lock, project_root scope, CrossSpaceTainted.
     let viewer_ctx = make_human_ctx(
-        &scope,
+        scope,
         viewer.clone(),
         SpaceGrant {
             role: SpaceRole::Viewer,
@@ -1779,9 +2161,10 @@ async fn run_domain_and_security_suite(
         .create_note(
             viewer_ctx.clone(),
             next_mutation(
-                &scope,
-                &viewer,
+                scope,
+                viewer,
                 CreateNote {
+                    folder_page: false,
                     note: sample_note_id(40),
                     parent: Some(proj_a.clone()),
                     slug: "viewer-denied".to_owned(),
@@ -1795,9 +2178,10 @@ async fn run_domain_and_security_suite(
 
     let replay_note = NoteId::from_bytes(*b"receipt-authz-v1");
     let create_again = next_mutation(
-        &scope,
-        &owner,
+        scope,
+        owner,
         CreateNote {
+            folder_page: false,
             note: replay_note.clone(),
             parent: Some(proj_a.clone()),
             slug: "receipt-authority".into(),
@@ -1810,12 +2194,13 @@ async fn run_domain_and_security_suite(
         .await
         .unwrap();
     let rename_again = next_mutation(
-        &scope,
-        &owner,
+        scope,
+        owner,
         RenameNote {
             note: replay_note.clone(),
             slug: "receipt-authority-updated".into(),
             title: Some("Updated".into()),
+            plan: None,
         },
     );
     let renamed = store
@@ -1839,7 +2224,7 @@ async fn run_domain_and_security_suite(
         renamed.receipt
     );
     let reduced = make_human_ctx(
-        &scope,
+        scope,
         owner.clone(),
         SpaceGrant {
             role: SpaceRole::Viewer,
@@ -1862,8 +2247,8 @@ async fn run_domain_and_security_suite(
     ));
 
     let stale_edit = next_mutation_rev(
-        &scope,
-        &owner,
+        scope,
+        owner,
         original.value.revision.clone(),
         EditNote {
             note: replay_note.clone(),
@@ -1884,11 +2269,11 @@ async fn run_domain_and_security_suite(
 
     conflict_authority::check(
         store,
-        &ctx,
+        ctx,
         &replay_note,
         &original.value.revision,
         &renamed.value.revision,
-        &proj_a,
+        proj_a,
         false,
     )
     .await;
@@ -1899,11 +2284,11 @@ async fn run_domain_and_security_suite(
         .expect("lock proj_a");
     conflict_authority::check(
         store,
-        &ctx,
+        ctx,
         &replay_note,
         &original.value.revision,
         &renamed.value.revision,
-        &proj_a,
+        proj_a,
         true,
     )
     .await;
@@ -1917,8 +2302,8 @@ async fn run_domain_and_security_suite(
             ctx.clone(),
             AcceptBatch {
                 items: vec![next_mutation_rev(
-                    &scope,
-                    &owner,
+                    scope,
+                    owner,
                     original.value.revision.clone(),
                     BatchItem::Edit(stale_edit.input),
                 )],
@@ -1936,15 +2321,15 @@ async fn run_domain_and_security_suite(
         Err(PortError::Domain(DomainError::SpaceReadOnly))
     ));
     let schema_relocation = next_mutation(
-        &scope,
-        &owner,
+        scope,
+        owner,
         UpdateSpaceSchema {
             schema_note: replay_note.clone(),
             parent: None,
             slug: "schema-relocation".into(),
             carrier: "# Schema relocation\n".into(),
             schema: BTreeMap::new(),
-            expected_schema_revision: Some(schema_committed.value.schema_revision.clone()),
+            expected_schema_revision: Some(schema_revision.clone()),
         },
     );
     assert!(matches!(
@@ -1957,9 +2342,10 @@ async fn run_domain_and_security_suite(
         .create_note(
             ctx.clone(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 CreateNote {
+                    folder_page: false,
                     note: sample_note_id(41),
                     parent: Some(proj_a.clone()),
                     slug: "locked-denied".to_owned(),
@@ -1983,7 +2369,7 @@ async fn run_domain_and_security_suite(
 
     // Project-pinned context cannot read or write outside `proj_a` (`archive_root`).
     let pinned_ctx = make_human_ctx(
-        &scope,
+        scope,
         owner.clone(),
         SpaceGrant {
             role: SpaceRole::Editor,
@@ -2006,9 +2392,10 @@ async fn run_domain_and_security_suite(
         .create_note(
             pinned_ctx,
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 CreateNote {
+                    folder_page: false,
                     note: sample_note_id(42),
                     parent: Some(archive_root.clone()),
                     slug: "outside-proj".to_owned(),
@@ -2033,12 +2420,12 @@ async fn run_domain_and_security_suite(
             ctx.auth().spaces().clone(),
         )
         .unwrap();
-    let moved = store
+    let _moved = store
         .move_note(
             SpaceContext::new(move_auth, scope.clone(), make_budget()).unwrap(),
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 MoveNote {
                     note: replay_note,
                     parent: Some(archive_root.clone()),
@@ -2048,21 +2435,7 @@ async fn run_domain_and_security_suite(
         )
         .await
         .unwrap();
-    let revision = store
-        .inspect_agent_run_revision_for_test(&scope.space_id, &mover)
-        .await
-        .unwrap()
-        .unwrap();
-    let rollback = next_mutation(
-        &scope,
-        &owner,
-        notarium_core::ports::RollbackAgentRun {
-            run: mover,
-            expected_run_revision: revision,
-            expected_entities: vec![moved.value],
-            associated_board_expectations: Vec::new(),
-        },
-    );
+    let rollback = next_mutation(scope, owner, mover);
     store
         .set_folder_write_lock(ctx.clone(), archive_root.clone(), true)
         .await
@@ -2070,7 +2443,7 @@ async fn run_domain_and_security_suite(
     let before = store.read_space(&scope.space_id).await.unwrap().last_seq;
     assert!(matches!(
         store
-            .rollback_agent_run(ctx.clone(), rollback.clone())
+            .rollback_agent_run_by_id(ctx.clone(), rollback.clone())
             .await,
         Err(PortError::Domain(DomainError::SpaceReadOnly))
     ));
@@ -2084,7 +2457,7 @@ async fn run_domain_and_security_suite(
         .unwrap();
     assert_eq!(
         store
-            .rollback_agent_run(ctx.clone(), rollback)
+            .rollback_agent_run_by_id(ctx.clone(), rollback)
             .await
             .unwrap()
             .value
@@ -2111,9 +2484,10 @@ async fn run_domain_and_security_suite(
         .create_note(
             tainted_ctx,
             next_mutation(
-                &scope,
-                &owner,
+                scope,
+                owner,
                 CreateNote {
+                    folder_page: false,
                     note: sample_note_id(43),
                     parent: Some(proj_a.clone()),
                     slug: "tainted-write".to_owned(),
@@ -2127,6 +2501,43 @@ async fn run_domain_and_security_suite(
         tainted_write,
         Err(PortError::Domain(DomainError::CrossSpaceTainted))
     ));
+
+    viewer_ctx
+}
+
+async fn run_domain_and_security_suite(
+    store: &CanonicalStore,
+    gate: Option<&PausedObjectRead>,
+    local: Option<&TempDataRoot>,
+) {
+    let owner = sample_principal_id(10);
+    let viewer = sample_principal_id(11);
+    let (scope, _root_folder) = seed_default_space(
+        store,
+        sample_space_id(1),
+        sample_incarnation(1),
+        owner.clone(),
+    )
+    .await;
+    let epoch = LeaseEpoch::new(1).expect("epoch 1");
+    let ctx = owner_ctx(&scope, owner.clone(), true, true);
+
+    let (proj_a, archive_root, note_1) = check_folder_and_note_history(store, &ctx, epoch).await;
+    let schema_revision =
+        check_batch_and_document_mutations(store, &ctx, &proj_a, &note_1, gate.is_some()).await;
+
+    let skill_entry_note =
+        check_ability_notes_and_instance_space(store, &ctx, &proj_a, &viewer, gate, local, epoch)
+            .await;
+    let viewer_ctx = check_mutation_authority(
+        store,
+        &ctx,
+        &viewer,
+        &proj_a,
+        &archive_root,
+        &schema_revision,
+    )
+    .await;
 
     // `recent_activity` / `read_changes` filters unauthorized classes for `viewer_ctx` (only `UserDoc` granted).
     let latest_space = store.read_space(&scope.space_id).await.expect("read_space");
@@ -2202,9 +2613,8 @@ async fn run_domain_and_security_suite(
         enum Reader {
             Note,
             Seed,
-            Ability,
         }
-        for operation in [Reader::Note, Reader::Seed, Reader::Ability] {
+        for operation in [Reader::Note, Reader::Seed] {
             gate.armed.store(true, Ordering::SeqCst);
             let read = async {
                 match operation {
@@ -2226,19 +2636,6 @@ async fn run_domain_and_security_suite(
                                 scope: scope.clone(),
                                 cutoff: None,
                                 limit: PageLimit::new(200).unwrap(),
-                            },
-                        )
-                        .await
-                        .map(|_| ()),
-                    Reader::Ability => store
-                        .read_ability_resource(
-                            restricted.clone(),
-                            ReadAbilityResource {
-                                ability: ability_id.clone(),
-                                package_revision: pkg_v1.value.revision.clone(),
-                                resource: AbilityResourceName::Auxiliary(
-                                    "scripts/helper.py".into(),
-                                ),
                             },
                         )
                         .await
@@ -2314,6 +2711,7 @@ async fn run_domain_and_security_suite(
                     &scope,
                     &owner,
                     CreateNote {
+                        folder_page: false,
                         note: doomed.clone(),
                         parent: Some(isolated.clone()),
                         slug: "purge-target".into(),
@@ -2369,6 +2767,15 @@ async fn run_domain_and_security_suite(
         assert_validation_err(&result, ValidationReason::CursorStale);
     }
     folder_authority::check(store, &scope, &owner).await;
+    Box::pin(folder_pages::check(
+        store,
+        &scope,
+        &owner,
+        &schema_revision,
+        local.is_none(),
+    ))
+    .await;
+    Box::pin(memory_writes::check(store, &scope, &owner, proj_a)).await;
 }
 
 #[tokio::test]
@@ -2378,7 +2785,7 @@ async fn l5_domain_crud_batches_packages_and_security_parity() {
         let root = TempDataRoot::new("l5-domain-sqlite");
         let cfg = CanonicalConfig::local_default(sample_installation_id(1), root.data_root());
         let (store, runtime) = CanonicalRuntime::open(cfg).await.expect("open sqlite");
-        run_domain_and_security_suite(&store, None, Some(&root)).await;
+        Box::pin(run_domain_and_security_suite(&store, None, Some(&root))).await;
         runtime.shutdown().await.expect("shutdown sqlite");
     }
 
@@ -2396,7 +2803,7 @@ async fn l5_domain_crud_batches_packages_and_security_parity() {
         let (store, runtime) = CanonicalRuntime::open_with_s3_transport(cfg, Some(gate.clone()))
             .await
             .expect("open pg+s3");
-        run_domain_and_security_suite(&store, Some(&gate), None).await;
+        Box::pin(run_domain_and_security_suite(&store, Some(&gate), None)).await;
         runtime.shutdown().await.expect("shutdown pg+s3");
         fixtures.drop_pg_schema(&schema).await;
     }
@@ -2432,6 +2839,7 @@ async fn run_purge_and_mint_suite(
                 &scope,
                 &owner,
                 CreateNote {
+                    folder_page: false,
                     note: note_keep.clone(),
                     parent: None,
                     slug: "shared-keep".to_owned(),
@@ -2451,6 +2859,7 @@ async fn run_purge_and_mint_suite(
                 &scope,
                 &owner,
                 CreateNote {
+                    folder_page: false,
                     note: note_purge.clone(),
                     parent: None,
                     slug: "to-be-purged".to_owned(),
@@ -2791,6 +3200,7 @@ async fn run_purge_and_mint_suite(
                 &scope,
                 &owner,
                 CreateNote {
+                    folder_page: false,
                     note: old_plain.clone(),
                     parent: None,
                     slug: "sensitive-doc".to_owned(),
@@ -2883,11 +3293,808 @@ async fn run_purge_and_mint_suite(
 
     // Idempotent retry of `mint_and_purge` replays sanitized outcome without duplicate successor!
     let minted_replay = store
-        .mint_and_purge(ctx.clone(), mint_mut)
+        .mint_and_purge(ctx.clone(), mint_mut.clone())
         .await
         .expect("idempotent replay of mint_and_purge");
     assert_eq!(minted.value, minted_replay.value);
+    assert!(!minted.replayed);
+    assert!(minted_replay.replayed);
     assert_eq!(minted.receipt, minted_replay.receipt);
+
+    // Calling `mint_and_purge` with a read-only viewer context must fail uniformly with
+    // `SpaceReadOnly` across live, already-purged, and nonexistent notes (no purge-existence
+    // oracle), while a writable caller on an Active Space hitting an already-purged note
+    // receives `ResourceNotFound` before placement write checks.
+    let viewer_ctx = make_human_ctx(
+        &scope,
+        owner.clone(),
+        SpaceGrant {
+            role: SpaceRole::Viewer,
+            read_classes: [DocClass::UserDoc, DocClass::EncryptedNote].into(),
+            write_classes: std::collections::BTreeSet::new(),
+            project_root: None,
+        },
+        false,
+        false,
+    );
+    for (probe_label, probe_note) in [
+        ("live", successor.clone()),
+        ("purged", old_plain.clone()),
+        ("missing", sample_note_id(77)),
+    ] {
+        let viewer_probe = store
+            .mint_and_purge(
+                viewer_ctx.clone(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    MintAndPurge {
+                        old_note: probe_note,
+                        expected_revision: minted.value.new_note.revision.clone(),
+                        new_note: sample_note_id(78),
+                        new_slug: None,
+                        encrypted_carrier: valid_encrypted_carrier("Probe"),
+                    },
+                ),
+            )
+            .await;
+        assert!(
+            matches!(
+                viewer_probe,
+                Err(PortError::Domain(DomainError::SpaceReadOnly))
+            ),
+            "viewer mint_and_purge on {probe_label} note must return uniform SpaceReadOnly, got {viewer_probe:?}"
+        );
+    }
+    let writable_pinned_ctx = make_human_ctx(
+        &scope,
+        owner.clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: [DocClass::UserDoc, DocClass::EncryptedNote].into(),
+            write_classes: [DocClass::UserDoc, DocClass::EncryptedNote].into(),
+            project_root: Some(sample_folder_id(79)),
+        },
+        false,
+        false,
+    );
+    let purged_probe = store
+        .mint_and_purge(
+            writable_pinned_ctx,
+            next_mutation(
+                &scope,
+                &owner,
+                MintAndPurge {
+                    old_note: old_plain.clone(),
+                    expected_revision: minted.value.new_note.revision.clone(),
+                    new_note: sample_note_id(78),
+                    new_slug: None,
+                    encrypted_carrier: valid_encrypted_carrier("Probe"),
+                },
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            purged_probe,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "writable caller mint_and_purge on already-purged note must return ResourceNotFound before placement auth, got {purged_probe:?}"
+    );
+
+    // Hard-purging the minted successor must invalidate idempotent replay of `mint_mut`
+    // (never disclose a purged successor's NoteRevision via receipt replay).
+    store
+        .delete_note(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                DeleteNote {
+                    note: successor.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .expect("hard-purge minted successor");
+    let replay_after_successor_purge = store.mint_and_purge(ctx.clone(), mint_mut).await;
+    assert!(
+        matches!(
+            replay_after_successor_purge,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "replaying mint_and_purge after hard-purging new_note must return ResourceNotFound, got {replay_after_successor_purge:?}"
+    );
+    let residual_purge_metadata = store
+        .execute_diagnostic_read_sql_for_test(
+            None,
+            "SELECT COUNT(*) FROM pending_purges WHERE phase = 'completed' AND (new_note_rev_id IS NOT NULL OR length(sanitized_response_msgpack) > 0)",
+        )
+        .await
+        .expect("check scrubbed pending_purges rows");
+    assert_eq!(
+        residual_purge_metadata, 0,
+        "completed pending_purges rows must scrub new_note_rev_id and sanitized_response_msgpack"
+    );
+
+    // Post-purge receipt replay invalidation for Create, Edit, Move, Rename, and Link,
+    // while DeleteNote(Purge) remains idempotently replayable.
+    let replay_folder = sample_folder_id(77);
+    store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: replay_folder.clone(),
+            parent: None,
+            slug: "replay-purge-folder".into(),
+            display_name: "Replay Purge Folder".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .expect("create replay_folder");
+    let replay_note = sample_note_id(77);
+    let replay_link_target = sample_note_id(78);
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    folder_page: false,
+                    note: replay_link_target.clone(),
+                    parent: None,
+                    slug: "replay-link-target".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Target\n".into(),
+                },
+            ),
+        )
+        .await
+        .expect("create replay link target");
+    let replay_carrier = "# Replay Purge\nBody.\n";
+    let create_replay_mut = next_mutation(
+        &scope,
+        &owner,
+        CreateNote {
+            folder_page: false,
+            note: replay_note.clone(),
+            parent: None,
+            slug: "replay-purge-note".into(),
+            class: DocClass::UserDoc,
+            carrier: replay_carrier.into(),
+        },
+    );
+    let created_r = store
+        .create_note(ctx.clone(), create_replay_mut.clone())
+        .await
+        .expect("create replay_note");
+    let edit_replay_plan = extract::finalize_document(
+        replay_carrier,
+        DocClass::UserDoc,
+        &replay_note,
+        &[FieldEdit::Set {
+            key: "status".to_owned(),
+            value: YamlValue::String("edited".to_owned()),
+        }],
+    )
+    .expect("edit replay plan");
+    let edit_replay_mut = next_mutation_rev(
+        &scope,
+        &owner,
+        created_r.value.revision.clone(),
+        EditNote {
+            note: replay_note.clone(),
+            plan: edit_replay_plan,
+        },
+    );
+    let edited_r = store
+        .edit_note(ctx.clone(), edit_replay_mut.clone())
+        .await
+        .expect("edit replay_note");
+    let move_replay_mut = next_mutation_rev(
+        &scope,
+        &owner,
+        edited_r.value.revision.clone(),
+        MoveNote {
+            note: replay_note.clone(),
+            parent: Some(replay_folder.clone()),
+            slug: "replay-purge-note".into(),
+        },
+    );
+    let moved_r = store
+        .move_note(ctx.clone(), move_replay_mut.clone())
+        .await
+        .expect("move replay_note");
+    let rename_replay_mut = next_mutation_rev(
+        &scope,
+        &owner,
+        moved_r.value.revision.clone(),
+        RenameNote {
+            note: replay_note.clone(),
+            slug: "replay-purge-renamed".into(),
+            title: Some("Replay Purge Renamed".into()),
+            plan: None,
+        },
+    );
+    let _renamed_r = store
+        .rename_note(ctx.clone(), rename_replay_mut.clone())
+        .await
+        .expect("rename replay_note");
+    let link_replay_mut = next_mutation(
+        &scope,
+        &owner,
+        Link {
+            source: replay_note.clone(),
+            target: LinkTarget::Note(replay_link_target),
+            relation: "references".into(),
+            target_title: None,
+        },
+    );
+    let linked_r = store
+        .link(ctx.clone(), link_replay_mut.clone())
+        .await
+        .expect("link replay_note");
+    let linked_doc = store
+        .get_note(
+            ctx.clone(),
+            GetNote {
+                note: replay_note.clone(),
+                revision: None,
+                causal: notarium_core::receipt::CausalBasis::Exact(
+                    notarium_core::receipt::ReceiptSet::new([linked_r.receipt.clone()]).unwrap(),
+                ),
+            },
+        )
+        .await
+        .expect("read replay_note after link");
+    let purge_replay_mut = next_mutation_rev(
+        &scope,
+        &owner,
+        linked_doc.document.revision().clone(),
+        DeleteNote {
+            note: replay_note.clone(),
+            disposition: DeleteDisposition::Purge,
+        },
+    );
+    let purged_r = store
+        .delete_note(ctx.clone(), purge_replay_mut.clone())
+        .await
+        .expect("purge replay_note");
+    let purge_replay_ok = store
+        .delete_note(ctx.clone(), purge_replay_mut)
+        .await
+        .expect("purge replay must remain idempotent");
+    assert!(!purged_r.replayed);
+    assert!(purge_replay_ok.replayed);
+    assert_eq!(purge_replay_ok.receipt, purged_r.receipt);
+    assert!(matches!(
+        store.create_note(ctx.clone(), create_replay_mut).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        store.edit_note(ctx.clone(), edit_replay_mut).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        store.move_note(ctx.clone(), move_replay_mut).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        store.rename_note(ctx.clone(), rename_replay_mut).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        store.link(ctx.clone(), link_replay_mut).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+
+    // Reusing an existing non-purge command's idempotency key (`create_note`) for
+    // `delete_note(Purge)` must return `IdempotencyKeyReused` and leave the target note intact.
+    let intact_note = sample_note_id(82);
+    let intact_create_mut = next_mutation(
+        &scope,
+        &owner,
+        CreateNote {
+            folder_page: false,
+            note: intact_note.clone(),
+            parent: None,
+            slug: "purge-key-collision-guard".into(),
+            class: DocClass::UserDoc,
+            carrier: "# Must Stay Intact\nBody preserved.\n".into(),
+        },
+    );
+    let intact_created = store
+        .create_note(ctx.clone(), intact_create_mut.clone())
+        .await
+        .expect("create intact_note");
+    let colliding_purge_mut = Mutation {
+        identity: CommandIdentity {
+            scope: scope.clone(),
+            actor: owner.clone(),
+            key: intact_create_mut.identity.key.clone(),
+            hash: ContentDigest::from_bytes([0xD9; 32]),
+        },
+        preconditions: Preconditions {
+            revision: Some(intact_created.value.revision),
+            ..Preconditions::default()
+        },
+        input: DeleteNote {
+            note: intact_note.clone(),
+            disposition: DeleteDisposition::Purge,
+        },
+    };
+    let collision_err = store.delete_note(ctx.clone(), colliding_purge_mut).await;
+    assert!(
+        matches!(
+            collision_err,
+            Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+        ),
+        "delete_note(Purge) reusing a create_note idempotency key must fail with IdempotencyKeyReused, got {collision_err:?}"
+    );
+    let still_alive = store
+        .get_note(
+            ctx.clone(),
+            GetNote {
+                note: intact_note,
+                revision: None,
+                causal: notarium_core::receipt::CausalBasis::Exact(
+                    notarium_core::receipt::ReceiptSet::new([intact_created.receipt]).unwrap(),
+                ),
+            },
+        )
+        .await
+        .expect("target note must remain intact after colliding purge rejection");
+    assert!(
+        still_alive
+            .document
+            .explicit_read(ctx.auth())
+            .unwrap()
+            .contains("Body preserved.")
+    );
+
+    // Dual-DB parity on `provenance.modified_at` after `rollback_agent_run`:
+    // Head, pinned revision and single metadata reads must all agree on T1.
+    let rb_note = sample_note_id(79);
+    let rb_carrier = "# Rollback TS\nInitial.\n";
+    let rb_created = store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    folder_page: false,
+                    note: rb_note.clone(),
+                    parent: None,
+                    slug: "rollback-ts-parity".into(),
+                    class: DocClass::UserDoc,
+                    carrier: rb_carrier.into(),
+                },
+            ),
+        )
+        .await
+        .expect("create rb_note");
+    let t1_doc = store
+        .get_note(
+            ctx.clone(),
+            GetNote {
+                note: rb_note.clone(),
+                revision: None,
+                causal: notarium_core::receipt::CausalBasis::Exact(
+                    notarium_core::receipt::ReceiptSet::new([rb_created.receipt.clone()]).unwrap(),
+                ),
+            },
+        )
+        .await
+        .expect("read rb_note at T1");
+    let t1_modified = t1_doc.provenance.unwrap().modified_at;
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let rb_run = sample_run_id(79);
+    let rb_agent_ctx = SpaceContext::new(
+        ctx.auth()
+            .for_agent_run(
+                rb_run.clone(),
+                scope.space_id.clone(),
+                ChatAudience::Personal,
+                ctx.auth().spaces().clone(),
+            )
+            .unwrap(),
+        scope.clone(),
+        make_budget(),
+    )
+    .unwrap();
+    let rb_edit_plan = extract::finalize_document(
+        rb_carrier,
+        DocClass::UserDoc,
+        &rb_note,
+        &[FieldEdit::Set {
+            key: "tag".to_owned(),
+            value: YamlValue::String("agent".to_owned()),
+        }],
+    )
+    .expect("rb edit plan");
+    let rb_edited = store
+        .edit_note(
+            rb_agent_ctx,
+            next_mutation_rev(
+                &scope,
+                &owner,
+                rb_created.value.revision,
+                EditNote {
+                    note: rb_note.clone(),
+                    plan: rb_edit_plan,
+                },
+            ),
+        )
+        .await
+        .expect("agent edit rb_note");
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let rb_done = store
+        .rollback_agent_run_by_id(ctx.clone(), next_mutation(&scope, &owner, rb_run))
+        .await
+        .expect("rollback agent edit");
+    assert_eq!(rb_done.value.restored.len(), 1);
+    let causal_rb = notarium_core::receipt::CausalBasis::Exact(
+        notarium_core::receipt::ReceiptSet::new([rb_done.receipt.clone()]).unwrap(),
+    );
+    let head_doc = store
+        .get_note(
+            ctx.clone(),
+            GetNote {
+                note: rb_note.clone(),
+                revision: None,
+                causal: causal_rb.clone(),
+            },
+        )
+        .await
+        .expect("get_note(None) after rollback");
+    let pinned_doc = store
+        .get_note(
+            ctx.clone(),
+            GetNote {
+                note: rb_note.clone(),
+                revision: Some(head_doc.document.revision().clone()),
+                causal: causal_rb.clone(),
+            },
+        )
+        .await
+        .expect("get_note(Some(head)) after rollback");
+    let meta_one = store
+        .get_note_metadata(
+            ctx.clone(),
+            GetNote {
+                note: rb_note.clone(),
+                revision: None,
+                causal: causal_rb.clone(),
+            },
+        )
+        .await
+        .expect("get_note_metadata after rollback");
+    let pinned = GetNote {
+        note: rb_note.clone(),
+        revision: Some(head_doc.document.revision().clone()),
+        causal: causal_rb,
+    };
+    let edited = GetNote {
+        revision: Some(rb_edited.value.revision.clone()),
+        ..pinned.clone()
+    };
+    let edited_one = store
+        .get_note_metadata(ctx.clone(), edited.clone())
+        .await
+        .expect("metadata for the agent revision before rollback");
+    // A receipt needs only classified facts, even for repeated historical revisions.
+    let meta_batch: Vec<Option<notarium_core::classes::ClassifiedMetadata>> = store
+        .get_note_metadata_batch(
+            ctx.clone(),
+            vec![
+                edited.clone(),
+                GetNote {
+                    revision: None,
+                    ..pinned.clone()
+                },
+                GetNote {
+                    note: sample_note_id(80),
+                    ..pinned.clone()
+                },
+                pinned,
+                edited,
+            ],
+        )
+        .await
+        .expect("get_note_metadata_batch after rollback");
+    assert_ne!(head_doc.document.revision(), &rb_edited.value.revision);
+    assert_eq!(head_doc.provenance.unwrap().modified_at, t1_modified);
+    assert_eq!(pinned_doc.provenance.unwrap().modified_at, t1_modified);
+    let provenance = meta_one.provenance.as_ref().unwrap();
+    assert_eq!(provenance.modified_at, t1_modified);
+    assert_eq!(meta_batch.len(), 5);
+    assert!(meta_batch[2].is_none());
+    assert_eq!(edited_one.metadata.revision(), &rb_edited.value.revision);
+    for (index, expected) in [
+        (0, &edited_one.metadata),
+        (1, &meta_one.metadata),
+        (3, &meta_one.metadata),
+        (4, &edited_one.metadata),
+    ] {
+        let actual = meta_batch[index].as_ref().unwrap();
+        assert_eq!(actual.origin(), expected.origin());
+        assert_eq!(actual.lifecycle(), expected.lifecycle());
+        assert_eq!(actual.current_lifecycle(), expected.current_lifecycle());
+        assert_eq!(actual.current_class(), expected.current_class());
+        assert_eq!(actual.current_project(), expected.current_project());
+    }
+    let ChangeReadResult::Log(rb_log) = store
+        .recent_activity(
+            ctx.clone(),
+            ChangeRead::Log {
+                after: ChangeCursor {
+                    scope: scope.clone(),
+                    after: rb_edited.receipt.seq(),
+                },
+                through: rb_done.receipt.seq(),
+                limit: PageLimit::new(20).unwrap(),
+            },
+        )
+        .await
+        .expect("recent_activity Log after rollback")
+    else {
+        panic!("expected ChangeReadResult::Log");
+    };
+    let rb_log_change = rb_log
+        .changes
+        .iter()
+        .find(|ch| ch.entity == notarium_core::ports::EntityId::Note(rb_note.clone()))
+        .expect("rollback restore change present in ChangeRead::Log");
+    assert_eq!(
+        rb_log_change
+            .provenance
+            .as_ref()
+            .expect("rollback change provenance")
+            .modified_at,
+        t1_modified,
+        "ChangeRead::Log provenance.modified_at must match logical_updated_at after rollback"
+    );
+    let ChangeReadResult::Seed(rb_seed) = store
+        .read_changes(
+            ctx.clone(),
+            ChangeRead::Seed {
+                scope: scope.clone(),
+                cutoff: Some(rb_done.receipt.seq()),
+                limit: PageLimit::new(200).unwrap(),
+            },
+        )
+        .await
+        .expect("read_changes Seed after rollback")
+    else {
+        panic!("expected ChangeReadResult::Seed");
+    };
+    let rb_seed_entry = rb_seed
+        .notes
+        .iter()
+        .find(|n| n.document.reference().note_id == rb_note)
+        .expect("rollback note present in ChangeRead::Seed");
+    assert_eq!(
+        rb_seed_entry
+            .provenance
+            .as_ref()
+            .expect("seed provenance")
+            .modified_at,
+        t1_modified,
+        "ChangeRead::Seed provenance.modified_at must match logical_updated_at after rollback"
+    );
+
+    // `update_space_schema` relocating/renaming an existing schema note onto an active sibling
+    // must return `DomainError::PathConflict` (never an unhandled unique-constraint Internal error).
+    let schema_note_id = sample_note_id(80);
+    let sibling_note_id = sample_note_id(81);
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    folder_page: false,
+                    note: sibling_note_id,
+                    parent: Some(replay_folder.clone()),
+                    slug: "occupied-schema-slug".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Occupied\n".into(),
+                },
+            ),
+        )
+        .await
+        .expect("create occupied sibling");
+    let schema_init = store
+        .update_space_schema(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                UpdateSpaceSchema {
+                    schema_note: schema_note_id.clone(),
+                    parent: None,
+                    slug: "space-schema-initial".into(),
+                    carrier: "---\ntitle: Schema\n---\n# Schema\n".into(),
+                    schema: BTreeMap::new(),
+                    expected_schema_revision: None,
+                },
+            ),
+        )
+        .await
+        .expect("create initial schema note");
+    let schema_conflict = store
+        .update_space_schema(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                UpdateSpaceSchema {
+                    schema_note: schema_note_id.clone(),
+                    parent: Some(replay_folder),
+                    slug: "occupied-schema-slug".into(),
+                    carrier: "---\ntitle: Schema\n---\n# Schema\n".into(),
+                    schema: BTreeMap::new(),
+                    expected_schema_revision: Some(schema_init.value.schema_revision.clone()),
+                },
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            schema_conflict,
+            Err(PortError::Domain(DomainError::PathConflict { .. }))
+        ),
+        "update_space_schema existing-note sibling collision must return PathConflict, got {schema_conflict:?}"
+    );
+
+    // 1. `existing_prefix_tx` must authorize `base` visibility: a project-pinned caller
+    //    calling `ensure_folder_path(base: None, path: "<proj>/sub")` must fail closed with
+    //    `ResourceNotFound`, whereas `base: Some(proj)` succeeds and replays cleanly.
+    let epoch = store
+        .read_space(&scope.space_id)
+        .await
+        .expect("read active epoch")
+        .active_epoch;
+    let pinned_proj_folder = sample_folder_id(83);
+    store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: epoch,
+            folder_id: pinned_proj_folder.clone(),
+            parent: None,
+            slug: "pinned-prefix-proj".into(),
+            display_name: "Pinned Prefix Proj".into(),
+            is_project: true,
+            project_slug: Some("pinned-prefix-proj".into()),
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .expect("create pinned_proj_folder");
+    let pinned_auth = ctx
+        .auth()
+        .restrict_to_project(&notarium_core::model::FolderRef {
+            space_id: scope.space_id.clone(),
+            folder_id: pinned_proj_folder.clone(),
+        })
+        .expect("restrict_to_project");
+    let pinned_ctx = SpaceContext::new(pinned_auth, scope.clone(), make_budget()).unwrap();
+    let root_base_ensure = store
+        .ensure_folder_path(
+            pinned_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                notarium_core::ports::EnsureFolderPath {
+                    base: None,
+                    path: "pinned-prefix-proj/sub-via-root".into(),
+                },
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            root_base_ensure,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "project-pinned ensure_folder_path(base: None) must fail closed on unreadable root, got {root_base_ensure:?}"
+    );
+    let pinned_base_mut = next_mutation(
+        &scope,
+        &owner,
+        notarium_core::ports::EnsureFolderPath {
+            base: Some(pinned_proj_folder),
+            path: "sub-via-proj".into(),
+        },
+    );
+    let pinned_ensured = store
+        .ensure_folder_path(pinned_ctx.clone(), pinned_base_mut.clone())
+        .await
+        .expect("project-pinned ensure_folder_path(base: Some(proj)) must succeed");
+    assert!(pinned_ensured.created);
+    let pinned_ensured_replay = store
+        .ensure_folder_path(pinned_ctx, pinned_base_mut)
+        .await
+        .expect("project-pinned ensure_folder_path(base: Some(proj)) must replay cleanly");
+    assert_eq!(pinned_ensured_replay.folder, pinned_ensured.folder);
+
+    // 2. `update_space_schema` must check `try_replay_completed_receipt` before active-folder
+    //    placement preflight so retries after trashing the folder replay cleanly (and mismatched
+    //    payloads return `IdempotencyKeyReused`, never `ResourceNotFound`).
+    let trash_schema_folder = sample_folder_id(84);
+    let (_, trash_schema_folder_rev, _) = store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: epoch,
+            folder_id: trash_schema_folder.clone(),
+            parent: None,
+            slug: "trashable-schema-folder".into(),
+            display_name: "Trashable Schema Folder".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .expect("create trash_schema_folder");
+    let schema_replay_mut = next_mutation(
+        &scope,
+        &owner,
+        UpdateSpaceSchema {
+            schema_note: schema_note_id.clone(),
+            parent: Some(trash_schema_folder.clone()),
+            slug: "space-schema-in-trashable".into(),
+            carrier: "---\ntitle: Schema Moved\n---\n# Schema Moved\n".into(),
+            schema: BTreeMap::new(),
+            expected_schema_revision: Some(schema_init.value.schema_revision),
+        },
+    );
+    let schema_moved = store
+        .update_space_schema(ctx.clone(), schema_replay_mut.clone())
+        .await
+        .expect("move schema note into trash_schema_folder");
+    store
+        .set_folder_lifecycle(
+            &scope,
+            epoch,
+            &trash_schema_folder,
+            &trash_schema_folder_rev,
+            notarium_core::model::Lifecycle::Trashed,
+            &owner,
+            None,
+        )
+        .await
+        .expect("trash trash_schema_folder");
+    let schema_replayed = store
+        .update_space_schema(ctx.clone(), schema_replay_mut.clone())
+        .await
+        .expect("update_space_schema replay after folder trash must succeed");
+    assert!(!schema_moved.replayed);
+    assert!(schema_replayed.replayed);
+    assert_eq!(schema_replayed.receipt, schema_moved.receipt);
+    assert_eq!(
+        schema_replayed.value.schema_revision,
+        schema_moved.value.schema_revision
+    );
+    let mut schema_key_reuse = schema_replay_mut;
+    schema_key_reuse.input.slug = "different-schema-slug".into();
+    let schema_reuse_err = store
+        .update_space_schema(ctx.clone(), schema_key_reuse)
+        .await;
+    assert!(
+        matches!(
+            schema_reuse_err,
+            Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+        ),
+        "update_space_schema reusing key with different payload after folder trash must return IdempotencyKeyReused, got {schema_reuse_err:?}"
+    );
 
     // Execute Step-1 SQL erasure of `note_crash` and simulate process crash right before Step-2/3 CAS retirement!
     let note_crash = sample_note_id(75);
@@ -2901,6 +4108,7 @@ async fn run_purge_and_mint_suite(
                 &scope,
                 &owner,
                 CreateNote {
+                    folder_page: false,
                     note: note_crash.clone(),
                     parent: None,
                     slug: "crash-purge".to_owned(),

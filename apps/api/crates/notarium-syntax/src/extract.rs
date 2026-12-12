@@ -7,12 +7,13 @@ use crate::{
     unicode::lookup_key,
 };
 use notarium_core::{
-    DomainResult,
-    classes::DocClass,
+    DomainError, DomainResult,
+    classes::{DocClass, authorize_field_key},
     document::*,
-    error::Diagnostic,
+    error::{Diagnostic, ValidationReason},
     ids::*,
     patch::{CarrierEditOrigin, CarrierPatchPlan},
+    ports::LinkTarget,
     span::ByteSpan,
     value::YamlValue,
 };
@@ -232,4 +233,242 @@ fn links_and_tags(
             .map(|(key, source_spans)| TagKey { key, source_spans })
             .collect(),
     ))
+}
+
+/// Canonical leaf lookup key for a wikilink target: takes the final path
+/// component, normalizes via `lookup_key`, strips trailing `.md`, and rejects
+/// empty or dot-traversal names (`""`, `"."`, `".."`).
+pub fn normalize_wikilink_leaf(raw: &str) -> Option<String> {
+    let leaf = lookup_key(raw.rsplit('/').next().unwrap_or_default());
+    let leaf = leaf.strip_suffix(".md").unwrap_or(&leaf);
+    (!matches!(leaf, "" | "." | "..")).then(|| leaf.to_owned())
+}
+
+fn verify_link_line_round_trip(
+    line: &str,
+    expected_target: &str,
+    expected_label: Option<&str>,
+) -> DomainResult<()> {
+    let span = ByteSpan::new(0, line.len())?;
+    let parsed = markdown::analyze(line, span)?;
+    let (links, tags) = links_and_tags(line, &parsed.text_ranges)?;
+    if !parsed.headings.is_empty()
+        || !parsed.fences.is_empty()
+        || parsed.blocks.len() != 1
+        || !tags.is_empty()
+        || links.len() != 1
+        || links[0].raw != expected_target
+        || links[0].label.as_deref() != expected_label
+    {
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
+    }
+    Ok(())
+}
+
+/// Check a block of `format_link_line` output in its final carrier. A
+/// reference definition elsewhere can turn a target into a Markdown link.
+pub fn verify_generated_link_block(source: &str, block: ByteSpan) -> DomainResult<()> {
+    let lines = block.slice(source)?;
+    let parsed = markdown::analyze(source, crate::carrier::Carrier::scan(source)?.body)?;
+    let (links, _) = links_and_tags(source, &parsed.text_ranges)?;
+    // The formatter forbids brackets inside relations, targets and labels.
+    let expected = lines.match_indices("[[").map(|(i, _)| block.start() + i);
+    let visible = links
+        .iter()
+        .map(|link| link.span.start())
+        .filter(|&start| (block.start()..block.end()).contains(&start));
+    if !visible.eq(expected) {
+        return Err(DomainError::validation(ValidationReason::InvalidQuery));
+    }
+    Ok(())
+}
+
+/// Validates a typed link relation key before serializing `- <relation>: [[...]]`.
+pub fn validate_link_relation(raw: &str) -> DomainResult<&str> {
+    let rel = raw.trim();
+    if rel.is_empty()
+        || rel.chars().any(char::is_control)
+        || rel.contains([':', '[', ']', '|', '\\', '`', '#'])
+    {
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
+    }
+    authorize_field_key(rel)?;
+    verify_link_line_round_trip(&format!("- {rel}: [[n]]\n"), "n", None)?;
+    Ok(rel)
+}
+
+/// Validates a wikilink display label (`[[target|label]]`).
+pub fn validate_link_label(raw: &str) -> DomainResult<&str> {
+    let label = raw.trim();
+    if label.is_empty()
+        || label.chars().any(char::is_control)
+        || label.contains(['[', ']', '|', '\\', '`'])
+    {
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
+    }
+    verify_link_line_round_trip(&format!("- r: [[n|{label}]]\n"), "n", Some(label))?;
+    Ok(label)
+}
+
+/// Maximum number of authored frontmatter `aliases` entries indexed per note
+/// for wikilink resolution. Shared between `notarium-projections` and
+/// `notarium-agents` as the single source of truth.
+pub const MAX_AUTHORED_ALIASES_PER_NOTE: usize = 64;
+
+/// Extracts normalized wikilink candidate keys from parsed YAML frontmatter
+/// (`slug` and up to `MAX_AUTHORED_ALIASES_PER_NOTE` string `aliases`),
+/// filtering empty and dot-only keys (`""`, `"."`, `".."`).
+pub fn authored_frontmatter_link_keys(
+    fields: &std::collections::BTreeMap<String, notarium_core::value::YamlValue>,
+) -> (Option<String>, Vec<String>) {
+    let normalize = |raw: &str| {
+        let key = crate::unicode::lookup_key(raw);
+        (!matches!(key.as_str(), "" | "." | "..")).then_some(key)
+    };
+    let slug = fields.get("slug").and_then(|value| match value {
+        notarium_core::value::YamlValue::String(slug) => normalize(slug),
+        _ => None,
+    });
+    let mut aliases = Vec::new();
+    if let Some(notarium_core::value::YamlValue::Sequence(items)) = fields.get("aliases") {
+        let mut checked = 0usize;
+        for item in items {
+            if let notarium_core::value::YamlValue::String(alias) = item {
+                if checked >= MAX_AUTHORED_ALIASES_PER_NOTE {
+                    break;
+                }
+                if let Some(key) = normalize(alias) {
+                    aliases.push(key);
+                }
+                checked += 1;
+            }
+        }
+    }
+    (slug, aliases)
+}
+
+/// Validates an authored wikilink name (`LinkTarget::AuthoredName`).
+///
+/// Rejects stable `NoteId` / `FolderId` tokens and path/fragment navigation
+/// characters (`/`, `#`, `.`, `..`, `\`, control chars) so authored links can
+/// never forge a `WikiTargetKind::StableNoteId` edge or traverse folders.
+pub fn validate_authored_link_name(raw: &str) -> DomainResult<&str> {
+    let name = validate_link_label(raw)?;
+    if name.contains(['/', '#'])
+        || matches!(name, "." | "..")
+        || normalize_wikilink_leaf(name).is_none()
+        || NoteId::parse(name).is_ok()
+        || FolderId::parse(name).is_ok()
+    {
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
+    }
+    verify_link_line_round_trip(&format!("- r: [[{name}]]\n"), name, None)?;
+    Ok(name)
+}
+
+/// Single source of truth for validating and formatting a typed wikilink line
+/// shared by `notarium-canonical` and `notarium-agents`.
+pub fn format_link_line(
+    relation: &str,
+    target: &LinkTarget,
+    label: Option<&str>,
+) -> DomainResult<String> {
+    let rel = validate_link_relation(relation)?;
+    let (target_token, accepts_label) = match target {
+        LinkTarget::Note(note) => (note.as_str(), true),
+        LinkTarget::Folder(folder) => (folder.as_str(), false),
+        LinkTarget::AuthoredName(name) => (validate_authored_link_name(name)?, false),
+    };
+    let (line, expected_label) = match label {
+        None => (format!("- {rel}: [[{target_token}]]\n"), None),
+        Some(raw_label) if accepts_label => {
+            let clean = validate_link_label(raw_label)?;
+            (
+                format!("- {rel}: [[{target_token}|{clean}]]\n"),
+                Some(clean),
+            )
+        }
+        Some(_) => {
+            return Err(DomainError::validation(
+                ValidationReason::InvalidPathComponent,
+            ));
+        }
+    };
+    verify_link_line_round_trip(&line, target_token, expected_label)?;
+    Ok(line)
+}
+
+#[cfg(test)]
+mod round_trip_tests {
+    use super::*;
+
+    #[test]
+    fn generated_links_must_survive_reference_definitions_in_the_body() {
+        let note = NoteId::from_bytes([7; 16]);
+        let target = LinkTarget::Note(note.clone());
+        for label in [None, Some("Roadmap")] {
+            let line = format_link_line("related", &target, label).unwrap();
+            let token = label.map_or_else(|| note.to_string(), |s| format!("{note}|{s}"));
+            for eol in ["\n", "\r\n", "\r"] {
+                let prefix = format!("# Source{eol}{eol}");
+                let line = crate::lines::convert_lf(&line, eol);
+                let block = ByteSpan::new(prefix.len(), prefix.len() + line.len()).unwrap();
+                let carrier = format!("{prefix}{line}{eol}[{token}]: /docs{eol}");
+                assert!(verify_generated_link_block(&carrier, block).is_err());
+                let carrier = format!("{prefix}{line}{eol}```{eol}[{token}]: /docs{eol}");
+                verify_generated_link_block(&carrier, block).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn format_link_line_rejects_markdown_syntax_breakers_and_preserves_valid_links() {
+        let note = NoteId::from_bytes([7; 16]);
+        for bad_rel in ["~~~", "```", "a`b", "<!--", "<script>", "rel:sub"] {
+            assert!(
+                validate_link_relation(bad_rel).is_err(),
+                "relation {bad_rel:?} must fail round-trip/syntax validation"
+            );
+            assert!(
+                format_link_line(bad_rel, &LinkTarget::Note(note.clone()), None).is_err(),
+                "format_link_line must reject relation {bad_rel:?}"
+            );
+        }
+        // Combined relation + label Markdown emphasis/strikethrough spanning `[[...]]`
+        // must be caught by full-line round-trip verification.
+        assert!(
+            format_link_line("*rel", &LinkTarget::Note(note.clone()), Some("lbl*")).is_err(),
+            "combined *rel + lbl* emphasis across wikilink must be rejected"
+        );
+        assert!(
+            format_link_line("~~rel", &LinkTarget::Note(note.clone()), Some("lbl~~")).is_err(),
+            "combined ~~rel + lbl~~ strikethrough across wikilink must be rejected"
+        );
+        for bad_label in ["foo`bar", "a]b", "x|y", "a*b*c", "a~~b~~c"] {
+            assert!(
+                validate_link_label(bad_label).is_err(),
+                "label {bad_label:?} must fail round-trip/syntax validation"
+            );
+        }
+        assert!(
+            validate_authored_link_name("code`title").is_err(),
+            "authored link name with backtick must fail round-trip validation"
+        );
+        for bad_leaf in [".md", "..md", "...md", ".MD"] {
+            assert!(
+                validate_authored_link_name(bad_leaf).is_err(),
+                "authored link name {bad_leaf:?} must fail normalize_wikilink_leaf validation"
+            );
+        }
+        let ok = format_link_line("links-to", &LinkTarget::Note(note), Some("Design Doc")).unwrap();
+        assert!(ok.starts_with("- links-to: [[") && ok.ends_with("|Design Doc]]\n"));
+    }
 }

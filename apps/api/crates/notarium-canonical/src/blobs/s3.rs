@@ -22,7 +22,10 @@ use crate::{
         decode_zstd_verified, ensure_no_backup_holds_tx, lock_and_check_space_tx,
         mark_retirement_target_completed_tx, persist_s3_target_version_ids_tx,
     },
-    codec::{internal_not_committed, new_prefixed_hex_id, unavailable_retryable},
+    codec::{
+        cancelled_not_committed, deadline_not_committed, internal_not_committed,
+        new_prefixed_hex_id, unavailable_retryable,
+    },
     config::{S3AddressingStyle, S3BucketMode, S3BucketModePolicy, S3Config, S3Credentials},
 };
 
@@ -314,6 +317,11 @@ pub struct S3ObjectVersionEntry {
 }
 
 #[derive(Debug)]
+pub(crate) enum S3BlobReadOutcome {
+    Bytes(Vec<u8>),
+    MissingOrRetired { code: &'static str, detail: String },
+}
+
 pub struct S3BlobStore {
     config: S3Config,
     normalized_prefix: String,
@@ -594,36 +602,72 @@ impl S3BlobStore {
         }
 
         // Full cryptographic verification: compressed length + bounded Zstd + raw length + BLAKE3.
-        decode_zstd_verified(
-            &resp.body,
-            Some(part.compressed.len() as u64),
-            part.raw_size,
-            part.part_blake3,
-        )?;
+        let version_id = resp.version_id();
+        const ASYNC_DECODE_THRESHOLD_BYTES: u64 = 64 * 1024;
+        if part.raw_size > ASYNC_DECODE_THRESHOLD_BYTES {
+            let body = resp.body;
+            let expected_compressed = Some(part.compressed.len() as u64);
+            let expected_raw = part.raw_size;
+            let expected_digest = part.part_blake3;
+            tokio::task::spawn_blocking(move || {
+                decode_zstd_verified(&body, expected_compressed, expected_raw, expected_digest)
+            })
+            .await
+            .map_err(|err| internal_not_committed("s3_reconcile_decode_join", err.to_string()))??;
+        } else {
+            decode_zstd_verified(
+                &resp.body,
+                Some(part.compressed.len() as u64),
+                part.raw_size,
+                part.part_blake3,
+            )?;
+        }
 
-        Ok(resp.version_id())
+        Ok(version_id)
     }
 
-    /// Reads all ordered `S3ManifestPart`s, verifies each chunk + total raw length + total `BLAKE3`.
-    pub async fn read_verified_chunked(
+    /// Reads all ordered `S3ManifestPart`s, returning `MissingOrRetired` on 404 or
+    /// terminal marker so the caller can distinguish concurrent retirement from corruption.
+    pub(crate) async fn read_verified_chunked_or_missing(
         &self,
         expected_total_digest: ContentDigest,
         expected_total_raw_size: u64,
         parts: &[S3ManifestPart],
-    ) -> Result<Vec<u8>, PortError> {
+    ) -> Result<S3BlobReadOutcome, PortError> {
+        self.read_verified_chunked_or_missing_with_budget(
+            expected_total_digest,
+            expected_total_raw_size,
+            parts,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn read_verified_chunked_or_missing_with_budget(
+        &self,
+        expected_total_digest: ContentDigest,
+        expected_total_raw_size: u64,
+        parts: &[S3ManifestPart],
+        budget: Option<&notarium_core::ports::CallBudget>,
+    ) -> Result<S3BlobReadOutcome, PortError> {
+        let deadline = budget
+            .map(|b| crate::runtime::deadline_after(tokio::time::Instant::now(), b.remaining));
         if parts.is_empty() {
             return Err(internal_not_committed(
                 "corrupt_s3_empty_manifest",
                 "S3ChunkedV1 manifest must contain at least 1 part",
             ));
         }
-
-        let total_cap = usize::try_from(expected_total_raw_size).map_err(|_| {
-            internal_not_committed("corrupt_s3_total_raw_size", "raw_size exceeds usize")
-        })?;
-        let mut assembled = Vec::with_capacity(total_cap.min(256 * 1024));
-        let mut total_hasher = blake3::Hasher::new();
-
+        if expected_total_raw_size > crate::blobs::MAX_BLOB_DECODE_BYTES {
+            return Err(internal_not_committed(
+                "blob_decode_limit_exceeded",
+                format!(
+                    "expected total raw size {expected_total_raw_size} exceeds decode cap {}",
+                    crate::blobs::MAX_BLOB_DECODE_BYTES
+                ),
+            ));
+        }
+        let mut manifest_raw_sum = 0u64;
         for (expected_idx, part) in parts.iter().enumerate() {
             if part.part_index as usize != expected_idx {
                 return Err(internal_not_committed(
@@ -634,24 +678,49 @@ impl S3BlobStore {
                     ),
                 ));
             }
+            manifest_raw_sum = manifest_raw_sum.checked_add(part.raw_size).ok_or_else(|| {
+                internal_not_committed(
+                    "corrupt_s3_manifest_raw_size",
+                    "manifest part raw_size sum overflowed u64",
+                )
+            })?;
+        }
+        if manifest_raw_sum != expected_total_raw_size {
+            return Err(internal_not_committed(
+                "corrupt_s3_manifest_raw_size",
+                format!(
+                    "manifest part raw_size sum {manifest_raw_sum} != catalog raw_size {expected_total_raw_size}"
+                ),
+            ));
+        }
+
+        let total_cap = usize::try_from(expected_total_raw_size).map_err(|_| {
+            internal_not_committed("corrupt_s3_total_raw_size", "raw_size exceeds usize")
+        })?;
+        let mut assembled = Vec::with_capacity(total_cap.min(256 * 1024));
+        let mut total_hasher = blake3::Hasher::new();
+
+        for part in parts {
             self.ensure_valid_cas_key(&part.physical_key)?;
 
-            let resp = self
-                .transport
-                .send(S3RawRequest {
+            let resp = crate::blobs::run_blob_io_with_deadline(
+                budget,
+                deadline,
+                self.transport.send(S3RawRequest {
                     method: Method::GET,
                     key: Some(part.physical_key.clone()),
                     query: Vec::new(),
                     headers: Vec::new(),
                     body: Bytes::new(),
-                })
-                .await?;
+                }),
+            )
+            .await?;
 
             if resp.status == 404 {
-                return Err(internal_not_committed(
-                    "corrupt_s3_missing_object",
-                    format!("referenced S3 part missing at '{}'", part.physical_key),
-                ));
+                return Ok(S3BlobReadOutcome::MissingOrRetired {
+                    code: "corrupt_s3_missing_object",
+                    detail: format!("referenced S3 part missing at '{}'", part.physical_key),
+                });
             }
             if resp.status != 200 {
                 return Err(unavailable_retryable(
@@ -661,21 +730,57 @@ impl S3BlobStore {
                 ));
             }
             if TerminalMarkerMeta::is_terminal_marker(&resp.body) {
-                return Err(internal_not_committed(
-                    "corrupt_s3_retired_marker_on_active_read",
-                    format!(
+                return Ok(S3BlobReadOutcome::MissingOrRetired {
+                    code: "corrupt_s3_retired_marker_on_active_read",
+                    detail: format!(
                         "active S3 manifest key '{}' contains terminal retirement marker",
                         part.physical_key
                     ),
-                ));
+                });
             }
 
-            let chunk = decode_zstd_verified(
-                &resp.body,
-                Some(part.compressed_size),
-                part.raw_size,
-                part.part_blake3,
-            )?;
+            const ASYNC_DECODE_THRESHOLD_BYTES: u64 = 64 * 1024;
+            let chunk = if part.raw_size > ASYNC_DECODE_THRESHOLD_BYTES {
+                let body = resp.body;
+                let expected_compressed = Some(part.compressed_size);
+                let expected_raw = part.raw_size;
+                let expected_digest = part.part_blake3;
+                let decode_fut = async move {
+                    tokio::task::spawn_blocking(move || {
+                        decode_zstd_verified(
+                            &body,
+                            expected_compressed,
+                            expected_raw,
+                            expected_digest,
+                        )
+                    })
+                    .await
+                    .map_err(|err| internal_not_committed("s3_decode_join", err.to_string()))?
+                };
+                crate::blobs::run_blob_io_with_deadline(budget, deadline, decode_fut).await?
+            } else {
+                if let Some(b) = budget {
+                    let dl = deadline.expect("deadline present with budget");
+                    if b.cancellation.is_cancelled() {
+                        return Err(cancelled_not_committed(
+                            "s3_blob_decode_cancelled",
+                            "S3 blob decode cancelled",
+                        ));
+                    }
+                    if tokio::time::Instant::now() >= dl {
+                        return Err(deadline_not_committed(
+                            "s3_blob_decode_deadline",
+                            "S3 blob decode exceeded caller deadline",
+                        ));
+                    }
+                }
+                decode_zstd_verified(
+                    &resp.body,
+                    Some(part.compressed_size),
+                    part.raw_size,
+                    part.part_blake3,
+                )?
+            };
             total_hasher.update(&chunk);
             assembled.extend_from_slice(&chunk);
         }
@@ -702,7 +807,25 @@ impl S3BlobStore {
             ));
         }
 
-        Ok(assembled)
+        Ok(S3BlobReadOutcome::Bytes(assembled))
+    }
+
+    /// Reads all ordered `S3ManifestPart`s, verifies each chunk + total raw length + total `BLAKE3`.
+    pub async fn read_verified_chunked(
+        &self,
+        expected_total_digest: ContentDigest,
+        expected_total_raw_size: u64,
+        parts: &[S3ManifestPart],
+    ) -> Result<Vec<u8>, PortError> {
+        match self
+            .read_verified_chunked_or_missing(expected_total_digest, expected_total_raw_size, parts)
+            .await?
+        {
+            S3BlobReadOutcome::Bytes(bytes) => Ok(bytes),
+            S3BlobReadOutcome::MissingOrRetired { code, detail } => {
+                Err(internal_not_committed(code, detail))
+            }
+        }
     }
 
     /// Executes durable retirement & fencing on a single registered `S3ChunkedV1` part key.
@@ -771,7 +894,7 @@ impl S3BlobStore {
                 let pub_done = target.publication_id.clone();
                 let part_idx = target.part_index;
                 store
-                    .with_write_tx(|tx| {
+                    .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                         Box::pin(async move {
                             lock_and_check_space_tx(tx, &scope_done, active_epoch).await?;
                             mark_retirement_target_completed_tx(
@@ -849,7 +972,7 @@ impl S3BlobStore {
                     let part_idx = target.part_index;
                     let vids_save = data_vids.clone();
                     store
-                        .with_write_tx(|tx| {
+                        .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                             Box::pin(async move {
                                 lock_and_check_space_tx(tx, &scope_save, active_epoch).await?;
                                 persist_s3_target_version_ids_tx(
@@ -920,7 +1043,7 @@ impl S3BlobStore {
                 let pub_done = target.publication_id.clone();
                 let part_idx = target.part_index;
                 store
-                    .with_write_tx(|tx| {
+                    .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                         Box::pin(async move {
                             lock_and_check_space_tx(tx, &scope_done, active_epoch).await?;
                             mark_retirement_target_completed_tx(
@@ -1102,6 +1225,8 @@ impl S3BlobStore {
 
 /// Helper to create a bucket and optionally set its versioning status (`Enabled` or `Suspended`)
 /// against a test fixture or disposable live acceptance bucket.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
 pub async fn admin_ensure_bucket(
     config: &S3Config,
     versioning_xml_status: Option<&str>,
@@ -1131,6 +1256,8 @@ pub async fn admin_ensure_bucket(
     Ok(())
 }
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
 pub async fn admin_set_bucket_versioning(config: &S3Config, status: &str) -> Result<(), PortError> {
     let transport = ReqwestS3Transport::new(config)?;
     let xml = format!(
@@ -1755,5 +1882,94 @@ mod tests {
         assert_eq!(parsed.entries[0].version_id, "v2");
         assert!(!parsed.entries[1].is_latest);
         assert_eq!(parsed.entries[1].version_id, "v1");
+    }
+
+    #[tokio::test]
+    async fn chunked_read_rejects_manifest_raw_size_mismatch_before_any_get() {
+        #[derive(Debug)]
+        struct PanicOnSendTransport;
+
+        impl S3Transport for PanicOnSendTransport {
+            fn send<'a>(
+                &'a self,
+                _req: S3RawRequest,
+            ) -> BoxFuture<'a, Result<S3RawResponse, PortError>> {
+                panic!("manifest raw_size validation must fail before any S3 GET");
+            }
+        }
+
+        let store = S3BlobStore {
+            config: S3Config {
+                endpoint: "http://127.0.0.1:9000".into(),
+                region: "us-east-1".into(),
+                bucket: "unit-test".into(),
+                application_prefix: String::new(),
+                addressing: S3AddressingStyle::PathStyle,
+                credentials: S3Credentials {
+                    access_key_id: "k".into(),
+                    secret_access_key: "s".into(),
+                    session_token: None,
+                },
+                custom_ca_pem: None,
+                unix_socket: None,
+                bucket_mode_policy: S3BucketModePolicy::DetectFromBucket,
+                request_timeout: Duration::from_secs(5),
+            },
+            normalized_prefix: String::new(),
+            bucket_mode: S3BucketMode::Enabled,
+            transport: Arc::new(PanicOnSendTransport),
+        };
+        let mismatched = vec![
+            S3ManifestPart {
+                part_index: 0,
+                raw_size: 4 * 1024 * 1024,
+                compressed_size: 128,
+                part_blake3: ContentDigest::from_bytes([1; 32]),
+                physical_key: "spaces/sp_1/cas-v1/pub_1/0".into(),
+            },
+            S3ManifestPart {
+                part_index: 1,
+                raw_size: 4 * 1024 * 1024,
+                compressed_size: 128,
+                part_blake3: ContentDigest::from_bytes([2; 32]),
+                physical_key: "spaces/sp_1/cas-v1/pub_1/1".into(),
+            },
+        ];
+        let err = store
+            .read_verified_chunked(ContentDigest::from_bytes([3; 32]), 1024, &mismatched)
+            .await
+            .expect_err("sum(part.raw_size) != catalog raw_size must fail before GET");
+        assert!(
+            matches!(
+                err,
+                PortError::Internal(ref failure)
+                    if failure.effect() == notarium_core::error::CommitEffect::NotCommitted
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        let over_cap = vec![S3ManifestPart {
+            part_index: 0,
+            raw_size: crate::blobs::MAX_BLOB_DECODE_BYTES + 1,
+            compressed_size: 128,
+            part_blake3: ContentDigest::from_bytes([4; 32]),
+            physical_key: "spaces/sp_1/cas-v1/pub_1/0".into(),
+        }];
+        let cap_err = store
+            .read_verified_chunked(
+                ContentDigest::from_bytes([5; 32]),
+                crate::blobs::MAX_BLOB_DECODE_BYTES + 1,
+                &over_cap,
+            )
+            .await
+            .expect_err("expected_total_raw_size > MAX_BLOB_DECODE_BYTES must fail before GET");
+        assert!(
+            matches!(
+                cap_err,
+                PortError::Internal(ref failure)
+                    if failure.effect() == notarium_core::error::CommitEffect::NotCommitted
+            ),
+            "unexpected error: {cap_err:?}"
+        );
     }
 }

@@ -47,10 +47,15 @@ pub enum ProjectionAliasCursor {
 type NoteRow = (String, String, String, i64, String);
 type FolderRow = (String, String, i64, String);
 
-macro_rules! note_alias_query {
+macro_rules! note_alias_columns {
     () => {
-        "SELECT a.old_parent_folder_id, a.old_slug_fold, a.old_title_norm, a.created_seq, a.target_note_id
-         FROM note_aliases a
+        "a.old_parent_folder_id, a.old_slug_fold, a.old_title_norm, a.created_seq, a.target_note_id"
+    };
+}
+
+macro_rules! note_alias_from {
+    () => {
+        "FROM note_aliases a
          WHERE a.space_id = $1 AND a.created_seq <= $2 AND NOT EXISTS (
              SELECT 1 FROM revision_purge_fences p
              WHERE p.space_id = a.space_id AND p.note_id = a.target_note_id
@@ -97,11 +102,6 @@ async fn note_page(
     after: Option<&ProjectionNoteAlias>,
     limit: PageLimit,
 ) -> Result<ProjectionPage<ProjectionAlias, ProjectionAliasCursor>, PortError> {
-    const QUERY: &str = concat!(
-        note_alias_query!(),
-        " (a.old_parent_folder_id, a.old_slug_fold, a.created_seq, a.target_note_id) > ($3, $4, $5, $6)
-          ORDER BY a.old_parent_folder_id, a.old_slug_fold, a.created_seq, a.target_note_id LIMIT $7"
-    );
     let after = after.map_or(("", "", 0, ""), |key| {
         (
             key.old_parent_folder_id.as_str(),
@@ -110,21 +110,25 @@ async fn note_page(
             key.target_note_id.as_str(),
         )
     });
-    let mut batch = read_rows!(
+    let (batch, more) = read_sized_page!(
         tx,
-        fetch_all,
         "projection_note_aliases",
         NoteRow,
-        QUERY,
+        "a.old_title_norm",
+        note_alias_columns!(),
+        concat!(
+            note_alias_from!(),
+            " (a.old_parent_folder_id, a.old_slug_fold, a.created_seq, a.target_note_id) > ($3, $4, $5, $6)
+              ORDER BY a.old_parent_folder_id, a.old_slug_fold, a.created_seq, a.target_note_id LIMIT $7"
+        ),
+        limit,
         scope.space_id.as_str(),
         cutoff.get() as i64,
         after.0,
         after.1,
         after.2,
         after.3,
-        i64::from(limit.get()) + 1,
-    )?;
-    let more = truncate_page(&mut batch, limit);
+    );
     let rows = batch
         .into_iter()
         .map(note_row)
@@ -196,7 +200,10 @@ pub(super) async fn aliases_in_range(
     end: SpaceSeq,
 ) -> Result<Vec<ProjectionAlias>, PortError> {
     const NOTES: &str = concat!(
-        note_alias_query!(),
+        "SELECT ",
+        note_alias_columns!(),
+        " ",
+        note_alias_from!(),
         " a.created_seq > $3 ORDER BY a.created_seq"
     );
     const FOLDERS: &str =

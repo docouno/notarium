@@ -10,7 +10,3 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-notarium-core = { workspace = true }
-notarium-syntax = { workspace = true }
-notarium-canonical = { workspace = true }
-notarium-control = { workspace = true }

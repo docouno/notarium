@@ -6,7 +6,7 @@ use crate::vector::SearchBudget;
 use croaring::Bitmap;
 use notarium_core::{
     DomainError,
-    ids::{NoteId, PrincipalId},
+    ids::{ChatThreadId, NoteId, PrincipalId},
     model::DenseNodeId,
     ports::StructuralSnapshot,
 };
@@ -30,13 +30,23 @@ thread_local! {
     pub(super) static SCORED_NOTE_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ChatVisibility<'a> {
+    SpaceGroupOnly,
+    SpaceGroupAndOwner(&'a PrincipalId),
+    KeeperLog {
+        owner: &'a PrincipalId,
+        thread: &'a ChatThreadId,
+    },
+}
+
 pub struct LexicalFilter<'a> {
     pub snapshot: &'a dyn StructuralSnapshot,
     pub folders: Option<Arc<Bitmap>>,
     pub notes: Option<&'a Bitmap>,
     pub(super) classes: u64,
     pub include_chats: bool,
-    pub(super) chat_viewer: Option<&'a PrincipalId>,
+    pub(super) chat_visibility: ChatVisibility<'a>,
     pub(super) excluded: Option<&'a BTreeSet<NoteId>>,
     pub(super) budget: Option<SearchBudget<'a>>,
 }
@@ -78,13 +88,23 @@ impl LexicalFilter<'_> {
     }
 }
 
+enum SegmentChatMode {
+    SpaceGroupOnly,
+    SpaceGroupAndOwner(Option<u64>),
+    KeeperLog {
+        owner_ord: Option<u64>,
+        locator_range: Option<std::ops::Range<u64>>,
+    },
+}
+
 struct SegmentFilter {
     kind: Column<u64>,
     class: Column<u64>,
     folder: Column<u64>,
     notes: Option<BytesColumn>,
     chat_owners: Option<Column<u64>>,
-    viewer_ord: Option<u64>,
+    chat_locators: Option<Column<u64>>,
+    chat_mode: SegmentChatMode,
     note_bytes: Vec<u8>,
     note_mask: Option<Bitmap>,
     scored_note_floor: Option<(DocAddress, u64)>,
@@ -103,11 +123,50 @@ impl SegmentFilter {
         } else {
             None
         };
-        let viewer_ord = match (&owners, filter.chat_viewer) {
-            (Some(owners), Some(viewer)) => {
-                owners.dictionary().term_ord(viewer.as_str().as_bytes())?
+        let mut chat_locators = None;
+        let chat_mode = if !filter.include_chats {
+            SegmentChatMode::SpaceGroupOnly
+        } else {
+            match filter.chat_visibility {
+                ChatVisibility::SpaceGroupOnly => SegmentChatMode::SpaceGroupOnly,
+                ChatVisibility::SpaceGroupAndOwner(viewer) => {
+                    let viewer_ord = match &owners {
+                        Some(owners) => owners.dictionary().term_ord(viewer.as_str().as_bytes())?,
+                        None => None,
+                    };
+                    SegmentChatMode::SpaceGroupAndOwner(viewer_ord)
+                }
+                ChatVisibility::KeeperLog { owner, thread } => {
+                    let owner_ord = match &owners {
+                        Some(owners) => owners.dictionary().term_ord(owner.as_str().as_bytes())?,
+                        None => None,
+                    };
+                    let locators = fields.bytes("chat_locator")?;
+                    let locator_range = match (&locators, owner_ord) {
+                        (Some(col), Some(_)) => {
+                            let id = thread.as_str().as_bytes();
+                            let mut lower = Vec::with_capacity(2 + id.len());
+                            lower.extend_from_slice(&(id.len() as u16).to_le_bytes());
+                            lower.extend_from_slice(id);
+                            let mut upper = lower.clone();
+                            upper.extend_from_slice(&[0xFF; 9]);
+                            let lo = match col.dictionary().term_ord_or_next(&lower)? {
+                                TermOrdHit::Exact(ord) | TermOrdHit::Next(ord) => ord,
+                            };
+                            let hi = match col.dictionary().term_ord_or_next(&upper)? {
+                                TermOrdHit::Exact(ord) | TermOrdHit::Next(ord) => ord,
+                            };
+                            (lo < hi).then_some(lo..hi)
+                        }
+                        _ => None,
+                    };
+                    chat_locators = locators.map(|c| c.ords().clone());
+                    SegmentChatMode::KeeperLog {
+                        owner_ord,
+                        locator_range,
+                    }
+                }
             }
-            _ => None,
         };
         let note_mask = match (&notes, filter.notes) {
             (Some(column), Some(allowed)) if allowed.cardinality() <= SELECTIVE_NOTE_MASK_LIMIT => {
@@ -150,7 +209,8 @@ impl SegmentFilter {
             folder: fields.u64("parent_folder_ord")?,
             notes,
             chat_owners: owners.map(|c| c.ords().clone()),
-            viewer_ord,
+            chat_locators,
+            chat_mode,
             note_bytes: Vec::new(),
             note_mask,
             scored_note_floor: None,
@@ -175,6 +235,34 @@ impl SegmentFilter {
                 .is_some_and(|class| class < 64 && filter.classes & (1 << class) != 0)
     }
 
+    fn admits_chat(&self, doc: DocId) -> bool {
+        let doc_owner = self
+            .chat_owners
+            .as_ref()
+            .and_then(|column| column.first(doc));
+        match &self.chat_mode {
+            SegmentChatMode::SpaceGroupOnly => doc_owner.is_none(),
+            SegmentChatMode::SpaceGroupAndOwner(viewer_ord) => {
+                doc_owner.is_none_or(|owner| *viewer_ord == Some(owner))
+            }
+            SegmentChatMode::KeeperLog {
+                owner_ord,
+                locator_range,
+            } => {
+                let (Some(expected_owner), Some(range)) = (*owner_ord, locator_range.as_ref())
+                else {
+                    return false;
+                };
+                doc_owner == Some(expected_owner)
+                    && self
+                        .chat_locators
+                        .as_ref()
+                        .and_then(|column| column.first(doc))
+                        .is_some_and(|ord| range.contains(&ord))
+            }
+        }
+    }
+
     fn scored_hit(
         &mut self,
         filter: &LexicalFilter<'_>,
@@ -194,13 +282,7 @@ impl SegmentFilter {
             note: Vec::new(),
         };
         match self.kind.first(doc) {
-            Some(CHAT) => Ok((filter.include_chats
-                && self
-                    .chat_owners
-                    .as_ref()
-                    .and_then(|column| column.first(doc))
-                    .is_none_or(|owner| self.viewer_ord == Some(owner)))
-            .then_some(hit)),
+            Some(CHAT) => Ok((filter.include_chats && self.admits_chat(doc)).then_some(hit)),
             Some(NOTE)
                 if self
                     .class
