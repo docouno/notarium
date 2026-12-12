@@ -269,6 +269,7 @@ fn create_plan(
             resolved_folder TEXT,
             archive_entry INTEGER UNIQUE,
             class TEXT,
+            filename_key TEXT,
             title_key TEXT,
             slug_key TEXT,
             raw_digest BLOB,
@@ -279,8 +280,14 @@ fn create_plan(
             ordinal INTEGER PRIMARY KEY,
             key TEXT NOT NULL UNIQUE REFERENCES entries(key)
          );
-         CREATE INDEX by_title ON entries(title_key) WHERE title_key IS NOT NULL;
-         CREATE INDEX by_slug ON entries(slug_key) WHERE slug_key IS NOT NULL;",
+         CREATE TABLE aliases (
+            alias TEXT NOT NULL,
+            id TEXT NOT NULL,
+            PRIMARY KEY(alias, id)
+         ) WITHOUT ROWID;
+         CREATE INDEX by_filename ON entries(filename_key,parent) WHERE filename_key IS NOT NULL;
+         CREATE INDEX by_title ON entries(title_key,parent) WHERE title_key IS NOT NULL;
+         CREATE INDEX by_slug ON entries(slug_key,parent) WHERE slug_key IS NOT NULL;",
     )
     .map_err(plan_error)?;
     plan.execute(
@@ -365,34 +372,48 @@ fn insert_note(
     if class == DocClass::Skill {
         return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
     }
-    let title = if class == DocClass::EncryptedNote {
+    let (title_key, slug_key, aliases) = if class == DocClass::EncryptedNote {
         encrypted::validate_for_write(&carrier)?;
-        slug.to_owned()
+        (None, None, Vec::new())
     } else {
         let head = frontmatter::analyze(&carrier, class)?;
         if let Some(diagnostic) = head.diagnostic {
             return Err(invalid(diagnostic));
         }
         let parsed = markdown::analyze(&carrier, head.carrier.body)?;
-        markdown::note_title(head.fields.as_ref(), &parsed.headings)?
-            .unwrap_or(slug)
-            .to_owned()
+        let title = markdown::note_title(head.fields.as_ref(), &parsed.headings)?;
+        let (slug_key, aliases) = head
+            .fields
+            .as_ref()
+            .map(extract::authored_frontmatter_link_keys)
+            .unwrap_or_default();
+        (title.map(lookup_key), slug_key, aliases)
     };
     let id = NoteId::from_bytes(codec::ordered_id_16()?);
     let digest = notarium_syntax::content_digest(&carrier);
     let key = lookup_key(path);
     use_entry(remaining_entries)?;
     let inserted = tx.execute(
-        "INSERT INTO entries(key, path, parent, slug, id, archive_entry, class, title_key, slug_key, raw_digest, final_digest, carrier)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)
+        "INSERT INTO entries(key, path, parent, slug, id, archive_entry, class, filename_key, title_key, slug_key, raw_digest, final_digest, carrier)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)
          ON CONFLICT(key) DO NOTHING",
         params![
             key, path, parent, slug, id.as_str(), index as i64, codec::doc_class_to_db(class),
-            lookup_key(&title), lookup_key(slug), digest.as_bytes().as_slice(), carrier,
+            lookup_key(slug), title_key, slug_key, digest.as_bytes().as_slice(), carrier,
         ],
     ).map_err(plan_error)?;
     if inserted == 0 {
         return Err(invalid(ValidationReason::ArchivePathConflict));
+    }
+    if !aliases.is_empty() {
+        let mut insert = tx
+            .prepare_cached("INSERT INTO aliases VALUES (?1, ?2) ON CONFLICT DO NOTHING")
+            .map_err(plan_error)?;
+        for alias in aliases {
+            insert
+                .execute(params![alias, id.as_str()])
+                .map_err(plan_error)?;
+        }
     }
     Ok(())
 }
@@ -537,29 +558,40 @@ fn resolve_link(
             LinkNavigation::Named(part) => parts.push(part),
         }
     }
-    let mut key = parts.join("/");
-    let filename = if leaf.ends_with(".md") {
-        leaf.to_owned()
-    } else {
-        format!("{leaf}.md")
-    };
-    push_component(&mut key, &filename);
-    let by_path = tx
-        .query_row(
-            "SELECT id FROM entries WHERE key=?1 AND class IS NOT NULL",
-            [&key],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(plan_error)?;
-    if by_path.is_some() || absolute || !dirs.is_empty() {
-        return Ok(by_path);
+    // Match the projection's precedence. Only a tie in the first nonempty
+    // tier is ambiguous. Explicit paths never fall back to global candidates.
+    let folder = parts.join("/");
+    for sql in [
+        "SELECT id FROM entries WHERE filename_key=?1 AND parent=?2 LIMIT 2",
+        "SELECT id FROM entries WHERE title_key=?1 AND parent=?2 LIMIT 2",
+        "SELECT id FROM entries WHERE slug_key=?1 AND parent=?2 LIMIT 2",
+    ] {
+        if let Some(id) = unique_candidate(tx, sql, [leaf, &folder])? {
+            return Ok(Some(id));
+        }
     }
-    let slug = leaf.strip_suffix(".md").unwrap_or(leaf);
-    let mut query = tx
-        .prepare_cached("SELECT id FROM entries WHERE title_key=?1 OR slug_key=?2 LIMIT 2")
-        .map_err(plan_error)?;
-    let mut matches = query.query(params![leaf, slug]).map_err(plan_error)?;
+    if !absolute && dirs.is_empty() {
+        for sql in [
+            "SELECT id FROM entries WHERE filename_key=?1 LIMIT 2",
+            "SELECT id FROM entries WHERE title_key=?1 LIMIT 2",
+            "SELECT id FROM entries WHERE slug_key=?1 LIMIT 2",
+            "SELECT id FROM aliases WHERE alias=?1 LIMIT 2",
+        ] {
+            if let Some(id) = unique_candidate(tx, sql, [leaf])? {
+                return Ok(Some(id));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn unique_candidate(
+    tx: &Transaction<'_>,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Option<String>, PortError> {
+    let mut query = tx.prepare_cached(sql).map_err(plan_error)?;
+    let mut matches = query.query(params).map_err(plan_error)?;
     let result = matches
         .next()
         .map_err(plan_error)?
@@ -719,6 +751,137 @@ mod tests {
             final_digest,
             notarium_syntax::content_digest(&carrier).as_bytes()
         );
+    }
+
+    #[test]
+    fn resolves_local_and_global_link_tiers_before_rebinding() {
+        let scratch = Scratch::new();
+        let plan = scratch.0.join("plan.sqlite");
+        let external = NoteId::from_bytes([31; 16]);
+        let links = format!(
+            "[[Guide]] [[./Guide.MD]] [[/P/Launch]] [[Architecture]] [[Other]] \
+             [[../Q/Guide]] [[Global]] [[Topic]] [[Autumn]] [[Piano]] \
+             [[./Autumn]] [[../Q/Architecture]] [[{external}]]"
+        );
+        prepare(
+            zip(&[
+                ("P/Start.md", &links),
+                (
+                    "P/A.md",
+                    "---\ntitle: Guide\nslug: Launch\naliases: [Autumn, AUTUMN, Topic]\n---\n",
+                ),
+                ("P/B.md", "---\nslug: Guide\n---\n# Architecture\n"),
+                ("P/Other.md", "---\n# comment only\n---\n# Other\n"),
+                ("Q/Guide.md", "---\n---\n# Global\n"),
+                ("Q/Launch.md", "# Other\n"),
+                (
+                    "Q/C.md",
+                    "---\nslug: Topic\naliases: [Global]\n---\n# Piano\n",
+                ),
+                ("Q/Piano.md", "# Title\n"),
+                (&format!("P/{external}.md"), "# Not the external target\n"),
+            ]),
+            &plan,
+        )
+        .unwrap();
+        let db = Connection::open_with_flags(plan, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let id = |path| -> String {
+            db.query_row("SELECT id FROM entries WHERE path=?1", [path], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        let a = id("P/A.md");
+        let b = id("P/B.md");
+        let other = id("P/Other.md");
+        let guide = id("Q/Guide.md");
+        let c = id("Q/C.md");
+        let piano = id("Q/Piano.md");
+        let carrier: String = db
+            .query_row(
+                "SELECT carrier FROM entries WHERE path='P/Start.md'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            carrier,
+            format!(
+                "[[{a}]] [[{a}]] [[{a}]] [[{b}]] [[{other}]] \
+                 [[{guide}]] [[{guide}]] [[{c}]] [[{a}]] [[{piano}]] \
+                 [[./Autumn]] [[../Q/Architecture]] [[{external}]]"
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_tied_candidates_in_the_winning_link_tier() {
+        let scratch = Scratch::new();
+        let slug = "---\nslug: Guide\n---\n";
+        let alias = "---\naliases: [Guide]\n---\n";
+        for (case, target, first, second) in [
+            ("title", "P/Guide", "# Guide", "# gUide"),
+            ("slug", "/P/guide.md", slug, slug),
+            ("global-title", "Guide", "# Guide", "# guide"),
+            ("global-slug", "Guide", slug, slug),
+            ("global-alias", "Guide", alias, alias),
+        ] {
+            assert_eq!(
+                prepare(
+                    zip(&[
+                        ("Source.md", &format!("[[{target}]]")),
+                        ("P/a.md", first),
+                        ("P/b.md", second),
+                    ]),
+                    &scratch.0.join(case),
+                )
+                .unwrap_err(),
+                invalid(ValidationReason::ArchivePathConflict),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn unicode_path_must_match_each_raw_zip_name() {
+        let scratch = Scratch::new();
+        let archive = |name: &str, data: &[u8], central_only| {
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            let mut options = SimpleFileOptions::default().into_full_options();
+            options.add_extra_field(0x7075, data, central_only).unwrap();
+            writer.start_file(name, options).unwrap();
+            writer.write_all(b"# Guide").unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+        // Version 1, CRC32 of the raw name, and the optional Unicode name.
+        let matching = b"\x01\x7e\xb8\xc4\x1fGuide.md";
+        let valid = archive("Guide.md", matching, false);
+        prepare(valid.clone(), &scratch.0.join("matching")).unwrap();
+        let mut local = valid;
+        let offset = local
+            .windows(matching.len())
+            .position(|v| v == matching)
+            .unwrap();
+        local[offset + 5..offset + matching.len()].copy_from_slice(b"index.md");
+        for (case, bytes) in [
+            ("local", local),
+            (
+                "central",
+                archive("index.md", b"\x01\x02\xb5\x6c\xb5Guide.md", true),
+            ),
+            (
+                "both",
+                archive("index.md", b"\x01\x02\xb5\x6c\xb5Guide.md", false),
+            ),
+        ] {
+            let plan = scratch.0.join(case);
+            assert_eq!(
+                prepare(bytes, &plan).unwrap_err(),
+                invalid(ValidationReason::InvalidArchive),
+                "{case}"
+            );
+            assert!(!plan.exists());
+        }
     }
 
     #[test]

@@ -1,0 +1,249 @@
+use super::*;
+use http::Method;
+use notarium_canonical::{
+    SqlBackendConfig,
+    blobs::s3::{ReqwestS3Transport, S3RawRequest, S3Transport},
+    build_pg_connect_options,
+};
+use notarium_control::store::PostgresConfig;
+use notarium_core::{
+    DomainError,
+    epoch::CLOUD_RESTORE_LOCK,
+    error::{CommitEffect, PortError},
+};
+use notarium_jobs::CloudRestoreTarget;
+use sqlx::{Connection, PgConnection};
+
+pub(super) async fn exercise(
+    store: &CanonicalStore,
+    control: &ControlBackup,
+    scratch: &Path,
+    target: CloudRestoreTarget,
+) {
+    let path = scratch.join("recovery.zip");
+    run_backup(
+        authority(ServicePurpose::Backup),
+        store,
+        control,
+        &path,
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let options = build_pg_connect_options(&target.database);
+    let mut db = PgConnection::connect_with(&options).await.unwrap();
+    let config = cloud_config(
+        store.installation_id().clone(),
+        target.database.clone(),
+        target.object_store.clone(),
+    );
+    // The exclusive owner has not committed the journal yet.
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(CLOUD_RESTORE_LOCK)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(matches!(
+        ControlStore::postgres(PostgresConfig::from_connect_options(options.clone())).await,
+        Err(PortError::Domain(DomainError::MigrationInProgress))
+    ));
+    assert!(matches!(
+        CanonicalRuntime::open(config.clone()).await,
+        Err(PortError::Domain(DomainError::MigrationInProgress))
+    ));
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(CLOUD_RESTORE_LOCK)
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    // Roll back the canonical transaction after S3 has accepted every part.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.interrupt_load() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN RAISE EXCEPTION 'interrupt restore'; END; $$;
+         CREATE FUNCTION public.install_interrupt() RETURNS event_trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             IF EXISTS(SELECT 1 FROM pg_event_trigger_ddl_commands()
+                       WHERE schema_name='notarium_restore') THEN
+               CREATE TRIGGER interrupt_load BEFORE UPDATE ON notarium_restore.readiness
+                 FOR EACH ROW WHEN (NEW.canonical_loaded)
+                 EXECUTE FUNCTION public.interrupt_load();
+             END IF;
+           END; $$;
+         CREATE EVENT TRIGGER install_interrupt ON ddl_command_end WHEN TAG IN ('CREATE TABLE')
+           EXECUTE FUNCTION public.install_interrupt();",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let retry = || {
+        run_restore(
+            authority(ServicePurpose::Restore),
+            open(&path),
+            RestoreTarget::Cloud(Box::new(target.clone())),
+            BackupOptions::default(),
+        )
+    };
+    let interrupted = retry().await.unwrap_err();
+    assert!(
+        matches!(&interrupted, PortError::Internal(failure) if failure.effect() == CommitEffect::NotCommitted),
+        "expected the canonical transaction to roll back, got {interrupted:?}"
+    );
+    let transport = ReqwestS3Transport::new(&target.object_store).unwrap();
+    let listed = transport
+        .send(S3RawRequest {
+            method: Method::GET,
+            key: None,
+            query: vec![
+                ("list-type".into(), "2".into()),
+                (
+                    "prefix".into(),
+                    format!("{}/spaces/", target.object_store.application_prefix),
+                ),
+            ],
+            headers: vec![],
+            body: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.status, 200);
+    assert!(
+        std::str::from_utf8(&listed.body)
+            .unwrap()
+            .contains("/2</Key>")
+    );
+
+    // Reconcile all three duplicate PUTs on a runtime with only one
+    // blocking worker, then interrupt the final publication.
+    sqlx::raw_sql(
+        "DROP EVENT TRIGGER install_interrupt;
+         DROP TRIGGER interrupt_load ON notarium_restore.readiness;
+         CREATE TRIGGER interrupt_ready BEFORE UPDATE ON notarium_restore.readiness
+           FOR EACH ROW WHEN (NEW.phase='ready') EXECUTE FUNCTION public.interrupt_load();",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let restore = retry();
+    let resumed = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async { tokio::time::timeout(Duration::from_secs(30), restore).await })
+    })
+    .await
+    .unwrap()
+    .expect("multipart reconciliation must make progress with one blocking worker");
+    let interrupted = resumed.unwrap_err();
+    assert!(
+        matches!(&interrupted, PortError::Internal(failure) if failure.effect() == CommitEffect::Unknown),
+        "expected interruption at the readiness update, got {interrupted:?}"
+    );
+    sqlx::query("DROP TRIGGER interrupt_ready ON notarium_restore.readiness")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let histories = pending(&mut db).await;
+    let (key, replacement) = replace_pinned_version(&mut db, &transport).await;
+    assert!(retry().await.is_err());
+    assert_eq!(pending(&mut db).await, histories);
+    // Repair the fixture explicitly. Retry must keep the original history assignment.
+    sqlx::query("UPDATE v1_canonical.blob_parts SET observed_version_id=$1 WHERE physical_key=$2")
+        .bind(replacement)
+        .bind(key)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(retry().await.unwrap().histories, histories);
+
+    let mut alternate = config.clone();
+    alternate.sql = SqlBackendConfig::postgres_default(target.database.clone(), "other_canonical");
+    assert!(CanonicalRuntime::open(alternate).await.is_err());
+    // Both witnesses must belong to this installation before either store opens.
+    let update = "UPDATE v1_control.v1_storage_epoch SET installation_id=$1 WHERE singleton=1";
+    sqlx::query(update)
+        .bind(InstallationId::from_bytes([0x42; 16]).as_str())
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(CanonicalRuntime::open(config.clone()).await.is_err());
+    sqlx::query(update)
+        .bind(store.installation_id().as_str())
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("DROP SCHEMA v1_canonical CASCADE")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(
+        ControlStore::postgres(PostgresConfig::from_connect_options(options))
+            .await
+            .is_err()
+    );
+    assert!(CanonicalRuntime::open(config).await.is_err());
+    let absent: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname IN ('other_canonical','v1_canonical'))",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert!(absent);
+    db.close().await.unwrap();
+}
+
+async fn pending(db: &mut PgConnection) -> Vec<ChangeCursor> {
+    let histories: String = sqlx::query_scalar(
+        "SELECT histories FROM notarium_restore.readiness WHERE phase='loading' AND canonical_loaded",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    serde_json::from_str(&histories).unwrap()
+}
+
+async fn replace_pinned_version(
+    db: &mut PgConnection,
+    transport: &ReqwestS3Transport,
+) -> (String, String) {
+    let (key, version): (String, String) = sqlx::query_as(
+        "SELECT physical_key,observed_version_id FROM v1_canonical.blob_parts WHERE part_index=2",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    // A GET of the latest version still succeeds with identical bytes.
+    let request = S3RawRequest {
+        method: Method::GET,
+        key: Some(key.clone()),
+        query: vec![],
+        headers: vec![],
+        body: Default::default(),
+    };
+    let original = transport.send(request.clone()).await.unwrap();
+    assert_eq!(original.version_id().unwrap(), version);
+    let replacement = transport
+        .send(S3RawRequest {
+            method: Method::PUT,
+            body: original.body,
+            ..request.clone()
+        })
+        .await
+        .unwrap()
+        .version_id()
+        .unwrap();
+    assert_ne!(replacement, version);
+    let removed = transport
+        .send(S3RawRequest {
+            method: Method::DELETE,
+            query: vec![("versionId".into(), version)],
+            ..request
+        })
+        .await
+        .unwrap();
+    assert_eq!(removed.status, 204);
+    (key, replacement)
+}

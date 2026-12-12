@@ -53,13 +53,13 @@ pub(super) enum HoldOwnership {
     },
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct HoldWriteBudget<'a> {
+#[derive(Clone)]
+pub(super) struct HoldWriteBudget {
     pub(super) deadline: tokio::time::Instant,
-    pub(super) cancellation: Option<&'a Cancellation>,
+    pub(super) cancellation: Option<Cancellation>,
 }
 
-impl HoldWriteBudget<'_> {
+impl HoldWriteBudget {
     fn cancelled() -> PortError {
         cancelled_not_committed("backup_owner_write", "backup SQL cancelled before COMMIT")
     }
@@ -68,8 +68,12 @@ impl HoldWriteBudget<'_> {
         deadline_not_committed("backup_owner_write", "backup SQL deadline expired")
     }
 
-    fn check(self) -> Result<(), PortError> {
-        if self.cancellation.is_some_and(Cancellation::is_cancelled) {
+    pub(super) fn check(&self) -> Result<(), PortError> {
+        if self
+            .cancellation
+            .as_ref()
+            .is_some_and(Cancellation::is_cancelled)
+        {
             return Err(Self::cancelled());
         }
         if tokio::time::Instant::now() >= self.deadline {
@@ -78,10 +82,10 @@ impl HoldWriteBudget<'_> {
         Ok(())
     }
 
-    pub(super) async fn admit<T>(self, action: impl Future<Output = T>) -> Result<T, PortError> {
+    pub(super) async fn admit<T>(&self, action: impl Future<Output = T>) -> Result<T, PortError> {
         self.check()?;
         let wait = tokio::time::timeout_at(self.deadline, action);
-        let result = if let Some(cancellation) = self.cancellation {
+        let result = if let Some(cancellation) = &self.cancellation {
             tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(Self::cancelled()),
@@ -162,7 +166,7 @@ impl HoldOwnership {
     pub(super) async fn with_write_tx<F, T>(
         &mut self,
         store: &CanonicalStore,
-        budget: HoldWriteBudget<'_>,
+        budget: HoldWriteBudget,
         op: F,
     ) -> Result<T, PortError>
     where

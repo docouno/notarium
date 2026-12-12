@@ -2690,7 +2690,7 @@ struct CanonicalPreparedBackup {
     backup_id: BackupId,
     artifact_id: ArtifactId,
     prepare_budget: BackupBudget,
-    caller_cancel: Arc<phase::CaptureCancellation>,
+    caller_cancel: Cancellation,
     prepared_at: Instant,
     spool_dir: PathBuf,
     artifact_lease: Option<ArtifactLease>,
@@ -2782,7 +2782,7 @@ struct CanonicalPausedBackup {
     backup_id: BackupId,
     artifact_id: ArtifactId,
     prepare_budget: BackupBudget,
-    caller_cancel: Arc<phase::CaptureCancellation>,
+    caller_cancel: Cancellation,
     prepared_at: Instant,
     spool_dir: PathBuf,
     artifact_lease: Option<ArtifactLease>,
@@ -2893,7 +2893,7 @@ impl PausedBackup for CanonicalPausedBackup {
 
                     let result = wait_for_phase(
                         remaining,
-                        &self.caller_cancel.token,
+                        &self.caller_cancel,
                         &self.store.inner.backup_shutdown,
                         async {
                             reply_rx.await.map_err(|err| {
@@ -2937,7 +2937,7 @@ impl PausedBackup for CanonicalPausedBackup {
                     pg.pinned_at = Some(Instant::now());
                     let pin_res = wait_for_phase(
                         remaining,
-                        &self.caller_cancel.token,
+                        &self.caller_cancel,
                         &self.store.inner.backup_shutdown,
                         async {
                             let hold = &self.held_histories.as_ref().expect("pause owns hold").0;
@@ -3032,7 +3032,7 @@ struct CanonicalBackupSnapshot {
     backup_id: BackupId,
     artifact_id: ArtifactId,
     prepare_budget: BackupBudget,
-    caller_cancel: Arc<phase::CaptureCancellation>,
+    caller_cancel: Cancellation,
     prepared_at: Instant,
     spool_dir: PathBuf,
     artifact_lease: Option<ArtifactLease>,
@@ -3317,6 +3317,10 @@ impl CanonicalBackupSnapshot {
                     "spool cancelled",
                 ));
             }
+            let write_budget = HoldWriteBudget {
+                deadline,
+                cancellation: Some(cancellation),
+            };
             if matches!(retention, SpoolRetention::Durable) {
                 lease.offer_durable()?;
                 persist_backup_artifact_ready(
@@ -3329,19 +3333,11 @@ impl CanonicalBackupSnapshot {
                     bytes,
                     digest,
                     &self.witness,
-                    HoldWriteBudget {
-                        deadline,
-                        cancellation: Some(&cancellation),
-                    },
+                    write_budget,
                 )
                 .await?;
             } else {
-                HoldWriteBudget {
-                    deadline,
-                    cancellation: Some(&cancellation),
-                }
-                .admit(self.hold.verify())
-                .await??;
+                write_budget.admit(self.hold.verify()).await??;
             }
 
             let receipt = BackupSpool {
@@ -3369,22 +3365,15 @@ impl CanonicalBackupSnapshot {
         retention: SpoolRetention,
     ) -> PortFuture<'_, CapturedSpool> {
         Box::pin(async move {
-            let shutdown = self.store.inner.backup_shutdown.clone();
             let hold = self.hold.clone();
-            let caller_cancel = self.caller_cancel.token.clone();
-            let stopped = async {
-                tokio::select! {
-                    () = cancellation.cancelled() => {},
-                    () = hold.release.cancelled() => {},
-                    () = caller_cancel.cancelled() => {},
-                    () = shutdown.cancelled() => {},
-                }
-            };
-            tokio::pin!(stopped);
+            let owner_cancel = cancellation.child();
+            hold.release.link_child(&owner_cancel);
+            self.caller_cancel.link_child(&owner_cancel);
+            self.store.inner.backup_shutdown.link_child(&owner_cancel);
             let _copy_guard = hold.copying.read().await;
             let verified = tokio::select! {
                 biased;
-                () = &mut stopped => Err(cancelled_not_committed(
+                () = owner_cancel.cancelled() => Err(cancelled_not_committed(
                     "backup_spool_cancelled",
                     "backup spool cancelled before verification",
                 )),
@@ -3399,16 +3388,7 @@ impl CanonicalBackupSnapshot {
             }
             // The phase owner drives cancellation and waits for this spool to
             // finish, preserving its native and database cleanup acknowledgements.
-            let owner_cancel = Cancellation::default();
-            let result = {
-                let work = self.run_spool(budget, owner_cancel.clone(), retention);
-                tokio::pin!(work);
-                tokio::select! {
-                    biased;
-                    () = &mut stopped => { owner_cancel.cancel(); work.await },
-                    result = &mut work => result,
-                }
-            };
+            let result = self.run_spool(budget, owner_cancel, retention).await;
             let lease = self.artifact_lease.take();
             match result {
                 Ok((receipt, path)) => Ok(CapturedSpool {
@@ -3468,6 +3448,13 @@ async fn open_cas_hold(
             guard = store.inner.backup_hold_workers.clone().read_owned() => guard,
         };
         let generation = mint_artifact_id()?;
+        let cancellation = caller.child();
+        abandoned.link_child(&cancellation);
+        store.inner.backup_shutdown.link_child(&cancellation);
+        let budget = HoldWriteBudget {
+            deadline,
+            cancellation: Some(cancellation),
+        };
         let stop = async {
             tokio::select! {
                 () = tokio::time::sleep_until(deadline) =>
@@ -3477,7 +3464,7 @@ async fn open_cas_hold(
                 () = store.inner.backup_shutdown.cancelled() => cancelled_not_committed("backup_shutdown", "backup shutting down"),
             }
         };
-        let (owner, witness) = acquire_owned_hold(&store, &backup_id, &generation, scope.as_ref(), deadline, stop).await?;
+        let (owner, witness) = acquire_owned_hold(&store, &backup_id, &generation, scope.as_ref(), budget, stop).await?;
         let held_count = witness.histories.len() as u64;
         let (done, finished) = tokio::sync::oneshot::channel();
         let proof = HoldProof {
@@ -3578,7 +3565,7 @@ impl CanonicalPreparedBackup {
                 self.store.clone(),
                 self.backup_id.clone(),
                 None,
-                self.caller_cancel.token.clone(),
+                self.caller_cancel.clone(),
                 tokio::time::Instant::now()
                     + self
                         .prepare_budget
@@ -3614,7 +3601,7 @@ impl CanonicalPreparedBackup {
             let mut waiting_on_barrier = false;
             let result = wait_for_phase(
                 remaining,
-                &self.caller_cancel.token,
+                &self.caller_cancel,
                 &self.store.inner.backup_shutdown,
                 async {
                     let guard = self.store.inner.writer_safe_point().await?;
@@ -3663,7 +3650,7 @@ impl CanonicalPreparedBackup {
                 .deadline
                 .saturating_sub(self.prepared_at.elapsed());
             let shutdown = self.store.inner.backup_shutdown.clone();
-            let cancel = self.caller_cancel.token.clone();
+            let cancel = self.caller_cancel.clone();
             let watchdog = self.store.inner.backup_executor.spawn(async move {
                 tokio::select! {
                     () = tokio::time::sleep(lifetime) => {},
@@ -3705,7 +3692,6 @@ impl CanonicalStore {
         ctx: MaintenanceContext,
         backup: BackupId,
         budget: BackupBudget,
-        caller_cancel: Arc<phase::CaptureCancellation>,
     ) -> Result<CanonicalPreparedBackup, PortError> {
         let store = self.clone();
         ctx.authority.require(ServicePurpose::Backup)?;
@@ -3885,7 +3871,7 @@ impl CanonicalStore {
             artifact_id,
             prepared_at,
             prepare_budget: budget,
-            caller_cancel,
+            caller_cancel: ctx.budget.cancellation,
             spool_dir,
             artifact_lease: Some(artifact_lease),
             driver: Some(driver),
@@ -4004,29 +3990,25 @@ async fn acquire_owned_hold(
     id: &BackupId,
     generation: &ArtifactId,
     scope: Option<&HistoryScope>,
-    deadline: tokio::time::Instant,
+    budget: HoldWriteBudget,
     stop: impl std::future::Future<Output = PortError>,
 ) -> Result<(HoldOwnership, BackupWitness), PortError> {
     tokio::pin!(stop);
     let mut owner = tokio::select! {
         biased;
         reason = &mut stop => return Err(reason),
-        result = HoldOwnership::acquire(store, id, generation, deadline) => result?,
+        result = HoldOwnership::acquire(store, id, generation, budget.deadline) => result?,
     };
 
     let committing = Arc::new(AtomicBool::new(false));
     let local = matches!(owner, HoldOwnership::Local(..));
-    let cancellation = Cancellation::default();
     let mut write = Box::pin(acquire_durable_backup_holds(
         store,
         &mut owner,
         id,
         generation,
         scope,
-        HoldWriteBudget {
-            deadline,
-            cancellation: local.then_some(&cancellation),
-        },
+        budget,
         Arc::clone(&committing),
     ));
     let (reason, result) = tokio::select! {
@@ -4037,7 +4019,6 @@ async fn acquire_owned_hold(
                 owner.interrupt_acquisition(store, generation).await?;
                 return Err(reason);
             }
-            cancellation.cancel();
             (Some(reason), (&mut write).await)
         }
         result = &mut write => (None, result),
@@ -4150,7 +4131,7 @@ async fn acquire_durable_backup_holds(
     backup_id: &BackupId,
     generation: &ArtifactId,
     scope: Option<&HistoryScope>,
-    budget: HoldWriteBudget<'_>,
+    budget: HoldWriteBudget,
     committing: Arc<AtomicBool>,
 ) -> Result<BackupWitness, PortError> {
     let bid = backup_id.clone();
@@ -4159,8 +4140,9 @@ async fn acquire_durable_backup_holds(
 
     let generation = generation.clone();
     let scope = scope.cloned();
-    owner.with_write_tx(store, budget, |tx| {
+    owner.with_write_tx(store, budget.clone(), |tx| {
             Box::pin(async move {
+                budget.check()?;
                 // Under the same session lock, only remnants of a disconnected predecessor may exist.
                 let stale = "DELETE FROM backup_holds WHERE backup_id = $1";
                 match tx {
@@ -4176,6 +4158,7 @@ async fn acquire_durable_backup_holds(
                         .map(|_| ()),
                 }
                 .map_err(|err| internal_not_committed("replace_abandoned_backup_hold", err.to_string()))?;
+                budget.check()?;
                 let spaces: Vec<(String, Vec<u8>, i64)> = match tx {
                     BackendConn::Sqlite(conn) => {
                         let rows = sqlx::query(
@@ -4233,6 +4216,7 @@ async fn acquire_durable_backup_holds(
                 }
                 let mut histories = Vec::with_capacity(spaces.len());
                 for (sid_raw, inc_bytes, last_seq_i64) in &spaces {
+                    budget.check()?;
                     let space_id = SpaceId::parse(sid_raw).map_err(|_| {
                         internal_not_committed("corrupt_hold_space_id", "invalid SpaceId")
                     })?;
@@ -4272,6 +4256,7 @@ async fn acquire_durable_backup_holds(
                     canaries: Vec::new(),
                 };
                 for cur in &witness.histories {
+                    budget.check()?;
                     let witness_json = encode_hold_witness(&inst_id, cur)?;
                     let cutoff_i64 = cur.after.get() as i64;
                     match tx {
@@ -4416,7 +4401,7 @@ async fn persist_backup_artifact_ready(
     byte_size: u64,
     digest: ContentDigest,
     witness: &BackupWitness,
-    budget: HoldWriteBudget<'_>,
+    budget: HoldWriteBudget,
 ) -> Result<(), PortError> {
     let aid = artifact_id.clone();
     let bid = backup_id.clone();
@@ -4433,8 +4418,9 @@ async fn persist_backup_artifact_ready(
     let owner = guard
         .as_mut()
         .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?;
-    owner.with_write_tx(store, budget, |tx| {
+    owner.with_write_tx(store, budget.clone(), |tx| {
             Box::pin(async move {
+                budget.check()?;
                 match tx {
                     BackendConn::Sqlite(conn) => {
                         sqlx::query(
@@ -4460,6 +4446,7 @@ async fn persist_backup_artifact_ready(
                         })?;
 
                         for cur in &histories {
+                            budget.check()?;
                             let hold_witness = encode_hold_witness(&inst, cur)?;
                             let updated = sqlx::query(
                                 "UPDATE backup_holds
@@ -4506,6 +4493,7 @@ async fn persist_backup_artifact_ready(
                         })?;
 
                         for cur in &histories {
+                            budget.check()?;
                             let hold_witness = encode_hold_witness(&inst, cur)?;
                             let updated = sqlx::query(
                                 "UPDATE backup_holds
@@ -4860,6 +4848,112 @@ mod sqlite_sync_tests {
     use crate::dialect::sqlite::{
         open_rusqlite_checkpoint_connection, open_sqlite_writer_connection,
     };
+
+    #[tokio::test]
+    async fn cancellation_stops_hold_checks_and_inserts_before_the_next_space() {
+        use crate::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
+        use notarium_core::{
+            auth::SpaceKind,
+            epoch::DataRoot,
+            ids::{FolderId, PrincipalId, SpaceSeq},
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let root =
+            std::env::temp_dir().join(crate::codec::new_prefixed_hex_id("hold-test-").unwrap());
+        fs::create_dir(&root).unwrap();
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([1; 16]),
+            DataRoot::new(&root),
+        ))
+        .await
+        .unwrap();
+        for id in [1, 2] {
+            store
+                .create_space(CreateSpaceSpec {
+                    space_id: SpaceId::from_bytes([id; 16]),
+                    incarnation: HistoryIncarnation::from_bytes([id; 16]),
+                    root_folder_id: FolderId::from_bytes([id; 16]),
+                    slug: format!("space-{id}"),
+                    kind: SpaceKind::Shared,
+                    owner: PrincipalId::from_bytes([id; 16]),
+                    active_epoch: LeaseEpoch::new(1).unwrap(),
+                    initial_last_seq: SpaceSeq::ZERO,
+                    created_at: None,
+                })
+                .await
+                .unwrap();
+        }
+        let SqlDriverState::Sqlite { writer, .. } = &store.inner.sql else {
+            unreachable!()
+        };
+        for during_scan in [true, false] {
+            let cancellation = Cancellation::default();
+            let inserted = Arc::new(AtomicUsize::new(0));
+            {
+                let mut guard = writer.lock().await;
+                let conn = guard.as_mut().unwrap();
+                let cancel = cancellation.clone();
+                if during_scan {
+                    // The first comparison cancels the caller. Checking the
+                    // second Space would find a conflicting purge.
+                    conn.lock_handle()
+                        .await
+                        .unwrap()
+                        .create_collation("cancel_on_read", move |left, right| {
+                            cancel.cancel();
+                            left.cmp(right)
+                        })
+                        .unwrap();
+                    sqlx::raw_sql(
+                        "CREATE TEMP TABLE pending_purges(space_id TEXT COLLATE cancel_on_read, phase TEXT);
+                         INSERT INTO pending_purges SELECT MAX(space_id), 'sql_erased' FROM spaces",
+                    )
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                } else {
+                    sqlx::raw_sql("DROP TABLE temp.pending_purges")
+                        .execute(&mut *conn)
+                        .await
+                        .unwrap();
+                    let writes = inserted.clone();
+                    conn.lock_handle()
+                        .await
+                        .unwrap()
+                        .set_update_hook(move |row| {
+                            if row.table == "backup_holds" {
+                                writes.fetch_add(1, Ordering::SeqCst);
+                                cancel.cancel();
+                            }
+                        });
+                }
+            }
+            let result = open_cas_hold(
+                store.clone(),
+                BackupId::from_bytes([3; 16]),
+                None,
+                cancellation.clone(),
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            )
+            .await;
+            assert!(cancellation.is_cancelled());
+            assert!(matches!(
+                result,
+                Err(PortError::Cancelled(e)) if e.effect() == CommitEffect::NotCommitted
+            ));
+            assert_eq!(inserted.load(Ordering::SeqCst), usize::from(!during_scan));
+            let mut guard = writer.lock().await;
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM backup_holds")
+                .fetch_one(guard.as_mut().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        drop(store);
+        runtime.shutdown().await.unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn schema_warm_returns_while_an_exclusive_writer_owns_the_file() {

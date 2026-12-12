@@ -345,8 +345,10 @@ accessed strictly through capability-confined `cap-std` directory handles
    `blobs/.staging/pub.<space_id>.<publication_id>.inflight` recording the
    opened SQLite database's `schema_meta.open_session_id`. Hard-link the
    synced inode to `blobs/<space_id>/<shard>/<publication_id>.zst` without
-   replacing an existing file, then remove the temporary name. The local
-   CAS filesystem must support hard links.
+   replacing an existing file, then remove the temporary name. If that
+   removal fails, abort publication and undo the new link. Keep the crash
+   marker until removal of the new link is confirmed. The local CAS
+   filesystem must support hard links.
 3. Coalesce and `fsync` modified shard/staging directories before SQL `COMMIT`.
 
 Because each publication uses a unique immutable path, concurrent staging and

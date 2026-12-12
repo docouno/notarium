@@ -4,7 +4,7 @@ use bytes::Bytes;
 use notarium_canonical::peers::archive_export::CommittedExport;
 use notarium_core::{
     DomainError,
-    auth::JobDelegation,
+    auth::{BranchTaint, JobDelegation},
     error::{PortError, ValidationReason},
     ids::{ArtifactId, ContentDigest},
     ports::{CallBudget, SpaceContext},
@@ -28,6 +28,7 @@ pub struct ArchiveDownloadMetadata {
 pub struct ArchiveDownload {
     jobs: Arc<ArchiveJobs>,
     pointer: CommittedExport,
+    reader: BranchTaint,
     file: Mutex<DownloadSource>,
 }
 
@@ -67,6 +68,7 @@ impl ArchiveJobs {
         Ok(ArchiveDownload {
             jobs: self.clone(),
             pointer,
+            reader: ctx.auth().taint().clone(),
             file: Mutex::new(file),
         })
     }
@@ -97,9 +99,13 @@ impl ArchiveDownload {
                 .map_err(|_| DomainError::ResourceNotFound.into())
         })
         .await?;
-        ready
+        let bytes = ready
             .try_recv()
-            .map_err(|_| DomainError::ResourceNotFound.into())
+            .map_err(|_| DomainError::ResourceNotFound)?;
+        if !bytes.is_empty() {
+            self.reader.mark_bits(self.pointer.chat_taint_mask());
+        }
+        Ok(bytes)
     }
 
     /// Hand a chunk directly to a bounded transport queue. Reserve the slot
@@ -111,7 +117,14 @@ impl ArchiveDownload {
         bytes: usize,
         output: mpsc::OwnedPermit<Bytes>,
     ) -> Result<(), PortError> {
+        // Control refreshes both credentials independently on every chunk.
+        // Only the original reader receives the data and inherits its mask.
+        let reader = self.reader.clone();
+        let mask = self.pointer.chat_taint_mask();
         self.deliver_chunk(budget, offset, bytes, move |bytes| {
+            if !bytes.is_empty() {
+                reader.mark_bits(mask);
+            }
             output.send(bytes);
             Ok(())
         })

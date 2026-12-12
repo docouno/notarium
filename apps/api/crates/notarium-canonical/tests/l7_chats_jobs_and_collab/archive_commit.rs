@@ -76,7 +76,9 @@ async fn archive_commit_rechecks_the_original_lease_at_admission() {
                 slug: "original-lease".into(),
                 kind: SpaceKind::Personal,
                 owner: owner.clone(),
-                active_epoch: LeaseEpoch::new(1).unwrap(),
+                // A new Space can start at zero even though the first job
+                // lease it grants already has a positive epoch.
+                active_epoch: LeaseEpoch::ZERO,
                 initial_last_seq: SpaceSeq::ZERO,
                 created_at: None,
             })
@@ -280,33 +282,76 @@ async fn archive_commit_rechecks_the_original_lease_at_admission() {
             );
         }
 
-        // Failure before Control admission has no registration. Pause this
-        // single writer group after its item has executed but before COMMIT.
-        let short = claim(Duration::from_secs(1)).await;
-        assert_eq!(short.job.id, job.id);
-        let cut = store.read_space(&scope.space_id).await.unwrap().last_seq;
+        // The general worker APIs and a failure before Control admission
+        // have no registration. Expire each lease after its SQL mutation.
         let faults = store.writer_faults().unwrap();
-        faults
-            .pre_commit_space_delays
-            .lock()
-            .await
-            .insert(scope.space_id.clone(), Duration::from_millis(1200));
-        let denied = store
-            .fail_unadmitted_archive_job(&make_budget(), &scope, &short, failure)
-            .await;
-        faults
-            .pre_commit_space_delays
-            .lock()
-            .await
-            .remove(&scope.space_id);
-        assert_validation_err(&denied, ValidationReason::InvalidAuthority);
-        assert_eq!(
-            store.read_space(&scope.space_id).await.unwrap().last_seq,
-            cut
-        );
+        enum Effect {
+            Heartbeat,
+            Completion,
+            Rejection,
+        }
+        let mut last_lease = job.lease;
+        for effect in [Effect::Heartbeat, Effect::Completion, Effect::Rejection] {
+            let short = claim(Duration::from_secs(1)).await;
+            assert_eq!(short.job.id, job.id);
+            assert!(short.job.lease > last_lease);
+            last_lease = short.job.lease;
+            let cut = store.read_space(&scope.space_id).await.unwrap().last_seq;
+            faults
+                .pre_commit_space_delays
+                .lock()
+                .await
+                .insert(scope.space_id.clone(), Duration::from_millis(1200));
+            let denied = match effect {
+                Effect::Heartbeat => store
+                    .heartbeat_job_lease(
+                        &make_budget(),
+                        &scope,
+                        &job.id,
+                        &short.lease_owner,
+                        short.job.lease,
+                        Duration::from_secs(30),
+                        1,
+                        Some(2),
+                    )
+                    .await
+                    .map(drop),
+                Effect::Completion => store
+                    .complete_job(
+                        &make_budget(),
+                        &scope,
+                        &job.id,
+                        &short.lease_owner,
+                        short.job.lease,
+                        succeeded(),
+                    )
+                    .await
+                    .map(drop),
+                Effect::Rejection => {
+                    store
+                        .fail_unadmitted_archive_job(&make_budget(), &scope, &short, failure)
+                        .await
+                }
+            };
+            faults
+                .pre_commit_space_delays
+                .lock()
+                .await
+                .remove(&scope.space_id);
+            assert_validation_err(&denied, ValidationReason::InvalidAuthority);
+            let current = store.get_job(ctx(), job.id.clone()).await.unwrap();
+            assert_eq!(
+                (current.state, current.lease, current.completed_units),
+                (JobState::Running, last_lease, 0)
+            );
+            assert_eq!(
+                store.read_space(&scope.space_id).await.unwrap().last_seq,
+                cut
+            );
+        }
         let taken = claim(Duration::from_secs(30)).await;
         assert_eq!(taken.job.id, job.id);
-        assert!(taken.job.lease > short.job.lease);
+        assert!(taken.job.lease > last_lease);
         store
             .heartbeat_archive_job(
                 &make_budget(),
@@ -372,6 +417,63 @@ async fn archive_commit_rechecks_the_original_lease_at_admission() {
             .unwrap()
             .value;
         assert_eq!(completed.state, JobState::Succeeded);
+
+        let pending = enqueue().await;
+        let poll = async || {
+            store
+                .claim_next_archive_job(
+                    &make_budget(),
+                    &scope,
+                    "poller",
+                    Duration::from_secs(30),
+                    ArchiveJobClass::Export,
+                )
+                .await
+                .unwrap()
+        };
+        if let Some(conn) = &mut pg_clock {
+            sqlx::query("BEGIN").execute(&mut *conn).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT 1 FROM \"{schema}\".spaces WHERE space_id=$1 FOR UPDATE"
+            )))
+            .bind(scope.space_id.as_str())
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), poll())
+                    .await
+                    .expect("skip a locked parent Space")
+                    .is_none()
+            );
+            sqlx::query("ROLLBACK").execute(conn).await.unwrap();
+        }
+
+        // Drop the first waiter after mailbox admission. A second poll must
+        // not queue behind it, and releasing the writer must not grant either.
+        let pause = store.acquire_writer_safe_point().await.unwrap();
+        let mut first = Box::pin(poll());
+        tokio::select! {
+            _ = &mut first => panic!("a paused writer granted a lease"),
+            result = tokio::time::timeout(
+                Duration::from_secs(5), store.wait_for_writer_safe_point_block_for_test()
+            ) => result.unwrap().unwrap(),
+        }
+        drop(first);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), poll())
+                .await
+                .expect("an abandoned poll must not accumulate retries")
+                .is_none()
+        );
+        drop(pause);
+        let taken = store
+            .claim_next_job(&make_budget(), &scope, "successor", Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(taken.job.id, pending.id);
+        assert_eq!(taken.attempts, 1);
         runtime.shutdown().await.unwrap();
     }
     fixtures.drop_pg_schema(&schema).await;

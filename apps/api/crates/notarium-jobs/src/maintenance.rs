@@ -109,55 +109,142 @@ impl Drop for CancelOnDrop {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct MaintenanceDeadline {
+    operation: &'static str,
+    ends: Instant,
+}
+
+impl MaintenanceDeadline {
+    pub(crate) fn remaining(self) -> std::time::Duration {
+        self.ends.saturating_duration_since(Instant::now())
+    }
+
+    fn expired(self) -> PortError {
+        codec::deadline_not_committed(self.operation, "maintenance deadline exceeded")
+    }
+
+    // A synchronous publication can run in the same poll that completed the
+    // previous phase, before the coordinator gets to poll its timer again.
+    pub(crate) fn check(self, cancellation: &Cancellation) -> Result<(), PortError> {
+        check_cancelled(cancellation)?;
+        if self.remaining().is_zero() {
+            return Err(self.expired());
+        }
+        Ok(())
+    }
+}
+
 /// One wall-clock deadline for verification, materialization and publication.
 /// On a signalled cancellation, let bounded work observe it and drain before
 /// returning. An abandoned outer future still revokes the child operation.
 pub(crate) async fn bounded<T, F: Future<Output = Result<T, PortError>>>(
     mut ctx: MaintenanceContext,
     operation: &'static str,
-    work: impl FnOnce(MaintenanceContext) -> F,
+    work: impl FnOnce(MaintenanceContext, MaintenanceDeadline) -> F,
 ) -> Result<T, PortError> {
-    check_cancelled(&ctx.budget.cancellation)?;
-    if ctx.budget.remaining.is_zero() {
-        return Err(codec::deadline_not_committed(
-            operation,
-            "maintenance deadline exceeded",
-        ));
-    }
-    let deadline = Instant::now()
-        .checked_add(ctx.budget.remaining)
-        .ok_or_else(|| invalid(ValidationReason::InvalidRange))?;
-    let cancellation = Cancellation::default();
+    let deadline = MaintenanceDeadline {
+        operation,
+        ends: Instant::now()
+            .checked_add(ctx.budget.remaining)
+            .ok_or_else(|| invalid(ValidationReason::InvalidRange))?,
+    };
+    deadline.check(&ctx.budget.cancellation)?;
+    let cancellation = ctx.budget.cancellation.child();
     let external = std::mem::replace(&mut ctx.budget.cancellation, cancellation.clone());
     let _cancel_on_drop = CancelOnDrop(cancellation.clone());
     // Keep the storage pipeline out of its caller's future. A single
     // allocation per maintenance operation covers all phases and retries.
-    let mut work = Box::pin(work(ctx));
-    tokio::select! {
+    let mut work = Box::pin(work(ctx, deadline));
+    let stopped = tokio::select! {
         biased;
-        result = &mut work => result,
-        () = external.cancelled() => {
-            cancellation.cancel();
-            work.await.map_err(|error| match error {
-                PortError::Cancelled(failure) if failure.effect() == CommitEffect::NotCommitted =>
-                    codec::cancelled_not_committed(operation, "maintenance cancelled"),
-                other => other,
-            })
-        }
-        () = tokio::time::sleep_until(deadline) => {
-            cancellation.cancel();
-            work.await.map_err(|error| match error {
-                PortError::Cancelled(failure) if failure.effect() == CommitEffect::NotCommitted =>
-                    codec::deadline_not_committed(operation, "maintenance deadline exceeded"),
-                other => other,
-            })
-        }
-    }
+        () = external.cancelled() => codec::cancelled_not_committed(operation, "maintenance cancelled"),
+        () = tokio::time::sleep_until(deadline.ends) => deadline.expired(),
+        result = &mut work => return result,
+    };
+    cancellation.cancel();
+    // A commit already in flight must report its actual outcome.
+    work.await.map_err(|error| match error {
+        PortError::Cancelled(failure) if failure.effect() == CommitEffect::NotCommitted => stopped,
+        other => other,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notarium_core::{
+        ids::RequestId,
+        ports::{CallBudget, ServiceAuthority, ServicePurpose},
+    };
+    use std::time::Duration;
+
+    fn context(remaining: Duration) -> MaintenanceContext {
+        MaintenanceContext {
+            authority: ServiceAuthority::admit(ServicePurpose::Backup),
+            budget: CallBudget {
+                request: RequestId::from_bytes([1; 16]),
+                cancellation: Cancellation::default(),
+                remaining,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_reaches_publication_in_the_same_poll() {
+        let ctx = context(Duration::from_secs(30));
+        let caller = ctx.budget.cancellation.clone();
+        let result: Result<(), _> = bounded(ctx, "backup", |ctx, deadline| async move {
+            caller.cancel();
+            deadline.check(&ctx.budget.cancellation)?;
+            panic!("published after caller cancellation")
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(PortError::Cancelled(failure)) if failure.effect() == CommitEffect::NotCommitted
+        ));
+    }
+
+    #[tokio::test]
+    async fn synchronous_work_cannot_publish_after_the_absolute_deadline() {
+        let ctx = context(Duration::from_millis(10));
+        let caller = ctx.budget.cancellation.clone();
+        let result: Result<(), _> = bounded(ctx, "backup", |ctx, deadline| async move {
+            std::thread::sleep(deadline.remaining());
+            deadline.check(&ctx.budget.cancellation)?;
+            panic!("published after the deadline")
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(PortError::DeadlineExceeded(failure)) if failure.effect() == CommitEffect::NotCommitted
+        ));
+        assert!(!caller.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_commit_preserves_the_acknowledgement() {
+        for outcome in [
+            Ok(()),
+            Err(codec::unknown_commit_non_idempotent(
+                "publish",
+                "lost reply",
+            )),
+        ] {
+            let ctx = context(Duration::from_secs(30));
+            let caller = ctx.budget.cancellation.clone();
+            let reply = outcome.clone();
+            let result = bounded(ctx, "backup", |ctx, deadline| async move {
+                deadline.check(&ctx.budget.cancellation)?;
+                caller.cancel();
+                tokio::task::yield_now().await;
+                reply
+            })
+            .await;
+            assert_eq!(result, outcome);
+        }
+    }
 
     #[tokio::test]
     async fn caller_can_cancel_before_a_blocking_source_returns() {

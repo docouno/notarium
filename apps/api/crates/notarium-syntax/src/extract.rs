@@ -204,7 +204,13 @@ fn scan_links(
                         index = end + 2;
                         continue;
                     }
-                    let kind = if let Ok(id) = NoteId::parse(target) {
+                    // Import assigns fresh v1 IDs. A legacy-shaped token can
+                    // still refer to a human-readable name in the archive.
+                    let id = match mode {
+                        LinkScan::Import => NoteId::parse_v1(target),
+                        LinkScan::Document => NoteId::parse(target),
+                    };
+                    let kind = if let Ok(id) = id {
                         WikiTargetKind::StableNoteId(id)
                     } else {
                         let mut parts: Vec<_> = target.split('/').collect();
@@ -221,7 +227,12 @@ fn scan_links(
                         WikiTargetKind::NamePath {
                             absolute: target.starts_with('/'),
                             directory,
-                            leaf_key: lookup_key(leaf),
+                            leaf_key: match mode {
+                                LinkScan::Import => {
+                                    normalize_wikilink_leaf(leaf).unwrap_or_default()
+                                }
+                                LinkScan::Document => lookup_key(leaf),
+                            },
                         }
                     };
                     links.push(WikiTarget {

@@ -14,35 +14,6 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-pub(super) struct CaptureCancellation {
-    pub(super) token: Cancellation,
-    forward: tokio::task::AbortHandle,
-}
-
-impl CaptureCancellation {
-    fn new(inner: &CanonicalInner, external: Cancellation) -> Arc<Self> {
-        let token = Cancellation::default();
-        if external.is_cancelled() {
-            token.cancel();
-        }
-        let child = token.clone();
-        let forward = inner
-            .backup_executor
-            .spawn(async move {
-                external.cancelled().await;
-                child.cancel();
-            })
-            .abort_handle();
-        Arc::new(Self { token, forward })
-    }
-}
-
-impl Drop for CaptureCancellation {
-    fn drop(&mut self) {
-        self.forward.abort();
-    }
-}
-
 fn closed() -> PortError {
     cancelled_not_committed("backup_phase_closed", "backup phase has ended")
 }
@@ -193,7 +164,7 @@ async fn capture_on_owner(
     mut control: Box<dyn PreparedBackup>,
     budget: CallBudget,
 ) -> Result<PairedBackupCut, PortError> {
-    let cancel = canonical.caller_cancel.token.clone();
+    let cancel = canonical.caller_cancel.clone();
     let shutdown = canonical.store.inner.backup_shutdown.clone();
     let cancelled = async {
         tokio::select! {
@@ -295,10 +266,9 @@ pub(super) fn prepare(
             if reply.is_closed() {
                 return;
             }
-            let scope = CaptureCancellation::new(&store.inner, ctx.budget.cancellation);
-            let cancellation = scope.token.clone();
+            let cancellation = ctx.budget.cancellation.child();
             ctx.budget.cancellation = cancellation.clone();
-            let prepare = store.prepare_source(ctx, backup, budget, scope);
+            let prepare = store.prepare_source(ctx, backup, budget);
             tokio::pin!(prepare);
             let prepared = tokio::select! {
                 result = &mut prepare => result,
@@ -434,7 +404,7 @@ impl PreparedBackup for Phase<CanonicalPreparedBackup> {
                 Box::pin(async {
                     let paused = prepared.pause_owned().await?;
                     let inner = paused.store.inner.clone();
-                    let cancellation = paused.caller_cancel.token.clone();
+                    let cancellation = paused.caller_cancel.clone();
                     Phase::new(&inner, paused, cancellation, PausedBackup::resume)
                         .await
                         .map(|phase| Box::new(phase) as Box<dyn PausedBackup>)
@@ -463,7 +433,7 @@ pub(super) struct Snapshot {
 impl Snapshot {
     pub(super) async fn new(raw: super::CanonicalBackupSnapshot) -> Result<Self, PortError> {
         let inner = raw.store.inner.clone();
-        let cancellation = raw.caller_cancel.token.clone();
+        let cancellation = raw.caller_cancel.clone();
         Ok(Self {
             witness: raw.witness.clone(),
             source: Phase::new(

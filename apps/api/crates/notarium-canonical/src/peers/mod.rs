@@ -304,7 +304,7 @@ pub struct ClaimedContentJob {
 }
 
 /// Archive job classes that the background scheduler can admit independently.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ArchiveJobClass {
     Import,
     Export,
@@ -3740,10 +3740,14 @@ async fn claim_next_job_impl(
         }),
     };
 
-    match deadline
-        .submit::<Option<StoredClaimedJobV1>>(store, budget, intent)
-        .await
-    {
+    let result: Result<Option<StoredClaimedJobV1>, _> = if let Some(class) = class {
+        store
+            .submit_archive_claim(budget, deadline, class, intent)
+            .await
+    } else {
+        deadline.submit(store, budget, intent).await
+    };
+    match result {
         Ok(None) => Ok(None),
         Ok(Some(claimed)) => Ok(Some(ClaimedContentJob {
             job: claimed.job.into(),
@@ -3830,6 +3834,8 @@ async fn heartbeat_job_lease_impl(
     let worker_owned = worker_id.to_owned();
     let inner = std::sync::Arc::clone(&store.inner);
     let retained = authority.clone();
+    #[cfg(feature = "test-support")]
+    let faults = store.writer_faults()?;
     store
         .with_standalone_command(scope.space_id.clone(), Some((budget, deadline)), move |job| {
             drop(retained);
@@ -3885,9 +3891,12 @@ async fn heartbeat_job_lease_impl(
                     cur_job.completed_units = completed as u64;
                     cur_job.total_units = total.map(|n| n as u64);
                 }
-                if let Some(authority) = authority {
-                    authority.check_before_commit(tx, until).await?;
-                }
+                // Standalone writes already have a private transaction. Check the
+                // original lease after the UPDATE, even for an ordinary renewal.
+                #[cfg(feature = "test-support")]
+                faults.delay_before_commit(&scope.space_id).await;
+                let guard = archive_import::ArchiveCommitGuard::new(authority, until);
+                archive_import::ArchiveCommitGuard::settle(tx, &[guard]).await?;
                 Ok(cur_job)
             })
         })
@@ -3921,7 +3930,7 @@ async fn complete_job_impl(
     let worker_owned = worker_id.to_owned();
     let installation = store.installation_id().clone();
 
-    let archive_commit = !matches!(&settlement, JobSettlement::Ordinary(_));
+    let delegated = matches!(&settlement, JobSettlement::Delegated(..));
     let intent = PreparedWriteIntent {
         scope: scope_cl.clone(),
         active_epoch: space_rec.active_epoch,
@@ -3944,7 +3953,10 @@ async fn complete_job_impl(
                     require_active_job_lease_tx(tx, &scope_cl, &jid, &worker_owned, expected_lease)
                         .await?;
                 let outcome = match settlement {
-                    JobSettlement::Ordinary(outcome) => outcome,
+                    JobSettlement::Ordinary(outcome) => {
+                        item_ctx.guard_archive_commit(None, until);
+                        outcome
+                    }
                     JobSettlement::Delegated(outcome, authority) => {
                         authority.check()?;
                         item_ctx.guard_archive_commit(Some(authority), until);
@@ -3984,7 +3996,7 @@ async fn complete_job_impl(
                                     ContentJobKind::Export { .. }
                                         | ContentJobKind::ExportSpace { .. }
                                 )
-                                || publication.object.installation != installation
+                                || publication.descriptor.object.installation != installation
                                 || publication.cut > item_ctx.effective_cut_before()
                             {
                                 return Err(DomainError::validation(
@@ -4002,7 +4014,7 @@ async fn complete_job_impl(
                             .await?;
                             archive_uploads::consume_archive_upload_tx(
                                 tx,
-                                &publication.object,
+                                &publication.descriptor.object,
                                 &jid,
                                 expected_lease,
                             )
@@ -4011,7 +4023,7 @@ async fn complete_job_impl(
                                 JobState::Succeeded,
                                 publication.files,
                                 Some(publication.files),
-                                vec![publication.object.id],
+                                vec![publication.descriptor.object.id],
                                 Some(encode_msgpack(&publication.cut)?),
                                 None,
                             )
@@ -4034,7 +4046,7 @@ async fn complete_job_impl(
                             )
                         }
                         JobCompletionOutcome::ImportRejected(diagnostic) => {
-                            if !archive_commit
+                            if !delegated
                                 || erased
                                 || !matches!(cur_job.kind, ContentJobKind::Import { .. })
                                 || cur_job.completed_units != 0
@@ -4196,13 +4208,11 @@ async fn complete_job_impl(
         }),
     };
 
-    let stored: StoredCommittedJobV1 = if archive_commit {
-        let mut budget = budget.clone();
-        budget.remaining = deadline.remaining(&budget)?;
-        store.submit_archive_command(&budget, intent).await?
-    } else {
-        deadline.submit(store, budget, intent).await?
-    };
+    // Every completion can lose its lease at commit. A rollback must not
+    // abort unrelated commands batched by the writer.
+    let mut budget = budget.clone();
+    budget.remaining = deadline.remaining(&budget)?;
+    let stored: StoredCommittedJobV1 = store.submit_archive_command(&budget, intent).await?;
     Ok(stored.into_committed(false))
 }
 

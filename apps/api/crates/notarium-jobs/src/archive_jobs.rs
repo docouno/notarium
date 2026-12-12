@@ -29,6 +29,9 @@ use crate::{
 };
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
+// The Local writer is shared by all Spaces. Bound the time foreground
+// edits can spend behind one group without changing the plan page size.
+const LOCAL_IMPORT_GROUP_LIMIT: usize = 4;
 // Remote preparation performs network I/O before the writer admits the group.
 const CLOUD_IMPORT_GROUP_LIMIT: usize = 32;
 const CONCURRENT_SOURCE_UPLOADS: usize = 2;
@@ -104,12 +107,14 @@ impl ArchiveJobs {
             if expired.is_empty() {
                 break;
             }
-            for (cursor, object) in expired {
+            for (cursor, descriptor) in expired {
                 after = Some(cursor);
                 let cleanup = async {
-                    self.artifacts.retire_export(&object, shutdown).await?;
+                    self.artifacts
+                        .retire_export(&descriptor.object, shutdown)
+                        .await?;
                     self.store
-                        .forget_expired_export(&command_budget(shutdown)?, &object)
+                        .forget_expired_export(&command_budget(shutdown)?, &descriptor)
                         .await
                 };
                 if let Err(err) = cleanup.await {
@@ -437,12 +442,14 @@ impl ArchiveJobs {
         mut applied: u64,
         plan: &PinnedImportPlan,
     ) -> Result<(), PortError> {
-        let writer_limit = self.store.import_write_group_limit();
-        let group_limit = if self.artifacts.is_cloud() {
-            writer_limit.min(CLOUD_IMPORT_GROUP_LIMIT)
-        } else {
-            writer_limit
-        };
+        let group_limit = self
+            .store
+            .import_write_group_limit()
+            .min(if self.artifacts.is_cloud() {
+                CLOUD_IMPORT_GROUP_LIMIT
+            } else {
+                LOCAL_IMPORT_GROUP_LIMIT
+            });
         while applied < plan.entries {
             let batch = job
                 .blocking({

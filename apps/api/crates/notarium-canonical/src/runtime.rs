@@ -3201,6 +3201,14 @@ pub(crate) async fn load_space_record_for_update_opt(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
 ) -> Result<Option<SpaceRecord>, PortError> {
+    lock_and_load_space_outer_tx(tx, space_id, false).await
+}
+
+pub(crate) async fn lock_and_load_space_outer_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    skip_locked: bool,
+) -> Result<Option<SpaceRecord>, PortError> {
     match tx {
         BackendConn::Sqlite(_) => match load_space_record(tx, space_id).await {
             Ok(rec) => Ok(Some(rec)),
@@ -3208,11 +3216,15 @@ pub(crate) async fn load_space_record_for_update_opt(
             Err(other) => Err(other),
         },
         BackendConn::Postgres(conn) => {
-            let row_opt = sqlx::query(
+            let row_opt = sqlx::query(if skip_locked {
                 "SELECT history_incarnation, root_folder_id, slug, space_kind, owner_id,
                         lifecycle_state, active_epoch, last_seq, created_at_sec, created_at_nsec
-                 FROM spaces WHERE space_id = $1 FOR NO KEY UPDATE",
-            )
+                 FROM spaces WHERE space_id = $1 FOR NO KEY UPDATE SKIP LOCKED"
+            } else {
+                "SELECT history_incarnation, root_folder_id, slug, space_kind, owner_id,
+                        lifecycle_state, active_epoch, last_seq, created_at_sec, created_at_nsec
+                 FROM spaces WHERE space_id = $1 FOR NO KEY UPDATE"
+            })
             .bind(space_id.as_str())
             .fetch_optional(&mut **conn)
             .await

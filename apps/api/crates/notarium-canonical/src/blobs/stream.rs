@@ -18,7 +18,6 @@ use tokio::sync::mpsc;
 use crate::{
     CanonicalStore,
     codec::{cancelled_not_committed, internal_not_committed},
-    config::S3BucketMode,
     sql_exec::BackendConn,
 };
 
@@ -133,11 +132,7 @@ impl CanonicalStore {
                     {
                         return Err(invalid_digest());
                     }
-                    // A publication created before versioning was enabled lives
-                    // at the explicit S3 null version after the bucket upgrade.
-                    let request_version = version.as_deref().or_else(|| {
-                        (store.bucket_mode() == S3BucketMode::Enabled).then_some("null")
-                    });
+                    let request_version = store.pinned_version(version.as_deref());
                     let request = S3RawRequest {
                         method: Method::GET,
                         key: Some(part.physical_key),
@@ -151,7 +146,7 @@ impl CanonicalStore {
                     let response = tokio::select! {
                         biased;
                         () = cancellation.cancelled() => return Err(cancelled()),
-                        response = store.transport().send_bounded(request, part.compressed_size as usize) => response?,
+                        response = store.request_bounded(request, part.compressed_size as usize) => response?,
                     };
                     if response.status != 200
                         || response.body.len() as u64 != part.compressed_size

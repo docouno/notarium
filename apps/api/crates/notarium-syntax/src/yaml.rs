@@ -195,6 +195,10 @@ pub(crate) fn class_declaration(source: &str) -> DomainResult<Option<YamlValue>>
             return Err(DomainError::validation(ValidationReason::AmbiguousClass));
         }
     }
+    // Empty and comment-only streams produce no document, just as in parse().
+    if receiver.documents == 0 {
+        return Ok(None);
+    }
     if receiver.ambiguous || !receiver.root_mapping || receiver.key.is_some() {
         return Err(DomainError::validation(ValidationReason::AmbiguousClass));
     }

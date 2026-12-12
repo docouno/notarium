@@ -1,6 +1,11 @@
 use std::sync::{Arc, Mutex};
 
-use notarium_core::{epoch::DatabaseWitness, error::PortError, ids::InstallationId};
+use notarium_core::{
+    DomainError,
+    epoch::{CLOUD_CANONICAL_SCHEMA, CLOUD_RESTORE_LOCK, DatabaseWitness, SUPPORTED_V1_EPOCH},
+    error::PortError,
+    ids::InstallationId,
+};
 use sqlx::{
     Connection, PgConnection, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
@@ -197,16 +202,34 @@ pub(crate) async fn open_and_bootstrap_postgres(
         .map_err(|err| internal_not_committed("pg_bootstrap_connect", err.to_string()))?;
 
     if !restoring {
+        // The journal can still be invisible while restore owns the empty database.
+        // Keep the shared session lock on this connection through bootstrap COMMIT.
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock_shared($1)")
+            .bind(CLOUD_RESTORE_LOCK)
+            .fetch_one(&mut bootstrap_conn)
+            .await
+            .map_err(|err| internal_not_committed("pg_restore_gate", err.to_string()))?;
+        if !acquired {
+            return Err(DomainError::MigrationInProgress.into());
+        }
         let gate: bool =
             sqlx::query_scalar("SELECT to_regclass('notarium_restore.readiness') IS NOT NULL")
                 .fetch_one(&mut bootstrap_conn)
                 .await
                 .map_err(|err| internal_not_committed("pg_restore_gate", err.to_string()))?;
         if gate {
+            if validated_schema != CLOUD_CANONICAL_SCHEMA {
+                return Err(DomainError::MigrationInProgress.into());
+            }
             let ready: Option<(String, Vec<u8>)> = sqlx::query_as(
-                "SELECT installation_id,object_namespace FROM notarium_restore.readiness
-                 WHERE singleton=1 AND canonical_loaded AND phase='ready'",
+                "SELECT r.installation_id,r.object_namespace FROM notarium_restore.readiness r
+                 JOIN v1_control.v1_storage_epoch e ON e.installation_id=r.installation_id
+                 JOIN v1_canonical.schema_meta c ON c.installation_id=r.installation_id
+                 WHERE r.singleton=1 AND r.canonical_loaded AND r.phase='ready'
+                   AND e.singleton=1 AND e.state='ready' AND e.epoch_version=$1
+                   AND c.singleton_id=1 AND c.migration_state='ready' AND c.epoch_version=$1",
             )
+            .bind(SUPPORTED_V1_EPOCH as i32)
             .fetch_optional(&mut bootstrap_conn)
             .await
             .map_err(|err| internal_not_committed("pg_restore_gate", err.to_string()))?;
@@ -215,7 +238,7 @@ pub(crate) async fn open_and_bootstrap_postgres(
                     && object_namespace
                         .is_some_and(|configured| configured.as_bytes() == namespace.as_slice())
             }) {
-                return Err(notarium_core::DomainError::MigrationInProgress.into());
+                return Err(DomainError::MigrationInProgress.into());
             }
         }
     }

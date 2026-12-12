@@ -548,8 +548,12 @@ impl ArchiveStorage {
             if marker.body.as_ref() != RETIRED_SEGMENT {
                 return Err(invalid(ValidationReason::InvalidDigest));
             }
-            if let Some(version) = &segment.version {
-                delete_segment_version(remote, &key, version.clone(), cancellation).await?;
+            // A marker written before the upgrade may itself be the null
+            // version. Keep that fence on replay.
+            if let Some(version) = remote.pinned_version(segment.version.as_deref())
+                && marker.version_id() != segment.version
+            {
+                delete_segment_version(remote, &key, version.to_owned(), cancellation).await?;
             }
         }
         Ok(())
@@ -622,14 +626,30 @@ impl ArchiveStorage {
             {
                 return Err(invalid(ValidationReason::InvalidDigest));
             }
-            let versioned = self
-                .remote
-                .as_ref()
-                .is_some_and(|remote| remote.bucket_mode() == S3BucketMode::Enabled);
+            // A sealed object can predate bucket versioning. The entire
+            // generation was written under one mode, enforced at each PUT.
+            let versioned = object
+                .segments
+                .first()
+                .is_some_and(|segment| segment.version.is_some());
+            if versioned
+                && self
+                    .remote
+                    .as_ref()
+                    .is_none_or(|remote| remote.bucket_mode() != S3BucketMode::Enabled)
+            {
+                return Err(invalid(ValidationReason::InvalidDigest));
+            }
             for (index, segment) in object.segments.iter().enumerate() {
                 let expected =
                     (object.bytes - index as u64 * SEGMENT_BYTES as u64).min(SEGMENT_BYTES as u64);
-                if segment.bytes as u64 != expected || segment.version.is_some() != versioned {
+                if segment.bytes as u64 != expected
+                    || segment.version.is_some() != versioned
+                    || segment
+                        .version
+                        .as_deref()
+                        .is_some_and(|id| id.is_empty() || id == "null")
+                {
                     return Err(invalid(ValidationReason::InvalidDigest));
                 }
             }
@@ -804,7 +824,7 @@ async fn verified_segment(
     let response = get_segment(
         store,
         &segment_key(base, index),
-        segment.version.as_deref(),
+        store.pinned_version(segment.version.as_deref()),
         segment.bytes as usize,
         cancellation,
     )
@@ -879,11 +899,10 @@ async fn put_retired_segment(
         cancellation,
     )
     .await?;
-    if matches!(result.status, 200 | 201) {
-        Ok(())
-    } else {
-        Err(remote_error())
+    if !matches!(result.status, 200 | 201) {
+        return Err(remote_error());
     }
+    check_put_version(store, result.version_id()).map(drop)
 }
 
 async fn delete_segment_version(
@@ -936,7 +955,11 @@ async fn get_segment(
     )
     .await?;
     match response.status {
-        200 if version.is_none() || response.version_id().as_deref() == version => Ok(response),
+        200 if version.is_none()
+            || response.version_id().as_deref() == version.filter(|id| *id != "null") =>
+        {
+            Ok(response)
+        }
         404 => Err(DomainError::ResourceNotFound.into()),
         _ => Err(remote_error()),
     }
@@ -966,14 +989,28 @@ async fn put_segment(
     check_cancelled(cancellation)?;
     let version = match result {
         Ok(response) if matches!(response.status, 200 | 201) => response.version_id(),
-        _ => {
-            let verified = get_segment(store, key, None, len, cancellation).await?;
+        put => {
+            // A lost response can hide a committed PUT. Absence at the
+            // origin leaves the original failure in force.
+            let verified = match get_segment(store, key, None, len, cancellation).await {
+                Err(missing @ PortError::Domain(DomainError::ResourceNotFound)) => {
+                    return Err(put.err().unwrap_or(missing));
+                }
+                result => result?,
+            };
             if verified.body.len() != len || digest(&verified.body) != expected {
                 return Err(invalid(ValidationReason::InvalidDigest));
             }
             verified.version_id()
         }
     };
+    check_put_version(store, version)
+}
+
+fn check_put_version(
+    store: &S3BlobStore,
+    version: Option<String>,
+) -> Result<Option<String>, PortError> {
     if version.is_some() != (store.bucket_mode() == S3BucketMode::Enabled) {
         return Err(invalid(ValidationReason::InvalidAuthority));
     }
@@ -989,7 +1026,7 @@ async fn s3_request(
     tokio::select! {
         biased;
         () = cancellation.cancelled() => Err(codec::cancelled_not_committed("archive_s3_cancelled", "operational storage cancelled")),
-        result = store.transport().send_bounded(request, limit) => result,
+        result = store.request_bounded(request, limit) => result,
     }
 }
 
@@ -1026,8 +1063,181 @@ fn remote_error() -> PortError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notarium_canonical::{
+        S3AddressingStyle, S3BucketModePolicy, S3Credentials, blobs::s3::S3Transport,
+    };
     use notarium_core::ids::{HistoryIncarnation, SpaceId};
-    use std::io::{Seek, Write};
+    use std::{
+        collections::VecDeque,
+        io::{Seek, Write},
+        pin::Pin,
+        sync::Mutex,
+    };
+
+    type Exchange = (Method, Option<&'static str>, S3RawResponse);
+
+    #[derive(Debug)]
+    struct ScriptedS3(Mutex<VecDeque<Exchange>>);
+
+    impl S3Transport for ScriptedS3 {
+        fn send<'a>(
+            &'a self,
+            req: S3RawRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<S3RawResponse, PortError>> + Send + 'a>> {
+            Box::pin(async move {
+                if req.key.is_none() {
+                    assert_eq!(req.query[0].0, "versioning");
+                    return Ok(response(200, None, b"<Status>Enabled</Status>"));
+                }
+                let (method, version, reply) = self.0.lock().unwrap().pop_front().unwrap();
+                assert_eq!(req.method, method);
+                assert_eq!(
+                    req.query,
+                    version
+                        .map(|id| ("versionId".to_owned(), id.to_owned()))
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                );
+                Ok(reply)
+            })
+        }
+    }
+
+    fn response(status: u16, version: Option<&str>, body: &'static [u8]) -> S3RawResponse {
+        S3RawResponse {
+            status,
+            headers: version
+                .map(|id| ("x-amz-version-id".to_owned(), id.to_owned()))
+                .into_iter()
+                .collect(),
+            body: Bytes::from_static(body),
+        }
+    }
+
+    async fn enabled_store(
+        script: impl IntoIterator<Item = Exchange>,
+    ) -> (S3BlobStore, Arc<ScriptedS3>) {
+        let config = S3Config {
+            endpoint: "http://localhost".into(),
+            region: "test".into(),
+            bucket: "archive".into(),
+            application_prefix: "ops".into(),
+            addressing: S3AddressingStyle::PathStyle,
+            credentials: S3Credentials {
+                access_key_id: "key".into(),
+                secret_access_key: "secret".into(),
+                session_token: None,
+            },
+            custom_ca_pem: None,
+            unix_socket: None,
+            bucket_mode_policy: S3BucketModePolicy::RequireEnabled,
+            request_timeout: Duration::from_secs(5),
+        };
+        let mut steps = VecDeque::from([
+            (Method::PUT, None, response(200, Some("probe"), b"")),
+            (Method::PUT, None, response(412, None, b"")),
+            (
+                Method::GET,
+                None,
+                response(200, Some("probe"), b"notarium-s3-conformance-probe-v1-a"),
+            ),
+            (Method::DELETE, Some("probe"), response(204, None, b"")),
+        ]);
+        steps.extend(script);
+        let transport = Arc::new(ScriptedS3(Mutex::new(steps)));
+        let store = S3BlobStore::open(config, Some(transport.clone()))
+            .await
+            .unwrap();
+        (store, transport)
+    }
+
+    #[tokio::test]
+    async fn temporary_put_failure_survives_reconciliation_and_new_put_requires_a_version() {
+        let (store, transport) = enabled_store([
+            (Method::PUT, None, response(503, None, b"unavailable")),
+            (Method::GET, None, response(404, None, b"missing")),
+            (Method::PUT, None, response(429, None, b"slow down")),
+            (Method::GET, None, response(200, Some("saved"), b"x")),
+            (Method::PUT, None, response(200, Some("null"), b"")),
+        ])
+        .await;
+        let cancel = Cancellation::default();
+        let put = || {
+            put_segment(
+                &store,
+                "key",
+                Bytes::from_static(b"x"),
+                digest(b"x"),
+                &cancel,
+            )
+        };
+        assert!(matches!(put().await, Err(PortError::Unavailable(_))));
+        assert_eq!(put().await.unwrap().as_deref(), Some("saved"));
+        assert_eq!(
+            put().await,
+            Err(invalid(ValidationReason::InvalidAuthority))
+        );
+        assert!(transport.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upgraded_bucket_reads_and_retires_the_pinned_null_version() {
+        let (remote, transport) = enabled_store([
+            (Method::GET, Some("null"), response(200, None, b"x")),
+            (Method::GET, Some("null"), response(200, Some("null"), b"x")),
+            (Method::GET, None, response(200, Some("null"), b"x")),
+            (Method::PUT, None, response(200, Some("marker"), b"")),
+            (
+                Method::GET,
+                None,
+                response(200, Some("marker"), RETIRED_SEGMENT),
+            ),
+            (Method::DELETE, Some("null"), response(204, None, b"")),
+            // A separate replay finds a fence already written before the upgrade.
+            (Method::GET, None, response(200, None, RETIRED_SEGMENT)),
+            (Method::GET, None, response(200, None, RETIRED_SEGMENT)),
+        ])
+        .await;
+        let root = DataRoot::new(
+            std::env::temp_dir().join(codec::new_prefixed_hex_id("archive_test_").unwrap()),
+        );
+        fs::create_dir(root.root()).unwrap();
+        let mut storage =
+            ArchiveStorage::local(&root, InstallationId::from_bytes([1; 16])).unwrap();
+        storage.remote = Some(Arc::new(remote));
+        let mut object = ArchiveObject {
+            installation: storage.installation.clone(),
+            namespace: storage.namespace,
+            scope: HistoryScope {
+                space_id: SpaceId::from_bytes([2; 16]),
+                incarnation: HistoryIncarnation::from_bytes([3; 16]),
+            },
+            id: ArtifactId::from_bytes([4; 16]),
+            kind: ArchiveObjectKind::Export,
+            digest: digest(b"x"),
+            bytes: 1,
+            segments: vec![ArchiveSegment {
+                digest: digest(b"x"),
+                bytes: 1,
+                version: None,
+            }],
+        };
+        let cancel = Cancellation::default();
+        for _ in 0..2 {
+            let mut reader = storage.open_download(&object, &cancel).await.unwrap();
+            let chunk = storage
+                .download_chunk(&object, &mut reader, 0, 1, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(chunk.as_ref(), b"x");
+        }
+        storage.retire_export(&object, &cancel).await.unwrap();
+        object.id = ArtifactId::from_bytes([5; 16]);
+        storage.retire_export(&object, &cancel).await.unwrap();
+        assert!(transport.0.lock().unwrap().is_empty());
+        drop(storage);
+        fs::remove_dir_all(root.root()).unwrap();
+    }
 
     #[tokio::test]
     async fn local_export_validates_only_the_requested_segment() {

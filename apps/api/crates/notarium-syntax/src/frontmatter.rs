@@ -1085,6 +1085,28 @@ mod root_writeability_tests {
     use super::*;
 
     #[test]
+    fn empty_yaml_has_no_class_but_non_mapping_documents_remain_ambiguous() {
+        for yaml in ["", "  \n", "# class: skill\n", "  # comment\r\n\r\n"] {
+            let source = format!("---\n{yaml}---\nbody\n");
+            assert_eq!(declared_class(&source), Ok(DocClass::UserDoc));
+            assert!(analyze(&source, DocClass::UserDoc).unwrap().writable);
+        }
+        for yaml in [
+            "null",
+            "~",
+            "[class]",
+            "class: []",
+            "class: skill\nclass: user-doc",
+        ] {
+            let source = format!("---\n{yaml}\n---\nbody\n");
+            assert_eq!(
+                declared_class(&source),
+                Err(failure(ValidationReason::AmbiguousClass))
+            );
+        }
+    }
+
+    #[test]
     fn explicit_null_tilde_and_tagged_roots_are_not_writable() {
         for opaque in [
             "---\nnull\n---\nbody\n",

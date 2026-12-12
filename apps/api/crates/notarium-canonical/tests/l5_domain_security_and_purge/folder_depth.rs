@@ -1059,6 +1059,24 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             }
             assert!(unlink.get_status(rusqlite::StatementStatus::VmStep) < 500);
 
+            conn.execute_batch("BEGIN").unwrap();
+            let mut finalize = conn
+                .prepare(notarium_canonical::blobs::FINALIZE_PUBLICATIONS_SQL)
+                .unwrap();
+            sample_digest[0..8].copy_from_slice(&398i64.to_be_bytes());
+            let updated = finalize
+                .execute(rusqlite::params![
+                    9999i64,
+                    scope.space_id.as_str(),
+                    &sample_digest[..],
+                    "ret_0398",
+                ])
+                .unwrap();
+            assert_eq!(updated, 1);
+            let steps = finalize.get_status(rusqlite::StatementStatus::VmStep);
+            assert!(steps < 500, "{phase} finalization used {steps} VM steps");
+            conn.execute_batch("ROLLBACK").unwrap();
+
             let retire_unused_details = conn
                 .prepare(&format!(
                     "EXPLAIN QUERY PLAN {}",
@@ -1539,10 +1557,29 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
     .await
     .unwrap()
     .join("\n");
+    pg_sample_digest[24..32].copy_from_slice(&1498i64.to_be_bytes());
+    let pg_finalize = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
+        notarium_canonical::blobs::FINALIZE_PUBLICATIONS_SQL
+    )))
+    .bind(9999i64)
+    .bind(scope.space_id.as_str())
+    .bind(&pg_sample_digest[..])
+    .bind("ret_1498")
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .join("\n");
     sqlx::raw_sql(sqlx::AssertSqlSafe("ROLLBACK"))
         .execute(&mut conn)
         .await
         .unwrap();
+    assert!(
+        pg_finalize.contains("idx_blob_publications_digest_state")
+            && !pg_finalize.contains("never executed")
+            && !pg_finalize.contains("Seq Scan"),
+        "PG16 finalization must seek the retiring publication, got:\n{pg_finalize}"
+    );
     assert!(
         pg_retire_unused.contains("uq_blob_publications_active_digest")
             && pg_retire_unused.contains("idx_blob_publications_digest_state")

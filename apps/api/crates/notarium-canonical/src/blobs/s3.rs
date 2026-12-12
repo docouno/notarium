@@ -109,14 +109,18 @@ impl S3RawResponse {
 /// while executing real SigV4 requests against MinIO CE / S3 endpoints.
 pub trait S3Transport: Send + Sync + std::fmt::Debug {
     fn send<'a>(&'a self, req: S3RawRequest) -> BoxFuture<'a, Result<S3RawResponse, PortError>>;
+    /// The limit applies to successful payloads. Keep error statuses without
+    /// buffering an XML error document against a potentially tiny part budget.
     fn send_bounded<'a>(
         &'a self,
         req: S3RawRequest,
         limit: usize,
     ) -> BoxFuture<'a, Result<S3RawResponse, PortError>> {
         Box::pin(async move {
-            let response = self.send(req).await?;
-            if response.body.len() > limit {
+            let mut response = self.send(req).await?;
+            if !(200..300).contains(&response.status) {
+                response.body = Bytes::new();
+            } else if response.body.len() > limit {
                 return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
             }
             Ok(response)
@@ -294,7 +298,7 @@ impl S3Transport for ReqwestS3Transport {
                     Duration::from_millis(50),
                 )
             };
-            let body = if rejected_probe {
+            let body = if rejected_probe || (limit != usize::MAX && !resp.status().is_success()) {
                 Bytes::new()
             } else if limit != usize::MAX {
                 let exceeded = || DomainError::validation(ValidationReason::BudgetExceeded);
@@ -403,6 +407,29 @@ impl S3BlobStore {
 
     pub fn bucket_mode(&self) -> S3BucketMode {
         self.bucket_mode
+    }
+
+    /// An object created before versioning was enabled lives at the explicit
+    /// null version after the bucket upgrade. Omitting the query selects latest.
+    pub fn pinned_version<'a>(&self, version: Option<&'a str>) -> Option<&'a str> {
+        version.or_else(|| (self.bucket_mode == S3BucketMode::Enabled).then_some("null"))
+    }
+
+    /// Classify transient storage failures before validating object contents.
+    pub async fn request_bounded(
+        &self,
+        request: S3RawRequest,
+        limit: usize,
+    ) -> Result<S3RawResponse, PortError> {
+        let response = self.transport.send_bounded(request, limit).await?;
+        if matches!(response.status, 408 | 429 | 500..=599) {
+            return Err(unavailable_retryable(
+                "s3_request_failed",
+                format!("S3 request returned HTTP {}", response.status),
+                Duration::from_millis(50),
+            ));
+        }
+        Ok(response)
     }
 
     pub fn transport(&self) -> &Arc<dyn S3Transport> {
@@ -1755,6 +1782,75 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], PortError> {
 mod tests {
     use super::*;
 
+    fn http_store(listener: &tokio::net::TcpListener, budget_ms: u64) -> S3BlobStore {
+        let config = S3Config {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            region: "test-region".into(),
+            bucket: "probe-test".into(),
+            application_prefix: "app".into(),
+            addressing: S3AddressingStyle::PathStyle,
+            credentials: S3Credentials {
+                access_key_id: "test-key".into(),
+                secret_access_key: "test-secret".into(),
+                session_token: None,
+            },
+            custom_ca_pem: None,
+            unix_socket: None,
+            bucket_mode_policy: S3BucketModePolicy::DetectFromBucket,
+            request_timeout: Duration::from_millis(budget_ms),
+        };
+        let transport = Arc::new(ReqwestS3Transport::new(&config).unwrap());
+        S3BlobStore {
+            config,
+            normalized_prefix: "app/".into(),
+            bucket_mode: S3BucketMode::NeverVersioned,
+            transport,
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_part_get_classifies_status_before_payload_size() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for status in [503, 429, 404, 200] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let store = http_store(&listener, 2_000);
+            let request = S3RawRequest {
+                method: Method::GET,
+                key: Some("app/spaces/sp_1/cas-v1/pub_1/0".into()),
+                query: Vec::new(),
+                headers: Vec::new(),
+                body: Bytes::new(),
+            };
+            let serve = async {
+                let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+                let mut line = String::new();
+                while socket.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let reply = format!("HTTP/1.1 {status} status\r\nContent-Length: 5\r\n\r\nlarge");
+                socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            };
+            let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(serve, store.request_bounded(request, 1))
+            })
+            .await
+            .expect("bounded GET should finish");
+            match status {
+                200 => assert_eq!(
+                    result.unwrap_err(),
+                    PortError::Domain(DomainError::validation(ValidationReason::BudgetExceeded))
+                ),
+                404 => assert_eq!(result.unwrap().status, 404),
+                _ => assert!(
+                    matches!(result, Err(PortError::Unavailable(f)) if matches!(f.retry(), RetryAdvice::After(_)))
+                ),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn conformance_probe_retries_only_incomplete_reads_within_budget() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1779,29 +1875,7 @@ mod tests {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
                 .unwrap();
-            let config = S3Config {
-                endpoint: format!("http://{}", listener.local_addr().unwrap()),
-                region: "test-region".into(),
-                bucket: "probe-test".into(),
-                application_prefix: "app".into(),
-                addressing: S3AddressingStyle::PathStyle,
-                credentials: S3Credentials {
-                    access_key_id: "test-key".into(),
-                    secret_access_key: "test-secret".into(),
-                    session_token: None,
-                },
-                custom_ca_pem: None,
-                unix_socket: None,
-                bucket_mode_policy: S3BucketModePolicy::DetectFromBucket,
-                request_timeout: Duration::from_millis(budget_ms),
-            };
-            let transport = Arc::new(ReqwestS3Transport::new(&config).unwrap());
-            let store = S3BlobStore {
-                config,
-                normalized_prefix: "app/".into(),
-                bucket_mode: S3BucketMode::NeverVersioned,
-                transport,
-            };
+            let store = http_store(&listener, budget_ms);
             let serve = async {
                 let mut operations = vec![
                     ("PUT", "200 OK\r\nContent-Length: 0\r\n\r\n"),

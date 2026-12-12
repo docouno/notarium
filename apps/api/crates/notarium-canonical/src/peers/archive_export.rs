@@ -17,7 +17,7 @@ use notarium_core::{
     ports::{BackupHold, CallBudget, ContentJobKind, RevocationLease, SpaceContext},
 };
 use notarium_syntax::unicode::{PortableFilename, lookup_key};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     CanonicalStore, ClaimedContentJob,
@@ -107,11 +107,25 @@ pub struct ExportChatHeader {
     pub title: String,
     pub project: Option<FolderId>,
     pub head: u64,
+    #[serde(skip)]
+    taint_mask: u32,
+}
+
+impl ExportChatHeader {
+    /// Include header-only threads and preserve the more specific thread
+    /// mask when a legacy entry carries just the boolean taint marker.
+    pub fn page_taint_mask(&self, entries: &[ExportChatEntry]) -> u32 {
+        crate::chats::entry_effective_taint_mask(
+            self.taint_mask,
+            entries.iter().any(|entry| entry.tainted),
+        )
+    }
 }
 
 pub struct ExportChat {
     pub header: ExportChatHeader,
     pub entries: Vec<ExportChatEntry>,
+    next_entry_seq: i64,
 }
 
 pub struct ExportChatEntry {
@@ -125,6 +139,7 @@ pub struct ExportChatEntry {
     pub tool_call_id: Option<String>,
     pub compacts_through: Option<u64>,
     body_format: i32,
+    tainted: bool,
 }
 
 impl ExportChatEntry {
@@ -140,9 +155,17 @@ pub enum ExportChatBody {
     Redacted,
 }
 
+/// The immutable descriptor binds the reader's taint to the exported cut.
+/// A descriptor missing the mask cannot authorize a download.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredExport {
+    pub object: ArchiveObject,
+    pub chat_taint_mask: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExportPublication {
-    pub object: ArchiveObject,
+    pub descriptor: StoredExport,
     pub cut: SpaceSeq,
     pub privacy_generation: u64,
     pub files: u64,
@@ -150,7 +173,7 @@ pub struct ExportPublication {
 
 /// An opened, immutable publication bound to its two credential ceilings.
 pub struct CommittedExport {
-    object: ArchiveObject,
+    descriptor: StoredExport,
     binding: ExportBinding,
     caller: JobDelegation,
     origin: JobDelegation,
@@ -165,6 +188,7 @@ enum ExportSelection {
 
 struct SelectedNotes {
     count: usize,
+    encrypted: bool,
     // This reader has one immutable history and privacy generation. Its
     // canonical visibility facts can be reused only at the same Space sequence.
     visible: Mutex<Option<(SpaceSeq, BTreeSet<DocClass>)>>,
@@ -188,7 +212,11 @@ struct ExportBinding {
 
 impl CommittedExport {
     pub fn object(&self) -> &ArchiveObject {
-        &self.object
+        &self.descriptor.object
+    }
+
+    pub fn chat_taint_mask(&self) -> u32 {
+        self.descriptor.chat_taint_mask
     }
 
     pub fn expires_at_ms(&self) -> i64 {
@@ -246,7 +274,7 @@ impl CanonicalStore {
         budget: &CallBudget,
         namespace: ContentDigest,
         after: Option<&ArchiveCleanupCursor>,
-    ) -> Result<Vec<(ArchiveCleanupCursor, ArchiveObject)>, PortError> {
+    ) -> Result<Vec<(ArchiveCleanupCursor, StoredExport)>, PortError> {
         let ArchiveCleanupCursor(created, space, artifact) = ArchiveCleanupCursor::after(after);
         self.with_read_tx_budget(Some(budget), |tx| {
             Box::pin(async move {
@@ -278,11 +306,11 @@ impl CanonicalStore {
     pub async fn forget_expired_export(
         &self,
         budget: &CallBudget,
-        object: &ArchiveObject,
+        descriptor: &StoredExport,
     ) -> Result<(), PortError> {
-        let space = object.scope.space_id.clone();
-        let id = object.id.clone();
-        let exact = encode_msgpack(object)?;
+        let space = descriptor.object.scope.space_id.clone();
+        let id = descriptor.object.id.clone();
+        let exact = encode_msgpack(descriptor)?;
         let deadline = CommandDeadline::start(budget, "forget_expired_export");
         self.with_standalone_command(space.clone(), Some((budget, deadline)), Ok, move |tx| {
             Box::pin(async move {
@@ -470,6 +498,7 @@ impl CanonicalStore {
                     if erased {
                         return Err(DomainError::ResourceNotFound.into());
                     }
+                    auth.can_view_job_kind(&space.space, &job.kind)?;
                     let generation = privacy_generation_tx(tx, &scoped.space_id).await?;
                     let entries = match job.kind {
                         ContentJobKind::Export { notes, encrypted } => {
@@ -631,7 +660,9 @@ impl CanonicalStore {
                     authorize_job_read_on_space(&auth, &live.space)?;
                     let caller =
                         JobDelegation::capture(&auth, &scope).ok_or(DomainError::AccessDenied)?;
-                    let (object, binding) = store.read_pointer_tx(tx, &scope.space_id, &id).await?;
+                    let (descriptor, binding) =
+                        store.read_pointer_tx(tx, &scope.space_id, &id).await?;
+                    let object = &descriptor.object;
                     if object.installation != *store.installation_id()
                         || object.scope != scope
                         || object.kind != ArchiveObjectKind::Export
@@ -646,7 +677,7 @@ impl CanonicalStore {
                         return Err(DomainError::ResourceNotFound.into());
                     }
                     Ok(CommittedExport {
-                        object,
+                        descriptor,
                         binding,
                         caller,
                         origin,
@@ -678,7 +709,7 @@ impl CanonicalStore {
         Ok(ExportChunkPermit {
             binding: pointer.binding.clone(),
             installation: self.installation_id().clone(),
-            scope: pointer.object.scope.clone(),
+            scope: pointer.object().scope.clone(),
             access,
             registration,
         })
@@ -692,8 +723,8 @@ impl CanonicalStore {
         pointer: &CommittedExport,
     ) -> Result<ExportAccess, PortError> {
         let scope = ctx.scope().clone();
-        pointer.object.scope.check(&scope)?;
-        if pointer.object.installation != *self.installation_id() {
+        pointer.object().scope.check(&scope)?;
+        if pointer.object().installation != *self.installation_id() {
             return Err(DomainError::ResourceNotFound.into());
         }
         let caller = pointer.caller.limit(ctx.auth())?;
@@ -769,7 +800,7 @@ impl CanonicalStore {
         let (kind, origin) = decode_job_payload(&bytes)?;
         let selection = match kind {
             StoredJobPayloadV1::ExportSpace { .. } => ExportSelection::WholeSpace,
-            StoredJobPayloadV1::Export { notes, .. } => {
+            StoredJobPayloadV1::Export { notes, encrypted } => {
                 let selected: BTreeSet<_> = notes.iter().map(|note| note.as_str()).collect();
                 const OWNERS: &str = "SELECT note_id FROM payload_owners WHERE space_id=$1
                     AND payload_kind='content_job' AND payload_id=$2 LIMIT $3";
@@ -795,6 +826,7 @@ impl CanonicalStore {
                 }
                 ExportSelection::Selected(Arc::new(SelectedNotes {
                     count: selected.len(),
+                    encrypted,
                     visible: Mutex::default(),
                 }))
             }
@@ -821,6 +853,15 @@ impl CanonicalStore {
         };
         for account in accounts() {
             authorize_job_read_on_space(account, &live.space)?;
+            // This ceiling belongs to the job even when every selected head
+            // happens to be a plain document.
+            if notes.encrypted
+                && !account.spaces()[&live.space.id]
+                    .read_classes
+                    .contains(&DocClass::EncryptedNote)
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
         }
         let cached = notes
             .visible
@@ -1080,6 +1121,7 @@ fn capture_full_sqlite(
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )
@@ -1160,13 +1202,14 @@ pub(super) async fn insert_export_pointer_tx(
     now: i64,
     publication: &ExportPublication,
 ) -> Result<(), PortError> {
-    publication.object.scope.check(scope)?;
-    if publication.object.kind != ArchiveObjectKind::Export
+    let object = &publication.descriptor.object;
+    object.scope.check(scope)?;
+    if object.kind != ArchiveObjectKind::Export
         || publication.privacy_generation != privacy_generation_tx(tx, &scope.space_id).await?
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let encoded = encode_msgpack(&publication.object)?;
+    let encoded = encode_msgpack(&publication.descriptor)?;
     if encoded.len() > MAX_MSGPACK_DECODE_BYTES {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
@@ -1178,23 +1221,23 @@ pub(super) async fn insert_export_pointer_tx(
     match tx {
         BackendConn::Sqlite(conn) => sqlx::query(SQL)
             .bind(scope.space_id.as_str())
-            .bind(publication.object.id.as_str())
+            .bind(object.id.as_str())
             .bind(job.as_str())
             .bind(publication.privacy_generation as i64)
             .bind(expires_at)
             .bind(&encoded)
-            .bind(publication.object.namespace.as_bytes().as_slice())
+            .bind(object.namespace.as_bytes().as_slice())
             .execute(&mut **conn)
             .await
             .map(|_| ()),
         BackendConn::Postgres(conn) => sqlx::query(SQL)
             .bind(scope.space_id.as_str())
-            .bind(publication.object.id.as_str())
+            .bind(object.id.as_str())
             .bind(job.as_str())
             .bind(publication.privacy_generation as i64)
             .bind(expires_at)
             .bind(&encoded)
-            .bind(publication.object.namespace.as_bytes().as_slice())
+            .bind(object.namespace.as_bytes().as_slice())
             .execute(&mut **conn)
             .await
             .map(|_| ()),
@@ -1208,7 +1251,7 @@ impl CanonicalStore {
         tx: &mut BackendConn<'_>,
         space: &SpaceId,
         artifact: &ArtifactId,
-    ) -> Result<(ArchiveObject, ExportBinding), PortError> {
+    ) -> Result<(StoredExport, ExportBinding), PortError> {
         const SQL: &str = "SELECT job_id, privacy_generation, expires_at_ms, object_msgpack
         FROM archive_artifacts WHERE space_id=$1 AND artifact_id=$2 AND length(object_msgpack)<=$3";
         let row: Option<(String, i64, i64, Vec<u8>)> = match tx {
@@ -1235,10 +1278,10 @@ impl CanonicalStore {
         self.inner
             .export_descriptor_bytes_read
             .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        let object: ArchiveObject = decode_msgpack_bounded(&bytes, MAX_MSGPACK_DECODE_BYTES)?;
-        let namespace = object.namespace;
+        let descriptor: StoredExport = decode_msgpack_bounded(&bytes, MAX_MSGPACK_DECODE_BYTES)?;
+        let namespace = descriptor.object.namespace;
         Ok((
-            object,
+            descriptor,
             ExportBinding {
                 id: artifact.clone(),
                 job: JobId::parse(&job)?,
@@ -1348,18 +1391,19 @@ macro_rules! space_notes {
       SELECT h.folder_id, p.name || h.slug || '/', p.depth+1
         FROM paths p CROSS JOIN folder_heads h ", $folder_index, "
         WHERE h.space_id=$1 AND h.parent_folder_id=p.folder_id AND h.lifecycle_state='active' AND p.depth<256
-     ), schema_note AS (
-       SELECT schema_note_id,created_seq FROM space_field_schemas
-       WHERE space_id=$1 AND is_current=1
+     ), schema_note AS MATERIALIZED (
+       SELECT s.schema_note_id, r.content_blake3 FROM space_field_schemas s
+       LEFT JOIN revisions r ON r.space_id=s.space_id AND r.entity_type='note'
+         AND r.entity_key=s.schema_note_id AND r.space_seq=s.created_seq
+       WHERE s.space_id=$1 AND s.is_current=1
      )
      SELECT p.name || n.slug || '.md', n.doc_class, n.content_blake3
      FROM paths p CROSS JOIN note_heads n ", $note_index, "
      WHERE n.space_id=$1 AND n.parent_folder_id=p.folder_id AND n.lifecycle_state='active'
-       AND NOT EXISTS(SELECT 1 FROM schema_note s WHERE s.schema_note_id=n.note_id)
+       AND NOT EXISTS(SELECT 1 FROM schema_note s WHERE s.schema_note_id=n.note_id
+         AND s.content_blake3=n.content_blake3)
      UNION ALL
-     SELECT '.notarium/fields/schema.yaml', 'user-doc', r.content_blake3
-       FROM schema_note s LEFT JOIN revisions r ON r.space_id=$1 AND r.entity_type='note'
-        AND r.entity_key=s.schema_note_id AND r.space_seq=s.created_seq
+     SELECT '.notarium/fields/schema.yaml', 'user-doc', content_blake3 FROM schema_note
      LIMIT $2")
     };
 }
@@ -1426,10 +1470,19 @@ async fn add_chat_entries(
 }
 
 const CHAT_HEADS: &str = "SELECT thread_id, owner_id, kind,title,project_folder_id,
-    CAST(ext_space_tainted_mask AS BIGINT),head_leaf_seq FROM chat_threads
+    CAST(ext_space_tainted_mask AS BIGINT),head_leaf_seq,next_entry_seq FROM chat_threads
     WHERE space_id=$1 AND history_incarnation=$2 ORDER BY thread_id LIMIT $3";
 const CHAT_ROWS: &str = chat_rows!("ORDER BY e.thread_id,e.entry_seq LIMIT $2");
-type ChatExportHead = (String, String, String, String, Option<String>, i64, i64);
+type ChatExportHead = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+);
 
 fn insert_chat_header(
     space: &crate::SpaceRecord,
@@ -1437,7 +1490,7 @@ fn insert_chat_header(
     limit: i64,
     remaining: &mut usize,
     chats: &mut BTreeMap<String, ExportChat>,
-    (thread, owner, kind, title, project, tainted, head): ChatExportHead,
+    (thread, owner, kind, title, project, tainted, head, next_entry_seq): ChatExportHead,
 ) -> Result<(), PortError> {
     if chats.len() as i64 >= limit {
         return Err(invalid(ValidationReason::BudgetExceeded));
@@ -1446,14 +1499,16 @@ fn insert_chat_header(
     let project = project.as_deref().map(FolderId::parse).transpose()?;
     let owner = PrincipalId::parse(&owner)?;
     let id = ChatThreadId::parse(&thread)?;
-    auth.can_view_chat_thread(
+    let pending = auth.check_chat_thread_read_mask(
         &space.space,
         &id,
         crate::codec::chat_thread_kind_from_db(&kind)?,
         &owner,
         project.as_ref(),
-        tainted != 0,
+        crate::chats::decode_chat_taint_mask(tainted),
     )?;
+    let taint_mask = pending.bits();
+    pending.discard();
     chats.insert(
         thread,
         ExportChat {
@@ -1464,8 +1519,10 @@ fn insert_chat_header(
                 title,
                 project,
                 head: unsigned(head)?,
+                taint_mask,
             },
             entries: Vec::new(),
+            next_entry_seq,
         },
     );
     Ok(())
@@ -1568,6 +1625,7 @@ fn chat_entry(row: ChatRow, space_kind: SpaceKind) -> Result<ExportChatEntry, Po
             row.compacts_through.map(unsigned).transpose()?
         },
         body_format: row.body_format,
+        tainted: row.ext_space_tainted != 0,
         author: PrincipalId::parse(&row.author)?,
         seconds: row.seconds,
         nanos: u32::try_from(row.nanos).map_err(|_| invalid(ValidationReason::InvalidTimestamp))?,

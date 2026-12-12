@@ -13,7 +13,7 @@ use crate::error::{database, database_not_committed, invalid, unavailable};
 pub use export::TargetExport;
 pub use import::TargetImport;
 use notarium_core::{
-    epoch::DataRoot,
+    epoch::{CLOUD_RESTORE_LOCK, DataRoot, SUPPORTED_V1_EPOCH},
     error::{CommitEffect, PortError, ValidationReason},
     ids::InstallationId,
 };
@@ -143,6 +143,42 @@ fn check_restore_guard(guard: &std::path::Path) -> Result<(), PortError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         _ => Err(notarium_core::DomainError::MigrationInProgress.into()),
     }
+}
+
+async fn check_postgres_restore(conn: &mut sqlx::PgConnection) -> Result<(), PortError> {
+    // The migration connection is closed after the schema commits. Never
+    // return this session lock to the pool or check the journal before it.
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock_shared($1)")
+        .bind(CLOUD_RESTORE_LOCK)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(database)?;
+    if !acquired {
+        return Err(notarium_core::DomainError::MigrationInProgress.into());
+    }
+    let exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('notarium_restore.readiness') IS NOT NULL")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(database)?;
+    if exists {
+        let ready: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM notarium_restore.readiness r
+               JOIN v1_control.v1_storage_epoch e ON e.installation_id=r.installation_id
+               JOIN v1_canonical.schema_meta c ON c.installation_id=r.installation_id
+               WHERE r.singleton=1 AND r.canonical_loaded AND r.phase='ready'
+                 AND e.singleton=1 AND e.state='ready' AND e.epoch_version=$1
+                 AND c.singleton_id=1 AND c.migration_state='ready' AND c.epoch_version=$1)",
+        )
+        .bind(SUPPORTED_V1_EPOCH as i32)
+        .fetch_one(conn)
+        .await
+        .map_err(database)?;
+        if !ready {
+            return Err(notarium_core::DomainError::MigrationInProgress.into());
+        }
+    }
+    Ok(())
 }
 
 impl ControlStore {
@@ -310,27 +346,7 @@ impl ControlStore {
             .connect_with(options.clone())
             .await
             .map_err(database)?;
-        if !restoring {
-            let exists: bool =
-                sqlx::query_scalar("SELECT to_regclass('notarium_restore.readiness') IS NOT NULL")
-                    .fetch_one(&pool)
-                    .await
-                    .map_err(database)?;
-            if exists {
-                let ready: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM notarium_restore.readiness r
-                       JOIN v1_control.v1_storage_epoch e ON e.installation_id=r.installation_id
-                       WHERE r.singleton=1 AND r.phase='ready' AND e.state='ready')",
-                )
-                .fetch_one(&pool)
-                .await
-                .map_err(database)?;
-                if !ready {
-                    return Err(notarium_core::DomainError::MigrationInProgress.into());
-                }
-            }
-        }
-        if let Err(error) = Self::postgres_migrate(&pool).await {
+        if let Err(error) = Self::postgres_migrate(&pool, restoring).await {
             pool.close().await;
             return Err(error);
         }
@@ -371,7 +387,7 @@ impl ControlStore {
         })
     }
 
-    async fn postgres_migrate(pool: &PgPool) -> Result<(), PortError> {
+    async fn postgres_migrate(pool: &PgPool, restoring: bool) -> Result<(), PortError> {
         let mut fence = pool.acquire().await.map_err(database)?;
         fence.close_on_drop();
         let mut locked = false;
@@ -418,6 +434,9 @@ impl ControlStore {
                         "control PostgreSQL durability",
                         CommitEffect::NotCommitted,
                     ));
+                }
+                if !restoring {
+                    check_postgres_restore(&mut connection).await?;
                 }
                 sqlx::query("CREATE SCHEMA IF NOT EXISTS v1_control")
                     .execute(&mut *connection)

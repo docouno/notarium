@@ -1,4 +1,6 @@
 //! The immutable revision selected by the reader must belong to the retained head.
+mod shape;
+
 use super::*;
 use notarium_canonical::codec::{chat_thread_kind_to_db, doc_class_to_db, lifecycle_to_db};
 use notarium_core::{
@@ -16,6 +18,7 @@ pub(super) fn metadata(
     raw: &[u8],
 ) -> Result<RevisionMetadataPayload, PortError> {
     use RevisionMetadataPayload::*;
+    shape::check(kind, raw)?;
     let value = RevisionMetadataEnvelope::decode(raw)
         .map_err(|_| invalid_history())?
         .payload;
@@ -283,10 +286,17 @@ struct Entity {
 #[derive(Default)]
 pub(super) struct Histories {
     entities: BTreeMap<Key, Entity>,
+    threads: BTreeMap<Key, ThreadEntries>,
     // Each Space and its room and revision sequence bounds meet in one
     // partition. Room rows have a Space ID but no incarnation of their own.
     cuts: BTreeMap<Key, SpaceCut>,
     collab: BTreeMap<Key, CollabBounds>,
+}
+
+struct ThreadEntries {
+    missing_tip: i64,
+    next: i64,
+    largest: i64,
 }
 
 #[derive(Default)]
@@ -305,7 +315,7 @@ struct CollabBounds {
 
 impl Histories {
     pub(super) fn len(&self) -> usize {
-        self.entities.len() + self.cuts.len() + self.collab.len()
+        self.entities.len() + self.threads.len() + self.cuts.len() + self.collab.len()
     }
 }
 
@@ -387,6 +397,24 @@ impl Partition<'_> {
                     bounds.has_coverage |= table == "collab_checkpoints" && int(&row[3])? != 0;
                 }
             }
+        }
+        // The spool puts chat_threads before chat_entries. Track just the
+        // requested tip and the allocation boundary per partitioned thread.
+        if table == "chat_entries" {
+            let id = key(&[string(&row[0])?, "thread", string(&row[1])?]);
+            if self.includes(&id) {
+                let thread = self
+                    .history
+                    .threads
+                    .get_mut(&id)
+                    .ok_or_else(invalid_history)?;
+                let seq = int(&row[2])?;
+                thread.largest = thread.largest.max(seq);
+                if thread.missing_tip == seq {
+                    thread.missing_tip = 0;
+                }
+            }
+            return Ok(None);
         }
         if table == "revisions" {
             let (space, rev, kind, owner) = (
@@ -471,6 +499,16 @@ impl Partition<'_> {
         let space = string(&row[0])?;
         let id = key(&[space, kind, &owner]);
         if self.includes(&id) {
+            if table == "chat_threads" {
+                self.history.threads.insert(
+                    id,
+                    ThreadEntries {
+                        missing_tip: int(&row[7])?,
+                        next: int(&row[9])?,
+                        largest: 0,
+                    },
+                );
+            }
             let state = self.history.entities.entry(id).or_default();
             state.has_owner = true;
             if table == "note_heads" && string(&row[11])? == "purged" {
@@ -508,6 +546,9 @@ impl Partition<'_> {
             .cuts
             .values()
             .any(|cut| cut.last_seq.is_none_or(|last| last < cut.used))
+            || self.history.threads.values().any(|thread| {
+                thread.missing_tip != 0 || thread.largest.checked_add(1) != Some(thread.next)
+            })
             || self.history.collab.values().any(|bounds| {
                 bounds.session.is_none_or(|(lease, snapshot)| {
                     bounds.wal_or_snapshot_lease > lease || bounds.has_coverage && !snapshot

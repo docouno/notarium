@@ -469,6 +469,7 @@ pub(crate) struct PublicationDiscard {
     epoch: LeaseEpoch,
     publication: String,
     armed: AtomicBool,
+    selected_for_bind: AtomicBool,
 }
 
 impl PublicationDiscard {
@@ -516,6 +517,24 @@ pub struct StagedBlobTicket {
 impl StagedBlobTicket {
     pub(crate) fn discard(&self) -> Option<Arc<PublicationDiscard>> {
         self.discard.clone()
+    }
+
+    /// Only a confirmed outer commit can settle a winning private upload.
+    /// A successful command may have bound another publication of this digest.
+    pub(crate) fn confirm_publication(&self) {
+        if let Some(discard) = &self.discard
+            && discard.selected_for_bind.load(Ordering::Acquire)
+        {
+            discard.armed.store(false, Ordering::Release);
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn discard_armed_for_test(&self) -> bool {
+        self.discard
+            .as_ref()
+            .is_some_and(|discard| discard.armed.load(Ordering::Acquire))
     }
 
     pub fn digest(&self) -> ContentDigest {
@@ -1851,8 +1870,19 @@ impl crate::CanonicalStore {
         }
     }
 
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn stage_batch_blob_for_test(
+        &self,
+        scope: &HistoryScope,
+        epoch: LeaseEpoch,
+        prepared: &PreparedBlobSource,
+    ) -> Result<StagedBlobTicket, PortError> {
+        self.stage_blob_for_batch(scope, epoch, prepared).await
+    }
+
     /// Stages a prepared CAS payload for execution inside `WriteBatchActor`, deferring local
-    /// `fdatasync` + atomic `rename` to the batch's coalesced Wave A before directory `fsync` and SQL `COMMIT`.
+    /// publication to the batch's coalesced Wave A before directory `fsync` and SQL `COMMIT`.
     pub(crate) async fn stage_blob_for_batch(
         &self,
         scope: &HistoryScope,
@@ -2014,6 +2044,7 @@ impl crate::CanonicalStore {
             epoch,
             publication: new_prefixed_hex_id("pub_")?,
             armed: AtomicBool::new(false),
+            selected_for_bind: AtomicBool::new(false),
         });
         let staged = self
             .stage_s3_publication(s3, scope, epoch, prepared, Some(discard.clone()))
@@ -3380,10 +3411,6 @@ pub(crate) async fn activate_and_bind_blob_ref_tx(
         }
     };
 
-    if claim.ticket.discard.is_some() && effective_pub_id == claim.ticket.publication_id {
-        disarm_publication_discard_tx(tx, space_id, &effective_pub_id).await?;
-    }
-
     // Insert explicit blob_references row (ignoring exact duplicate owner tuple within the same command).
     let inserted = match tx {
         BackendConn::Sqlite(conn) => sqlx::query(
@@ -3463,6 +3490,15 @@ pub(crate) async fn activate_and_bind_blob_ref_tx(
                 .map_err(|err| internal_not_committed("pg_update_cat_active", err.to_string()))?;
             }
         }
+    }
+
+    if let Some(discard) = &claim.ticket.discard {
+        let selected = effective_pub_id == discard.publication;
+        if selected {
+            disarm_publication_discard_tx(tx, space_id, &effective_pub_id).await?;
+        }
+        // Keep cleanup armed across a failed savepoint, rollback or lost COMMIT.
+        discard.selected_for_bind.store(selected, Ordering::Release);
     }
 
     Ok(())
@@ -4887,6 +4923,18 @@ const PENDING_RETIREMENT_FOR_DIGEST_POSTGRES: &str =
                     AND admission_state = 'retiring')
         ORDER BY r.created_at_ms, r.retirement_id LIMIT 1";
 
+// Repeat both exclusions so SQLite can prove the partial index predicate.
+const FINALIZE_PUBLICATIONS: &str = "UPDATE blob_publications
+        SET state = 'retired', updated_at_ms = $1
+        WHERE space_id = $2 AND content_blake3 = $3
+          AND state <> 'active' AND state <> 'retired' AND state = 'retiring'
+          AND publication_id IN (SELECT t.publication_id FROM blob_retirement_targets t
+              WHERE t.space_id = blob_publications.space_id AND t.retirement_id = $4)";
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub const FINALIZE_PUBLICATIONS_SQL: &str = FINALIZE_PUBLICATIONS;
+
 const RETIRE_UNUSED_DIGEST_BODY_SQL: &str =
     "UPDATE blob_catalog SET blob_state='retired', touched_at_ms=$1
         WHERE space_id=$2 AND content_blake3=$3 AND admission_state='open' AND blob_state='staging'
@@ -5569,20 +5617,14 @@ async fn finalize_retirement_tx(
     for (d_bytes, publication_only) in target_digests {
         match tx {
             BackendConn::Sqlite(conn) => {
-                sqlx::query(
-                    "UPDATE blob_publications
-                     SET state = 'retired', updated_at_ms = $1
-                     WHERE space_id = $2 AND content_blake3 = $3 AND state <> 'active' AND state = 'retiring'
-                       AND publication_id IN (SELECT t.publication_id FROM blob_retirement_targets t
-                           WHERE t.space_id=blob_publications.space_id AND t.retirement_id=$4)",
-                )
-                .bind(now_ms)
-                .bind(space_id.as_str())
-                .bind(&d_bytes)
-                .bind(retirement_id)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| internal_not_committed("sqlite_retire_pubs", err.to_string()))?;
+                sqlx::query(FINALIZE_PUBLICATIONS)
+                    .bind(now_ms)
+                    .bind(space_id.as_str())
+                    .bind(&d_bytes)
+                    .bind(retirement_id)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| internal_not_committed("sqlite_retire_pubs", err.to_string()))?;
                 if publication_only != 0 {
                     sqlx::query(RETIRE_UNUSED_DIGEST)
                         .bind(now_ms)
@@ -5609,20 +5651,14 @@ async fn finalize_retirement_tx(
                 .map_err(|err| internal_not_committed("sqlite_reopen_cat", err.to_string()))?;
             }
             BackendConn::Postgres(conn) => {
-                sqlx::query(
-                    "UPDATE blob_publications
-                     SET state = 'retired', updated_at_ms = $1
-                     WHERE space_id = $2 AND content_blake3 = $3 AND state <> 'active' AND state = 'retiring'
-                       AND publication_id IN (SELECT t.publication_id FROM blob_retirement_targets t
-                           WHERE t.space_id=blob_publications.space_id AND t.retirement_id=$4)",
-                )
-                .bind(now_ms)
-                .bind(space_id.as_str())
-                .bind(&d_bytes)
-                .bind(retirement_id)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| internal_not_committed("pg_retire_pubs", err.to_string()))?;
+                sqlx::query(FINALIZE_PUBLICATIONS)
+                    .bind(now_ms)
+                    .bind(space_id.as_str())
+                    .bind(&d_bytes)
+                    .bind(retirement_id)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| internal_not_committed("pg_retire_pubs", err.to_string()))?;
                 if publication_only != 0 {
                     sqlx::query(RETIRE_UNUSED_DIGEST)
                         .bind(now_ms)
@@ -5753,7 +5789,7 @@ async fn local_rollback_removes_only_links_created_by_the_failed_wave() {
     let original = encode_zstd_level3(b"concurrent publication").unwrap();
 
     // Cover a serial partial failure and concurrent chunks finishing after a failure.
-    for count in [2, 17] {
+    for (count, fail_unlink) in [(2, false), (2, true), (17, false), (17, true)] {
         let mut entries = Vec::new();
         let mut targets = Vec::new();
         for _ in 0..count {
@@ -5768,17 +5804,28 @@ async fn local_rollback_removes_only_links_created_by_the_failed_wave() {
             });
             targets.push(root.blob(&space, &id));
         }
-        let collision = targets.pop().unwrap();
-        std::fs::write(&collision, &original).unwrap();
+        let collision = if fail_unlink {
+            let last = entries.last_mut().unwrap().temp_file.as_mut().unwrap();
+            last.fail_staging_unlink = true;
+            None
+        } else {
+            let path = targets.pop().unwrap();
+            std::fs::write(&path, &original).unwrap();
+            Some(path)
+        };
         assert!(
             store
                 .publish_synced_local_entries_async(entries)
                 .await
                 .is_err()
         );
-        assert_eq!(std::fs::read(collision).unwrap(), original);
+        if let Some(collision) = collision {
+            assert_eq!(std::fs::read(collision).unwrap(), original);
+        }
         assert!(targets.iter().all(|target| !target.exists()));
         assert!(local.list_inflight_publications().unwrap().is_empty());
+        let staging = std::fs::read_dir(path.join("blobs/.staging")).unwrap();
+        assert_eq!(staging.count(), 0);
     }
     runtime.shutdown().await.unwrap();
     drop((local, store));

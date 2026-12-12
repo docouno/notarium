@@ -140,8 +140,11 @@ pub async fn run_fsck(
 ) -> Result<FsckReport, PortError> {
     ctx.authority.require(ServicePurpose::Fsck)?;
     options.validate()?;
-    crate::maintenance::bounded(ctx, "archive_fsck", |ctx| {
-        run_fsck_inner(ctx, input, external_keyring, options)
+    crate::maintenance::bounded(ctx, "archive_fsck", |ctx, deadline| async move {
+        let cancellation = ctx.budget.cancellation.clone();
+        let report = run_fsck_inner(ctx, input, external_keyring, options).await?;
+        deadline.check(&cancellation)?;
+        Ok(report)
     })
     .await
 }
@@ -615,7 +618,7 @@ fn verify_control_spool(
     Ok(keys)
 }
 
-fn canary_identity(key: &KeyCanary) -> (&str, u64, bool, ContentDigest, bool) {
+pub(crate) fn canary_identity(key: &KeyCanary) -> (&str, u64, bool, ContentDigest, bool) {
     (
         key.key.as_str(),
         key.generation,

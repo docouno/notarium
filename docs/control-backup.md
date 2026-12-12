@@ -152,10 +152,10 @@ concurrent writes. They report prepare, drain, pause and spool separately, with
 p50/p95/p99/max and raw samples in `apps/api/target/backup-latency-*.json`.
 Pause includes writer drain through actual resume; reporting excludes neither
 slow commits nor outliers. PostgreSQL uses an isolated local Unix socket, not a
-production network profile. The paired release benchmark uses both control
-and canonical participants. It reports the inclusive coordination interval
-and the interval from the first
-acknowledged safe point through both resume acknowledgements. Target pause
-budgets are defined per backend and hardware tier in
-[Canonical storage and CAS](storage.md) and
-[Storage performance and integration targets](storage-performance.md).
+production network profile. The [paired participant benchmark](storage.md)
+reports the inclusive coordination interval and the interval from the first
+acknowledged safe point through both resume acknowledgements. Its confirmed
+pause p95 limits are 1 ms for SQLite and 2 ms (High) or 3.5 ms (Medium) for
+PostgreSQL. The [full archive workload](archive-jobs.md) runs `run_backup`
+under concurrent note and chat writes. Its confirmed pause p95 limits are
+1 ms for SQLite and 1 ms (High) or 2.5 ms (Medium) for PostgreSQL.

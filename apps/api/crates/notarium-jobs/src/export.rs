@@ -10,9 +10,9 @@ use notarium_canonical::{
     peers::{
         archive_export::{
             ExportChatBody, ExportChatEntry, ExportChatHeader, ExportData, ExportEntry,
-            ExportPublication,
+            ExportPublication, StoredExport,
         },
-        archive_import::{ArchiveObject, ArchiveObjectKind},
+        archive_import::ArchiveObjectKind,
     },
 };
 use notarium_core::{
@@ -73,10 +73,10 @@ impl ArchiveJobs {
         };
         let seq = cut.seq;
         let released = cut.release().await;
-        let object = result?;
+        let descriptor = result?;
         released?;
         Ok(JobCompletionOutcome::Exported(ExportPublication {
-            object,
+            descriptor,
             cut: seq,
             privacy_generation: source.generation,
             files,
@@ -90,12 +90,13 @@ impl ArchiveJobs {
         source: &ExportSource,
         entries: Vec<ExportEntry>,
         files: u64,
-    ) -> Result<ArchiveObject, PortError> {
+    ) -> Result<StoredExport, PortError> {
         let scratch = self.artifacts.scratch()?;
         let file = scratch.open_new("export.zip")?;
         let (commands, receiver) = mpsc::channel(1);
         let writer = job.blocking(move |cancel| write_zip(file, receiver, cancel));
         let producer = async {
+            let mut chat_taint_mask = 0;
             for (index, entry) in entries.into_iter().enumerate() {
                 if index % 128 == 0 {
                     job.authorize().await?;
@@ -116,6 +117,7 @@ impl ArchiveJobs {
                             .await?;
                     }
                     ExportData::Chat(chat) => {
+                        chat_taint_mask |= chat.header.page_taint_mask(&chat.entries);
                         export_chat_header(&chat.header, budget, &out).await?;
                         self.export_chat_entries(budget, source, chat.entries, &out)
                             .await?;
@@ -125,6 +127,7 @@ impl ArchiveJobs {
                         let mut after = 0;
                         loop {
                             let page = chat.page(&self.store, budget, after).await?;
+                            chat_taint_mask |= header.page_taint_mask(&page);
                             let Some(last) = page.last() else { break };
                             after = last.seq;
                             self.export_chat_entries(budget, source, page, &out).await?;
@@ -134,19 +137,24 @@ impl ArchiveJobs {
                 job.report_progress(index as u64 + 1, Some(files));
             }
             drop(commands);
-            Ok::<_, PortError>(())
+            Ok::<_, PortError>(chat_taint_mask)
         };
         let (produced, written) = tokio::join!(producer, writer);
         written?;
-        produced?;
-        self.seal_attempt(
-            job,
-            &scratch,
-            "export.zip",
-            ArchiveObjectKind::Export,
-            MAX_EXPORT_BYTES,
-        )
-        .await
+        let chat_taint_mask = produced?;
+        let object = self
+            .seal_attempt(
+                job,
+                &scratch,
+                "export.zip",
+                ArchiveObjectKind::Export,
+                MAX_EXPORT_BYTES,
+            )
+            .await?;
+        Ok(StoredExport {
+            object,
+            chat_taint_mask,
+        })
     }
 
     async fn export_chat_entries(

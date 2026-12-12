@@ -31,8 +31,13 @@ use notarium_jobs::{
 
 #[path = "maintenance/ability_history.rs"]
 mod ability_history;
+#[path = "maintenance/cloud_recovery.rs"]
+mod cloud_recovery;
 #[path = "maintenance/cloud_takeover.rs"]
 mod cloud_takeover;
+#[cfg(unix)]
+#[path = "maintenance/local_recovery.rs"]
+mod local_recovery;
 #[path = "maintenance/paired_load.rs"]
 mod paired_load;
 #[path = "maintenance/revision_integrity.rs"]
@@ -827,6 +832,13 @@ async fn sqlite_archive_verification_restore_and_rejection() {
         body,
     ))
     .await;
+    Box::pin(revision_integrity::check_chats_and_rooms(
+        &destination,
+        &root.keyring(),
+        Some(&scratch.0),
+        body.as_bytes(),
+    ))
+    .await;
     Box::pin(reject_corrupt_sqlite_archives(
         &scratch,
         &root,
@@ -895,6 +907,10 @@ async fn sqlite_archive_verification_restore_and_rejection() {
         assert_eq!(pairing["installation_id"], installation.as_str());
         assert_eq!(pairing["initialized_at_sec"], initialized_sec);
         assert_eq!(pairing["initialized_at_nsec"], initialized_nsec);
+        let source_pairing: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.root().join("blobs/.pairing.json")).unwrap())
+                .unwrap();
+        assert_ne!(pairing, source_pairing);
         let publication: String = db
             .query_row(
                 "SELECT current_publication_id FROM blob_catalog WHERE space_id=?1 AND ref_count>0",
@@ -904,6 +920,16 @@ async fn sqlite_archive_verification_restore_and_rejection() {
             .unwrap();
         assert!(restored.blob(&scope.space_id, &publication).is_file());
         drop(db);
+        #[cfg(unix)]
+        Box::pin(local_recovery::interrupted_install(
+            &restored,
+            &root,
+            &destination,
+            &result,
+            &publication,
+            existing,
+        ))
+        .await;
         let (restored_canonical, restored_runtime) = CanonicalRuntime::open(
             CanonicalConfig::local_default(installation.clone(), restored.clone()),
         )
@@ -1013,6 +1039,23 @@ async fn sqlite_archive_verification_restore_and_rejection() {
     drop(binding);
     control.close().await;
     runtime.shutdown().await.unwrap();
+    let restored = DataRoot::new(scratch.0.join("absent"));
+    for (database, cas) in [(&root, &restored), (&restored, &root)] {
+        let mut config = CanonicalConfig::local_default(installation.clone(), database.clone());
+        config.blobs = notarium_canonical::BlobBackendConfig::Local {
+            data_root: cas.clone(),
+        };
+        let error = CanonicalRuntime::open(config)
+            .await
+            .expect_err("reject an unrelated CAS even for the same installation");
+        assert_eq!(
+            error,
+            codec::internal_not_committed(
+                "local_cas_pairing_mismatch",
+                "local CAS pairing identity does not match canonical SQLite database"
+            )
+        );
+    }
 }
 
 async fn check_sqlite_archive(
@@ -1412,8 +1455,13 @@ async fn large_checkpoint_round_trip(
     .unwrap();
     let config = restored_config(restored.installation, target);
     let (cold, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let history = restored
+        .histories
+        .iter()
+        .find(|history| history.scope.space_id == scope.space_id)
+        .expect("restored history for the checkpoint's Space");
     let observed = cold
-        .read_collab_session(Some(&budget()), &restored.histories[0].scope, &note)
+        .read_collab_session(Some(&budget()), &history.scope, &note)
         .await
         .unwrap()
         .unwrap();
@@ -1439,11 +1487,6 @@ async fn replay_published_local(
     archive: &Path,
     report: &notarium_jobs::RestoreReport,
 ) {
-    use std::os::unix::fs::MetadataExt;
-    let identity = |path: &Path| {
-        let metadata = fs::metadata(path).unwrap();
-        serde_json::json!({"device": metadata.dev(), "inode": metadata.ino()})
-    };
     let parent = restored.root().parent().unwrap();
     let name = codec::new_prefixed_hex_id(".notarium-restore-generation-").unwrap();
     let stage = DataRoot::new(parent.join(&name));
@@ -1451,19 +1494,7 @@ async fn replay_published_local(
     fs::create_dir_all(&backups).unwrap();
     fs::hard_link(restored.manifest(), stage.manifest()).unwrap();
     fs::write(stage.restore_guard(), report.archive_digest.to_hex()).unwrap();
-    let components: Vec<_> = ["v1", "blobs", "secret-keyring"]
-        .iter()
-        .map(|name| (*name, identity(&restored.root().join(name))))
-        .collect();
-    let journal = serde_json::json!({
-        "version": 1, "installation": report.installation, "digest": report.archive_digest,
-        "existing": identity(restored.root()), "external_keyring": false,
-        "histories": report.histories, "stage": name,
-        "phase": {"name": "Install", "directory": identity(stage.root()), "components": components}
-    });
-    let key = blake3::hash(restored.root().file_name().unwrap().as_encoded_bytes());
-    let pending = parent.join(format!(".notarium-restore-{key}.json"));
-    fs::write(&pending, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let pending = local_recovery::write_install_journal(restored, &stage, report, true);
     assert!(restored.staging().join("backups").is_dir());
     let live_file = restored.root().join("operator.txt");
     fs::write(&live_file, b"keep").unwrap();
@@ -1638,12 +1669,15 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     checkpoint_target.database = codec::new_prefixed_hex_id("jobs_checkpoint_").unwrap();
     let mut ability_target = target.clone();
     ability_target.database = codec::new_prefixed_hex_id("jobs_ability_").unwrap();
+    let mut recovery_target = target.clone();
+    recovery_target.database = codec::new_prefixed_hex_id("jobs_recovery_").unwrap();
     for database in [
         &source.database,
         &checkpoint_target.database,
         &target.database,
         &competing.database,
         &ability_target.database,
+        &recovery_target.database,
     ] {
         QueryBuilder::<Postgres>::new("CREATE DATABASE ")
             .push(database)
@@ -1819,6 +1853,13 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     assert!(paired_load::artifact_files(&root.staging().join("control")).is_empty());
     Box::pin(check_cloud_archive(&store, &adapter, &root, &path, &backup)).await;
     eprintln!("Verified live and archived cloud data");
+    Box::pin(revision_integrity::check_chats_and_rooms(
+        &path,
+        &root.keyring(),
+        None,
+        carrier.as_bytes(),
+    ))
+    .await;
     let cloud_target = CloudRestoreTarget {
         database: target.clone(),
         object_store: target_s3.clone(),
@@ -1925,7 +1966,8 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
                         parent: None,
                         slug: "written-after-ready".into(),
                         class: DocClass::UserDoc,
-                        carrier: "# Written after ready\n".into(),
+                        // Force a third part when retrying the next backup.
+                        carrier: format!("# Written after ready\n{}", "x".repeat(8 * 1024 * 1024)),
                     },
                 },
             )
@@ -1968,6 +2010,18 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
             BackupConfig::default(),
         )
         .unwrap();
+        Box::pin(cloud_recovery::exercise(
+            &restored_store,
+            &target_backup,
+            &scratch.0,
+            CloudRestoreTarget {
+                database: recovery_target.clone(),
+                object_store: fixture.s3("recovery-target", bucket.clone()),
+                scratch: root.clone(),
+                external_keyring: root.keyring(),
+            },
+        ))
+        .await;
         Box::pin(ability_history::round_trip(
             &restored_store,
             &target_backup,
@@ -2069,6 +2123,7 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         &target.database,
         &competing.database,
         &ability_target.database,
+        &recovery_target.database,
     ] {
         QueryBuilder::<Postgres>::new("DROP DATABASE ")
             .push(database)

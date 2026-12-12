@@ -70,14 +70,17 @@ pub(super) async fn capture(
         budget,
         &cut,
         &folders,
-        current_schema.as_ref().map(|(note, _)| note.as_str()),
+        current_schema.as_ref(),
         encrypted,
         &mut remaining,
     )
     .await?;
-    if let Some((note, seq)) = current_schema {
+    if let Some((_, digest)) = current_schema {
         charge_path(&mut remaining, SCHEMA_PATH)?;
-        files.push(read_schema_carrier(store, budget, &cut, note, seq).await?);
+        files.push(ExportEntry {
+            path: SCHEMA_PATH.into(),
+            data: ExportData::Blob(digest),
+        });
     }
     read_chats(
         store,
@@ -434,7 +437,7 @@ async fn read_schema(
     store: &CanonicalStore,
     budget: &CallBudget,
     cut: &VersionedCut,
-) -> Result<Option<(String, i64)>, PortError> {
+) -> Result<Option<(String, ContentDigest)>, PortError> {
     let mut current = None;
     visit_pages::<(String, i64, i64)>(
         store,
@@ -449,16 +452,10 @@ async fn read_schema(
         },
     )
     .await?;
-    Ok(current)
-}
-
-async fn read_schema_carrier(
-    store: &CanonicalStore,
-    budget: &CallBudget,
-    cut: &VersionedCut,
-    note: String,
-    sequence: i64,
-) -> Result<ExportEntry, PortError> {
+    let Some((note, sequence)) = current else {
+        return Ok(None);
+    };
+    let schema_note = note.clone();
     let cut = cut.clone();
     let mut budget = budget.clone();
     budget.remaining = budget.remaining.min(PAGE_BUDGET);
@@ -486,12 +483,8 @@ async fn read_schema_carrier(
             })
         })
         .await?;
-    Ok(ExportEntry {
-        path: SCHEMA_PATH.into(),
-        data: ExportData::Blob(digest(
-            bytes.ok_or_else(|| invalid(ValidationReason::InvalidDigest))?,
-        )?),
-    })
+    let hash = digest(bytes.ok_or_else(|| invalid(ValidationReason::InvalidDigest))?)?;
+    Ok(Some((schema_note, hash)))
 }
 
 type NoteRow = (String, String, String, Option<String>, String);
@@ -501,7 +494,7 @@ async fn read_notes(
     budget: &CallBudget,
     cut: &VersionedCut,
     folders: &HashMap<String, FolderRow>,
-    schema: Option<&str>,
+    schema: Option<&(String, ContentDigest)>,
     encrypted: bool,
     remaining: &mut usize,
 ) -> Result<Vec<ExportEntry>, PortError> {
@@ -514,7 +507,7 @@ async fn read_notes(
         cut,
         "note",
         |id, (folder, name, class, hash, lifecycle)| {
-            if lifecycle != "active" || schema == Some(id.as_str()) {
+            if lifecycle != "active" {
                 return Ok(());
             }
             let path = match cached_paths.entry(folder) {
@@ -533,13 +526,19 @@ async fn read_notes(
             if doc_class_from_db(&class)? == DocClass::EncryptedNote && !encrypted {
                 return Err(invalid(ValidationReason::ClassEgressForbidden));
             }
-            let path = format!("{path}{name}.md");
-            charge_path(remaining, &path)?;
             let hash = hex::decode(hash.ok_or_else(|| invalid(ValidationReason::InvalidDigest))?)
                 .map_err(|_| invalid(ValidationReason::InvalidDigest))?;
+            let hash = digest(hash)?;
+            // An ordinary note edit can advance the active head independently
+            // of the revision installed as the Space schema.
+            if schema.is_some_and(|(note, carrier)| *note == id && *carrier == hash) {
+                return Ok(());
+            }
+            let path = format!("{path}{name}.md");
+            charge_path(remaining, &path)?;
             result.push(ExportEntry {
                 path,
-                data: ExportData::Blob(digest(hash)?),
+                data: ExportData::Blob(hash),
             });
             Ok(())
         },
@@ -557,7 +556,7 @@ async fn read_chats(
     files: &mut Vec<ExportEntry>,
     remaining: &mut usize,
 ) -> Result<(), PortError> {
-    type Head = (String, String, String, Option<String>, i64, i64);
+    type Head = (String, String, String, Option<String>, i64, i64, i64);
     let mut chats = BTreeMap::new();
     let limit = MAX_EXPORT_ITEMS - files.len() as i64;
     visit_pages::<Head>(
@@ -565,14 +564,14 @@ async fn read_chats(
         budget,
         cut,
         "thread",
-        |id, (owner, kind, title, project, taint, head)| {
+        |id, (owner, kind, title, project, taint, head, next)| {
             insert_chat_header(
                 space,
                 auth,
                 limit,
                 remaining,
                 &mut chats,
-                (id, owner, kind, title, project, taint, head),
+                (id, owner, kind, title, project, taint, head, next),
             )
         },
     )
@@ -585,6 +584,7 @@ async fn read_chats(
                 cut: cut.clone(),
                 space_kind: space.space.kind,
                 thread,
+                next_entry_seq: chat.next_entry_seq,
             },
         ),
     }));
@@ -597,6 +597,41 @@ pub struct VersionedChatEntries {
     cut: VersionedCut,
     space_kind: SpaceKind,
     thread: String,
+    next_entry_seq: i64,
+}
+
+// A fork can move the selected leaf behind other exported branches. The
+// allocator's high-water mark bounds all branches, including the final page.
+const CHAT_PAGE: &str = chat_rows!(
+    "AND e.thread_id=$2 AND e.entry_seq>$3 AND e.entry_seq<$4 AND e.created_space_seq<=$5
+     ORDER BY e.entry_seq LIMIT $6"
+);
+
+#[cfg(test)]
+#[test]
+fn empty_chat_page_does_not_scan_post_cut_appends() {
+    use rusqlite::{Connection, StatementStatus, params};
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+        .unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10000)
+         INSERT INTO chat_entries(space_id,thread_id,entry_seq,revision_id,kind,author_id,
+           inline_text,referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,created_space_seq)
+         SELECT 's','t',i,'r','human','a','text','[]',0,1,0,i FROM seq;",
+    )
+    .unwrap();
+    for analyzed in [false, true] {
+        if analyzed {
+            db.execute_batch("ANALYZE").unwrap();
+        }
+        let mut query = db.prepare(CHAT_PAGE).unwrap();
+        assert!(!query.exists(params!["s", "t", 1, 2, 1, PAGE]).unwrap());
+        let steps = query.get_status(StatementStatus::VmStep);
+        assert!(steps < 1_000, "{steps} steps with analyzed={analyzed}");
+    }
 }
 
 impl VersionedChatEntries {
@@ -611,21 +646,19 @@ impl VersionedChatEntries {
         budget.remaining = budget.remaining.min(PAGE_BUDGET);
         let cut = self.cut.clone();
         let thread = self.thread.clone();
+        let next_entry_seq = self.next_entry_seq;
         let space_kind = self.space_kind;
         store
             .with_read_tx_budget(Some(&budget), move |tx| {
                 Box::pin(async move {
                     check_cut(tx, &cut).await?;
-                    const SQL: &str = chat_rows!(
-                        "AND e.thread_id=$2 AND e.entry_seq>$3 AND e.created_space_seq<=$4
-                         ORDER BY e.entry_seq LIMIT $5"
-                    );
                     macro_rules! read {
                         ($conn:expr) => {
-                            sqlx::query_as::<_, ChatRow>(SQL)
+                            sqlx::query_as::<_, ChatRow>(CHAT_PAGE)
                                 .bind(cut.scope.space_id.as_str())
                                 .bind(thread)
                                 .bind(after)
+                                .bind(next_entry_seq)
                                 .bind(cut.seq.get() as i64)
                                 .bind(PAGE)
                                 .fetch_all(&mut **$conn)

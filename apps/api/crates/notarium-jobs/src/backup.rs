@@ -39,6 +39,7 @@ use crate::{
     },
     export::{LimitedFile, zip_error},
     import::check_cancelled,
+    maintenance::MaintenanceDeadline,
     sqlite_range::{sql_error, with_database},
 };
 
@@ -185,32 +186,35 @@ pub async fn run_backup(
 ) -> Result<BackupArchive, PortError> {
     ctx.authority.require(ServicePurpose::Backup)?;
     options.validate()?;
-    if destination.file_name().is_none() || std::fs::symlink_metadata(destination).is_ok() {
-        return Err(invalid(ValidationReason::InvalidPathComponent));
-    }
-    crate::maintenance::bounded(ctx, "paired_backup", |ctx| {
-        run_backup_inner(ctx, canonical, control, destination, options)
+    crate::maintenance::bounded(ctx, "paired_backup", |ctx, deadline| {
+        run_backup_inner(ctx, canonical, control, destination, options, deadline)
     })
     .await
 }
 
 async fn run_backup_inner(
-    ctx: MaintenanceContext,
+    mut ctx: MaintenanceContext,
     canonical: &CanonicalStore,
     control: &ControlBackup,
     destination: &Path,
     options: BackupOptions,
+    deadline: MaintenanceDeadline,
 ) -> Result<BackupArchive, PortError> {
-    let started = Instant::now();
+    if destination.file_name().is_none() || std::fs::symlink_metadata(destination).is_ok() {
+        return Err(invalid(ValidationReason::InvalidPathComponent));
+    }
     let work = WorkDirectory::sibling(
         destination,
         canonical.installation_id(),
         &ctx.budget.cancellation,
     )?;
+    deadline.check(&ctx.budget.cancellation)?;
+    ctx.budget.remaining = deadline.remaining();
     let mut pair = capture_pair(ctx.clone(), canonical, control).await?;
     let mut budget = ctx.budget;
-    budget.remaining = budget.remaining.saturating_sub(started.elapsed());
+    budget.remaining = deadline.remaining();
     let archive = async {
+        deadline.check(&budget.cancellation)?;
         let cas = pack_cas(canonical, &budget, &mut pair, &work, options.clone()).await?;
         let manifest = Manifest {
             version: 1,
@@ -291,7 +295,7 @@ async fn run_backup_inner(
     let released = pair.release().await;
     let digest = archive?;
     released?;
-    check_cancelled(&budget.cancellation)?;
+    deadline.check(&budget.cancellation)?;
     work.publish("backup.zip", destination)?;
     Ok(BackupArchive {
         id,

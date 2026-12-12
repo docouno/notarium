@@ -38,18 +38,30 @@ keep an expired or revoked session alive. Shut down the
 runner by cancelling its token and awaiting it.
 
 Import validates ZIP layout, portable paths, size and compression limits, and
-carrier syntax before writing notes or folders. The importer accepts ordinary
-and encrypted notes. It rejects reserved folder pages (`index.md`), structural
+carrier syntax before writing notes or folders. The expansion ratio uses the
+full compressed byte range occupied by each ZIP entry, including any bytes
+after the end of its deflate stream. The reader also checks the actual output
+length and CRC and enforces independent per-carrier and total output limits.
+The importer accepts ordinary and encrypted notes. It rejects reserved
+folder pages (`index.md`), structural
 `.abilities/` directories and Skill carriers during preflight. A carrier can have
 up to 4,096 internal link candidates. Exceeding that limit fails the whole
-preflight. The importer seals the path and link plan
-and pins that plan to the job before its first content mutation. Successive
+preflight. For links within the archive, the importer checks the target folder
+for a filename, title and authored slug in that order. Unqualified links can
+then match globally by the same keys or an authored alias. A tie at the first
+matching level fails preflight. The importer seals the path and link plan and
+pins that plan to the job before its first content mutation. Successive
 leases use the plan's original IDs and committed ordinal. A concurrent write
 that claims a planned path can cause a conflict after a valid prefix has been
 committed. A rejected preflight commits zero content items. The submitting
 credential can read the validation reason and normalized relative entry path
 through `get_job`. Invalid names and archive-wide failures omit the path. Job
 lists and change notifications carry only the shared job summary.
+The worker reads at most 200 notes from the plan at a time. It yields between
+writer groups of at most four notes on Local and 32 on Cloud. The smaller
+Local groups limit how long a foreground edit waits for the shared SQLite
+writer. A smaller configured writer limit takes precedence.
+
 Accepted inputs expire after seven days. Admitting another import with the
 same input extends its retention. A queued or running job retains its input
 until it reaches a terminal state. Finishing the job releases its source
@@ -71,7 +83,9 @@ compact cut budget finishes with a budget error.
 Larger whole-Space exports register a cut and read keyset pages. Each page
 limits live and historical keys before choosing the row at the cut. The writer
 preserves a row's first pre-image while the cut is active. Large chat threads
-can be read a page at a time while the archive is written. Trashing the current
+can be read a page at a time while the archive is written. When the current
+schema note differs from the installed revision, the ZIP preserves both the
+installed schema and the live note at its public path. Trashing the current
 schema carrier preserves the installed schema. Purging the carrier clears its
 descriptor and invalidates exports that captured it.
 An encrypted note requires explicit ciphertext opt-in. Exports use an owned CAS
@@ -92,7 +106,10 @@ loads the immutable segment descriptors and the job policy once at open. Each
 chunk checks the publication and job state. For selected exports the reader
 reuses document classes and active ancestry while the history, privacy generation
 and Space sequence match. SQLite resolves changed selections through covering
-indexes. The caller and original exporter both need current access. Their
+indexes. The caller and original exporter both need current access. An
+encrypted export requires ciphertext access even if every selected note is
+ordinary. Reading a private chat carries its content and cross-Space taint
+into the reader's branch. Both
 credentials share one revocation registration. At handoff inside the canonical
 privacy fence, the reader checks that registration, then compares the earliest
 credential expiry with the Control clock.
@@ -106,7 +123,9 @@ storage generation and then removes the pointer.
 Local content job inputs, plans and outputs use the installation's private
 `staging/archives/` area. On Unix, opening an existing archive directory
 requires owner-only permissions. Cloud uses private, create-only object generations
-and saves exact S3 version IDs when versioning is enabled. Configure an archive
+and saves exact S3 version IDs when versioning is enabled. After enabling
+versioning, reads and cleanup address older segments by the explicit S3 null
+version. Configure an archive
 bucket or prefix disjoint from content CAS. Each Cloud worker uses its own
 local scratch directory. No client supplies bucket names or object keys.
 
@@ -154,6 +173,12 @@ hold is released.
   Each retained revision must decode as its declared entity and owner within
   the Space's captured history and sequence ceiling. The verifier checks
   revision pointers for folders, notes and threads, including Skill notes.
+  It checks the current chat tip and allocation sequence across branches,
+  active room carriers and the owners of retained collaboration snapshots.
+  Both backends bound revision metadata before decoding it to 131,072
+  MessagePack nodes and 144 nested containers. Map keys and values count
+  separately. Historical note titles can exceed the 4 MiB scalar limit
+  within the 32 MiB materialized value limit.
   SQLite verification reads the stored database slices through a
   read-only range VFS in a separate process. The default worker caps SQLite's
   native heap at 80 MiB and reports the measured native high-water mark.
@@ -172,9 +197,10 @@ hold is released.
   generation ID. Keep this object with the restored CAS. A retry checks the
   same ID before resuming. Concurrent restores into different databases that
   select the same empty prefix can publish at most one installation. A ready
-  installation retains its namespace owner. A missing owner causes
-  `run_restore` to return `InvalidState`. Use a fresh database and prefix
-  for another restore.
+  installation retains its namespace owner. On replay, missing installation
+  state in PostgreSQL produces `InvalidState`. A missing S3 owner object
+  produces `InvalidAuthority`. Use a fresh database and prefix for another
+  restore.
 
 Paired backup and live verification use private temporary database spools. The
 coordinator releases them when their last reader finishes, including cancelled
@@ -211,6 +237,11 @@ Clients with a cursor from the old history must re-seed. Control validates
 the supplied cut without storing client cursor rows. Both stores must agree
 before the target is published.
 A restart with the same archive and target can recover the pending generation.
+Before publishing an interrupted installation, restore rechecks the target
+databases, keys and CAS. Local restore creates a fresh pairing between the
+canonical database and its blob directory. In Cloud, normal schema bootstrap
+and restore coordinate through a PostgreSQL advisory lock. Opening a restored
+database requires both schemas to belong to the ready installation.
 Previously queued and running archive attempts require fresh admission against
 restored storage. Derived indexes rebuild from the new history.
 
@@ -228,8 +259,12 @@ complete backup latency for 1 and 64 Spaces. The confirmed timer starts when
 Control acknowledges its safe point. The inclusive pause timer starts with the
 first pause request. Both stop after the two resume acknowledgements. Select
 `NOTARIUM_ARCHIVE_BENCH_TIER=high` or `medium` on the
-matching hardware from [Storage performance](storage-performance.md) to apply
-the corresponding p95 threshold.
+matching hardware from [Storage performance](storage-performance.md). The full
+`run_backup` workload requires a confirmed pause p95 below 1 ms on SQLite
+on both tiers and below 1 ms on High or 2.5 ms on Medium for PostgreSQL.
+The [participant benchmark](storage.md) measures coordination separately
+and uses PostgreSQL limits of 2 ms on High and 3.5 ms on Medium.
+Omit the tier for a diagnostic run without a latency verdict.
 
 ```sh
 sh docker/storage-fixtures/with-storage-fixtures.sh exec-custom \
@@ -252,6 +287,10 @@ variables to the pinned container with `env` under the storage fixture wrapper.
 Run the maintenance test with `-- --test-threads=1 --nocapture` for isolated
 samples. `NOTARIUM_SQLITE_FSCK_LARGE=1` verifies SQLite images larger than
 160 MiB at both 512-byte and 64 KiB page sizes and prints the native peak.
-The ignored `fifty_thousand_imports_with_foreground_saves` test compares
-foreground save and verified read latency before and during Local import. It
-also records memory and checkpoint observations.
+
+The `archive_jobs` integration test runs the Local worker with 201 entries by
+default. Set `NOTARIUM_LOCAL_ARCHIVE_ENTRIES=10000` for the linked-note import
+and export workload. Set it to `50000` to compare foreground save and verified
+read latency before and during Local import and record memory and checkpoint
+observations. Pass the variable to the same container with
+`cargo test --locked --offline -p notarium-jobs --test archive_jobs -- --test-threads=1 --nocapture`.

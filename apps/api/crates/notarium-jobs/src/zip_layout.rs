@@ -217,9 +217,10 @@ fn central_entry(
     let mut extra = vec![0; extra_len];
     source.read_exact(&mut name).map_err(|_| invalid_zip())?;
     source.read_exact(&mut extra).map_err(|_| invalid_zip())?;
-    let [expanded, stored, local] = zip64_values(
+    let [expanded, stored, local] = validate_extra_fields(
         [le32(&header, 24), le32(&header, 20), le32(&header, 42)],
         &extra,
+        &name,
     )?;
     if method == 0 && stored != expanded {
         return Err(invalid_zip());
@@ -265,7 +266,8 @@ fn local_entry(
     }
     let payload_end = bounded_end(offset, entry.stored, stop)?;
     let local_crc = le32(&header, 14);
-    let [expanded, stored] = zip64_values([le32(&header, 22), le32(&header, 18)], &extra)?;
+    let [expanded, stored] =
+        validate_extra_fields([le32(&header, 22), le32(&header, 18)], &extra, &name)?;
     if entry.flags & 8 == 0 {
         if stop != payload_end
             || local_crc != entry.crc
@@ -318,9 +320,14 @@ fn verify_descriptor(
     Ok(())
 }
 
-fn zip64_values<const N: usize>(sizes: [u32; N], extra: &[u8]) -> Result<[u64; N], PortError> {
+fn validate_extra_fields<const N: usize>(
+    sizes: [u32; N],
+    extra: &[u8],
+    name: &[u8],
+) -> Result<[u64; N], PortError> {
     let mut fields = extra;
     let mut zip64 = None;
+    let mut unicode_path = false;
     while !fields.is_empty() {
         if fields.len() < 4 {
             return Err(invalid_zip());
@@ -330,6 +337,14 @@ fn zip64_values<const N: usize>(sizes: [u32; N], extra: &[u8]) -> Result<[u64; N
         let data = fields.get(4..4 + len).ok_or_else(invalid_zip)?;
         if id == 1 && zip64.replace(data).is_some() {
             return Err(invalid_zip());
+        }
+        // Info-ZIP Unicode Path may replace even name_raw() in the decoder.
+        // Compare the spelling after the version and CRC in each header.
+        if id == 0x7075 {
+            if unicode_path || data.first() != Some(&1) || data.get(5..) != Some(name) {
+                return Err(invalid_zip());
+            }
+            unicode_path = true;
         }
         fields = &fields[4 + len..];
     }

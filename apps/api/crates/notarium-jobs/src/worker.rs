@@ -271,14 +271,15 @@ impl ArchiveRunner {
         // waiting in that Space or before it. Wrap once before polling idle.
         let start = cursor.clone();
         let mut wrapped = false;
-        while !shutdown.is_cancelled() {
+        let mut claim_error = None;
+        'scan: while !shutdown.is_cancelled() {
             let page = self
                 .store
                 .archive_job_scopes(&command_budget(shutdown)?, class, cursor.as_ref(), limit)
                 .await?;
             for scope in page.scopes {
                 if wrapped && start.as_ref().is_some_and(|start| &scope.space_id > start) {
-                    return Ok(None);
+                    break 'scan;
                 }
                 *cursor = Some(scope.space_id.clone());
                 let claim = self
@@ -291,28 +292,32 @@ impl ArchiveRunner {
                         class,
                     )
                     .await;
+                // Discovery failures stop this scan. A single Space can lose
+                // leadership or time out after admission. Try its neighbors
+                // before reporting a claim failure for this round.
                 match claim {
                     Ok(Some(claim)) => return Ok(Some((scope, claim))),
-                    // Space membership and writer leadership can change while
-                    // walking this page. Continue scanning the remaining Spaces.
                     Ok(None) | Err(PortError::Domain(_)) | Err(PortError::Unavailable(_)) => {}
-                    Err(err) => return Err(err),
+                    Err(error) if shutdown.is_cancelled() => return Err(error),
+                    Err(error) => {
+                        claim_error.get_or_insert(error);
+                    }
                 }
             }
             if let Some(next) = page.next {
                 if wrapped && start.as_ref().is_some_and(|start| &next >= start) {
-                    return Ok(None);
+                    break;
                 }
                 *cursor = Some(next);
             } else {
                 if wrapped || start.is_none() {
-                    return Ok(None);
+                    break;
                 }
                 wrapped = true;
                 *cursor = None;
             }
         }
-        Ok(None)
+        claim_error.map_or(Ok(None), Err)
     }
 
     async fn run_leased(

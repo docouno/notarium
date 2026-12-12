@@ -269,19 +269,13 @@ fn note_count(root: &DataRoot, scope: &HistoryScope) -> i64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_archive_worker_preflights_and_revokes_downloads() {
-    exercise_local_archive_worker(201).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "large archive acceptance workload"]
-async fn ten_thousand_linked_notes_import_and_export() {
-    exercise_local_archive_worker(10_000).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "foreground throughput acceptance workload"]
-async fn fifty_thousand_imports_with_foreground_saves() {
-    exercise_local_archive_worker(50_000).await;
+    let entries = match std::env::var("NOTARIUM_LOCAL_ARCHIVE_ENTRIES").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("201") => 201,
+        Ok("10000") => 10_000,
+        Ok("50000") => 50_000,
+        _ => panic!("NOTARIUM_LOCAL_ARCHIVE_ENTRIES must be 201, 10000 or 50000"),
+    };
+    exercise_local_archive_worker(entries).await;
 }
 
 async fn sample_foreground(
@@ -349,13 +343,15 @@ async fn sample_foreground(
 }
 
 fn without_user_docs(ctx: &SpaceContext) -> SpaceContext {
-    use notarium_core::classes::DocClass;
+    without_class(ctx, notarium_core::classes::DocClass::UserDoc)
+}
 
+fn without_class(ctx: &SpaceContext, class: notarium_core::classes::DocClass) -> SpaceContext {
     let source = ctx.auth();
     let mut grants = source.spaces().clone();
     let restricted = grants.get_mut(&ctx.scope().space_id).unwrap();
-    restricted.read_classes.remove(&DocClass::UserDoc);
-    restricted.write_classes.remove(&DocClass::UserDoc);
+    restricted.read_classes.remove(&class);
+    restricted.write_classes.remove(&class);
     let human = VerifiedHuman::attest(
         source.principal().clone(),
         source.grant().clone(),
@@ -522,7 +518,8 @@ async fn exercise_local_archive_worker(entries: usize) {
         u64::try_from(bytes).unwrap()
     };
     let descriptor_before = store.export_descriptor_bytes_read_for_test();
-    let download = open_export_during_stalled_fsck(&jobs, ctx.clone(), id, root).await;
+    let reader = resolve(&session).await;
+    let download = open_export_during_stalled_fsck(&jobs, reader.clone(), id, root).await;
     assert_eq!(
         store.export_descriptor_bytes_read_for_test() - descriptor_before,
         encoded_len(id)
@@ -581,6 +578,26 @@ async fn exercise_local_archive_worker(entries: usize) {
         let expires = session.expires_at_ms;
         assert!(later_session.expires_at_ms > expires);
         let later = resolve(&later_session).await;
+        // A second, empty thread contributes its own mask to the next ZIP.
+        // The earlier publication must still carry only the first mask.
+        let external = resolve(&later_session).await;
+        external.auth().taint().mark_external_read();
+        store
+            .create_chat(
+                external.clone(),
+                mutation(
+                    &external,
+                    CreateChat {
+                        thread: ChatThreadId::from_bytes(codec::ordered_id_16().unwrap()),
+                        kind: ChatThreadKind::Personal,
+                        owner: external.auth().principal().clone(),
+                        project_folder: None,
+                        title: "Another conversation".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
         let submitted = jobs
             .enqueue(
                 later.clone(),
@@ -620,6 +637,7 @@ async fn exercise_local_archive_worker(entries: usize) {
                 "expired handoff: {chunk:?}"
             );
             assert!(recv.try_recv().is_err());
+            assert_eq!(caller.auth().taint().bits(), 0);
             let batches = registry
                 .handoff_probe
                 .lock()
@@ -652,6 +670,18 @@ async fn exercise_local_archive_worker(entries: usize) {
             );
         }
 
+        let consumer = resolve(&session).await;
+        let combined = jobs
+            .open_export(consumer.clone(), &later_export)
+            .await
+            .unwrap();
+        combined.read_chunk(budget(), 0, 1).await.unwrap();
+        assert_eq!(
+            consumer.auth().taint().bits(),
+            notarium_core::auth::TAINT_EXTERNAL_SPACE | notarium_core::auth::TAINT_SECRET_CONTENT
+        );
+        assert_eq!(later.auth().taint().bits(), 0);
+
         // A single credential may have different stored ceilings on the
         // submission and download. Sharing its lease must preserve both.
         let restricted = without_user_docs(&ctx);
@@ -677,8 +707,22 @@ async fn exercise_local_archive_worker(entries: usize) {
     } else {
         None
     };
+    let direct = resolve(&session).await;
+    let second = jobs.open_export(direct.clone(), id).await.unwrap();
     let admitted_bytes = store.export_descriptor_bytes_read_for_test();
     let metadata = download.metadata();
+    assert!(
+        second
+            .read_chunk(budget(), metadata.bytes, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(direct.auth().taint().bits(), 0);
+    let secret = notarium_core::auth::TAINT_SECRET_CONTENT;
+    assert_eq!(second.read_chunk(budget(), 0, 1).await.unwrap().len(), 1);
+    assert_eq!(direct.auth().taint().bits(), secret);
+    assert_eq!(reader.auth().taint().bits(), 0);
     let (sender, mut chunks) = tokio::sync::mpsc::channel(1);
     download
         .read_chunk_into(
@@ -690,6 +734,8 @@ async fn exercise_local_archive_worker(entries: usize) {
         .await
         .unwrap();
     let last = chunks.try_recv().unwrap();
+    assert_eq!(reader.auth().taint().bits(), secret);
+    assert_eq!(ctx.auth().taint().bits(), 0);
     let mut bytes = Vec::new();
     while (bytes.len() as u64) < metadata.bytes {
         let part = download
@@ -704,6 +750,7 @@ async fn exercise_local_archive_worker(entries: usize) {
         admitted_bytes
     );
     assert!(bytes.ends_with(&last));
+    assert_eq!(reader.auth().taint().bits(), secret);
     assert_eq!(metadata.etag.as_bytes(), blake3::hash(&bytes).as_bytes());
     check_export_contents(bytes, &thread, &retained_body, entries);
     let db = rusqlite::Connection::open(root.canonical()).unwrap();
@@ -730,7 +777,7 @@ async fn exercise_local_archive_worker(entries: usize) {
                     &ctx,
                     ContentJobKind::Export {
                         notes: vec![NoteId::parse(&note).unwrap(); 2],
-                        encrypted: false,
+                        encrypted: true,
                     },
                 ),
             )
@@ -745,6 +792,14 @@ async fn exercise_local_archive_worker(entries: usize) {
             (completed.state, completed.completed_units),
             (JobState::Succeeded, 1)
         );
+        // The job requested ciphertext rights even though this selection
+        // contains only a plain document.
+        let restricted = |ctx| without_class(ctx, notarium_core::classes::DocClass::EncryptedNote);
+        assert!(matches!(
+            jobs.open_export(restricted(&other_session), &completed.artifacts[0])
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
         // A maximum-sized title preserves the active class and ancestry.
         let old_title: (String, String) = db
             .query_row(
@@ -792,6 +847,8 @@ async fn exercise_local_archive_worker(entries: usize) {
         for (caller, source) in [
             (without_user_docs(&other_session), ctx.clone()),
             (other_session.clone(), without_user_docs(&ctx)),
+            (restricted(&other_session), ctx.clone()),
+            (other_session.clone(), restricted(&ctx)),
         ] {
             assert!(matches!(
                 store
@@ -1081,6 +1138,31 @@ async fn import_documents(
         );
     }
     if entries == 201 {
+        let invalid = zip(valid().chain(std::iter::once((
+            "documents/last.md".into(),
+            "---\ntitle: \"last\\0title\"\n---\n".into(),
+        ))));
+        let rejected = import(jobs, store, ctx, &invalid).await;
+        assert_eq!(
+            (rejected.state, rejected.completed_units),
+            (JobState::Failed, 0)
+        );
+        assert_eq!(
+            rejected.import_diagnostic,
+            Some(ImportDiagnostic {
+                reason: ValidationReason::DisallowedCodePoint,
+                path: Some("documents/last.md".into()),
+            })
+        );
+        let folders: i64 = rusqlite::Connection::open(root.canonical())
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM folder_heads WHERE space_id=?1 AND slug='documents'",
+                [scope.space_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(folders, 0);
         let rejected = import(
             jobs,
             store,
@@ -2067,6 +2149,10 @@ async fn seed_archive_sections(
     let mut summary = append(partial.seq, ChatInputBody::Text("summary".into()));
     summary.input.kind = ChatEntryKind::Compaction;
     summary.input.compacts_through = Some(parent);
+    agent
+        .auth()
+        .taint()
+        .mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
     store.append_chat(agent.clone(), summary).await.unwrap();
     assert_eq!(
         store

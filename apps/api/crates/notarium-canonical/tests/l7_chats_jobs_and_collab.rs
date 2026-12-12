@@ -9930,7 +9930,7 @@ async fn oversized_export_jobs_are_rejected_or_failed_before_the_next_claim() {
 async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
     use notarium_canonical::UpdateSpaceSchema;
     use notarium_canonical::peers::{
-        archive_export::{ExportChatBody, ExportData},
+        archive_export::{ExportChatBody, ExportData, StoredExport},
         archive_import::{ArchiveObject, ArchiveObjectKind},
     };
     let local = TempDataRoot::new("paged-archive-export");
@@ -10100,6 +10100,30 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
             .await
             .unwrap()
             .value;
+        // The selected leaf can precede the last retained branch.
+        let writer = ctx();
+        let chat_taint_mask =
+            notarium_core::auth::TAINT_SECRET_CONTENT | notarium_core::auth::TAINT_EXTERNAL_SPACE;
+        writer.auth().taint().mark_bits(chat_taint_mask);
+        let sibling = store
+            .append_chat(writer, append(entry.seq, "other branch"))
+            .await
+            .unwrap()
+            .value;
+        store
+            .fork_chat(
+                ctx(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    ForkChat {
+                        thread: thread.clone(),
+                        parent: entry.seq,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
         let job = store
             .create_job(
                 ctx(),
@@ -10141,6 +10165,10 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
             };
         let compact = store.capture_archive_export(&ctx(), &claim).await.unwrap();
         check_schema(&compact.entries);
+        assert!(compact.entries.iter().any(|entry| {
+            matches!(&entry.data, ExportData::Chat(chat)
+                if chat.header.page_taint_mask(&chat.entries) == chat_taint_mask)
+        }));
         compact.release().await.unwrap();
         let mut latest_leaf = None;
         let cut = store
@@ -10223,12 +10251,15 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
             .unwrap();
         assert_eq!(header.head, entry.seq.get());
         let contents = chat.page(&store, &make_budget(), 0).await.unwrap();
-        assert_eq!(contents.len(), 1);
+        assert_eq!(contents.len(), 2);
+        assert_eq!(header.page_taint_mask(&contents), chat_taint_mask);
+        assert_eq!(contents[1].seq, sibling.seq.get());
+        assert_eq!(contents[1].parent, Some(entry.seq.get()));
         assert!(
             matches!(&contents[0].body, ExportChatBody::Inline(text) if text == "visible at the cut")
         );
         assert!(
-            chat.page(&store, &make_budget(), contents[0].seq)
+            chat.page(&store, &make_budget(), sibling.seq.get())
                 .await
                 .unwrap()
                 .is_empty()
@@ -10316,6 +10347,71 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
         );
         purge_cut.release().await.unwrap();
 
+        // Editing the carrier does not replace the installed schema. Keep
+        // both versions at their respective paths only when they differ.
+        let schema_body = "# After the cut\n";
+        let edited = "A newer note body.\n";
+        let schema_id = sample_note_id(0xbd);
+        for changed in [false, true] {
+            if changed {
+                let end = schema_body.len();
+                let plan = patch::plan(
+                    schema_body,
+                    frontmatter::analyze(schema_body, DocClass::UserDoc)
+                        .unwrap()
+                        .carrier
+                        .body,
+                    vec![(
+                        CarrierEditOrigin::Body,
+                        ByteSpan::new(end, end).unwrap(),
+                        edited.into(),
+                    )],
+                )
+                .unwrap();
+                store
+                    .edit_note(
+                        ctx(),
+                        next_mutation(
+                            &scope,
+                            &owner,
+                            EditNote {
+                                note: schema_id.clone(),
+                                plan,
+                            },
+                        ),
+                    )
+                    .await
+                    .unwrap();
+            }
+            for paged in [false, true] {
+                let snapshot = if paged {
+                    store
+                        .capture_archive_export_paged(&ctx(), &claim, async { Ok(()) })
+                        .await
+                } else {
+                    store.capture_archive_export(&ctx(), &claim).await
+                }
+                .unwrap();
+                let blob = |path: &str| {
+                    snapshot.entries.iter().find_map(|entry| match entry.data {
+                        ExportData::Blob(hash) if entry.path == path => Some(hash),
+                        _ => None,
+                    })
+                };
+                assert_eq!(
+                    blob(".notarium/fields/schema.yaml"),
+                    Some(notarium_syntax::content_digest(schema_body))
+                );
+                assert_eq!(
+                    blob("new-schema.md"),
+                    changed.then(|| notarium_syntax::content_digest(&format!(
+                        "{schema_body}{edited}"
+                    )))
+                );
+                snapshot.release().await.unwrap();
+            }
+        }
+
         let delete_schema = async |disposition| {
             store
                 .delete_note(
@@ -10366,8 +10462,12 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
             bytes: 1,
             segments: Vec::new(),
         };
-        let download_ctx = || {
-            let grant = ctx().auth().spaces()[&scope.space_id].clone();
+        let reader = |encrypted: bool| {
+            let mut grant = ctx().auth().spaces()[&scope.space_id].clone();
+            if !encrypted {
+                grant.read_classes.remove(&DocClass::EncryptedNote);
+                grant.write_classes.remove(&DocClass::EncryptedNote);
+            }
             let verified = VerifiedHuman::attest(
                 owner.clone(),
                 GrantId::from_bytes([8; 16]),
@@ -10382,6 +10482,7 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
             )
             .unwrap()
         };
+        let download_ctx = || reader(true);
         assert!(matches!(
             store
                 .open_committed_export(download_ctx(), &object.id, async |_| Err(
@@ -10390,67 +10491,97 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
                 .await,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ));
-        let publication_job = store
-            .create_job(
-                download_ctx(),
-                next_mutation(
+        let publish = async |kind, object: ArchiveObject, chat_taint_mask| {
+            let publication_job = store
+                .create_job(download_ctx(), next_mutation(&scope, &owner, kind))
+                .await
+                .unwrap()
+                .value;
+            let publication_claim = store
+                .claim_next_job(
+                    &make_budget(),
                     &scope,
-                    &owner,
-                    ContentJobKind::ExportSpace { encrypted: false },
-                ),
-            )
-            .await
-            .unwrap()
-            .value;
-        let publication_claim = store
-            .claim_next_job(
-                &make_budget(),
-                &scope,
-                "publication-test",
-                Duration::from_secs(30),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(publication_claim.job.id, publication_job.id);
-        let id = object.id.clone();
+                    "publication-test",
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(publication_claim.job.id, publication_job.id);
+            let id = object.id.clone();
+            store
+                .reserve_archive_upload(
+                    &ctx(),
+                    &publication_claim,
+                    id.clone(),
+                    object.kind.clone(),
+                    object.bytes,
+                    object.namespace,
+                )
+                .await
+                .unwrap();
+            store
+                .complete_archive_job(
+                    &make_budget(),
+                    &scope,
+                    &publication_claim,
+                    JobCompletionOutcome::Exported(
+                        notarium_canonical::peers::archive_export::ExportPublication {
+                            descriptor: StoredExport {
+                                object,
+                                chat_taint_mask,
+                            },
+                            cut: after_purge.seq,
+                            privacy_generation: after_purge.generation,
+                            files: 1,
+                        },
+                    ),
+                    ArchiveCommitAuthority::new(Box::new(Registration {
+                        entered: Default::default(),
+                        released: Default::default(),
+                    })),
+                )
+                .await
+                .unwrap();
+            id
+        };
+        let selected = publish(
+            ContentJobKind::Export {
+                notes: vec![sample_note_id(0xbc)],
+                encrypted: true,
+            },
+            ArchiveObject {
+                id: ArtifactId::from_bytes([2; 16]),
+                ..object.clone()
+            },
+            0,
+        )
+        .await;
+        assert!(matches!(
+            store
+                .open_committed_export(reader(false), &selected, async |_| Ok(download_ctx()))
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
         store
-            .reserve_archive_upload(
-                &ctx(),
-                &publication_claim,
-                id.clone(),
-                object.kind.clone(),
-                object.bytes,
-                object.namespace,
-            )
+            .open_committed_export(download_ctx(), &selected, async |_| {
+                Err(DomainError::AccessDenied.into())
+            })
             .await
             .unwrap();
-        store
-            .complete_archive_job(
-                &make_budget(),
-                &scope,
-                &publication_claim,
-                JobCompletionOutcome::Exported(
-                    notarium_canonical::peers::archive_export::ExportPublication {
-                        object,
-                        cut: after_purge.seq,
-                        privacy_generation: after_purge.generation,
-                        files: 1,
-                    },
-                ),
-                ArchiveCommitAuthority::new(Box::new(Registration {
-                    entered: Default::default(),
-                    released: Default::default(),
-                })),
-            )
-            .await
-            .unwrap();
+        let id = publish(
+            ContentJobKind::ExportSpace { encrypted: false },
+            object,
+            chat_taint_mask,
+        )
+        .await;
         let pointer = store
             .open_committed_export(download_ctx(), &id, async |_| {
                 Err(DomainError::AccessDenied.into())
             })
             .await
             .unwrap();
+        assert_eq!(pointer.chat_taint_mask(), chat_taint_mask);
         enum StopOnCheck {
             Cancel(notarium_core::ports::Cancellation),
             Delay(Duration),

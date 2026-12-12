@@ -25,10 +25,12 @@ use notarium_control::{
 };
 use notarium_core::{
     DomainError,
-    epoch::{CLOUD_CANONICAL_SCHEMA, DataRoot},
+    epoch::{CLOUD_CANONICAL_SCHEMA, CLOUD_RESTORE_LOCK, DataRoot, SUPPORTED_V1_EPOCH},
     error::{PortError, ValidationReason},
     ids::{ContentDigest, HistoryIncarnation, InstallationId},
-    ports::{BackupParticipantPort, Cancellation, MaintenanceContext},
+    ports::{
+        BackupParticipantPort, Cancellation, MaintenanceContext, ServiceAuthority, ServicePurpose,
+    },
     receipt::ChangeCursor,
 };
 use sqlx::{Connection, PgConnection, Postgres, Transaction};
@@ -38,9 +40,9 @@ use super::{RestoreReport, same_cuts};
 use crate::{
     BackupOptions,
     backup_format::{CasRecord, authenticated_payload, invalid, io_error},
-    fsck::VerifiedArchive,
+    fsck::{FsckInput, VerifiedArchive, run_fsck},
     import::check_cancelled,
-    maintenance::{limit_source, read_source},
+    maintenance::{MaintenanceDeadline, limit_source, read_source},
 };
 
 /// A dedicated database and initially empty S3 prefix. Backups contain neither
@@ -67,12 +69,13 @@ pub(super) async fn restore(
     target: CloudRestoreTarget,
     archive: VerifiedArchive,
     options: BackupOptions,
+    deadline: MaintenanceDeadline,
 ) -> Result<RestoreReport, PortError> {
     let cancellation = ctx.budget.cancellation.clone();
     let publishing = AtomicBool::new(false);
     tokio::select! {
         biased;
-        result = restore_inner(ctx, target, archive, options, &publishing) => result,
+        result = restore_inner(ctx, target, archive, options, deadline, &publishing) => result,
         () = cancellation.cancelled() => {
             if publishing.load(Ordering::Acquire) {
                 Err(codec::unknown_commit_non_idempotent("cloud_restore_ready", "publication acknowledgement unavailable"))
@@ -88,6 +91,7 @@ async fn restore_inner(
     target: CloudRestoreTarget,
     archive: VerifiedArchive,
     options: BackupOptions,
+    deadline: MaintenanceDeadline,
     publishing: &AtomicBool,
 ) -> Result<RestoreReport, PortError> {
     check_cancelled(&ctx.budget.cancellation)?;
@@ -102,7 +106,8 @@ async fn restore_inner(
     let mut database = PgConnection::connect_with(&options_pg)
         .await
         .map_err(pg_error)?;
-    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(608338971816154308)")
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(CLOUD_RESTORE_LOCK)
         .fetch_one(&mut database)
         .await
         .map_err(pg_error)?;
@@ -115,39 +120,51 @@ async fn restore_inner(
         .map_err(pg_error)?;
     let gate = open_gate(&mut database, &target.object_store, &archive).await?;
     if !gate.ready {
+        if gate.canonical_loaded {
+            // Both schemas had committed. A missing one must not be bootstrapped anew.
+            verify_witnesses(&mut database, &gate).await?;
+        }
         let control = ControlStore::postgres_for_restore(
             PostgresConfig::from_connect_options(options_pg),
             &ctx.authority,
         )
         .await?;
         let recover = async {
-            restore_control_rows(&mut database, &control, &ctx, &archive).await?;
             if !gate.canonical_loaded {
+                restore_control_rows(&mut database, &control, &ctx, &archive).await?;
                 let s3 = S3BlobStore::open(target.object_store.clone(), None).await?;
-                restore_canonical_rows(&mut database, &gate, &s3, &ctx, &archive, options).await?;
+                restore_canonical_rows(&mut database, &gate, &s3, &ctx, &archive, &options).await?;
             }
-            rotate(&mut database, &control, &ctx, &target, &archive, &gate).await?;
-            check_cancelled(&ctx.budget.cancellation)?;
-            publishing.store(true, Ordering::Release);
-            let changed = sqlx::query(
-                "UPDATE notarium_restore.readiness SET phase='ready'
-                 WHERE singleton=1 AND canonical_loaded AND phase='loading' AND archive_digest=$1",
+            rotate(
+                &mut database,
+                &control,
+                &ctx,
+                &target,
+                &archive,
+                &gate,
+                options,
             )
-            .bind(gate.archive.as_bytes().as_slice())
-            .execute(&mut database)
             .await
-            .map_err(|err| {
-                codec::unknown_commit_non_idempotent("cloud_restore_ready", err.to_string())
-            })?
-            .rows_affected();
-            if changed != 1 {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            Ok(())
         }
         .await;
         control.close().await;
         recover?;
+        deadline.check(&ctx.budget.cancellation)?;
+        publishing.store(true, Ordering::Release);
+        let changed = sqlx::query(
+            "UPDATE notarium_restore.readiness SET phase='ready'
+             WHERE singleton=1 AND canonical_loaded AND phase='loading' AND archive_digest=$1",
+        )
+        .bind(gate.archive.as_bytes().as_slice())
+        .execute(&mut database)
+        .await
+        .map_err(|err| {
+            codec::unknown_commit_non_idempotent("cloud_restore_ready", err.to_string())
+        })?
+        .rows_affected();
+        if changed != 1 {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
     } else {
         verify_restored(&mut database, &gate, false).await?;
     }
@@ -198,6 +215,7 @@ async fn open_gate(
             || target != location.as_bytes()
             || !same_cuts(&histories, &archive.histories)
             || !matches!(phase.as_str(), "reserving" | "loading" | "ready")
+            || (phase == "ready" && !canonical_loaded)
             || namespace_owner.len() != 16
         {
             return Err(invalid(ValidationReason::InvalidAuthority));
@@ -441,7 +459,7 @@ async fn restore_canonical_rows(
     store: &S3BlobStore,
     ctx: &MaintenanceContext,
     archive: &Arc<VerifiedArchive>,
-    options: BackupOptions,
+    options: &BackupOptions,
 ) -> Result<(), PortError> {
     notarium_canonical::schema::bootstrap_postgres_schema(
         conn,
@@ -544,42 +562,47 @@ async fn restore_publication(
     ).bind(record.space.as_str()).bind(&publication).bind(record.digest.as_bytes().as_slice())
         .bind(part_count).bind(record.raw as i64).bind(now)
         .execute(&mut **tx).await.map_err(pg_error)?;
-    let (parts, mut queue) = mpsc::channel(1);
-    let task = read_source(cancellation, {
-        let reader = source.blob(&record)?;
-        let cancellation = cancellation.clone();
-        let record = record.clone();
-        move || prepare_parts(reader, &record, parts, cancellation)
-    });
-    let written = async {
-        let mut compressed = 0_u64;
-        while let Some(part) = queue.recv().await {
-            check_cancelled(cancellation)?;
-            let key = format!(
-                "{}spaces/{}/cas-v1/{publication}/{}",
-                store.application_prefix(),
-                record.space,
-                part.part_index
-            );
-            let observed = store.put_part_if_absent_or_reconcile(&key, &part).await?;
-            if observed.is_some()
-                != (store.bucket_mode() == notarium_canonical::S3BucketMode::Enabled)
-            {
-                return Err(invalid(ValidationReason::InvalidAuthority));
-            }
-            sqlx::query(
-                "INSERT INTO blob_parts(space_id,publication_id,part_index,raw_size,compressed_size,
-                     part_blake3,physical_key,observed_version_id,upload_confirmed)
-                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,1)",
-            ).bind(record.space.as_str()).bind(&publication).bind(part.part_index as i32)
-                .bind(part.raw_size as i64).bind(part.compressed.len() as i64)
-                .bind(part.part_blake3.as_bytes().as_slice()).bind(key).bind(observed)
-                .execute(&mut **tx).await.map_err(pg_error)?;
-            compressed += part.compressed.len() as u64;
+    let mut next = Box::new(part_reader(source.blob(&record)?, record.clone())?);
+    let mut compressed = 0_i64;
+    for position in 0..part_count {
+        // Release the blocking worker before S3 reconciliation. A duplicate
+        // PUT may need that same worker to verify the existing compressed part.
+        let (part, reader) = read_source(cancellation, move || {
+            let part = next(position as u32)?;
+            Ok((part, next))
+        })
+        .await?;
+        next = reader;
+        check_cancelled(cancellation)?;
+        let key = format!(
+            "{}spaces/{}/cas-v1/{publication}/{}",
+            store.application_prefix(),
+            record.space,
+            part.part_index
+        );
+        let observed = store.put_part_if_absent_or_reconcile(&key, &part).await?;
+        if observed.is_some() != (store.bucket_mode() == notarium_canonical::S3BucketMode::Enabled)
+        {
+            return Err(invalid(ValidationReason::InvalidAuthority));
         }
-        Ok::<_, PortError>(compressed as i64)
-    };
-    let (compressed, ()) = tokio::try_join!(written, task)?;
+        sqlx::query(
+            "INSERT INTO blob_parts(space_id,publication_id,part_index,raw_size,compressed_size,
+                 part_blake3,physical_key,observed_version_id,upload_confirmed)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,1)",
+        )
+        .bind(record.space.as_str())
+        .bind(&publication)
+        .bind(part.part_index as i32)
+        .bind(part.raw_size as i64)
+        .bind(part.compressed.len() as i64)
+        .bind(part.part_blake3.as_bytes().as_slice())
+        .bind(key)
+        .bind(observed)
+        .execute(&mut **tx)
+        .await
+        .map_err(pg_error)?;
+        compressed += part.compressed.len() as i64;
+    }
     sqlx::query(
         "UPDATE blob_publications SET compressed_size=$1 WHERE space_id=$2 AND publication_id=$3",
     )
@@ -605,44 +628,38 @@ async fn restore_publication(
     Ok(())
 }
 
-fn prepare_parts(
+fn part_reader(
     reader: impl Read + Seek,
-    record: &CasRecord,
-    parts: mpsc::Sender<PreparedBlobPart>,
-    cancellation: Cancellation,
-) -> Result<(), PortError> {
+    record: CasRecord,
+) -> Result<impl FnMut(u32) -> Result<PreparedBlobPart, PortError>, PortError> {
     let mut input = zstd::stream::read::Decoder::new(reader)
         .map_err(io_error)?
         .single_frame();
     input.window_log_max(23).map_err(io_error)?;
-    let mut buffer = vec![0; S3_MAX_RAW_CHUNK_BYTES];
+    let mut buffer = Vec::new();
     let mut remaining = record.raw;
     let mut hash = blake3::Hasher::new();
-    let count = remaining.div_ceil(S3_MAX_RAW_CHUNK_BYTES as u64).max(1);
-    for position in 0..count {
-        check_cancelled(&cancellation)?;
-        let size = remaining.min(buffer.len() as u64) as usize;
-        let data = &mut buffer[..size];
-        input.read_exact(data).map_err(io_error)?;
+    Ok(move |part_index| {
+        let size = remaining.min(S3_MAX_RAW_CHUNK_BYTES as u64) as usize;
+        buffer.resize(size, 0);
+        input.read_exact(&mut buffer).map_err(io_error)?;
+        hash.update(&buffer);
         remaining -= size as u64;
-        hash.update(data);
-        let encoded = zstd::stream::encode_all(&*data, 3).map_err(io_error)?;
-        parts
-            .blocking_send(PreparedBlobPart {
-                part_index: position as u32,
-                raw_size: size as u64,
-                part_blake3: ContentDigest::from_bytes(*blake3::hash(data).as_bytes()),
-                compressed: Arc::from(encoded),
-            })
-            .map_err(|_| invalid(ValidationReason::InvalidState))?;
-    }
-    if input.read(&mut [0]).map_err(io_error)? != 0
-        || input.finish().stream_position().map_err(io_error)? != record.compressed
-        || hash.finalize().as_bytes() != record.digest.as_bytes()
-    {
-        return Err(invalid(ValidationReason::InvalidDigest));
-    }
-    Ok(())
+        if remaining == 0
+            && (input.read(&mut [0]).map_err(io_error)? != 0
+                || input.get_mut().stream_position().map_err(io_error)? != record.compressed
+                || hash.finalize().as_bytes() != record.digest.as_bytes())
+        {
+            return Err(invalid(ValidationReason::InvalidDigest));
+        }
+        let encoded = zstd::stream::encode_all(buffer.as_slice(), 3).map_err(io_error)?;
+        Ok(PreparedBlobPart {
+            part_index,
+            raw_size: size as u64,
+            part_blake3: ContentDigest::from_bytes(*blake3::hash(&buffer).as_bytes()),
+            compressed: Arc::from(encoded),
+        })
+    })
 }
 
 async fn rotate(
@@ -652,6 +669,7 @@ async fn rotate(
     target: &CloudRestoreTarget,
     archive: &VerifiedArchive,
     gate: &Gate,
+    options: BackupOptions,
 ) -> Result<(), PortError> {
     let config = CanonicalConfig {
         installation_id: gate.installation.clone(),
@@ -690,6 +708,30 @@ async fn rotate(
         backup
             .restore_cursors(ctx.clone(), gate.histories.clone())
             .await?;
+        if gate.canonical_loaded {
+            // This attempt did not upload the parts. Read the exact versions
+            // named by the committed catalog before publishing the installation.
+            let live = Box::pin(run_fsck(
+                MaintenanceContext {
+                    authority: ServiceAuthority::admit(ServicePurpose::Fsck),
+                    budget: ctx.budget.clone(),
+                },
+                FsckInput::Live {
+                    canonical: &store,
+                    control: &backup,
+                },
+                &target.external_keyring,
+                options,
+            ))
+            .await?;
+            if live.installation != gate.installation
+                || live.blobs != archive.report.blobs
+                || live.raw_blob_bytes != archive.report.raw_blob_bytes
+                || live.readable_keys != archive.report.readable_keys
+            {
+                return Err(invalid(ValidationReason::InvalidDigest));
+            }
+        }
         Ok::<_, PortError>(())
     }
     .await;
@@ -748,10 +790,21 @@ async fn verify_restored(
     if !matches {
         return Err(invalid(ValidationReason::HistoryIncarnationMismatch));
     }
+    verify_witnesses(conn, gate).await
+}
+
+async fn verify_witnesses(conn: &mut PgConnection, gate: &Gate) -> Result<(), PortError> {
     let matching: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM v1_canonical.schema_meta c JOIN v1_control.v1_storage_epoch t
-          ON t.installation_id=c.installation_id WHERE c.installation_id=$1 AND c.migration_state='ready' AND t.state='ready')",
-    ).bind(gate.installation.as_str()).fetch_one(&mut *conn).await.map_err(pg_error)?;
+          ON t.installation_id=c.installation_id WHERE c.installation_id=$1
+           AND c.singleton_id=1 AND c.migration_state='ready' AND c.epoch_version=$2
+           AND t.singleton=1 AND t.state='ready' AND t.epoch_version=$2)",
+    )
+    .bind(gate.installation.as_str())
+    .bind(SUPPORTED_V1_EPOCH as i32)
+    .fetch_one(conn)
+    .await
+    .map_err(pg_error)?;
     if !matching {
         return Err(invalid(ValidationReason::InvalidState));
     }

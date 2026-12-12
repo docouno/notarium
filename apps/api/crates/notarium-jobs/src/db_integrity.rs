@@ -465,6 +465,20 @@ fn parse_chat_note_refs(stored: &str, hidden: bool) -> Result<Vec<NoteRef>, Port
 }
 
 fn check_sqlite_chat_refs(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
+    // Forks can move the tip back to any entry (or zero). Allocation still
+    // advances past the largest entry on any branch of this thread.
+    let bad: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_threads t WHERE
+           (t.head_leaf_seq<>0 AND NOT EXISTS(SELECT 1 FROM chat_entries e
+             WHERE e.space_id=t.space_id AND e.thread_id=t.thread_id AND e.entry_seq=t.head_leaf_seq))
+           OR typeof(t.next_entry_seq)<>'integer'
+           OR t.next_entry_seq-1<>COALESCE((SELECT max(e.entry_seq) FROM chat_entries e
+             WHERE e.space_id=t.space_id AND e.thread_id=t.thread_id),0))",
+        [], |row| row.get(0),
+    ).map_err(sql_error)?;
+    if bad {
+        return Err(invalid(ValidationReason::InvalidArchive));
+    }
     let mut entries = db
         .prepare(
             "SELECT e.space_id,e.thread_id,e.entry_seq,e.created_space_seq,
@@ -523,7 +537,9 @@ fn check_sqlite_collab_lineage(db: &Connection) -> Result<(), PortError> {
     let bad: bool = db
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM collab_sessions c JOIN spaces s ON s.space_id=c.space_id
-               WHERE c.updated_seq>s.last_seq)
+               WHERE c.updated_seq>s.last_seq OR (c.room_state<>'closed' AND NOT EXISTS(
+                 SELECT 1 FROM note_heads h WHERE h.space_id=c.space_id AND h.note_id=c.note_id
+                   AND h.head_rev_id=c.carrier_rev_id AND h.doc_class='user-doc' AND h.lifecycle_state<>'purged')))
              OR EXISTS (SELECT 1 FROM collab_update_log w JOIN collab_sessions c
                ON c.space_id=w.space_id AND c.note_id=w.note_id WHERE w.lease_epoch>c.lease_epoch)
              OR EXISTS (SELECT 1 FROM collab_checkpoints p JOIN collab_sessions c
@@ -580,6 +596,11 @@ pub(crate) fn check_sqlite_blob_owners(
             (r.owner_kind='note_revision' AND (r.resource_key<>'carrier' OR NOT EXISTS(
                 SELECT 1 FROM revisions n WHERE n.space_id=r.space_id AND n.rev_id=r.owner_rev_id
                     AND n.entity_type='note' AND n.entity_key=r.owner_id AND n.content_blake3=r.content_blake3)))
+            OR (r.owner_kind='collab_snapshot' AND (r.resource_key<>'snapshot' OR NOT EXISTS(
+                SELECT 1 FROM collab_sessions c WHERE c.space_id=r.space_id AND c.note_id=r.owner_id
+                    AND c.yrs_snapshot_blake3=r.content_blake3) OR NOT EXISTS(
+                SELECT 1 FROM revisions n WHERE n.space_id=r.space_id AND n.rev_id=r.owner_rev_id
+                    AND n.entity_type='note' AND n.entity_key=r.owner_id AND n.content_blake3 IS NOT NULL)))
             OR (r.owner_kind='chat_entry' AND (r.resource_key<>'body' OR NOT EXISTS(
                 SELECT 1 FROM chat_entries c WHERE c.space_id=r.space_id
                     AND c.thread_id=substr(r.owner_id,1,instr(r.owner_id,':')-1)
@@ -934,6 +955,7 @@ impl Partition<'_> {
                         }
                         self.domain_key("note_revision", &[space, owner, rev, "carrier"], hash, 5);
                         self.domain_key("head_revision", &[space, owner, rev], hash, 2);
+                        self.domain_key("snapshot_revision", &[space, owner, rev], &[], PRESENT);
                     }
                     Null => {
                         if let Some(value) = decoded {
@@ -952,6 +974,29 @@ impl Partition<'_> {
                 }
                 if let (Text(rev), Bytes(hash)) = (&row[8], &row[9]) {
                     self.domain_key("head_revision", &[space, note, rev], hash, 1);
+                    if matches!(&row[7], Text(class) if class == "user-doc") {
+                        self.domain_key("room_carrier", &[space, note, rev], &[], PRESENT);
+                    }
+                }
+            }
+            (
+                "collab_sessions",
+                [
+                    Text(space),
+                    Text(note),
+                    _,
+                    _,
+                    Text(rev),
+                    hash,
+                    Text(state),
+                    ..,
+                ],
+            ) => {
+                if state != "closed" {
+                    self.domain_key("room_carrier", &[space, note, rev], &[], REQUIRED);
+                }
+                if let Bytes(hash) = hash {
+                    self.domain_key("collab_snapshot", &[space, note, "snapshot"], hash, PRESENT);
                 }
             }
             ("chat_entries", [Text(space), Text(thread), Int(entry_seq), _, Text(rev), ..]) => {
@@ -1037,7 +1082,12 @@ impl Partition<'_> {
                     "chat_pending_input" => {
                         self.domain_key(kind, &[space, owner, &seq.to_string(), resource], hash, 6);
                     }
-                    "collab_snapshot" => {}
+                    // Inline checkpoints need no CAS claim. A stored claim may
+                    // belong to an earlier revision of the same note.
+                    "collab_snapshot" => {
+                        self.domain_key(kind, &[space, owner, resource], hash, REQUIRED);
+                        self.domain_key("snapshot_revision", &[space, owner, rev], &[], REQUIRED);
+                    }
                     _ => return Err(invalid(ValidationReason::InvalidArchive)),
                 }
                 self.domain_key("active_publication", &[space, publication], hash, 1);

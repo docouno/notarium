@@ -170,6 +170,133 @@ async fn worker_child() {
         .unwrap();
 }
 
+async fn enqueue_import(jobs: &ArchiveJobs, ctx: &SpaceContext, zip: &[u8]) -> ContentJob {
+    let artifact = jobs.stage_import(ctx.clone(), zip).await.unwrap();
+    jobs.enqueue(
+        ctx.clone(),
+        Mutation {
+            identity: CommandIdentity {
+                scope: ctx.scope().clone(),
+                actor: ctx.auth().principal().clone(),
+                key: CommandKey::from_bytes(codec::ordered_id_16().unwrap()),
+                hash: ContentDigest::from_bytes([0; 32]),
+            },
+            preconditions: Preconditions::default(),
+            input: ContentJobKind::Import { artifact },
+        },
+    )
+    .await
+    .unwrap()
+    .value
+}
+
+async fn check_busy_space(
+    canonical: &CanonicalStore,
+    jobs: &Arc<ArchiveJobs>,
+    ctx: &SpaceContext,
+    db: &mut PgConnection,
+) {
+    let owner = ctx.auth().principal();
+    let blocked = canonical
+        .create_space(CreateSpaceSpec {
+            space_id: SpaceId::from_bytes([0; 16]),
+            incarnation: HistoryIncarnation::from_bytes([91; 16]),
+            root_folder_id: FolderId::from_bytes([91; 16]),
+            slug: "busy-export".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::ZERO,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    assert!(blocked.space_id < ctx.scope().space_id);
+    let identity = |scope: &HistoryScope| CommandIdentity {
+        scope: scope.clone(),
+        actor: owner.clone(),
+        key: CommandKey::from_bytes(codec::ordered_id_16().unwrap()),
+        hash: ContentDigest::from_bytes([0; 32]),
+    };
+    let export = |scope: &HistoryScope| Mutation {
+        identity: identity(scope),
+        preconditions: Preconditions::default(),
+        input: ContentJobKind::ExportSpace { encrypted: false },
+    };
+    let a = canonical
+        .create_job(auth(&blocked, owner), export(&blocked))
+        .await
+        .unwrap()
+        .value;
+    let faults = canonical.writer_faults().unwrap();
+    for sql_lock in [true, false] {
+        let b = jobs
+            .enqueue(ctx.clone(), export(ctx.scope()))
+            .await
+            .unwrap()
+            .value;
+        let mut tx = db.begin().await.unwrap();
+        if sql_lock {
+            sqlx::query("SELECT 1 FROM v1_canonical.spaces WHERE space_id=$1 FOR UPDATE")
+                .bind(blocked.space_id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        } else {
+            // Exceed the claim budget even after acquiring the Space lock.
+            faults
+                .pre_commit_space_delays
+                .lock()
+                .await
+                .insert(blocked.space_id.clone(), Duration::from_secs(4));
+        }
+        let stop = Cancellation::default();
+        let running = tokio::spawn(
+            jobs.runner(JobWorkerConfig {
+                imports: 0,
+                exports: 1,
+                idle_poll: Duration::from_secs(60),
+                ..Default::default()
+            })
+            .unwrap()
+            .run(stop.clone()),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            wait_for(&mut tx, &ctx.scope().space_id, &b.id, 0, true),
+        )
+        .await;
+        stop.cancel();
+        running.await.unwrap().unwrap();
+        tx.rollback().await.unwrap();
+        faults
+            .pre_commit_space_delays
+            .lock()
+            .await
+            .remove(&blocked.space_id);
+        assert_eq!(
+            result.expect("the next Space must run before idle").0,
+            "succeeded"
+        );
+    }
+    // A sequenced write on A also waits for any admitted claim to settle.
+    canonical
+        .cancel_job(
+            auth(&blocked, owner),
+            Mutation {
+                identity: identity(&blocked),
+                preconditions: Preconditions::default(),
+                input: CancelJob {
+                    job: a.id,
+                    expected_lease: a.lease,
+                },
+            },
+        )
+        .await
+        .expect("no late claim changed the blocked job");
+}
+
 pub(super) async fn exercise(
     canonical: &CanonicalStore,
     control: ControlStore,
@@ -231,8 +358,25 @@ pub(super) async fn exercise(
         )
         .unwrap(),
     );
+    let mut backstop =
+        PgConnection::connect_with(&notarium_canonical::build_pg_connect_options(source))
+            .await
+            .unwrap();
+    Box::pin(check_busy_space(canonical, &jobs, &ctx, &mut backstop)).await;
     let exported_note = NoteId::from_bytes(codec::ordered_id_16().unwrap());
     let export_bytes = "# Opened from a separate node\n";
+    let mut invalid = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, carrier) in [
+        ("invalid/first.md", "# First\n"),
+        ("invalid/last.md", "---\ntitle: \"last\\0title\"\n---\n"),
+    ] {
+        invalid
+            .start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        invalid.write_all(carrier.as_bytes()).unwrap();
+    }
+    let invalid = invalid.finish().unwrap().into_inner();
+    let rejected = enqueue_import(&jobs, &ctx, &invalid).await;
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for index in 0..entries {
         zip.start_file(
@@ -248,27 +392,7 @@ pub(super) async fn exercise(
         .unwrap();
     }
     let zip = zip.finish().unwrap().into_inner();
-    let artifact = jobs
-        .stage_import(ctx.clone(), zip.as_slice())
-        .await
-        .unwrap();
-    let job = jobs
-        .enqueue(
-            ctx.clone(),
-            Mutation {
-                identity: CommandIdentity {
-                    scope: scope.clone(),
-                    actor: ctx.auth().principal().clone(),
-                    key: CommandKey::from_bytes(codec::ordered_id_16().unwrap()),
-                    hash: ContentDigest::from_bytes([0; 32]),
-                },
-                preconditions: Preconditions::default(),
-                input: ContentJobKind::Import { artifact },
-            },
-        )
-        .await
-        .unwrap()
-        .value;
+    let job = enqueue_import(&jobs, &ctx, &zip).await;
     canonical
         .create_note(
             ctx.clone(),
@@ -313,10 +437,6 @@ pub(super) async fn exercise(
         .unwrap()
         .value;
 
-    let mut backstop =
-        PgConnection::connect_with(&notarium_canonical::build_pg_connect_options(source))
-            .await
-            .unwrap();
     let event = RequestId::from_bytes(codec::ordered_id_16().unwrap());
     let selector = serde_json::json!({
         "version": 1,
@@ -388,6 +508,27 @@ pub(super) async fn exercise(
         pause_ack: true,
     };
     let mut a = WorkerProcess::start(&first);
+    assert_eq!(
+        wait_for(&mut backstop, &space, &rejected.id, 0, true).await,
+        ("failed".into(), 0)
+    );
+    let rejected = canonical.get_job(ctx.clone(), rejected.id).await.unwrap();
+    assert_eq!(
+        rejected.import_diagnostic,
+        Some(ImportDiagnostic {
+            reason: notarium_core::error::ValidationReason::DisallowedCodePoint,
+            path: Some("invalid/last.md".into()),
+        })
+    );
+    let partial: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM v1_canonical.folder_heads WHERE space_id=$1 AND slug='invalid')
+             OR EXISTS(SELECT 1 FROM v1_canonical.note_heads WHERE space_id=$1 AND slug IN ('first','last'))",
+    )
+    .bind(space.as_str())
+    .fetch_one(&mut backstop)
+    .await
+    .unwrap();
+    assert!(!partial);
     let first_job = wait_for(&mut backstop, &space, &job.id, 201, false).await;
     assert_eq!(first_job, ("running".into(), 201));
     tokio::time::timeout(Duration::from_secs(10), async {

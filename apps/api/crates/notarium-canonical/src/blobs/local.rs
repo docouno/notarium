@@ -161,6 +161,9 @@ pub struct DeferredLocalTempFile {
     slot: Option<u32>,
     tmp_file: Option<cap_std::fs::File>,
     tmp_name: String,
+    tmp_unlinked: bool,
+    #[cfg(test)]
+    pub(super) fail_staging_unlink: bool,
     space_id: SpaceId,
     publication_id: String,
     file_name: String,
@@ -183,6 +186,14 @@ impl DeferredLocalTempFile {
             drop(file);
         }
         Ok(())
+    }
+
+    fn unlink_staging(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_staging_unlink {
+            return Err(io::Error::other("injected staging unlink failure"));
+        }
+        self.staging_dir.dir.remove_file(&self.tmp_name)
     }
 
     /// Wave A2: records a positive crash-intent marker in `blobs/.staging` and
@@ -220,6 +231,25 @@ impl DeferredLocalTempFile {
             let _ = self.staging_dir.dir.remove_file(&inflight_name);
             return Err(internal_not_committed("local_cas_publish", err.to_string()));
         }
+        // Retirement knows only the final name. Never commit a second link
+        // in staging. Roll back our new link through its pinned directory,
+        // retaining the crash marker if cleanup cannot be confirmed.
+        if let Err(err) = self.unlink_staging() {
+            if self
+                .shard_dir
+                .dir
+                .remove_file(&self.file_name)
+                .and_then(|()| self.shard_dir.sync())
+                .is_ok()
+            {
+                let _ = self.staging_dir.dir.remove_file(&inflight_name);
+            }
+            return Err(internal_not_committed(
+                "local_cas_unlink_tmp",
+                err.to_string(),
+            ));
+        }
+        self.tmp_unlinked = true;
         Ok((
             self.space_id.clone(),
             std::mem::take(&mut self.publication_id),
@@ -230,7 +260,8 @@ impl DeferredLocalTempFile {
 impl Drop for DeferredLocalTempFile {
     fn drop(&mut self) {
         self.tmp_file.take();
-        if let Ok(closed) = self.op_gate.try_read()
+        if !self.tmp_unlinked
+            && let Ok(closed) = self.op_gate.try_read()
             && !*closed
         {
             let _ = self.staging_dir.dir.remove_file(&self.tmp_name);
@@ -1043,6 +1074,9 @@ impl LocalBlobStore {
                 slot: Some(slot),
                 tmp_file: Some(tmp_file),
                 tmp_name,
+                tmp_unlinked: false,
+                #[cfg(test)]
+                fail_staging_unlink: false,
                 space_id: space_id.clone(),
                 publication_id: publication_id.to_owned(),
                 file_name,

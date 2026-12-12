@@ -3,6 +3,16 @@ use notarium_canonical::blobs::{PreparedBlobSource, StagedBlobTicket, gc::MAX_GC
 use notarium_core::error::CommitEffect;
 use std::time::Duration;
 
+fn claim(owner: &NoteId, ticket: StagedBlobTicket) -> BlobReferenceClaim {
+    BlobReferenceClaim {
+        owner_kind: BlobOwnerKind::NoteRevision,
+        owner_id: owner.to_string(),
+        owner_rev_id: "rev".into(),
+        resource_key: "carrier".into(),
+        ticket,
+    }
+}
+
 async fn bind(
     store: &CanonicalStore,
     scope: &HistoryScope,
@@ -11,19 +21,7 @@ async fn bind(
     ticket: StagedBlobTicket,
 ) {
     store
-        .commit_blob_reference_claim(
-            scope,
-            epoch,
-            BlobReferenceClaim {
-                owner_kind: BlobOwnerKind::NoteRevision,
-                owner_id: owner.to_string(),
-                owner_rev_id: "rev".into(),
-                resource_key: "carrier".into(),
-                ticket,
-            },
-            None,
-            None,
-        )
+        .commit_blob_reference_claim(scope, epoch, claim(owner, ticket), None, None)
         .await
         .unwrap();
 }
@@ -76,12 +74,19 @@ fn block_cleanup(path: std::path::PathBuf) -> std::path::PathBuf {
 
 #[tokio::test]
 async fn local_ticket_survives_retirement_of_the_preceding_publication() {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
     let root = TempDataRoot::new("gc-replay-ticket");
     let config = CanonicalConfig::local_default(sample_installation_id(44), root.data_root());
     let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
     let (scope, epoch) = init_test_space(&store, 44).await;
     let prepared = orphan(&store, &scope, epoch, 40).await;
     let path = publication_path(&root, &store, &scope, prepared.digest()).await;
+    #[cfg(unix)]
+    let original = std::fs::File::open(&path).unwrap();
+    #[cfg(unix)]
+    assert_eq!(original.metadata().unwrap().nlink(), 1);
     let ticket = store.stage_blob(&scope, epoch, &prepared).await.unwrap();
     let next = root
         .data_root()
@@ -112,6 +117,8 @@ async fn local_ticket_survives_retirement_of_the_preceding_publication() {
     })
     .await
     .expect("retirement removes only the preceding publication");
+    #[cfg(unix)]
+    assert_eq!(original.metadata().unwrap().nlink(), 0);
     assert!(next.is_file());
     bind(&store, &scope, epoch, &NoteId::from_bytes([41; 16]), ticket).await;
     assert_eq!(
@@ -122,6 +129,74 @@ async fn local_ticket_survives_retirement_of_the_preceding_publication() {
         [40; 512]
     );
     runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_only_disarms_the_upload_selected_by_a_confirmed_commit() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let config = fixtures
+        .open_pg_s3_config(sample_installation_id(52), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let (scope, epoch) = init_test_space(&store, 52).await;
+    let body = b"two private uploads of the same content";
+    let prepared = store.prepare_blob(body).unwrap();
+    let stage = || store.stage_batch_blob_for_test(&scope, epoch, &prepared);
+    let first = stage().await.unwrap();
+    let winner = stage().await.unwrap();
+    assert_ne!(first.publication_id(), winner.publication_id());
+    assert!(first.discard_armed_for_test() && winner.discard_armed_for_test());
+
+    // The writer reached activation but received no confirmation of COMMIT.
+    let owner = NoteId::from_bytes([52; 16]);
+    store
+        .writer_faults()
+        .unwrap()
+        .rollback_commit_response_once
+        .store(true, Ordering::SeqCst);
+    let error = store
+        .commit_blob_reference_claim(&scope, epoch, claim(&owner, first.clone()), None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PortError::Internal(e) if e.effect() == CommitEffect::Unknown));
+    assert!(first.discard_armed_for_test());
+
+    let other = NoteId::from_bytes([53; 16]);
+    bind(&store, &scope, epoch, &other, winner.clone()).await;
+    assert!(!winner.discard_armed_for_test());
+    // The retry commits a reference to the winner. Its own upload still needs cleanup.
+    bind(&store, &scope, epoch, &owner, first.clone()).await;
+    assert!(first.discard_armed_for_test());
+    let unused = first.publication_id().to_owned();
+    drop((first, winner));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !store.storage_cleanup_idle_for_test() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("discard completes without lease takeover");
+    assert!(
+        store
+            .blob_publication_physically_removed_for_test(
+                &scope.space_id,
+                &unused,
+                prepared.digest(),
+                prepared.raw_size(),
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .read_verified_blob(&scope, prepared.digest())
+            .await
+            .unwrap(),
+        body
+    );
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
 }
 
 #[tokio::test]

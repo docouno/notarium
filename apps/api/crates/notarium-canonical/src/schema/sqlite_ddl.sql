@@ -866,7 +866,7 @@ CREATE TABLE IF NOT EXISTS content_jobs (
     error_ref BLOB CHECK (error_ref IS NULL OR (typeof(error_ref) = 'blob' AND length(error_ref) = 32)),
     created_seq INTEGER NOT NULL CHECK (created_seq >= 1),
     updated_seq INTEGER NOT NULL CHECK (updated_seq >= 1),
-    claim_space_epoch INTEGER CHECK (claim_space_epoch >= 1),
+    claim_space_epoch INTEGER CHECK (claim_space_epoch >= 0),
     PRIMARY KEY (space_id, job_id),
     FOREIGN KEY (space_id) REFERENCES spaces (space_id)
 );

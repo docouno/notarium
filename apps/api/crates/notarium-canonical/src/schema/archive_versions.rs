@@ -49,6 +49,7 @@ pub(crate) const VERSIONED: &[Versioned] = &[
             "project_folder_id",
             "ext_space_tainted_mask",
             "head_leaf_seq",
+            "next_entry_seq",
         ],
     },
 ];
