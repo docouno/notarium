@@ -242,10 +242,24 @@ pub(super) async fn round_trip(
     let path = scratch.join("ability-history.zip");
     Box::pin(capture_verified_archive(store, control, &path, &target)).await;
     Box::pin(reject_corrupt_skills(&history, &path, scratch, &target)).await;
-    Box::pin(revision_integrity::reject_corrupt_schemas(
+    Box::pin(revision_integrity::reject_corrupt_history(
         &path, scratch, &target,
     ))
     .await;
+    // Purging the current carrier leaves the other schema inactive. A clear
+    // after its installation prevents it from resurfacing at this later cut.
+    let ctx = auth(scope, owner);
+    for action in [DeleteDisposition::Trash, DeleteDisposition::Purge] {
+        Box::pin(disposition(store, &ctx, &schema, action)).await;
+    }
+    Box::pin(capture_verified_archive(
+        store,
+        control,
+        &scratch.join("cleared.zip"),
+        &target,
+    ))
+    .await;
+
     let (options, _) = backup_parameters(&target);
     let restored = run_restore(
         authority(ServicePurpose::Restore),

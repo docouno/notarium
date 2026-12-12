@@ -332,9 +332,17 @@ impl ArchiveRunner {
     ) {
         let cancellation = shutdown.child();
         let _stop_on_drop = StopOnDrop(cancellation.clone());
-        let result = self.admit_and_execute(&scope, &claim, &cancellation).await;
-        if let Err(err) = result
-            && terminal_failure(&err)
+        let err = match self.admit(&scope, &claim, &cancellation).await {
+            Err(err) => err,
+            Ok(execution) => match self.run_registered(&execution).await {
+                // Changing another member's role advances the Space admission
+                // epoch. PostgreSQL rejects the old registration. A new claim
+                // distinguishes that race from a revoked credential.
+                Ok(()) | Err(PortError::Domain(DomainError::AuthenticationFailed)) => return,
+                Err(err) => err,
+            },
+        };
+        if terminal_failure(&err)
             && let Ok(budget) = command_budget(&cancellation)
         {
             let _ = self
@@ -344,12 +352,12 @@ impl ArchiveRunner {
         }
     }
 
-    async fn admit_and_execute(
+    async fn admit(
         &self,
         scope: &HistoryScope,
         claim: &ClaimedContentJob,
         cancellation: &Cancellation,
-    ) -> Result<(), PortError> {
+    ) -> Result<JobExecution, PortError> {
         let delegation = self
             .store
             .archive_job_delegation(&command_budget(cancellation)?, scope, &claim.job.id)
@@ -359,7 +367,7 @@ impl ArchiveRunner {
             .control
             .register_archive_job(command_budget(cancellation)?, &delegation)
             .await?;
-        let execution = JobExecution {
+        Ok(JobExecution {
             store: self.store.clone(),
             control: self.control.clone(),
             claim: claim.clone(),
@@ -368,12 +376,16 @@ impl ArchiveRunner {
             authority: ArchiveCommitAuthority::new(revocation),
             blocking: self.blocking.clone(),
             progress: Mutex::new((claim.job.completed_units, claim.job.total_units)),
-        };
+        })
+    }
+
+    async fn run_registered(&self, execution: &JobExecution) -> Result<(), PortError> {
+        let cancellation = execution.cancellation();
         // Staging may hold the Space row needed by a renewal. Keep polling both
         // futures and settle any in-flight renewal before publishing the result.
         let stop_renewals = cancellation.child();
         let work = async {
-            let result = self.operation.execute(&execution).await;
+            let result = self.operation.execute(execution).await;
             stop_renewals.cancel();
             result
         };
@@ -389,7 +401,7 @@ impl ArchiveRunner {
                     () = stop_renewals.cancelled() => break Ok(()),
                     _ = heartbeat.tick() => {}
                 }
-                if let Err(err) = self.heartbeat(&execution).await {
+                if let Err(err) = self.heartbeat(execution).await {
                     cancellation.cancel();
                     break Err(err);
                 }
@@ -400,6 +412,7 @@ impl ArchiveRunner {
         execution.authorize().await?;
         let outcome = match result {
             Ok(outcome) => outcome,
+            Err(err @ PortError::Domain(DomainError::AuthenticationFailed)) => return Err(err),
             Err(err) if terminal_failure(&err) => {
                 let (completed_units, total_units) =
                     *execution.progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -414,8 +427,8 @@ impl ArchiveRunner {
         self.store
             .complete_archive_job(
                 &command_budget(cancellation)?,
-                scope,
-                claim,
+                execution.scope(),
+                execution.claim(),
                 outcome,
                 execution.commit_authority(),
             )

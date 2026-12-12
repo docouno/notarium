@@ -527,6 +527,72 @@ async fn held_export(
     store.capture_archive_export(&ctx, &claim).await.unwrap()
 }
 
+async fn bootstrap_spaces(canonical: &CanonicalStore, control: &ControlStore) -> SpaceId {
+    use notarium_control::{
+        CancellationRegistry,
+        service::{AuthenticationMode, ControlConfig, ControlService, SystemClock},
+    };
+    use std::sync::Arc;
+
+    let service = ControlService::open(
+        control.clone(),
+        Arc::new(canonical.clone()),
+        Arc::new(CancellationRegistry::new()),
+        Arc::new(SystemClock),
+        ControlConfig {
+            authentication: AuthenticationMode::TrustedNone {
+                owner: PrincipalId::from_bytes([93; 16]),
+            },
+            resource_uri: "https://notarium.example/".into(),
+            max_auth_spaces: 10,
+            schedule_limits: control::RunLimits::HARD_CEILING,
+        },
+        budget(),
+    )
+    .await
+    .unwrap();
+    service
+        .bootstrap(
+            EmptyRootAuthorization::from_classification(
+                canonical.installation_id().clone(),
+                EpochClassification {
+                    state: StorageEpochState::EmptyRoot,
+                    reason: EpochReason::ConfirmedEmpty,
+                },
+            )
+            .unwrap(),
+            budget(),
+            BootstrapAccount {
+                username: "operator".into(),
+                email: None,
+                display_name: "Operator".into(),
+                password: None,
+            },
+        )
+        .await
+        .unwrap()
+        .account
+        .personal_space
+        .unwrap()
+}
+
+fn invalid_receipts(original: &str) -> [(String, notarium_core::error::ValidationReason); 2] {
+    use notarium_core::error::ValidationReason;
+
+    let mut stale: serde_json::Value = serde_json::from_str(original).unwrap();
+    let mut future = stale.clone();
+    let byte = stale[1]["incarnation"][0].as_u64().unwrap();
+    stale[1]["incarnation"][0] = (byte ^ 1).into();
+    future[2] = i64::MAX.into();
+    [
+        (
+            stale.to_string(),
+            ValidationReason::HistoryIncarnationMismatch,
+        ),
+        (future.to_string(), ValidationReason::InvalidCutoff),
+    ]
+}
+
 async fn local_backup_fixture(
     root: &DataRoot,
 ) -> (
@@ -1290,6 +1356,18 @@ async fn reject_corrupt_sqlite_archives(scratch: &Scratch, root: &DataRoot, dest
         ("canonical", "UPDATE schema_meta SET manifest_checksum=zeroblob(32)"),
         ("canonical", "DELETE FROM change_commands WHERE last_seq=(SELECT last_seq FROM spaces)"),
         ("canonical", "UPDATE change_commands SET history_incarnation=zeroblob(16)"),
+        // A valid command still ends the cut. The extra command would collide
+        // with it only when restore rotates every row for this Space.
+        ("canonical", "INSERT INTO change_commands
+                       SELECT space_id,zeroblob(16),command_id,first_seq,last_seq,command_kind,payload_id,committed_at_ms
+                       FROM change_commands WHERE last_seq=(SELECT last_seq FROM spaces)"),
+        ("canonical", "UPDATE change_commands SET last_seq=(SELECT last_seq+1 FROM spaces)
+                       WHERE last_seq=(SELECT min(last_seq) FROM change_commands)"),
+        ("canonical", "UPDATE change_log SET history_incarnation=zeroblob(16)"),
+        ("canonical", "UPDATE chat_threads SET history_incarnation=zeroblob(16)"),
+        ("canonical", "INSERT INTO space_schema_clears SELECT space_id,history_incarnation,last_seq FROM spaces;
+                       INSERT INTO space_schema_clears SELECT space_id,zeroblob(16),last_seq FROM spaces"),
+        ("canonical", "INSERT INTO space_schema_clears SELECT space_id,history_incarnation,last_seq+1 FROM spaces"),
         ("canonical", "UPDATE spaces SET owner_id='bad'"),
         ("canonical", "UPDATE spaces SET active_epoch=9223372036854775807"),
         ("canonical", "UPDATE spaces SET created_at_sec=9223372036854775807"),
@@ -2101,6 +2179,7 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
             &restored_store,
             &target_backup,
             &scratch.0,
+            &ability_target,
             CloudRestoreTarget {
                 database: recovery_target.clone(),
                 object_store: fixture.s3("recovery-target", bucket.clone()),
@@ -2415,6 +2494,52 @@ async fn reject_corrupt_cloud_archives(
         });
     });
     reject(stale, "foreign history", ValidationReason::InvalidArchive).await;
+    let duplicate = repackage_database(path, "canonical", |spool| {
+        let last = table_rows(spool, "spaces")[0][9].clone();
+        change_table(spool, "change_commands", |rows| {
+            let mut other = rows.iter().find(|row| row[4] == last).unwrap().clone();
+            other[1] = Bytes(vec![0; 16]);
+            rows.insert(0, other);
+        });
+    });
+    reject(
+        duplicate,
+        "duplicate command across histories",
+        ValidationReason::InvalidArchive,
+    )
+    .await;
+    let future = repackage_database(path, "canonical", |spool| {
+        let last = table_rows(spool, "spaces")[0][9].clone();
+        change_table(spool, "change_commands", |rows| {
+            rows.iter_mut().find(|row| row[4] != last).unwrap()[4] = Int(i64::MAX);
+        });
+    });
+    reject(future, "future command", ValidationReason::InvalidArchive).await;
+    for (name, column) in [("change_log", 2), ("chat_threads", 1)] {
+        let forged = repackage_database(path, "canonical", |spool| {
+            change_table(spool, name, |rows| rows[0][column] = Bytes(vec![0; 16]));
+        });
+        reject(forged, name, ValidationReason::InvalidArchive).await;
+    }
+    for duplicate in [false, true] {
+        let forged = repackage_database(path, "canonical", |spool| {
+            let space = &table_rows(spool, "spaces")[0];
+            change_table(spool, "space_schema_clears", |rows| {
+                if duplicate {
+                    rows.push(vec![space[0].clone(), Bytes(vec![0; 16]), space[9].clone()]);
+                    rows.push(vec![space[0].clone(), space[1].clone(), space[9].clone()]);
+                } else {
+                    rows.push(vec![space[0].clone(), space[1].clone(), Int(i64::MAX)]);
+                }
+            });
+        });
+        reject(
+            forged,
+            "invalid schema clear",
+            ValidationReason::InvalidArchive,
+        )
+        .await;
+    }
     let mut fresh = PgConnection::connect_with(&build_pg_connect_options(&cloud_target.database))
         .await
         .unwrap();

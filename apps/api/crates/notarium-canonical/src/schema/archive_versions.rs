@@ -33,12 +33,6 @@ pub(crate) const VERSIONED: &[Versioned] = &[
         ],
     },
     Versioned {
-        table: "space_field_schemas",
-        kind: "schema",
-        key: "schema_rev_id",
-        values: &["schema_note_id", "is_current", "created_seq"],
-    },
-    Versioned {
         table: "chat_threads",
         kind: "thread",
         key: "thread_id",

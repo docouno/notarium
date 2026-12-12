@@ -33,7 +33,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ArchiveInput, BackupOptions,
     backup_format::{CasRecord, MAX_BACKUP_METADATA_JSON_BYTES, copy_hash, invalid, io_error},
-    fsck::{ArchiveRange, VerifiedArchive, canary_identity, verify_archive},
+    fsck::{
+        ArchiveRange, VerifiedArchive, canary_identity, verify_archive, verify_sqlite_operations,
+    },
     import::check_cancelled,
     maintenance::MaintenanceDeadline,
     sqlite_process::{SqliteVerifier, verify_sqlite},
@@ -316,6 +318,7 @@ async fn restore_local(
         let recheck = async |pending: DataRoot| {
             let worker_lock = lock.try_clone().map_err(io_error)?;
             let budget = ctx.budget.clone();
+            let histories = journal.histories.clone();
             crate::maintenance::read_source(&ctx.budget.cancellation, move || {
                 let _lock = worker_lock;
                 if let Some(archive) = recovery {
@@ -323,8 +326,18 @@ async fn restore_local(
                         RestoreKeyring::External(path) => path,
                         RestoreKeyring::ProvisionDefault { .. } => pending.keyring(),
                     };
-                    return verify_pending(&pending, &archive, &keys, &verifier, &budget);
+                    return verify_pending(
+                        &pending, &archive, &histories, &keys, &verifier, &budget,
+                    );
                 }
+                // Recovery checks receipts inside the isolated verifier.
+                // Check the fresh generation after rotation, before publication.
+                let control = Connection::open_with_flags(
+                    pending.control(),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .map_err(sql_error)?;
+                verify_sqlite_operations(&control, &histories, &budget.cancellation)?;
                 let db = Connection::open_with_flags(
                     pending.canonical(),
                     OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -711,6 +724,7 @@ fn pending_file(dir: &Dir, name: &str) -> Result<File, PortError> {
 fn verify_pending(
     root: &DataRoot,
     archive: &VerifiedArchive,
+    histories: &[ChangeCursor],
     keys: &Path,
     verifier: &SqliteVerifier,
     budget: &CallBudget,
@@ -747,7 +761,7 @@ fn verify_pending(
         .iter()
         .map(canary_identity)
         .eq(archive.keys.iter().map(canary_identity))
-        || facts.histories.len() != archive.histories.len()
+        || facts.histories != histories
     {
         return Err(invalid(ValidationReason::InvalidState));
     }

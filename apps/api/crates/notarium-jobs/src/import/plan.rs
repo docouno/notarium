@@ -13,11 +13,13 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, JobId, NoteId},
     model::HistoryScope,
-    ports::CreateNote,
+    ports::{Cancellation, CreateNote},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use super::{PLAN_VERSION, PreflightError, invalid, open_plan_writer, plan_error, sync_plan};
+use super::{
+    PLAN_VERSION, PreflightError, check_cancelled, invalid, open_plan_writer, plan_error, sync_plan,
+};
 use crate::{ArchiveStorage, JobExecution};
 
 const MAX_BATCH_NOTES: usize = 200;
@@ -78,8 +80,7 @@ pub(crate) async fn bind_paths(
                     let mut page = Vec::new();
                     let mut remaining = MAX_BATCH_BYTES;
                     for current in ordinal..=entries.min(ordinal + refresh_after as u64 - 1) {
-                        super::check_cancelled(cancellation)?;
-                        let placement = placement(&db, &root, current)?
+                        let placement = placement(&db, &root, current, cancellation)?
                             .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
                         // Retain paths only. Validate and drop one carrier at a time.
                         let checked = if let Some(class) = placement.class {
@@ -175,12 +176,23 @@ pub(crate) fn read_batch(
     path: &Path,
     root: &FolderId,
     ordinal: u64,
+    cancellation: &Cancellation,
 ) -> Result<Option<ImportBatch>, PortError> {
+    check_cancelled(cancellation)?;
     let db = open_plan(path, false)?;
+    collect_batch(&db, root, ordinal, cancellation)
+}
+
+pub(super) fn collect_batch(
+    db: &Connection,
+    root: &FolderId,
+    ordinal: u64,
+    cancellation: &Cancellation,
+) -> Result<Option<ImportBatch>, PortError> {
     let mut notes = Vec::new();
     let mut remaining = MAX_BATCH_BYTES;
     for current in ordinal..ordinal + MAX_BATCH_NOTES as u64 {
-        let Some(placement) = placement(&db, root, current)? else {
+        let Some(placement) = placement(db, root, current, cancellation)? else {
             break;
         };
         let Some(class) = placement.class else {
@@ -213,7 +225,8 @@ pub(crate) fn read_batch(
             break;
         }
         remaining -= len as usize;
-        let note = read_note(&db, &placement, class)?;
+        check_cancelled(cancellation)?;
+        let note = read_note(db, &placement, class)?;
         notes.push(PlannedImportNote {
             ordinal: current,
             parent: placement.parent,
@@ -273,7 +286,9 @@ fn placement(
     db: &Connection,
     root: &FolderId,
     ordinal: u64,
+    cancellation: &Cancellation,
 ) -> Result<Option<Placement>, PortError> {
+    check_cancelled(cancellation)?;
     let row = db
         .prepare_cached(
             "SELECT e.key, e.parent, e.slug, e.id, e.resolved_folder, e.class, e.path
@@ -304,6 +319,7 @@ fn placement(
         )
         .map_err(plan_error)?;
     while !parent.is_empty() {
+        check_cancelled(cancellation)?;
         if ancestors.len() == 64 {
             return Err(invalid(ValidationReason::InvalidArchive));
         }

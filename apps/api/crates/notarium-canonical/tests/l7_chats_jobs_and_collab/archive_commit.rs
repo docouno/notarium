@@ -135,6 +135,50 @@ async fn archive_commit_rechecks_the_original_lease_at_admission() {
                 .collect::<Vec<_>>(),
             [&expired]
         );
+        // Leave the last generation retiring for replay. A corrupt first
+        // record must not block its 15 neighbors or the next page.
+        let corrupt = ArtifactId::from_bytes([1; 16]);
+        let table = if pg_clock.is_some() {
+            format!("\"{schema}\".archive_uploads")
+        } else {
+            "archive_uploads".to_owned()
+        };
+        let spoil = sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET source_deadline_ms=0,
+             created_at_ms=CASE WHEN artifact_id=$1 THEN 0 ELSE created_at_ms END,
+             object_bytes=CASE WHEN artifact_id=$1 THEN 68719476737 ELSE object_bytes END"
+        ));
+        if let Some(conn) = &mut pg_clock {
+            sqlx::query(spoil)
+                .bind(corrupt.as_str())
+                .execute(conn)
+                .await
+                .unwrap();
+        } else {
+            sqlx::query(spoil)
+                .bind(corrupt.as_str())
+                .execute(&mut local.open_raw_sqlite().await)
+                .await
+                .unwrap();
+        }
+        let first = store
+            .take_abandoned_archive_uploads(&make_budget(), namespace, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            first.failure,
+            Some(DomainError::validation(ValidationReason::InvalidLimit).into())
+        );
+        assert_eq!(first.uploads.len(), 15);
+        assert!(first.uploads.iter().all(|upload| upload.id != corrupt));
+        assert!(first.next.is_some());
+        let second = store
+            .take_abandoned_archive_uploads(&make_budget(), namespace, first.next.as_ref())
+            .await
+            .unwrap();
+        assert!(second.next.is_none() && second.failure.is_none());
+        assert_eq!(second.uploads.len(), 1);
+        assert_eq!(second.uploads[0].id, expired);
         store
             .finish_archive_upload_cleanup(
                 &make_budget(),

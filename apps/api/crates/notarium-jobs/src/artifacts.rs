@@ -318,7 +318,7 @@ impl ArchiveStorage {
         let mut buffer = vec![0; SEGMENT_BYTES];
         let mut remaining = bytes;
         if let Some(remote) = &self.remote {
-            remote.verify_runtime_bucket_mode().await?;
+            await_s3(cancellation, remote.verify_runtime_bucket_mode()).await?;
         }
         while remaining > 0 {
             check_cancelled(cancellation)?;
@@ -396,7 +396,7 @@ impl ArchiveStorage {
         let mut hasher = blake3::Hasher::new();
         let mut file;
         if let Some(remote) = &self.remote {
-            remote.verify_runtime_bucket_mode().await?;
+            await_s3(cancellation, remote.verify_runtime_bucket_mode()).await?;
             let mut output = tokio::fs::File::from_std(scratch.open_new(name)?);
             for (index, segment) in object.segments.iter().enumerate() {
                 let data = verified_segment(remote, &base, index, segment, cancellation).await?;
@@ -545,7 +545,7 @@ impl ArchiveStorage {
         let Some(remote) = &self.remote else {
             return self.retire_local(&base);
         };
-        remote.verify_runtime_bucket_mode().await?;
+        await_s3(cancellation, remote.verify_runtime_bucket_mode()).await?;
         for (index, segment) in object.segments.iter().enumerate() {
             let key = segment_key(&base, index);
             let current = get_segment(remote, &key, None, SEGMENT_BYTES, cancellation).await;
@@ -595,7 +595,7 @@ impl ArchiveStorage {
         let Some(remote) = &self.remote else {
             return self.fence_local_upload(&base);
         };
-        remote.verify_runtime_bucket_mode().await?;
+        await_s3(cancellation, remote.verify_runtime_bucket_mode()).await?;
         for index in 0..upload.bytes.div_ceil(SEGMENT_BYTES as u64) as usize {
             retire_unsealed_key(remote, &segment_key(&base, index), cancellation).await?;
         }
@@ -920,11 +920,7 @@ async fn segment_versions(
     cancellation: &Cancellation,
 ) -> Result<Vec<S3ObjectVersionEntry>, PortError> {
     let physical = remote_key(store, key);
-    tokio::select! {
-        biased;
-        () = cancellation.cancelled() => Err(codec::cancelled_not_committed("archive_s3_cancelled", "operational storage cancelled")),
-        result = store.list_exact_key_versions(&physical) => result,
-    }
+    await_s3(cancellation, store.list_exact_key_versions(&physical)).await
 }
 
 // A peer may have already deleted the version. A single 404 on GET or
@@ -1087,10 +1083,17 @@ async fn s3_request(
     limit: usize,
     cancellation: &Cancellation,
 ) -> Result<S3RawResponse, PortError> {
+    await_s3(cancellation, store.request_bounded(request, limit)).await
+}
+
+async fn await_s3<T>(
+    cancellation: &Cancellation,
+    operation: impl Future<Output = Result<T, PortError>>,
+) -> Result<T, PortError> {
     tokio::select! {
         biased;
         () = cancellation.cancelled() => Err(codec::cancelled_not_committed("archive_s3_cancelled", "operational storage cancelled")),
-        result = store.request_bounded(request, limit) => result,
+        result = operation => result,
     }
 }
 
@@ -1141,7 +1144,10 @@ mod tests {
     type Exchange = (Method, Option<&'static str>, S3RawResponse);
 
     #[derive(Debug)]
-    struct ScriptedS3(Mutex<VecDeque<Exchange>>);
+    struct ScriptedS3 {
+        exchanges: Mutex<VecDeque<Exchange>>,
+        cancel_during_mode_read: Mutex<Option<Cancellation>>,
+    }
 
     impl S3Transport for ScriptedS3 {
         fn send<'a>(
@@ -1150,9 +1156,14 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<S3RawResponse, PortError>> + Send + 'a>> {
             Box::pin(async move {
                 if req.key.is_none() && req.query[0].0 == "versioning" {
+                    let cancel = self.cancel_during_mode_read.lock().unwrap().take();
+                    if let Some(cancel) = cancel {
+                        cancel.cancel();
+                        return std::future::pending().await;
+                    }
                     return Ok(response(200, None, b"<Status>Enabled</Status>"));
                 }
-                let (method, version, reply) = self.0.lock().unwrap().pop_front().unwrap();
+                let (method, version, reply) = self.exchanges.lock().unwrap().pop_front().unwrap();
                 assert_eq!(req.method, method);
                 if req.key.is_none() {
                     assert_eq!(version, None);
@@ -1218,7 +1229,10 @@ mod tests {
             (Method::DELETE, Some("probe"), response(204, None, b"")),
         ]);
         steps.extend(script);
-        let transport = Arc::new(ScriptedS3(Mutex::new(steps)));
+        let transport = Arc::new(ScriptedS3 {
+            exchanges: Mutex::new(steps),
+            cancel_during_mode_read: Mutex::new(None),
+        });
         let store = S3BlobStore::open(config, Some(transport.clone()))
             .await
             .unwrap();
@@ -1251,7 +1265,78 @@ mod tests {
             put().await,
             Err(invalid(ValidationReason::InvalidAuthority))
         );
-        assert!(transport.0.lock().unwrap().is_empty());
+        assert!(transport.exchanges.lock().unwrap().is_empty());
+    }
+
+    fn cloud_export(remote: S3BlobStore) -> (DataRoot, ArchiveStorage, ArchiveObject) {
+        let root = DataRoot::new(
+            std::env::temp_dir().join(codec::new_prefixed_hex_id("archive_test_").unwrap()),
+        );
+        fs::create_dir(root.root()).unwrap();
+        let mut storage =
+            ArchiveStorage::local(&root, InstallationId::from_bytes([1; 16])).unwrap();
+        storage.remote = Some(Arc::new(remote));
+        let object = ArchiveObject {
+            installation: storage.installation.clone(),
+            namespace: storage.namespace,
+            scope: HistoryScope {
+                space_id: SpaceId::from_bytes([2; 16]),
+                incarnation: HistoryIncarnation::from_bytes([3; 16]),
+            },
+            id: ArtifactId::from_bytes([4; 16]),
+            kind: ArchiveObjectKind::Export,
+            digest: digest(b"x"),
+            bytes: 1,
+            segments: vec![ArchiveSegment {
+                digest: digest(b"x"),
+                bytes: 1,
+                version: None,
+            }],
+        };
+        (root, storage, object)
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_stalled_bucket_mode_reads() {
+        async fn assert_cancelled<T>(operation: impl Future<Output = Result<T, PortError>>) {
+            let result = tokio::time::timeout(Duration::from_secs(2), operation)
+                .await
+                .expect("stalled bucket mode request ignored cancellation");
+            assert!(matches!(result, Err(PortError::Cancelled(_))));
+        }
+
+        let (remote, transport) = enabled_store([]).await;
+        let (root, storage, object) = cloud_export(remote);
+        let cancel_at_get = || {
+            let cancel = Cancellation::default();
+            *transport.cancel_during_mode_read.lock().unwrap() = Some(cancel.clone());
+            cancel
+        };
+        let scratch = storage.scratch().unwrap();
+        scratch.open_new("zip").unwrap().write_all(b"x").unwrap();
+        let layout = storage.measure_upload(&scratch, "zip", 1).unwrap();
+        assert_cancelled(storage.seal(
+            &scratch,
+            "zip",
+            &object.scope,
+            ArchiveObjectKind::Export,
+            layout,
+            &cancel_at_get(),
+        ))
+        .await;
+        assert_cancelled(storage.materialize(&object, &scratch, "copy", &cancel_at_get())).await;
+        assert_cancelled(storage.retire_export(&object, &cancel_at_get())).await;
+        let upload = AbandonedArchiveUpload {
+            scope: object.scope,
+            id: object.id,
+            kind: object.kind,
+            bytes: object.bytes,
+            namespace: object.namespace,
+        };
+        assert_cancelled(storage.retire_abandoned(&upload, &cancel_at_get())).await;
+        drop(scratch);
+        drop(storage);
+        fs::remove_dir_all(root.root()).unwrap();
     }
 
     #[tokio::test]
@@ -1287,30 +1372,7 @@ mod tests {
             (Method::DELETE, Some("null"), response(204, None, b"")),
         ])
         .await;
-        let root = DataRoot::new(
-            std::env::temp_dir().join(codec::new_prefixed_hex_id("archive_test_").unwrap()),
-        );
-        fs::create_dir(root.root()).unwrap();
-        let mut storage =
-            ArchiveStorage::local(&root, InstallationId::from_bytes([1; 16])).unwrap();
-        storage.remote = Some(Arc::new(remote));
-        let mut object = ArchiveObject {
-            installation: storage.installation.clone(),
-            namespace: storage.namespace,
-            scope: HistoryScope {
-                space_id: SpaceId::from_bytes([2; 16]),
-                incarnation: HistoryIncarnation::from_bytes([3; 16]),
-            },
-            id: ArtifactId::from_bytes([4; 16]),
-            kind: ArchiveObjectKind::Export,
-            digest: digest(b"x"),
-            bytes: 1,
-            segments: vec![ArchiveSegment {
-                digest: digest(b"x"),
-                bytes: 1,
-                version: None,
-            }],
-        };
+        let (root, storage, mut object) = cloud_export(remote);
         let cancel = Cancellation::default();
         for _ in 0..2 {
             let mut reader = storage.open_download(&object, &cancel).await.unwrap();
@@ -1329,7 +1391,7 @@ mod tests {
             Err(PortError::Unavailable(_))
         ));
         storage.retire_export(&object, &cancel).await.unwrap();
-        assert!(transport.0.lock().unwrap().is_empty());
+        assert!(transport.exchanges.lock().unwrap().is_empty());
         drop(storage);
         fs::remove_dir_all(root.root()).unwrap();
     }
@@ -1380,7 +1442,7 @@ mod tests {
             ));
         }
         retire_unsealed_key(&store, "key", &cancel).await.unwrap();
-        assert!(transport.0.lock().unwrap().is_empty());
+        assert!(transport.exchanges.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

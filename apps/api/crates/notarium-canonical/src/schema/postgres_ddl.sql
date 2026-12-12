@@ -492,7 +492,7 @@ CREATE INDEX IF NOT EXISTS idx_archive_export_cuts_space
 CREATE TABLE IF NOT EXISTS archive_export_shadows (
     backup_id TEXT NOT NULL,
     space_id TEXT NOT NULL,
-    entity_kind TEXT NOT NULL CHECK (entity_kind IN ('folder', 'note', 'schema', 'thread')),
+    entity_kind TEXT NOT NULL CHECK (entity_kind IN ('folder', 'note', 'thread')),
     entity_id TEXT NOT NULL,
     payload TEXT NOT NULL,
     thread_title TEXT CHECK ((entity_kind = 'thread') = (thread_title IS NOT NULL)),

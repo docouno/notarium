@@ -1871,6 +1871,8 @@ impl crate::CanonicalStore {
     }
 
     /// Stages a prepared CAS payload durably before metadata commit, honoring Space epoch & admission.
+    /// Keep the ticket until the writer takes ownership. Releasing the last copy
+    /// schedules cleanup of an unbound private S3 upload.
     pub async fn stage_blob(
         &self,
         scope: &HistoryScope,
@@ -1892,7 +1894,7 @@ impl crate::CanonicalStore {
                     .await
             }
             BlobBackendDriver::S3(s3) => {
-                self.stage_s3_blob(s3, scope, active_epoch, prepared).await
+                Box::pin(self.stage_owned_s3_blob(s3, scope, active_epoch, prepared, None)).await
             }
         }
     }
@@ -1915,6 +1917,19 @@ impl crate::CanonicalStore {
         scope: &HistoryScope,
         active_epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
+    ) -> Result<StagedBlobTicket, PortError> {
+        self.stage_blob_for_batch_with_sql_budget(scope, active_epoch, prepared, None)
+            .await
+    }
+
+    /// A longer transfer deadline must not extend the transactions that
+    /// register a publication and confirm each uploaded part.
+    pub(crate) async fn stage_blob_for_batch_with_sql_budget(
+        &self,
+        scope: &HistoryScope,
+        active_epoch: LeaseEpoch,
+        prepared: &PreparedBlobSource,
+        sql_budget: Option<&CallBudget>,
     ) -> Result<StagedBlobTicket, PortError> {
         self.inner
             .check_writer_epoch(&scope.space_id, active_epoch)?;
@@ -1986,7 +2001,7 @@ impl crate::CanonicalStore {
                 })
             }
             BlobBackendDriver::S3(s3) => {
-                self.stage_owned_s3_blob(s3, scope, active_epoch, prepared)
+                Box::pin(self.stage_owned_s3_blob(s3, scope, active_epoch, prepared, sql_budget))
                     .await
             }
         }
@@ -2047,23 +2062,13 @@ impl crate::CanonicalStore {
         })
     }
 
-    async fn stage_s3_blob(
-        &self,
-        s3: &S3BlobStore,
-        scope: &HistoryScope,
-        active_epoch: LeaseEpoch,
-        prepared: &PreparedBlobSource,
-    ) -> Result<StagedBlobTicket, PortError> {
-        self.stage_s3_publication(s3, scope, active_epoch, prepared, None)
-            .await
-    }
-
     async fn stage_owned_s3_blob(
         &self,
         s3: &S3BlobStore,
         scope: &HistoryScope,
         epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
+        sql_budget: Option<&CallBudget>,
     ) -> Result<StagedBlobTicket, PortError> {
         let discard = Arc::new(PublicationDiscard {
             store: self.clone(),
@@ -2074,7 +2079,7 @@ impl crate::CanonicalStore {
             selected_for_bind: AtomicBool::new(false),
         });
         let staged = self
-            .stage_s3_publication(s3, scope, epoch, prepared, Some(discard.clone()))
+            .stage_s3_publication(s3, scope, epoch, prepared, discard.clone(), sql_budget)
             .await;
         match staged {
             Ok(mut ticket) => {
@@ -2129,14 +2134,12 @@ impl crate::CanonicalStore {
         scope: &HistoryScope,
         active_epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
-        discard: Option<Arc<PublicationDiscard>>,
+        discard: Arc<PublicationDiscard>,
+        sql_budget: Option<&CallBudget>,
     ) -> Result<StagedBlobTicket, PortError> {
         s3.verify_runtime_bucket_mode().await?;
 
-        let pub_id = match &discard {
-            Some(discard) => discard.publication.clone(),
-            None => new_prefixed_hex_id("pub_")?,
-        };
+        let pub_id = discard.publication.clone();
         let scope_cl = scope.clone();
         let prepared_cl = prepared.clone();
         let pub_id_cl = pub_id.clone();
@@ -2144,32 +2147,28 @@ impl crate::CanonicalStore {
 
         // Step 1: Under Space lock + active_epoch, either reuse an Active publication OR durably
         // register the Staging publication and ALL part keys BEFORE sending any HTTP PUT!
-        let registration = self
-            .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
-                Box::pin(async move {
-                    lock_and_check_space_tx(tx, &scope_cl, active_epoch).await?;
-                    let registration = register_s3_staging_or_reuse_tx(
-                        tx,
-                        &scope_cl.space_id,
-                        active_epoch,
-                        &prepared_cl,
-                        &pub_id_cl,
-                        &app_prefix,
-                    )
-                    .await?;
-                    if let Some(discard) = discard
-                        && matches!(registration, S3StageRegistration::NewStaging { .. })
-                    {
-                        record_publication_discard_tx(tx, &scope_cl, active_epoch, &pub_id_cl)
-                            .await?;
-                        // Arm before COMMIT to cover a lost acknowledgement. Earlier
-                        // cancellation (e.g. waiting for the Space lock) owns no work.
-                        discard.armed.store(true, Ordering::Release);
-                    }
-                    Ok(registration)
-                })
+        let registration = self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
+            Box::pin(async move {
+                lock_and_check_space_tx(tx, &scope_cl, active_epoch).await?;
+                let registration = register_s3_staging_or_reuse_tx(
+                    tx,
+                    &scope_cl.space_id,
+                    active_epoch,
+                    &prepared_cl,
+                    &pub_id_cl,
+                    &app_prefix,
+                )
+                .await?;
+                if matches!(registration, S3StageRegistration::NewStaging { .. }) {
+                    record_publication_discard_tx(tx, &scope_cl, active_epoch, &pub_id_cl).await?;
+                    // Arm before COMMIT to cover a lost acknowledgement. Earlier
+                    // cancellation (e.g. waiting for the Space lock) owns no work.
+                    discard.armed.store(true, Ordering::Release);
+                }
+                Ok(registration)
             })
-            .await?;
+        });
+        let registration = run_blob_io_with_budget(sql_budget, registration).await?;
 
         let registered_parts = match registration {
             S3StageRegistration::ReusedActive { publication_id } => {
@@ -2201,7 +2200,7 @@ impl crate::CanonicalStore {
             let pub_part = pub_id.clone();
             let part_idx = part.part_index;
             let digest = prepared.digest;
-            self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
+            let confirmation = self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                 Box::pin(async move {
                     lock_and_check_space_tx(tx, &scope_part, active_epoch).await?;
                     confirm_s3_part_uploaded_tx(
@@ -2215,8 +2214,8 @@ impl crate::CanonicalStore {
                     )
                     .await
                 })
-            })
-            .await?;
+            });
+            run_blob_io_with_budget(sql_budget, confirmation).await?;
         }
 
         Ok(StagedBlobTicket {

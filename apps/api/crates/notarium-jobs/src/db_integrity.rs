@@ -1567,6 +1567,33 @@ mod tests {
     }
 
     #[test]
+    fn rebound_columns_cover_every_rotated_history() {
+        use notarium_canonical::schema::manifest::{CANONICAL_TABLES, HistoryIncarnationPolicy};
+
+        for table in CANONICAL_TABLES {
+            let columns = revisions::rebound_columns(table.name);
+            assert_eq!(
+                columns.is_some(),
+                table.history_incarnation == HistoryIncarnationPolicy::RebindOnRestore,
+                "{}",
+                table.name
+            );
+            if let Some((history, upper)) = columns {
+                assert_eq!(table.columns[0].name, "space_id");
+                assert_eq!(table.columns[history].name, "history_incarnation");
+                // In the current manifest the final sequence column bounds
+                // earlier ones through row checks or head_sequence.
+                assert_eq!(
+                    upper,
+                    table.columns.iter().rposition(|c| c.name.ends_with("_seq")),
+                    "{}",
+                    table.name
+                );
+            }
+        }
+    }
+
+    #[test]
     fn canonical_row_checks_accept_projection_expression_indexes() {
         use notarium_canonical::schema::manifest::CANONICAL_TABLES;
         let checks = PgRowChecks::new(true).unwrap();

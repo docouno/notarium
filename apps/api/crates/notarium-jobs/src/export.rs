@@ -48,8 +48,16 @@ impl ArchiveJobs {
         &self,
         job: &JobExecution,
     ) -> Result<JobCompletionOutcome, PortError> {
+        // A manifest can span thousands of short transactions. Renewal and
+        // cancellation stay active throughout, with separate calls for ZIP I/O.
+        const MANIFEST_BUDGET: Duration = Duration::from_secs(300);
         let ctx = job.authorize().await?;
-        let mut cut = self.store.capture_archive_export(&ctx, job.claim()).await?;
+        let mut manifest = ctx.clone();
+        manifest.budget.remaining = MANIFEST_BUDGET;
+        let mut cut = self
+            .store
+            .capture_archive_export(&manifest, job.claim())
+            .await?;
         let source = ExportSource {
             hold: cut.hold_id.clone(),
             scope: cut.scope.clone(),
@@ -95,9 +103,16 @@ impl ArchiveJobs {
     ) -> Result<StoredExport, PortError> {
         let scratch = self.artifacts.scratch()?;
         let file = scratch.open_new("export.zip")?;
-        let (commands, receiver) = mpsc::channel(1);
-        let writer = job.blocking(move |cancel| write_zip(file, receiver, cancel));
+        // Start the CAS transfer budget only once the ZIP worker can drain the
+        // bounded body channel. Cancellation in the blocking queue drops ready.
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let writer = job.blocking(move |cancel| {
+            let (commands, receiver) = mpsc::channel(1);
+            ready.send(commands).map_err(|_| cancelled())?;
+            write_zip(file, receiver, cancel)
+        });
         let producer = async {
+            let commands = started.await.map_err(|_| cancelled())?;
             let mut chat_taint_mask = 0;
             for (index, entry) in entries.into_iter().enumerate() {
                 if index % 128 == 0 {
@@ -144,7 +159,6 @@ impl ArchiveJobs {
                 }
                 job.report_progress(index as u64 + 1, Some(files));
             }
-            drop(commands);
             Ok::<_, PortError>(chat_taint_mask)
         };
         let (produced, written) = tokio::join!(producer, writer);

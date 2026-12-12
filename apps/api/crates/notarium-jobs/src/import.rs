@@ -22,6 +22,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
 use crate::{
     ArchiveStorage,
+    range_source::RangeSource,
     zip_layout::{ZipLimits, open_zip},
 };
 
@@ -146,14 +147,21 @@ pub(crate) fn prepare_import(
 ) -> Result<(), PreflightError> {
     limits.check()?;
     check_cancelled(cancellation)?;
-    let (mut zip, _) = open_zip(
+    let source = RangeSource::new(source)
+        .map_err(|_| zip_error(cancellation))?
+        .with_cancellation(cancellation.clone());
+    let opened = open_zip(
         source,
         ZipLimits {
             bytes: limits.compressed_bytes,
             metadata_bytes: 32 * MIB,
             entries: limits.entries,
         },
-    )?;
+    );
+    // The layout parser maps I/O failures to InvalidArchive. A stopped
+    // attempt must not reject the input or create a plan.
+    check_cancelled(cancellation)?;
+    let (mut zip, _) = opened?;
     let mut plan = create_plan(
         path,
         scope,
@@ -166,9 +174,7 @@ pub(crate) fn prepare_import(
     let mut remaining_entries = limits.entries;
     for index in 0..zip.len() {
         check_cancelled(cancellation)?;
-        let mut entry = zip
-            .by_index(index)
-            .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+        let mut entry = zip.by_index(index).map_err(|_| zip_error(cancellation))?;
         let name = std::str::from_utf8(entry.name_raw())
             .map_err(|_| invalid(ValidationReason::InvalidUtf8))?;
         if entry
@@ -401,9 +407,10 @@ fn insert_note(
     if class == DocClass::Skill {
         return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
     }
-    let (title_key, slug_key, aliases) = if class == DocClass::EncryptedNote {
+    let (filename_key, title_key, slug_key, aliases) = if class == DocClass::EncryptedNote {
         encrypted::validate_for_write(&carrier)?;
-        (None, None, Vec::new())
+        // Encrypted notes occupy their paths but have no graph lookup keys.
+        (None, None, None, Vec::new())
     } else {
         let head = frontmatter::analyze(&carrier, class)?;
         if let Some(diagnostic) = head.diagnostic {
@@ -416,7 +423,12 @@ fn insert_note(
             .as_ref()
             .map(extract::authored_frontmatter_link_keys)
             .unwrap_or_default();
-        (title.map(lookup_key), slug_key, aliases)
+        (
+            Some(lookup_key(slug)),
+            title.map(lookup_key),
+            slug_key,
+            aliases,
+        )
     };
     let id = NoteId::from_bytes(codec::ordered_id_16()?);
     let digest = notarium_syntax::content_digest(&carrier);
@@ -428,7 +440,7 @@ fn insert_note(
          ON CONFLICT(key) DO NOTHING",
         params![
             key, path, parent, slug, id.as_str(), index as i64, codec::doc_class_to_db(class),
-            lookup_key(slug), title_key, slug_key, digest.as_bytes().as_slice(), carrier,
+            filename_key, title_key, slug_key, digest.as_bytes().as_slice(), carrier,
         ],
     ).map_err(plan_error)?;
     if inserted == 0 {
@@ -454,6 +466,12 @@ fn use_entry(remaining: &mut usize) -> Result<(), PortError> {
     Ok(())
 }
 
+fn zip_error(cancellation: &Cancellation) -> PortError {
+    check_cancelled(cancellation)
+        .err()
+        .unwrap_or_else(|| invalid(ValidationReason::InvalidArchive))
+}
+
 fn read_carrier(
     reader: &mut impl Read,
     declared: u64,
@@ -468,7 +486,7 @@ fn read_carrier(
             ((limit + 1).saturating_sub(bytes.len() as u64)).min(buffer.len() as u64) as usize;
         let read = reader
             .read(&mut buffer[..max_read])
-            .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+            .map_err(|_| zip_error(cancellation))?;
         if read == 0 {
             break;
         }
@@ -517,6 +535,7 @@ fn rebind_links(
             let mut copied = 0;
             let mut final_len = carrier.len();
             for link in links {
+                check_cancelled(cancellation)?;
                 let WikiTargetKind::NamePath {
                     absolute,
                     directory,
@@ -746,6 +765,101 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_zip_layout_stops_io_before_plan_creation() {
+        struct StopAtHeader {
+            bytes: Cursor<Vec<u8>>,
+            offset: u64,
+            on_seek: bool,
+            cancellation: Cancellation,
+        }
+
+        impl Read for StopAtHeader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                assert!(!self.cancellation.is_cancelled(), "read after cancellation");
+                let position = self.bytes.position();
+                let read = self.bytes.read(out)?;
+                if !self.on_seek && position == self.offset {
+                    self.cancellation.cancel();
+                }
+                Ok(read)
+            }
+        }
+
+        impl Seek for StopAtHeader {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                assert!(!self.cancellation.is_cancelled(), "seek after cancellation");
+                let position = self.bytes.seek(pos)?;
+                if self.on_seek && position == self.offset {
+                    self.cancellation.cancel();
+                }
+                Ok(position)
+            }
+        }
+
+        let scratch = Scratch::new();
+        let bytes = zip(&[("a.md", "A"), ("b.md", "B"), ("c.md", "C")]);
+        for (case, signature, on_seek) in [
+            ("central", b"PK\x01\x02", false),
+            ("local", b"PK\x03\x04", true),
+        ] {
+            let offset = bytes
+                .windows(4)
+                .enumerate()
+                .filter(|(_, header)| *header == signature)
+                .nth(1)
+                .unwrap()
+                .0 as u64;
+            let path = scratch.0.join(case);
+            let cancellation = Cancellation::default();
+            let failure = prepare_import(
+                StopAtHeader {
+                    bytes: Cursor::new(bytes.clone()),
+                    offset,
+                    on_seek,
+                    cancellation: cancellation.clone(),
+                },
+                &path,
+                &HistoryScope {
+                    space_id: SpaceId::from_bytes([1; 16]),
+                    incarnation: HistoryIncarnation::from_bytes([2; 16]),
+                },
+                &JobId::from_bytes([3; 16]),
+                ContentDigest::from_bytes(*blake3::hash(&bytes).as_bytes()),
+                ImportLimits::default(),
+                &cancellation,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(failure.outcome(), Err(PortError::Cancelled(_))),
+                "{case}"
+            );
+            assert!(!path.exists(), "{case}");
+        }
+    }
+
+    #[test]
+    fn cancellation_during_placement_stops_the_plan_page() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("plan.sqlite");
+        prepare(zip(&[("a.md", "A"), ("b.md", "B")]), &path).unwrap();
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let cancellation = Cancellation::default();
+        let stop = cancellation.clone();
+        db.progress_handler(
+            1,
+            Some(move || {
+                stop.cancel();
+                false
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            plan::collect_batch(&db, &FolderId::from_bytes([4; 16]), 1, &cancellation),
+            Err(PortError::Cancelled(_))
+        ));
+    }
+
+    #[test]
     fn limits_plan_growth_on_creation_and_reopen() {
         const LIMIT: u64 = 128 * 1024;
         let scratch = Scratch::new();
@@ -837,6 +951,54 @@ mod tests {
         assert_eq!(
             final_digest,
             notarium_syntax::content_digest(&carrier).as_bytes()
+        );
+    }
+
+    #[test]
+    fn encrypted_notes_keep_their_paths_and_bytes_without_binding_links() {
+        let scratch = Scratch::new();
+        let armor = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+        let sealed = format!(
+            "---\nclass: encrypted-note\ntitle: Private\nslug: Secret\naliases: [Hidden]\n---\n\
+             # Private\n\n```age\n{armor}```\n"
+        );
+        let links = "[[Guide]] [[./Guide.md|read]] [[Private]] [[Secret]] [[Hidden]]";
+        for include_open in [false, true] {
+            let mut entries = vec![("Guide.md", sealed.as_str()), ("From.md", links)];
+            if include_open {
+                entries.push(("Other.md", "# Guide\n"));
+            }
+            let path = scratch.0.join(format!("plan-{include_open}.sqlite"));
+            prepare(zip(&entries), &path).unwrap();
+            let Some(ImportBatch::Notes(notes)) = read_batch(
+                &path,
+                &FolderId::from_bytes([4; 16]),
+                1,
+                &Cancellation::default(),
+            )
+            .unwrap() else {
+                panic!("expected planned notes");
+            };
+            let note = |slug: &str| &notes.iter().find(|row| row.note.slug == slug).unwrap().note;
+            assert_eq!(note("Guide").class, DocClass::EncryptedNote);
+            assert_eq!(note("Guide").carrier, sealed);
+            if include_open {
+                let id = &note("Other").note;
+                assert_eq!(
+                    note("From").carrier,
+                    format!("[[{id}]] [[{id}|read]] [[Private]] [[Secret]] [[Hidden]]")
+                );
+            } else {
+                assert_eq!(note("From").carrier, links);
+            }
+        }
+        assert_eq!(
+            prepare(
+                zip(&[("Guide.md", &sealed), ("GUIDE.md", "# Other")]),
+                &scratch.0.join("collision.sqlite"),
+            )
+            .unwrap_err(),
+            invalid(ValidationReason::ArchivePathConflict)
         );
     }
 

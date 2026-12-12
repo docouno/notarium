@@ -72,6 +72,32 @@ const MAX_INLINE_BYTES: u64 = 32 * 1024 * 1024;
 const EXPORT_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 const SCHEMA_PATH: &str = ".notarium/fields/schema.yaml";
 
+type ExportManifest = (SpaceSeq, u64, Vec<ExportEntry>, Duration);
+
+#[derive(Clone, Copy)]
+struct ExportBudget<'a> {
+    call: &'a CallBudget,
+    deadline: CommandDeadline,
+    max_files: i64,
+}
+
+impl<'a> ExportBudget<'a> {
+    fn start(call: &'a CallBudget, operation: &'static str) -> Self {
+        Self {
+            call,
+            deadline: CommandDeadline::start(call, operation),
+            max_files: MAX_EXPORT_ITEMS,
+        }
+    }
+
+    fn limited(self, limit: Duration) -> Result<CallBudget, PortError> {
+        Ok(CallBudget {
+            remaining: self.deadline.remaining(self.call)?.min(limit),
+            ..self.call.clone()
+        })
+    }
+}
+
 pub struct ExportCut {
     pub hold_id: BackupId,
     pub scope: HistoryScope,
@@ -360,44 +386,39 @@ impl CanonicalStore {
         ctx: &SpaceContext,
         claim: &ClaimedContentJob,
     ) -> Result<ExportCut, PortError> {
-        let hold_id = BackupId::from_bytes(ordered_id_16()?);
-        let scope = ctx.scope().clone();
-        let hold = self
-            .export_cas_hold(scope, &ctx.budget, hold_id.clone())
-            .await?;
-        let (seq, generation, entries, elapsed) = match self.capture_compact(ctx, claim).await {
-            Ok(result) => result,
-            Err(err) => {
-                let size_limited = matches!(err, PortError::DeadlineExceeded(_))
-                    || matches!(&err, PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                        if diagnostic.reason == ValidationReason::BudgetExceeded);
-                match &claim.job.kind {
-                    ContentJobKind::ExportSpace { encrypted } if size_limited => {
-                        versioned::capture(
-                            self,
-                            ctx,
-                            claim,
-                            hold_id.clone(),
-                            *encrypted,
-                            std::future::ready(Ok(())),
-                        )
-                        .await?
-                    }
-                    ContentJobKind::Export { .. }
-                        if size_limited && ctx.budget.remaining >= CUT_LIMIT =>
-                    {
-                        return Err(invalid(ValidationReason::BudgetExceeded));
-                    }
-                    _ => return Err(err),
-                }
+        self.capture_with(ctx, |hold_id, budget| async move {
+            let compact = budget.limited(CUT_LIMIT)?;
+            let err = match self.capture_compact(ctx, claim, &compact).await {
+                Ok(result) => return Ok(result),
+                Err(err) => err,
+            };
+            let size_limited = matches!(err, PortError::DeadlineExceeded(_))
+                || matches!(&err, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                    if diagnostic.reason == ValidationReason::BudgetExceeded);
+            if !size_limited {
+                return Err(err);
             }
-        };
-        tracing::debug!(
-            snapshot_micros = elapsed.as_micros() as u64,
-            files = entries.len(),
-            "captured archive export manifest"
-        );
-        Self::finish_export_cut(hold, hold_id, ctx, seq, generation, entries, elapsed).await
+            budget.deadline.remaining(budget.call)?;
+            match &claim.job.kind {
+                ContentJobKind::ExportSpace { encrypted } => {
+                    versioned::capture(
+                        self,
+                        ctx,
+                        claim,
+                        hold_id,
+                        *encrypted,
+                        budget,
+                        std::future::ready(Ok(())),
+                    )
+                    .await
+                }
+                ContentJobKind::Export { .. } if compact.remaining == CUT_LIMIT => {
+                    Err(invalid(ValidationReason::BudgetExceeded))
+                }
+                _ => Err(err),
+            }
+        })
+        .await
     }
 
     #[cfg(feature = "test-support")]
@@ -407,64 +428,97 @@ impl CanonicalStore {
         claim: &ClaimedContentJob,
         after_registration: impl std::future::Future<Output = Result<(), PortError>>,
     ) -> Result<ExportCut, PortError> {
+        self.capture_archive_export_paged_with_limit(
+            ctx,
+            claim,
+            MAX_EXPORT_ITEMS,
+            after_registration,
+        )
+        .await
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn capture_archive_export_paged_with_limit(
+        &self,
+        ctx: &SpaceContext,
+        claim: &ClaimedContentJob,
+        max_files: i64,
+        after_registration: impl std::future::Future<Output = Result<(), PortError>>,
+    ) -> Result<ExportCut, PortError> {
+        if !(1..=MAX_EXPORT_ITEMS).contains(&max_files) {
+            return Err(invalid(ValidationReason::InvalidLimit));
+        }
         let ContentJobKind::ExportSpace { encrypted } = claim.job.kind else {
             return Err(invalid(ValidationReason::InvalidAuthority));
         };
-        let hold_id = BackupId::from_bytes(ordered_id_16()?);
-        let scope = ctx.scope().clone();
-        let hold = self
-            .export_cas_hold(scope, &ctx.budget, hold_id.clone())
-            .await?;
-        let (seq, generation, entries, elapsed) = versioned::capture(
-            self,
-            ctx,
-            claim,
-            hold_id.clone(),
-            encrypted,
-            after_registration,
-        )
-        .await?;
-        Self::finish_export_cut(hold, hold_id, ctx, seq, generation, entries, elapsed).await
+        self.capture_with(ctx, |hold_id, mut budget| async move {
+            budget.max_files = max_files;
+            versioned::capture(
+                self,
+                ctx,
+                claim,
+                hold_id,
+                encrypted,
+                budget,
+                after_registration,
+            )
+            .await
+        })
+        .await
     }
 
-    async fn finish_export_cut(
-        hold: Box<dyn BackupHold>,
-        hold_id: BackupId,
-        ctx: &SpaceContext,
-        seq: SpaceSeq,
-        generation: u64,
-        entries: Vec<ExportEntry>,
-        snapshot_elapsed: Duration,
+    async fn capture_with<'a, F: Future<Output = Result<ExportManifest, PortError>>>(
+        &self,
+        ctx: &'a SpaceContext,
+        collect: impl FnOnce(BackupId, ExportBudget<'a>) -> F,
     ) -> Result<ExportCut, PortError> {
-        let order = validated_export_order(&entries, &ctx.budget.cancellation).await?;
-        let mut entries = entries.into_iter().map(Some).collect::<Vec<_>>();
-        let entries = order
-            .into_iter()
-            .map(|index| {
-                entries[index]
-                    .take()
-                    .expect("every path has a unique position")
+        // The hold, compact attempt, all as-of pages and path validation share
+        // one caller deadline. The returned cut outlives that operation.
+        let budget = ExportBudget::start(&ctx.budget, "capture_archive_export");
+        budget
+            .deadline
+            .prepare(budget.call, || async {
+                let hold_id = BackupId::from_bytes(ordered_id_16()?);
+                let hold = self
+                    .export_cas_hold(ctx.scope().clone(), budget.call, hold_id.clone())
+                    .await?;
+                let (seq, generation, entries, snapshot_elapsed) =
+                    collect(hold_id.clone(), budget).await?;
+                tracing::debug!(
+                    snapshot_micros = snapshot_elapsed.as_micros() as u64,
+                    files = entries.len(),
+                    "captured archive export manifest"
+                );
+                let order = validated_export_order(&entries, &ctx.budget.cancellation).await?;
+                let mut entries = entries.into_iter().map(Some).collect::<Vec<_>>();
+                let entries = order
+                    .into_iter()
+                    .map(|index| {
+                        entries[index]
+                            .take()
+                            .expect("every path has a unique position")
+                    })
+                    .collect();
+                Ok(ExportCut {
+                    hold_id,
+                    scope: ctx.scope().clone(),
+                    seq,
+                    generation,
+                    entries,
+                    snapshot_elapsed,
+                    hold,
+                })
             })
-            .collect();
-        Ok(ExportCut {
-            hold_id,
-            scope: ctx.scope().clone(),
-            seq,
-            generation,
-            entries,
-            snapshot_elapsed,
-            hold,
-        })
+            .await
     }
 
     async fn capture_compact(
         &self,
         ctx: &SpaceContext,
         claim: &ClaimedContentJob,
-    ) -> Result<(SpaceSeq, u64, Vec<ExportEntry>, Duration), PortError> {
+        budget: &CallBudget,
+    ) -> Result<ExportManifest, PortError> {
         let scope = ctx.scope();
-        let mut budget = ctx.budget.clone();
-        budget.remaining = budget.remaining.min(CUT_LIMIT);
         let auth = ctx.auth().clone();
         let claimant = claim.clone();
         let started = Instant::now();
@@ -485,7 +539,7 @@ impl CanonicalStore {
                 let claimant = claimant.clone();
                 Some(
                     fast_read_pool
-                        .with_read_conn(wal, Some(&budget), move |tx| {
+                        .with_read_conn(wal, Some(budget), move |tx| {
                             capture_full_sqlite(tx, &scoped, &auth, &claimant, encrypted)
                         })
                         .await?,
@@ -496,7 +550,7 @@ impl CanonicalStore {
         let (seq, generation, entries) = if let Some(native) = native {
             native
         } else {
-            self.with_read_tx_budget(Some(&budget), |tx| {
+            self.with_read_tx_budget(Some(budget), |tx| {
                 Box::pin(async move {
                     let space = load_space_record(tx, &scoped.space_id).await?;
                     space.scope.check(&scoped)?;
@@ -1400,6 +1454,18 @@ async fn note_entries(
     Ok(files)
 }
 
+// Both cuts seek the one current installation and its immutable revision.
+// Keep a missing revision visible so it fails digest validation.
+macro_rules! schema_carrier {
+    () => {
+        "SELECT s.schema_note_id, r.content_blake3 FROM space_field_schemas s
+       LEFT JOIN revisions r ON r.space_id=$1 AND r.entity_type='note'
+         AND r.entity_key=s.schema_note_id AND r.space_seq=s.created_seq AND r.history_incarnation=$2
+       WHERE s.space_id=$1 AND s.is_current=1"
+    };
+}
+const SCHEMA_CARRIER: &str = schema_carrier!();
+
 // Drive recursion from each known parent. Reversing this join can scan
 // the whole Space at every depth, even after ANALYZE.
 macro_rules! space_notes {
@@ -1414,12 +1480,9 @@ macro_rules! space_notes {
             $children,
             "
         WHERE h.lifecycle_state='active' AND p.depth<256
-     ), schema_note AS MATERIALIZED (
-       SELECT s.schema_note_id, r.content_blake3 FROM space_field_schemas s
-       LEFT JOIN revisions r ON r.space_id=s.space_id AND r.entity_type='note'
-         AND r.entity_key=s.schema_note_id AND r.space_seq=s.created_seq AND r.history_incarnation=$2
-       WHERE s.space_id=$1 AND s.is_current=1
-     )
+     ), schema_note AS MATERIALIZED (",
+            schema_carrier!(),
+            ")
      SELECT p.name || n.slug || '.md', n.doc_class, n.content_blake3
      FROM paths p CROSS JOIN note_heads n ",
             $note_index,
@@ -1911,13 +1974,15 @@ mod tests {
              VALUES('space','root',1,'','','',0,'active',0,'rev',0,0,0,0);
              INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,head_rev_id,
                  content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
-             VALUES('space','carrier','root','s','s','','','user-doc','r2000',randomblob(32),1,'active',1,2000,0,0,0,0,'actor');
-             INSERT INTO space_field_schemas VALUES('space','schema','carrier',1,x'00',zeroblob(32),1,1,0,0);
+             VALUES('space','carrier','root','s','s','','','user-doc','r4000',randomblob(32),1,'active',1,4000,0,0,0,0,'actor');
              WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<2000)
+             INSERT INTO space_field_schemas
+             SELECT 'space',printf('s%d',i),'carrier',i=2000,x'00',zeroblob(32),i,i,0,0 FROM seq;
+             WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<4000)
              INSERT INTO revisions(space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,content_blake3,
                  metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
              SELECT 'space',zeroblob(16),printf('r%d',i),'note','carrier',i,i,
-                 CASE WHEN i=1 THEN zeroblob(32) ELSE randomblob(32) END,x'00','actor',0,0 FROM seq;"
+                 CASE WHEN i=2000 THEN zeroblob(32) ELSE randomblob(32) END,x'00','actor',0,0 FROM seq;"
         ).unwrap();
         let history = &[0_u8; 16][..];
         for analyzed in [false, true] {
@@ -1934,9 +1999,9 @@ mod tests {
                 .unwrap();
             assert_eq!(files.len(), 2);
             assert!(files.contains(&(super::SCHEMA_PATH.to_string(), vec![0; 32])));
-            let mut page = db.prepare(super::versioned::SCHEMA_DIGEST).unwrap();
+            let mut page = db.prepare(super::SCHEMA_CARRIER).unwrap();
             let data: Vec<u8> = page
-                .query_row(params!["space", "carrier", 1, history], |row| row.get(0))
+                .query_row(params!["space", history], |row| row.get(1))
                 .unwrap();
             assert_eq!(data, vec![0; 32]);
             for query in [compact, page] {

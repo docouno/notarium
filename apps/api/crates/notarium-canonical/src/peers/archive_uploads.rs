@@ -28,6 +28,8 @@ pub struct AbandonedArchiveUpload {
 pub struct ArchiveUploadCleanupPage {
     pub uploads: Vec<AbandonedArchiveUpload>,
     pub next: Option<ArchiveCleanupCursor>,
+    /// First invalid generation skipped on this page. The journal retains it.
+    pub failure: Option<PortError>,
 }
 
 const UPLOAD_CLEANUP_PAGE: usize = 16;
@@ -45,6 +47,42 @@ const UPLOAD_CAN_RETIRE: &str = "a.state='retiring'
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const SOURCE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+
+impl AbandonedArchiveUpload {
+    fn decode(
+        cursor: &ArchiveCleanupCursor,
+        history: Vec<u8>,
+        kind: &str,
+        bytes: i64,
+        namespace: ContentDigest,
+    ) -> Result<Self, PortError> {
+        let scope = HistoryScope {
+            space_id: notarium_core::ids::SpaceId::parse(&cursor.1)?,
+            incarnation: HistoryIncarnation::from_bytes(
+                history
+                    .try_into()
+                    .map_err(|_| invalid(ValidationReason::InvalidState))?,
+            ),
+        };
+        let kind = match kind {
+            "input" => ArchiveObjectKind::Source,
+            "plan" => ArchiveObjectKind::ImportPlan,
+            "export" => ArchiveObjectKind::Export,
+            _ => return Err(invalid(ValidationReason::InvalidState)),
+        };
+        let bytes = u64::try_from(bytes).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
+        if !(1..=MAX_BYTES).contains(&bytes) {
+            return Err(invalid(ValidationReason::InvalidLimit));
+        }
+        Ok(Self {
+            scope,
+            id: ArtifactId::parse(&cursor.2)?,
+            kind,
+            bytes,
+            namespace,
+        })
+    }
+}
 
 impl CanonicalStore {
     pub async fn reserve_archive_source_upload(
@@ -176,7 +214,7 @@ impl CanonicalStore {
         namespace: ContentDigest,
         after: Option<&ArchiveCleanupCursor>,
     ) -> Result<ArchiveUploadCleanupPage, PortError> {
-        use sqlx::AssertSqlSafe;
+        use sqlx::{AssertSqlSafe, Row};
         let deadline = CommandDeadline::start(budget, "claim_archive_storage_cleanup");
         let ArchiveCleanupCursor(created, space, artifact) = ArchiveCleanupCursor::after(after);
         let visited = deadline.prepare(budget, || {
@@ -184,18 +222,29 @@ impl CanonicalStore {
                 Box::pin(async move {
                     let now = job_clock_ms(tx).await?;
                     let scan = format!(
-                        "SELECT created_at_ms,space_id,artifact_id,({UPLOAD_CAN_RETIRE}) IS TRUE
+                        "SELECT created_at_ms,space_id,artifact_id,({UPLOAD_CAN_RETIRE}) IS TRUE,
+                                history_incarnation,object_kind,object_bytes
                          FROM (SELECT * FROM archive_uploads WHERE object_namespace=$2
                                AND (created_at_ms,space_id,artifact_id)>($3,$4,$5)
                                ORDER BY created_at_ms,space_id,artifact_id LIMIT {UPLOAD_CLEANUP_PAGE}) a
                          ORDER BY created_at_ms,space_id,artifact_id"
                     );
                     macro_rules! read {
-                        ($conn:expr) => {
-                            sqlx::query_as::<_, (i64, String, String, bool)>(AssertSqlSafe(scan))
+                        ($conn:expr) => {{
+                            let rows = sqlx::query(AssertSqlSafe(scan))
                                 .bind(now).bind(namespace.as_bytes().as_slice())
-                                .bind(created).bind(&space).bind(&artifact).fetch_all(&mut **$conn).await
-                        };
+                                .bind(created).bind(&space).bind(&artifact)
+                                .fetch_all(&mut **$conn).await.map_err(sql_error)?;
+                            rows.into_iter().map(|row| {
+                                let cursor = ArchiveCleanupCursor(row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
+                                let due: bool = row.try_get(3)?;
+                                // Keep the cursor even if SQLite stored a value of the wrong type.
+                                let fields = || -> Result<(Vec<u8>, String, i64), sqlx::Error> {
+                                    Ok((row.try_get(4)?, row.try_get(5)?, row.try_get(6)?))
+                                };
+                                Ok((cursor, due.then(fields)))
+                            }).collect::<Result<Vec<_>, sqlx::Error>>()
+                        }};
                     }
                     match tx { BackendConn::Sqlite(conn) => read!(conn), BackendConn::Postgres(conn) => read!(conn) }
                         .map_err(sql_error)
@@ -205,57 +254,77 @@ impl CanonicalStore {
         let next = visited
             .last()
             .filter(|_| visited.len() == UPLOAD_CLEANUP_PAGE)
-            .map(|(created, space, id, _)| {
-                ArchiveCleanupCursor(*created, space.clone(), id.clone())
-            });
-        let mut eligible = visited.into_iter().filter(|(_, _, _, due)| *due).peekable();
-        if eligible.peek().is_none() {
+            .map(|(cursor, _)| cursor.clone());
+        let mut failure = None;
+        let mut eligible = Vec::new();
+        for (cursor, fields) in visited {
+            let Some(fields) = fields else { continue };
+            let candidate = fields
+                .map_err(sql_error)
+                .and_then(|(history, kind, bytes)| {
+                    let upload =
+                        AbandonedArchiveUpload::decode(&cursor, history, &kind, bytes, namespace)?;
+                    Ok((kind, upload))
+                });
+            match candidate {
+                Ok(candidate) => eligible.push(candidate),
+                Err(err) => {
+                    failure.get_or_insert(err);
+                }
+            }
+        }
+        if eligible.is_empty() {
             return Ok(ArchiveUploadCleanupPage {
                 uploads: Vec::new(),
                 next,
+                failure,
             });
         }
-        let uploads = self.with_cleanup_tx(budget, deadline, move |tx| {
-            Box::pin(async move {
-                let now = job_clock_ms(tx).await?;
-                let take = format!(
-                    "UPDATE archive_uploads AS a SET state='retiring'
-                     WHERE object_namespace=$2 AND space_id=$3 AND artifact_id=$4 AND ({UPLOAD_CAN_RETIRE})
-                     RETURNING space_id,history_incarnation,artifact_id,object_kind,object_bytes"
-                );
-                let mut uploads = Vec::new();
-                for (_, space, artifact, _) in eligible {
-                    type Row = (String, Vec<u8>, String, String, i64);
-                    macro_rules! mark {
-                        ($conn:expr) => {
-                            sqlx::query_as::<_, Row>(AssertSqlSafe(take.as_str()))
-                                .bind(now).bind(namespace.as_bytes().as_slice()).bind(&space).bind(&artifact)
-                                .fetch_optional(&mut **$conn).await
-                        };
-                    }
-                    let row = match tx { BackendConn::Sqlite(conn) => mark!(conn), BackendConn::Postgres(conn) => mark!(conn) }
+        let uploads = self
+            .with_cleanup_tx(budget, deadline, move |tx| {
+                Box::pin(async move {
+                    let now = job_clock_ms(tx).await?;
+                    let take = format!(
+                        "UPDATE archive_uploads AS a SET state='retiring'
+                     WHERE object_namespace=$2 AND space_id=$3 AND artifact_id=$4
+                       AND history_incarnation=$5 AND object_kind=$6 AND object_bytes=$7
+                       AND ({UPLOAD_CAN_RETIRE})"
+                    );
+                    let mut uploads = Vec::new();
+                    for (kind, upload) in eligible {
+                        macro_rules! mark {
+                            ($conn:expr) => {
+                                sqlx::query(AssertSqlSafe(take.as_str()))
+                                    .bind(now)
+                                    .bind(namespace.as_bytes().as_slice())
+                                    .bind(upload.scope.space_id.as_str())
+                                    .bind(upload.id.as_str())
+                                    .bind(upload.scope.incarnation.as_bytes().as_slice())
+                                    .bind(kind)
+                                    .bind(upload.bytes as i64)
+                                    .execute(&mut **$conn)
+                                    .await
+                                    .map(|result| result.rows_affected())
+                            };
+                        }
+                        let marked = match tx {
+                            BackendConn::Sqlite(conn) => mark!(conn),
+                            BackendConn::Postgres(conn) => mark!(conn),
+                        }
                         .map_err(sql_error)?;
-                    let Some((space, history, id, kind, bytes)) = row else { continue; };
-                    let scope = HistoryScope {
-                        space_id: notarium_core::ids::SpaceId::parse(&space)?,
-                        incarnation: HistoryIncarnation::from_bytes(history.try_into().map_err(|_| invalid(ValidationReason::InvalidState))?),
-                    };
-                    let kind = match kind.as_str() {
-                        "input" => ArchiveObjectKind::Source,
-                        "plan" => ArchiveObjectKind::ImportPlan,
-                        "export" => ArchiveObjectKind::Export,
-                        _ => return Err(invalid(ValidationReason::InvalidState)),
-                    };
-                    let bytes = u64::try_from(bytes).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
-                    if !(1..=MAX_BYTES).contains(&bytes) {
-                        return Err(invalid(ValidationReason::InvalidLimit));
+                        if marked == 1 {
+                            uploads.push(upload);
+                        }
                     }
-                    uploads.push(AbandonedArchiveUpload { scope, id: ArtifactId::parse(&id)?, kind, bytes, namespace });
-                }
-                Ok(uploads)
+                    Ok(uploads)
+                })
             })
-        }).await?;
-        Ok(ArchiveUploadCleanupPage { uploads, next })
+            .await?;
+        Ok(ArchiveUploadCleanupPage {
+            uploads,
+            next,
+            failure,
+        })
     }
 
     pub async fn finish_archive_upload_cleanup(

@@ -256,6 +256,89 @@ async fn drain_prequeued_exports(
     drained.expect("a worker must drain a ready Space before its idle poll");
 }
 
+async fn export_with_busy_blocking_slot(
+    jobs: &Arc<ArchiveJobs>,
+    store: &CanonicalStore,
+    control: &Arc<ControlService>,
+    ctx: &SpaceContext,
+) {
+    use notarium_canonical::JobCompletionOutcome;
+    use notarium_jobs::{ArchiveOperation, ArchiveRunner, JobExecution};
+
+    struct BusySlot(Arc<ArchiveJobs>);
+
+    impl ArchiveOperation for BusySlot {
+        fn execute<'a>(&'a self, job: &'a JobExecution) -> PortFuture<'a, JobCompletionOutcome> {
+            Box::pin(async move {
+                // Reserve the only slot before polling export, as a concurrent
+                // import preflight can do for longer than the Local CAS budget.
+                let preflight = job.blocking(|_| {
+                    std::thread::sleep(Duration::from_secs(4));
+                    Ok(())
+                });
+                let (held, exported) = tokio::join!(biased; preflight, self.0.execute(job));
+                held?;
+                exported
+            })
+        }
+    }
+
+    let note = NoteId::from_bytes(codec::ordered_id_16().unwrap());
+    store
+        .create_note(
+            ctx.clone(),
+            mutation(
+                ctx,
+                CreateNote {
+                    folder_page: false,
+                    note: note.clone(),
+                    parent: None,
+                    slug: "queued-export".into(),
+                    class: notarium_core::classes::DocClass::UserDoc,
+                    // The decoded blob cannot fit in two buffered 64 KiB chunks.
+                    carrier: format!("# Queued export\n\n{}", "x".repeat(256 * 1024)),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let job = jobs
+        .enqueue(
+            ctx.clone(),
+            mutation(
+                ctx,
+                ContentJobKind::Export {
+                    notes: vec![note],
+                    encrypted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let runner = ArchiveRunner::new(
+        store.clone(),
+        control.clone(),
+        Arc::new(BusySlot(jobs.clone())),
+        JobWorkerConfig {
+            imports: 0,
+            blocking_threads: 1,
+            heartbeat: Duration::from_millis(500),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let stop = Cancellation::default();
+    let running = tokio::spawn(runner.run(stop.clone()));
+    let done = tokio::time::timeout(Duration::from_secs(15), terminal(store, ctx, &job)).await;
+    stop.cancel();
+    running.await.unwrap().unwrap();
+    let done = done.expect("the first lease must survive waiting for the ZIP writer");
+    assert_eq!((done.state, done.completed_units), (JobState::Succeeded, 1));
+    // Exactly one claim and one completion.
+    assert_eq!(done.lease.get(), job.lease.get() + 2);
+}
+
 fn note_count(root: &DataRoot, scope: &HistoryScope) -> i64 {
     rusqlite::Connection::open(root.canonical())
         .unwrap()
@@ -1144,6 +1227,15 @@ async fn exercise_local_archive_worker(entries: usize) {
     }
     stop.cancel();
     running.await.unwrap().unwrap();
+    if entries == 201 {
+        Box::pin(export_with_busy_blocking_slot(
+            &jobs,
+            &store,
+            &control_service,
+            &ctx,
+        ))
+        .await;
+    }
     if entries == 10_000 {
         Box::pin(probe_slow_cut(&jobs, &store, &ctx, root)).await;
     }
@@ -1622,13 +1714,14 @@ async fn check_pinned_source_cleanup(
             |row| row.get(0),
         )
         .unwrap();
+    let namespace = ContentDigest::from_bytes(namespace.try_into().unwrap());
     store
         .finish_archive_upload_cleanup(
             &budget(),
             AbandonedArchiveUpload {
                 scope: ctx.scope().clone(),
                 id: artifact.clone(),
-                namespace: ContentDigest::from_bytes(namespace.try_into().unwrap()),
+                namespace,
                 bytes: input.len() as u64,
                 kind: ArchiveObjectKind::Source,
             },
@@ -1655,6 +1748,61 @@ async fn check_pinned_source_cleanup(
             .unwrap();
         assert_eq!(locators(), queued.len() as i64);
     }
+
+    // The bad generation sorts ahead of 16 abandoned attempts. Leave both
+    // its journal state and its file alone while reclaiming the full backlog.
+    db.execute(
+        "UPDATE archive_uploads SET created_at_ms=0,source_deadline_ms=0,object_bytes=68719476737
+         WHERE artifact_id=?1",
+        [artifact.as_str()],
+    )
+    .unwrap();
+    for value in 1..=16 {
+        let id = ArtifactId::from_bytes([value; 16]);
+        store
+            .reserve_archive_source_upload(ctx, id.clone(), 1, namespace)
+            .await
+            .unwrap();
+        db.execute(
+            "UPDATE archive_uploads SET created_at_ms=1,source_deadline_ms=0 WHERE artifact_id=?1",
+            [id.as_str()],
+        )
+        .unwrap();
+    }
+    let stop = Cancellation::default();
+    assert_eq!(
+        jobs.sweep_maintenance(&stop).await,
+        Err(DomainError::validation(ValidationReason::InvalidLimit).into())
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM archive_uploads WHERE created_at_ms=1",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    let source = std::fs::read_dir(root.root().join("staging/archives/objects"))
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(artifact.as_str())
+        })
+        .unwrap();
+    assert_eq!(std::fs::read(source.path()).unwrap(), input);
+    assert_eq!(
+        db.execute(
+            "UPDATE archive_uploads SET object_bytes=?1 WHERE artifact_id=?2 AND state='pinned'",
+            rusqlite::params![input.len() as i64, artifact.as_str()],
+        )
+        .unwrap(),
+        1
+    );
+    jobs.sweep_maintenance(&stop).await.unwrap();
 }
 
 async fn check_imported_lifecycle_boundary(

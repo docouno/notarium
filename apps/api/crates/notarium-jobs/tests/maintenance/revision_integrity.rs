@@ -176,7 +176,9 @@ enum HistoryCase {
     LostTaint,
     ReplacedTaint,
     AddedTaint,
-    EmptyActor,
+    EmptyHeadId(&'static str, &'static str),
+    InvalidHeadTime(&'static str),
+    FutureHeadSequence(&'static str, &'static str),
     EmptyCover,
     WrongCover,
     StaleCarrier,
@@ -231,7 +233,14 @@ impl HistoryCase {
                     "UPDATE chat_threads SET ext_space_tainted_mask=?1", [self.live_mask()],
                 ).unwrap(), 1);
             }
-            EmptyActor => db.execute_batch("UPDATE note_heads SET last_actor_id=''").unwrap(),
+            EmptyHeadId(table, column) => db.execute_batch(&format!("UPDATE {table} SET {column}=''")).unwrap(),
+            InvalidHeadTime(column) => assert!(db.execute(
+                &format!("UPDATE note_heads SET {column}=?1"), [i64::MAX],
+            ).unwrap() > 0),
+            FutureHeadSequence(table, column) => assert!(db.execute(
+                &format!("UPDATE {table} SET {column}=(SELECT last_seq+1 FROM spaces)"),
+                [],
+            ).unwrap() > 0),
             EmptyCover => db.execute_batch("UPDATE folder_heads SET cover_note_id=''").unwrap(),
             WrongCover => db.execute_batch(
                 "UPDATE folder_heads SET cover_note_id=(SELECT note_id FROM note_heads LIMIT 1)",
@@ -311,6 +320,17 @@ impl HistoryCase {
     fn postgres(self, spool: &mut Vec<u8>, carrier: &[u8]) {
         use HistoryCase::*;
         use PostgresSpoolValue::{Bytes, Int, Null, Text};
+        fn set_head(spool: &mut Vec<u8>, table: &str, column: &str, value: PostgresSpoolValue) {
+            let index = CANONICAL_TABLES
+                .iter()
+                .find(|t| t.name == table)
+                .unwrap()
+                .columns
+                .iter()
+                .position(|c| c.name == column)
+                .unwrap();
+            change_table(spool, table, |rows| rows[0][index] = value);
+        }
         match self {
             MissingTip | OccupiedNext => {
                 if self == MissingTip {
@@ -332,10 +352,15 @@ impl HistoryCase {
                     rows[0][11] = Int(self.live_mask())
                 });
             }
-            EmptyActor => {
-                return change_table(spool, "note_heads", |rows| {
-                    rows[0][20] = Text(String::new())
-                });
+            EmptyHeadId(table, column) => {
+                return set_head(spool, table, column, Text(String::new()));
+            }
+            InvalidHeadTime(column) => return set_head(spool, "note_heads", column, Int(i64::MAX)),
+            FutureHeadSequence(table, column) => {
+                let Int(last) = table_rows(spool, "spaces")[0][9] else {
+                    unreachable!()
+                };
+                return set_head(spool, table, column, Int(last + 1));
             }
             EmptyCover | WrongCover => {
                 let cover = if self == EmptyCover {
@@ -473,7 +498,15 @@ pub(super) async fn check_chats_and_rooms(
         LostTaint,
         ReplacedTaint,
         AddedTaint,
-        EmptyActor,
+        EmptyHeadId("note_heads", "last_actor_id"),
+        EmptyHeadId("note_heads", "settlement_successor_id"),
+        EmptyHeadId("chat_threads", "active_run_id"),
+        InvalidHeadTime("created_at_sec"),
+        InvalidHeadTime("updated_at_sec"),
+        FutureHeadSequence("note_heads", "created_seq"),
+        FutureHeadSequence("note_heads", "updated_seq"),
+        FutureHeadSequence("folder_heads", "created_seq"),
+        FutureHeadSequence("chat_threads", "created_seq"),
         EmptyCover,
         WrongCover,
         StaleCarrier,
@@ -524,7 +557,7 @@ pub(super) async fn check_chats_and_rooms(
     }
 }
 
-pub(super) async fn reject_corrupt_schemas(
+pub(super) async fn reject_corrupt_history(
     path: &Path,
     scratch: &Path,
     target: &notarium_jobs::RestoreTarget,
@@ -533,6 +566,88 @@ pub(super) async fn reject_corrupt_schemas(
     use notarium_jobs::{RestoreTarget, run_restore};
 
     let (options, keyring) = super::backup_parameters(target);
+    let reject = async |archive: Cursor<Vec<u8>>| {
+        let checked = run_fsck(
+            authority(ServicePurpose::Fsck),
+            FsckInput::Archive(ArchiveInput::new(archive.clone()).unwrap()),
+            keyring,
+            options.clone(),
+        )
+        .await;
+        let restored = run_restore(
+            authority(ServicePurpose::Restore),
+            ArchiveInput::new(archive).unwrap(),
+            target.clone(),
+            options.clone(),
+        )
+        .await;
+        for error in [checked.unwrap_err(), restored.unwrap_err()] {
+            assert!(
+                matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidArchive),
+                "{error:?}"
+            );
+        }
+    };
+    // The writer's purged skill has no carrier. Its head still needs a revision ID.
+    let archive = match target {
+        RestoreTarget::Local { .. } => change_sqlite_archive(path, scratch, "canonical", |db| {
+            assert_eq!(
+                db.execute(
+                    "UPDATE note_heads SET head_rev_id='' WHERE lifecycle_state='purged'",
+                    []
+                )
+                .unwrap(),
+                1
+            );
+        }),
+        RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
+            change_table(spool, "note_heads", |rows| {
+                let purged = rows
+                    .iter_mut()
+                    .find(|row| matches!(&row[11], Text(state) if state == "purged"))
+                    .unwrap();
+                purged[8] = Text(String::new());
+            });
+        }),
+    };
+    reject(archive).await;
+
+    // Both changes preserve the partial unique index. Neither agrees with
+    // the latest installation visible to the projection reader.
+    for reinstate_old in [false, true] {
+        let archive = match target {
+            RestoreTarget::Local { .. } => {
+                change_sqlite_archive(path, scratch, "canonical", |db| {
+                    assert_eq!(
+                        db.execute(
+                            "UPDATE space_field_schemas SET is_current=0 WHERE is_current=1",
+                            []
+                        )
+                        .unwrap(),
+                        1
+                    );
+                    if reinstate_old {
+                        assert_eq!(db.execute(
+                            "UPDATE space_field_schemas SET is_current=1
+                             WHERE visibility_seq=(SELECT min(visibility_seq) FROM space_field_schemas)",
+                            [],
+                        ).unwrap(), 1);
+                    }
+                })
+            }
+            RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
+                change_table(spool, "space_field_schemas", |rows| {
+                    assert_eq!(rows.len(), 2);
+                    for row in rows {
+                        row[3] = Int(i64::from(reinstate_old && row[3] == Int(0)));
+                    }
+                });
+            }),
+        };
+        reject(archive).await;
+    }
+
     // Forge a matching digest for undecodable bytes on the current row.
     // On the historical row, keep a valid descriptor and break only the digest.
     let malformed = [0xc1u8];
@@ -589,26 +704,6 @@ pub(super) async fn reject_corrupt_schemas(
                 });
             }),
         };
-        let checked = run_fsck(
-            authority(ServicePurpose::Fsck),
-            FsckInput::Archive(ArchiveInput::new(archive.clone()).unwrap()),
-            keyring,
-            options.clone(),
-        )
-        .await;
-        let restored = run_restore(
-            authority(ServicePurpose::Restore),
-            ArchiveInput::new(archive).unwrap(),
-            target.clone(),
-            options.clone(),
-        )
-        .await;
-        for error in [checked.unwrap_err(), restored.unwrap_err()] {
-            assert!(
-                matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                if diagnostic.reason == ValidationReason::InvalidArchive),
-                "{current}: {error:?}"
-            );
-        }
+        reject(archive).await;
     }
 }

@@ -524,18 +524,19 @@ async fn worker_context(
 }
 
 #[derive(Debug)]
-struct SlowReads {
+struct SlowCas {
     origin: ReqwestS3Transport,
-    gets: AtomicUsize,
+    method: http::Method,
+    requests: AtomicUsize,
 }
 
-impl S3Transport for SlowReads {
+impl S3Transport for SlowCas {
     fn send(&self, request: S3RawRequest) -> PortFuture<'_, S3RawResponse> {
         Box::pin(async move {
-            if request.method == http::Method::GET
+            if request.method == self.method
                 && request.key.as_ref().is_some_and(|k| k.contains("/cas-v1/"))
             {
-                self.gets.fetch_add(1, Ordering::Relaxed);
+                self.requests.fetch_add(1, Ordering::Relaxed);
                 // Stand in for a cold connection's DNS task. By the second
                 // GET the ZIP writer has drained the first part and holds
                 // the worker's only archive permit.
@@ -549,12 +550,22 @@ impl S3Transport for SlowReads {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_multipart_export_renews_a_single_lease_with_one_blocking_slot() {
+    slow_multipart_transfer(http::Method::GET).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_multipart_import_renews_a_single_lease_with_one_blocking_slot() {
+    slow_multipart_transfer(http::Method::PUT).await;
+}
+
+async fn slow_multipart_transfer(method: http::Method) {
+    let import = method == http::Method::PUT;
     let fixture = StorageFixture::load();
     let mut pg = fixture.database();
     let mut admin = PgConnection::connect_with(&build_pg_connect_options(&pg))
         .await
         .unwrap();
-    pg.database = codec::new_prefixed_hex_id("jobs_export_").unwrap();
+    pg.database = codec::new_prefixed_hex_id("jobs_transfer_").unwrap();
     QueryBuilder::<Postgres>::new("CREATE DATABASE ")
         .push(&pg.database)
         .build()
@@ -572,23 +583,24 @@ async fn slow_multipart_export_renews_a_single_lease_with_one_blocking_slot() {
         .execute(&mut sql)
         .await
         .unwrap();
-    let bucket = codec::new_prefixed_hex_id("jobs-export-").unwrap();
+    let bucket = codec::new_prefixed_hex_id("jobs-transfer-").unwrap();
     let content = fixture.s3("content", bucket.clone());
     admin_ensure_bucket(&content, Some("Enabled"))
         .await
         .unwrap();
-    let reads = Arc::new(SlowReads {
+    let transport = Arc::new(SlowCas {
         origin: ReqwestS3Transport::new(&content).unwrap(),
-        gets: AtomicUsize::new(0),
+        method,
+        requests: AtomicUsize::new(0),
     });
     let (canonical, runtime) = CanonicalRuntime::open_with_s3_transport(
         cloud_config(installation.clone(), pg.clone(), content),
-        Some(reads.clone()),
+        Some(transport.clone()),
     )
     .await
     .unwrap();
     let owner = PrincipalId::from_bytes([90; 16]);
-    let control = control_service(&canonical, db.clone(), owner.clone(), Registry::default()).await;
+    let control = control_service(&canonical, db.clone(), owner, Registry::default()).await;
     let ctx = worker_context(&canonical, &control, &installation).await;
     let scratch = Scratch::new();
     let root = DataRoot::new(scratch.0.clone());
@@ -598,9 +610,78 @@ async fn slow_multipart_export_renews_a_single_lease_with_one_blocking_slot() {
     let jobs = Arc::new(
         ArchiveJobs::new(canonical.clone(), control, storage, ImportLimits::default()).unwrap(),
     );
+    let carrier = format!("# Multipart\n\n{}", "x".repeat(S3_MAX_RAW_CHUNK_BYTES));
+    let job = if import {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file(
+            "multipart.md",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        zip.write_all(carrier.as_bytes()).unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        enqueue_import(&jobs, &ctx, &bytes).await
+    } else {
+        enqueue_multipart_export(&canonical, &jobs, &ctx, carrier).await
+    };
+    transport.requests.store(0, Ordering::Relaxed);
+    let stop = Cancellation::default();
+    let running = tokio::spawn(
+        jobs.runner(JobWorkerConfig {
+            imports: usize::from(import),
+            exports: usize::from(!import),
+            blocking_threads: 1,
+            lease: Duration::from_secs(3),
+            heartbeat: Duration::from_millis(250),
+            ..Default::default()
+        })
+        .unwrap()
+        .run(stop.clone()),
+    );
+    let done = tokio::time::timeout(
+        Duration::from_secs(15),
+        wait_for(&mut sql, &ctx.scope().space_id, &job.id, 1, true),
+    )
+    .await;
+    stop.cancel();
+    running.await.unwrap().unwrap();
+    let counts: (i32, i64) = sqlx::query_as(
+        "SELECT attempts,
+            (SELECT count(*) FROM v1_canonical.note_heads WHERE space_id=$1 AND slug='multipart')
+         FROM v1_canonical.content_jobs WHERE space_id=$1 AND job_id=$2",
+    )
+    .bind(ctx.scope().space_id.as_str())
+    .bind(job.id.as_str())
+    .fetch_one(&mut sql)
+    .await
+    .unwrap();
+    sql.close().await.unwrap();
+    db.close().await;
+    runtime.shutdown().await.unwrap();
+    QueryBuilder::<Postgres>::new("DROP DATABASE ")
+        .push(&pg.database)
+        .build()
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        done.expect("both CAS parts must finish within the same renewable lease"),
+        ("succeeded".into(), 1)
+    );
+    assert_eq!(counts, (1, 1));
+    assert_eq!(transport.requests.load(Ordering::Relaxed), 2);
+}
+
+async fn enqueue_multipart_export(
+    canonical: &CanonicalStore,
+    jobs: &ArchiveJobs,
+    ctx: &SpaceContext,
+    carrier: String,
+) -> ContentJob {
     let identity = || CommandIdentity {
         scope: ctx.scope().clone(),
-        actor: owner.clone(),
+        actor: ctx.auth().principal().clone(),
         key: CommandKey::from_bytes(codec::ordered_id_16().unwrap()),
         hash: ContentDigest::from_bytes([0; 32]),
     };
@@ -617,68 +698,26 @@ async fn slow_multipart_export_renews_a_single_lease_with_one_blocking_slot() {
                     parent: None,
                     slug: "multipart".into(),
                     class: DocClass::UserDoc,
-                    carrier: format!("# Multipart\n\n{}", "x".repeat(S3_MAX_RAW_CHUNK_BYTES)),
+                    carrier,
                 },
             },
         )
         .await
         .unwrap();
-    let job = jobs
-        .enqueue(
-            ctx.clone(),
-            Mutation {
-                identity: identity(),
-                preconditions: Preconditions::default(),
-                input: ContentJobKind::Export {
-                    notes: vec![note],
-                    encrypted: false,
-                },
+    jobs.enqueue(
+        ctx.clone(),
+        Mutation {
+            identity: identity(),
+            preconditions: Preconditions::default(),
+            input: ContentJobKind::Export {
+                notes: vec![note],
+                encrypted: false,
             },
-        )
-        .await
-        .unwrap()
-        .value;
-    reads.gets.store(0, Ordering::Relaxed);
-    let stop = Cancellation::default();
-    let running = tokio::spawn(
-        jobs.runner(JobWorkerConfig {
-            imports: 0,
-            blocking_threads: 1,
-            lease: Duration::from_secs(3),
-            heartbeat: Duration::from_millis(250),
-            ..Default::default()
-        })
-        .unwrap()
-        .run(stop.clone()),
-    );
-    let done = tokio::time::timeout(
-        Duration::from_secs(15),
-        wait_for(&mut sql, &ctx.scope().space_id, &job.id, 1, true),
+        },
     )
-    .await;
-    stop.cancel();
-    running.await.unwrap().unwrap();
-    let attempts: i32 =
-        sqlx::query_scalar("SELECT attempts FROM v1_canonical.content_jobs WHERE job_id=$1")
-            .bind(job.id.as_str())
-            .fetch_one(&mut sql)
-            .await
-            .unwrap();
-    sql.close().await.unwrap();
-    db.close().await;
-    runtime.shutdown().await.unwrap();
-    QueryBuilder::<Postgres>::new("DROP DATABASE ")
-        .push(&pg.database)
-        .build()
-        .execute(&mut admin)
-        .await
-        .unwrap();
-    assert_eq!(
-        done.expect("both GETs must finish while the ZIP writer is active"),
-        ("succeeded".into(), 1)
-    );
-    assert_eq!(attempts, 1);
-    assert_eq!(reads.gets.load(Ordering::Relaxed), 2);
+    .await
+    .unwrap()
+    .value
 }
 
 pub(super) async fn exercise(

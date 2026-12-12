@@ -37,6 +37,139 @@ pub(super) fn write_install_journal(
     pending
 }
 
+fn prepare_install(
+    root: &DataRoot,
+    source: &DataRoot,
+    report: &RestoreReport,
+    existing: bool,
+) -> (DataRoot, RestoreKeyring, PathBuf) {
+    // Reconstruct the durable state immediately before publishing either the
+    // manifest link in a guarded root or the entire directory by rename.
+    let parent = root.root().parent().unwrap();
+    let name = codec::new_prefixed_hex_id(".notarium-restore-generation-").unwrap();
+    let stage = DataRoot::new(parent.join(name));
+    let keyring = if existing {
+        fs::create_dir(stage.root()).unwrap();
+        fs::write(stage.restore_guard(), report.archive_digest.to_hex()).unwrap();
+        fs::hard_link(stage.restore_guard(), root.restore_guard()).unwrap();
+        fs::rename(root.manifest(), stage.manifest()).unwrap();
+        RestoreKeyring::ProvisionDefault {
+            separately_saved: source.keyring(),
+        }
+    } else {
+        fs::rename(root.root(), stage.root()).unwrap();
+        RestoreKeyring::External(source.keyring())
+    };
+    let journal = write_install_journal(root, &stage, report, existing);
+    (stage, keyring, journal)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creation_receipts_must_match_the_archive_and_unpublished_installation() {
+    let scratch = Scratch::new();
+    let source = DataRoot::new(scratch.0.join("source"));
+    let (_, control, backup, store, runtime) = local_backup_fixture(&source).await;
+    let space = bootstrap_spaces(&store, &control).await;
+    let archive = scratch.0.join("receipts.zip");
+    run_backup(
+        authority(ServicePurpose::Backup),
+        &store,
+        &backup,
+        &archive,
+        sqlite_backup_options(),
+    )
+    .await
+    .unwrap();
+    drop(backup);
+    control.close().await;
+    runtime.shutdown().await.unwrap();
+
+    let receipt = |root: &DataRoot| -> String {
+        rusqlite::Connection::open(root.control())
+            .unwrap()
+            .query_row(
+                "SELECT canonical_receipt FROM control_operations WHERE target_space=?1",
+                [space.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let original = receipt(&source);
+    let update = |db: &rusqlite::Connection, value: &str| {
+        assert_eq!(
+            db.execute(
+                "UPDATE control_operations SET canonical_receipt=?1 WHERE target_space=?2",
+                (value, space.as_str()),
+            )
+            .unwrap(),
+            1
+        );
+    };
+    let restore = |input, root: &DataRoot, keyring| {
+        run_restore(
+            authority(ServicePurpose::Restore),
+            input,
+            RestoreTarget::Local {
+                root: root.clone(),
+                keyring,
+            },
+            sqlite_backup_options(),
+        )
+    };
+    let parent = scratch.0.join("empty");
+    fs::create_dir(&parent).unwrap();
+    for (forged, reason) in invalid_receipts(&original) {
+        let bytes =
+            change_sqlite_archive(&archive, &scratch.0, "control", |db| update(db, &forged));
+        assert!(matches!(
+            restore(
+                ArchiveInput::new(bytes).unwrap(),
+                &DataRoot::new(parent.join("target")),
+                RestoreKeyring::External(source.keyring()),
+            ).await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == reason
+        ));
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+    }
+
+    for existing in [false, true] {
+        let root = DataRoot::new(parent.join(if existing { "existing" } else { "absent" }));
+        let keyring = if existing {
+            fs::create_dir(root.root()).unwrap();
+            RestoreKeyring::ProvisionDefault {
+                separately_saved: source.keyring(),
+            }
+        } else {
+            RestoreKeyring::External(source.keyring())
+        };
+        let report = restore(open(&archive), &root, keyring).await.unwrap();
+        let rotated = receipt(&root);
+        assert_ne!(rotated, original);
+        let (stage, keyring, journal) = prepare_install(&root, &source, &report, existing);
+        let pending = if existing { &root } else { &stage };
+        update(
+            &rusqlite::Connection::open(pending.control()).unwrap(),
+            &original,
+        );
+        assert!(matches!(
+            restore(open(&archive), &root, keyring.clone()).await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+        ));
+        assert!(journal.exists());
+        assert!(!root.manifest().exists());
+        assert_eq!(root.restore_guard().exists(), existing);
+        update(
+            &rusqlite::Connection::open(pending.control()).unwrap(),
+            &rotated,
+        );
+        let resumed = restore(open(&archive), &root, keyring).await.unwrap();
+        assert_eq!(resumed.histories, report.histories);
+        assert_eq!(receipt(&root), rotated);
+    }
+}
+
 pub(super) async fn interrupted_install(
     root: &DataRoot,
     source: &DataRoot,
@@ -45,27 +178,9 @@ pub(super) async fn interrupted_install(
     publication: &str,
     existing: bool,
 ) {
-    // Reconstruct the durable state immediately before publishing either the
-    // manifest link in a guarded root or the entire directory by rename.
     let parent = root.root().parent().unwrap();
-    let name = codec::new_prefixed_hex_id(".notarium-restore-generation-").unwrap();
-    let stage = DataRoot::new(parent.join(name));
-    let (data, keyring) = if existing {
-        fs::create_dir(stage.root()).unwrap();
-        fs::write(stage.restore_guard(), report.archive_digest.to_hex()).unwrap();
-        fs::hard_link(stage.restore_guard(), root.restore_guard()).unwrap();
-        fs::rename(root.manifest(), stage.manifest()).unwrap();
-        (
-            root,
-            RestoreKeyring::ProvisionDefault {
-                separately_saved: source.keyring(),
-            },
-        )
-    } else {
-        fs::rename(root.root(), stage.root()).unwrap();
-        (&stage, RestoreKeyring::External(source.keyring()))
-    };
-    let journal = write_install_journal(root, &stage, report, existing);
+    let (stage, keyring, journal) = prepare_install(root, source, report, existing);
+    let data = if existing { root } else { &stage };
     let retry = || {
         run_restore(
             authority(ServicePurpose::Restore),

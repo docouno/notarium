@@ -42,17 +42,19 @@ share the same primary PostgreSQL database.
 Their transaction lock keeps revocation delivery ordered with archive writes
 even when a worker loses its commit response. While holding the shared lock,
 the worker rechecks current Control authority so a delayed notification cannot
-keep an expired or revoked session alive. Shut down the
-runner by cancelling its token and awaiting it.
+keep an expired or revoked session alive. A stale registration cannot commit.
+If a membership change affects another user, a fresh claim can finish the job
+from its durable progress. A denied registration fails the job. Shut down
+the runner by cancelling its token and awaiting it.
 
 Import validates ZIP layout, portable paths, size and compression limits, and
 carrier syntax before writing notes or folders. The expansion ratio uses the
 full compressed byte range occupied by each ZIP entry, including any bytes
 after the end of its deflate stream. The reader also checks the actual output
 length and CRC and enforces independent per-carrier and total output limits.
-The importer accepts ordinary and encrypted notes. It rejects reserved
-folder pages (`index.md`), structural
-`.abilities/` directories and Skill carriers during preflight. A carrier can have
+The importer accepts ordinary and encrypted notes. Encrypted notes occupy
+their paths but cannot be link targets by name. Preflight rejects reserved
+folder pages (`index.md`), structural `.abilities/` directories and Skill carriers. A carrier can have
 up to 4,096 internal link candidates. Exceeding that limit fails the whole
 preflight. For links within the archive, the importer checks the target folder
 for a filename, title and authored slug in that order. Unqualified links can
@@ -75,7 +77,10 @@ writer groups of at most four notes on Local and 32 on Cloud. The smaller
 Local groups limit how long a foreground edit waits for the shared SQLite
 writer. A smaller configured writer limit takes precedence. If a group runs
 out of time, the worker reads the durable ordinal and halves the group size
-down to one note. Lease renewal runs concurrently with staging.
+down to one note. When staging a single Cloud note, the worker allows one
+request timeout for the bucket check and two per part for the PUT and a
+possible verification GET. SQL registration, part confirmation and the final
+write keep their short command deadlines. Lease renewal continues during staging.
 
 Accepted inputs expire after seven days. Admitting another import with the
 same input extends its retention. A queued or running job retains its input
@@ -97,8 +102,13 @@ model text, tool calls, tool result IDs, interruptions and compaction boundaries
 when present. Explicit selections resolve paths from the
 selected heads and their authorized ancestors. A selection that exceeds the
 compact cut budget finishes with a budget error.
-Larger whole-Space exports register a cut and read keyset pages. Each page
-limits live and historical keys before choosing the row at the cut. If a
+Larger whole-Space exports register a cut, record the installed schema and
+read keyset pages. The runner allows five minutes for the entire manifest,
+including the compact attempt and fallback. Individual transactions remain
+short. The export can contain up to 200,000 files. Its folder map has a
+separate limit of 200,000 records. Superseded schemas and deleted notes do
+not consume file slots. Each page limits live and historical keys before
+choosing the row at the cut. If a
 45 ms page transaction times out, the reader can retry that unconsumed page
 once within the caller's remaining budget. Both attempts check the same cut.
 Schema lookups use the Space history and installation sequence. The writer
@@ -111,7 +121,9 @@ installed schema and the live note at its public path. Trashing the current
 schema carrier preserves the installed schema. Purging the carrier clears its
 descriptor and invalidates exports that captured it.
 An encrypted note requires explicit ciphertext opt-in. Exports use an owned CAS
-hold and bounded buffers. The runner limits blob transfer separately from SQL.
+hold and bounded buffers. The ZIP worker starts before the first CAS read, so
+waiting for a worker slot does not consume the transfer budget.
+The runner limits blob transfer separately from SQL.
 It allows three seconds of processing per 4 MiB of raw content plus one S3
 request timeout per remote part. Lease loss or shutdown cancels the transfer.
 A privacy mutation invalidates the export generation
@@ -161,7 +173,9 @@ The runner reclaims holds, expired exports and uploads and sweeps Spaces
 independently. If a stage fails, it runs the remaining stages unless
 cancelled and returns the first error. Before deleting an expired export,
 cleanup matches its descriptor against the registry Space, artifact ID and
-namespace. It continues past malformed records and leaves them for inspection.
+namespace. Both cleanup queues continue past malformed records and leave
+them for inspection. Stopping a worker can interrupt bucket-mode checks as
+well as the object requests that follow.
 
 The runner scans zero-reference catalog entries in indexed pages, including
 outstanding work in archived Spaces. The first
@@ -210,7 +224,9 @@ hold is released.
   A fenced room must have no live owner. A purged note cannot retain a
   content revision. Space field descriptors must decode and match both the
   canonical encoding and the stored fingerprint. Each schema must reference
-  its installation revision. Thread heads retain the accumulated taint of
+  its installation revision. The current schema must agree with the latest
+  installation and clear events. Head timestamps and creation sequences must
+  be readable at the cut. Thread heads retain the accumulated taint of
   their entries. A nonzero Space cutoff must end on a recorded command.
   Before decoding, both backends limit ordinary revision metadata to 131,072
   MessagePack nodes and 144 nested containers. Map keys and values count
@@ -255,7 +271,8 @@ and verification stream inline collaboration snapshots through incremental
 SQLite BLOB reads in 64 KiB chunks. This supports values above the verifier’s
 32 MiB limit on materialized SQL values. The PostgreSQL
 canonical spool streams large Yrs checkpoints in 64 KiB slices and bounds the
-history witness separately from its row budget. The maximum buffered PostgreSQL
+history witness and table descriptors separately from individual rows.
+The maximum buffered PostgreSQL
 row and SQLite materialized value are each 32 MiB. A larger ordinary value can
 prevent backup or verification even when canonical storage accepts it. Both
 profiles require the current schema witness.
@@ -275,7 +292,9 @@ safe-point acquisition after the wait budget expires.
 Restore assigns a new incarnation to every Space at its captured cutoff.
 Clients with a cursor from the old history must re-seed. Control validates
 the supplied cut and rebinds creation receipts without storing client cursor
-rows. Before publication both stores must agree and the number of retained
+rows. Verification compares creation receipts with the corresponding
+canonical histories and cutoffs, including on an interrupted Local restore.
+Before publication both stores must agree and the number of retained
 canonical revisions (`FsckReport.revisions`) must match the verified archive.
 A restart with the same archive and target can recover the pending generation.
 Before publishing an interrupted installation, restore rechecks the target

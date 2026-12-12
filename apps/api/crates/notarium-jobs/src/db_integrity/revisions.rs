@@ -115,6 +115,38 @@ fn stored_ids(
     Ok(())
 }
 
+// A purge keeps a readable head, even when no revision remains to witness it.
+fn note_head(
+    note: &str,
+    parent: &str,
+    revision: &str,
+    actor: &str,
+    successor: Option<&str>,
+    created: (i64, i64),
+    updated: (i64, i64),
+) -> Result<(), PortError> {
+    let malformed = |_| invalid_history();
+    NoteId::parse(note).map_err(malformed)?;
+    FolderId::parse(parent).map_err(malformed)?;
+    stored_ids(revision, actor, None, None)?;
+    if let Some(id) = successor {
+        NoteId::parse(id).map_err(malformed)?;
+    }
+    for (sec, nsec) in [created, updated] {
+        let nsec = i32::try_from(nsec).map_err(|_| invalid_history())?;
+        decode_timestamp_parts(sec, nsec).map_err(malformed)?;
+    }
+    Ok(())
+}
+
+// Both sequences must fit the Space cut. The initial root can start at zero.
+fn head_sequence(created: i64, updated: i64) -> Result<i64, PortError> {
+    if created < 0 || created > updated {
+        return Err(invalid_history());
+    }
+    Ok(updated)
+}
+
 fn schema_descriptor(
     revision: &str,
     note: &str,
@@ -142,12 +174,70 @@ fn schema_carrier(
     Ok(())
 }
 
+// Incarnation and upper sequence columns of every RebindOnRestore table,
+// in canonical manifest order. A retirement's owner epoch is not a Space seq.
+pub(super) fn rebound_columns(table: &str) -> Option<(usize, Option<usize>)> {
+    Some(match table {
+        "space_schema_clears" => (1, Some(2)),
+        "revisions" => (1, Some(6)),
+        "revision_purge_fences" => (1, Some(3)),
+        "blob_retirements" => (2, None),
+        "change_commands" => (1, Some(4)),
+        "change_log" => (2, Some(5)),
+        "agent_run_heads" => (1, Some(4)),
+        "chat_threads" => (1, Some(13)),
+        "pending_purges" => (2, Some(9)),
+        _ => return None,
+    })
+}
+
+fn sqlite_rebound(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
+    use notarium_canonical::schema::manifest::{CANONICAL_TABLES, HistoryIncarnationPolicy};
+
+    for table in CANONICAL_TABLES {
+        // The revision scan already joins spaces to check the root folder.
+        if table.history_incarnation != HistoryIncarnationPolicy::RebindOnRestore
+            || table.name == "revisions"
+        {
+            continue;
+        }
+        check_cancelled(cancellation)?;
+        let (_, upper) = rebound_columns(table.name).ok_or_else(invalid_history)?;
+        let bound = upper.map_or_else(String::new, |index| {
+            let column = table.columns[index].name;
+            format!(" OR typeof(r.{column})<>'integer' OR r.{column}>s.last_seq")
+        });
+        // Only compiled manifest identifiers are interpolated. The left join
+        // also rejects orphaned commands, which have no physical foreign key.
+        let sql = format!(
+            "SELECT 1 FROM {} r LEFT JOIN spaces s ON s.space_id=r.space_id
+             WHERE r.history_incarnation IS NOT s.history_incarnation{bound} LIMIT 1",
+            table.name
+        );
+        if db
+            .prepare(&sql)
+            .map_err(sql_error)?
+            .exists([])
+            .map_err(sql_error)?
+        {
+            return Err(invalid_history());
+        }
+    }
+    Ok(())
+}
+
 fn sqlite_schemas(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
     // Historical reads can still select a superseded schema.
     let mut schemas = db
         .prepare(
             "SELECT s.schema_rev_id,s.schema_note_id,s.descriptor_msgpack,s.descriptor_fingerprint,
-                    s.space_id,p.history_incarnation,s.created_seq,s.visibility_seq
+                    s.space_id,p.history_incarnation,s.created_seq,s.visibility_seq,
+                    s.is_current=(
+                      NOT EXISTS(SELECT 1 FROM space_field_schemas n
+                        WHERE n.space_id=s.space_id AND n.visibility_seq>s.visibility_seq)
+                      AND NOT EXISTS(SELECT 1 FROM space_schema_clears c
+                        WHERE c.space_id=s.space_id AND c.history_incarnation=p.history_incarnation
+                          AND c.clear_seq>=s.visibility_seq))
              FROM space_field_schemas s LEFT JOIN spaces p ON p.space_id=s.space_id",
         )
         .map_err(sql_error)?;
@@ -185,7 +275,8 @@ fn sqlite_schemas(db: &Connection, cancellation: &Cancellation) -> Result<(), Po
             .next()
             .map_err(sql_error)?
             .ok_or_else(invalid_history)?;
-        if sequence != value(7)?.as_i64().map_err(malformed)?
+        if !row.get::<_, bool>(8).map_err(sql_error)?
+            || sequence != value(7)?.as_i64().map_err(malformed)?
             || sequence != version.get::<_, i64>(0).map_err(sql_error)?
         {
             return Err(invalid_history());
@@ -203,22 +294,70 @@ fn sqlite_schemas(db: &Connection, cancellation: &Cancellation) -> Result<(), Po
     Ok(())
 }
 
-pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64, PortError> {
-    sqlite_schemas(db, cancellation)?;
+fn sqlite_optional_text(value: ValueRef<'_>) -> Result<Option<&str>, PortError> {
+    match value {
+        ValueRef::Null => Ok(None),
+        value => value.as_str().map(Some).map_err(|_| invalid_history()),
+    }
+}
+
+fn sqlite_note_heads(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
     let bad: bool = db.query_row(
-        "SELECT EXISTS (SELECT 1 FROM note_heads n WHERE
-           (n.lifecycle_state='purged')<>EXISTS(SELECT 1 FROM revision_purge_fences p
-             WHERE p.space_id=n.space_id AND p.note_id=n.note_id))
-           OR EXISTS (SELECT 1 FROM revision_purge_fences p WHERE NOT EXISTS(
+        "SELECT EXISTS (SELECT 1 FROM revision_purge_fences p WHERE NOT EXISTS(
              SELECT 1 FROM note_heads n WHERE n.space_id=p.space_id AND n.note_id=p.note_id AND n.lifecycle_state='purged'))",
         [], |r| r.get(0)).map_err(sql_error)?;
     if bad {
         return Err(invalid_history());
     }
+    // Validate text in place and release large titles before reading revision metadata.
+    let mut notes = db
+        .prepare(
+            "SELECT note_id,parent_folder_id,head_rev_id,last_actor_id,settlement_successor_id,
+                created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,
+                visibility_mask,slug,slug_fold,title,title_fold,
+                (n.lifecycle_state='purged')<>EXISTS(SELECT 1 FROM revision_purge_fences p
+                  WHERE p.space_id=n.space_id AND p.note_id=n.note_id)
+         FROM note_heads n",
+        )
+        .map_err(sql_error)?;
+    let mut rows = notes.query([]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        check_cancelled(cancellation)?;
+        let text = |index: usize| {
+            row.get_ref(index)
+                .map_err(sql_error)?
+                .as_str()
+                .map_err(|_| invalid_history())
+        };
+        let integer = |index: usize| row.get::<_, i64>(index).map_err(sql_error);
+        note_head(
+            text(0)?,
+            text(1)?,
+            text(2)?,
+            text(3)?,
+            sqlite_optional_text(row.get_ref(4).map_err(sql_error)?)?,
+            (integer(5)?, integer(6)?),
+            (integer(7)?, integer(8)?),
+        )?;
+        row.get::<_, i32>(9).map_err(sql_error)?;
+        for column in 10..=13 {
+            text(column)?;
+        }
+        if row.get::<_, bool>(14).map_err(sql_error)? {
+            return Err(invalid_history());
+        }
+    }
+    Ok(())
+}
 
+pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64, PortError> {
+    sqlite_rebound(db, cancellation)?;
+    sqlite_schemas(db, cancellation)?;
+    sqlite_note_heads(db, cancellation)?;
     let mut all = db.prepare(
         "SELECT r.entity_type,r.entity_key,r.rev_id,r.metadata_msgpack,r.actor_id,r.agent_run_id,r.restored_from_rev_id,
-                s.last_seq>=r.visibility_seq AND s.history_incarnation=r.history_incarnation,
+                typeof(r.space_seq)='integer' AND typeof(r.visibility_seq)='integer'
+                  AND s.last_seq>=r.visibility_seq AND s.history_incarnation=r.history_incarnation,
                 r.space_id,r.content_blake3,c.raw_size,s.root_folder_id,
                 CASE r.entity_type
                  WHEN 'folder' THEN EXISTS(SELECT 1 FROM folder_heads f WHERE f.space_id=r.space_id AND f.folder_id=r.entity_key)
@@ -284,11 +423,14 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         }
     }
     let mut heads = db.prepare(
-        "SELECT space_id,'folder',folder_id,head_rev_id,parent_folder_id,cover_note_id,NULL,NULL,NULL,NULL,NULL,NULL FROM folder_heads
-         UNION ALL SELECT space_id,'note',note_id,head_rev_id,parent_folder_id,doc_class,lifecycle_state,byte_size,visibility_mask,slug,slug_fold,last_actor_id FROM note_heads
-         UNION ALL SELECT space_id,'thread',thread_id,head_rev_id,project_folder_id,kind,owner_id,head_leaf_seq,NULL,NULL,NULL,NULL FROM chat_threads
-         UNION ALL SELECT space_id,'rank',view_note_id||':'||view_key||':'||target_note_id,rank_rev_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM view_rank_overlays
-         UNION ALL SELECT space_id,'agent_run',run_id,run_revision,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM agent_run_heads",
+        "SELECT space_id,'folder',folder_id,head_rev_id,parent_folder_id,cover_note_id,NULL,NULL,NULL,NULL,NULL,
+                created_seq,updated_seq,last_seq FROM folder_heads JOIN spaces USING(space_id)
+         UNION ALL SELECT space_id,'note',note_id,head_rev_id,parent_folder_id,doc_class,n.lifecycle_state,byte_size,visibility_mask,n.slug,n.slug_fold,
+                created_seq,updated_seq,last_seq FROM note_heads n JOIN spaces USING(space_id)
+         UNION ALL SELECT space_id,'thread',thread_id,head_rev_id,project_folder_id,kind,t.owner_id,head_leaf_seq,active_run_id,NULL,NULL,
+                created_seq,updated_seq,last_seq FROM chat_threads t JOIN spaces USING(space_id)
+         UNION ALL SELECT space_id,'rank',view_note_id||':'||view_key||':'||target_note_id,rank_rev_id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM view_rank_overlays
+         UNION ALL SELECT space_id,'agent_run',run_id,run_revision,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL FROM agent_run_heads",
     ).map_err(sql_error)?;
     let mut latest = db
         .prepare(
@@ -305,15 +447,30 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         check_cancelled(cancellation)?;
         let space: String = row.get(0).map_err(sql_error)?;
         let kind: String = row.get(1).map_err(sql_error)?;
-        if kind == "note" {
-            PrincipalId::parse(&row.get::<_, String>(11).map_err(sql_error)?)
-                .map_err(|_| invalid_history())?;
-            if row.get::<_, String>(6).map_err(sql_error)? == "purged" {
-                continue;
-            }
+        if matches!(kind.as_str(), "folder" | "note" | "thread")
+            && head_sequence(
+                row.get(11).map_err(sql_error)?,
+                row.get(12).map_err(sql_error)?,
+            )? > row.get::<_, i64>(13).map_err(sql_error)?
+        {
+            return Err(invalid_history());
+        }
+        if kind == "note" && row.get::<_, String>(6).map_err(sql_error)? == "purged" {
+            continue;
         }
         let owner: String = row.get(2).map_err(sql_error)?;
         let expected: String = row.get(3).map_err(sql_error)?;
+        if kind == "thread" {
+            stored_ids(
+                &expected,
+                row.get_ref(6)
+                    .map_err(sql_error)?
+                    .as_str()
+                    .map_err(|_| invalid_history())?,
+                sqlite_optional_text(row.get_ref(8).map_err(sql_error)?)?,
+                None,
+            )?;
+        }
         let link: Option<String> = row.get(4).map_err(sql_error)?;
         let mut versions = latest
             .query(params![space, kind, owner])
@@ -450,10 +607,23 @@ struct ThreadEntries {
 
 #[derive(Default)]
 struct SpaceCut {
-    incarnation: Option<[u8; 16]>,
-    last_seq: Option<i64>,
+    incarnation: [u8; 16],
+    last_seq: i64,
     command_end: bool,
-    used: i64,
+    latest_schema: i64,
+    current_schema: i64,
+    last_clear: i64,
+}
+
+impl SpaceCut {
+    fn valid(&self) -> bool {
+        let expected = if self.latest_schema > self.last_clear {
+            self.latest_schema
+        } else {
+            0
+        };
+        (self.last_seq == 0 || self.command_end) && self.current_schema == expected
+    }
 }
 
 #[derive(Default)]
@@ -505,6 +675,75 @@ impl Partition<'_> {
                 || u16::from_be_bytes([key[0], key[1]]) >> (16 - self.bits) == self.prefix)
     }
 
+    // The spool puts spaces first. Check each rebound row in its Space's
+    // partition without retaining a second set of command or clear keys.
+    fn check_cut(&mut self, table: &str, row: &[PostgresSpoolValue]) -> Result<(), PortError> {
+        let (history, upper) = match table {
+            "spaces" => {
+                let scope = key(&[string(&row[0])?]);
+                if self.includes(&scope) {
+                    self.history.cuts.insert(
+                        scope,
+                        SpaceCut {
+                            incarnation: bytes(&row[1])?
+                                .try_into()
+                                .map_err(|_| invalid_history())?,
+                            last_seq: int(&row[9])?,
+                            ..SpaceCut::default()
+                        },
+                    );
+                }
+                return Ok(());
+            }
+            "folder_heads" => (None, Some(17)),
+            "note_heads" => (None, Some(15)),
+            "space_field_schemas" => (None, Some(7)),
+            "collab_sessions" => (None, Some(8)),
+            _ => {
+                let Some((history, upper)) = rebound_columns(table) else {
+                    return Ok(());
+                };
+                (Some(history), upper)
+            }
+        };
+        let scope = key(&[string(&row[0])?]);
+        if !self.includes(&scope) {
+            return Ok(());
+        }
+        let cut = self
+            .history
+            .cuts
+            .get_mut(&scope)
+            .ok_or_else(invalid_history)?;
+        if let Some(column) = history
+            && bytes(&row[column])? != cut.incarnation
+        {
+            return Err(invalid_history());
+        }
+        let Some(column) = upper else {
+            return Ok(());
+        };
+        let sequence = int(&row[column])?;
+        if sequence > cut.last_seq {
+            return Err(invalid_history());
+        }
+        match table {
+            "folder_heads" | "note_heads" | "chat_threads" => {
+                head_sequence(int(&row[column - 1])?, sequence)?;
+            }
+            "change_commands" => cut.command_end |= sequence == cut.last_seq,
+            "space_schema_clears" => cut.last_clear = cut.last_clear.max(sequence),
+            "space_field_schemas" => {
+                cut.latest_schema = cut.latest_schema.max(sequence);
+                if int(&row[3])? == 1 {
+                    cut.current_schema = sequence;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn history_row(
         &mut self,
         table: &str,
@@ -513,6 +752,7 @@ impl Partition<'_> {
         if self.full {
             return Ok(None);
         }
+        self.check_cut(table, row)?;
         if table == "space_field_schemas" {
             let id = schema_key(string(&row[0])?, int(&row[6])?);
             if self.includes(&id) {
@@ -544,38 +784,6 @@ impl Partition<'_> {
                 && history.as_slice() == bytes(&row[1])?
             {
                 self.history.schemas.remove(&id);
-            }
-        }
-        if matches!(
-            table,
-            "spaces" | "revisions" | "collab_sessions" | "change_commands"
-        ) {
-            let scope = key(&[string(&row[0])?]);
-            if self.includes(&scope) {
-                let cut = self.history.cuts.entry(scope).or_default();
-                if table == "collab_sessions" {
-                    cut.used = cut.used.max(int(&row[8])?);
-                } else if table == "change_commands" {
-                    // The spool puts spaces first. Keep only the witness for the
-                    // advertised boundary, regardless of command ID ordering.
-                    let history = bytes(&row[1])?;
-                    cut.command_end |= cut.last_seq == Some(int(&row[4])?)
-                        && cut.incarnation.is_some_and(|inc| inc.as_slice() == history);
-                } else {
-                    let incarnation = bytes(&row[1])?.try_into().map_err(|_| invalid_history())?;
-                    if cut
-                        .incarnation
-                        .replace(incarnation)
-                        .is_some_and(|old| old != incarnation)
-                    {
-                        return Err(invalid_history());
-                    }
-                    if table == "spaces" {
-                        cut.last_seq = Some(int(&row[9])?);
-                    } else {
-                        cut.used = cut.used.max(int(&row[6])?);
-                    }
-                }
             }
         }
         if matches!(
@@ -726,6 +934,7 @@ impl Partition<'_> {
         let id = key(&[space, kind, &owner]);
         if self.includes(&id) {
             if table == "chat_threads" {
+                stored_ids(rev, string(&row[4])?, optional(&row[10])?, None)?;
                 let thread = self
                     .history
                     .threads
@@ -738,7 +947,15 @@ impl Partition<'_> {
             let state = self.history.entities.entry(id).or_default();
             state.has_owner = true;
             if table == "note_heads" {
-                PrincipalId::parse(string(&row[20])?).map_err(|_| invalid_history())?;
+                note_head(
+                    &owner,
+                    string(&row[2])?,
+                    rev,
+                    string(&row[20])?,
+                    optional(&row[13])?,
+                    (int(&row[16])?, int(&row[17])?),
+                    (int(&row[18])?, int(&row[19])?),
+                )?;
                 // A purge tombstone owns no carrier, including historical versions.
                 if string(&row[11])? == "purged" {
                     return Ok(None);
@@ -778,10 +995,8 @@ impl Partition<'_> {
     }
 
     pub(super) fn check_histories(&self) -> Result<(), PortError> {
-        if self.history.cuts.values().any(|cut| {
-            cut.last_seq
-                .is_none_or(|last| last < cut.used || (last != 0 && !cut.command_end))
-        }) || !self.history.schemas.is_empty()
+        if self.history.cuts.values().any(|cut| !cut.valid())
+            || !self.history.schemas.is_empty()
             || self.history.threads.values().any(|thread| {
                 thread.missing_tip != 0 || thread.largest.checked_add(1) != Some(thread.next)
             })

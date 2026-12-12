@@ -114,6 +114,26 @@ async fn creation_replay(pg: bool) {
     }
     assert_ne!(fixture.observer.text(FIRST).await, first);
     assert_eq!(fixture.observer.text(LIFECYCLE).await, saved);
+    // A subsequent paired backup must accept both the rotated creation
+    // receipts and the lifecycle command bound to the previous history.
+    let mut snapshot = fixture
+        .store
+        .export_target(
+            context(ServicePurpose::Backup),
+            participant.default_budget(),
+        )
+        .await
+        .unwrap();
+    let operations = snapshot
+        .page(TargetTable::ControlOperations, None, 10)
+        .await
+        .unwrap();
+    snapshot.close().await.unwrap();
+    assert_eq!(operations.records.len(), 4);
+    for operation in operations.records {
+        assert!(operation.clone().verify_backup_operation(&[]).is_err());
+        operation.verify_backup_operation(&histories).unwrap();
+    }
     let service = fixture.service(mode).await.unwrap();
     let auth = service.trusted_none(perimeter(), budget()).await.unwrap();
     let actor = AccountContext::new(auth, budget());

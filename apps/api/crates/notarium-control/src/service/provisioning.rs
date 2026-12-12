@@ -34,6 +34,15 @@ pub(super) struct SpaceReceipt(
     #[serde(default)] Option<String>,
 );
 
+impl SpaceReceipt {
+    fn check_cut(&self, cursor: &ChangeCursor) -> Result<(), PortError> {
+        if self.1.space_id != cursor.scope.space_id || self.2 > cursor.after {
+            return Err(invalid(ValidationReason::InvalidCutoff));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn old_space_receipts_decode_without_a_slug() {
@@ -81,9 +90,13 @@ pub(super) struct PendingSpace {
 }
 impl ControlOperationsRow {
     pub(crate) fn validate_operation(&self) -> Result<(), PortError> {
+        self.operation_receipt().map(|_| ())
+    }
+
+    fn operation_receipt(&self) -> Result<Option<SpaceReceipt>, PortError> {
         match self.kind.as_str() {
-            "create-space" => self.decode_creation().map(|_| ()),
-            "lifecycle" => self.decode_lifecycle().map(|_| ()),
+            "create-space" => self.decode_creation().map(|(_, receipt)| receipt),
+            "lifecycle" => self.decode_lifecycle().map(|(_, receipt)| receipt),
             _ => Err(invalid(ValidationReason::InvalidState)),
         }
     }
@@ -184,9 +197,7 @@ impl ControlOperationsRow {
         let (_, Some(mut receipt)) = self.decode_creation()? else {
             return Err(invalid(ValidationReason::InvalidState));
         };
-        if receipt.1.space_id != cursor.scope.space_id || receipt.2 > cursor.after {
-            return Err(invalid(ValidationReason::InvalidCutoff));
-        }
+        receipt.check_cut(cursor)?;
         if receipt.1 == cursor.scope {
             return Ok(None);
         }
@@ -195,6 +206,56 @@ impl ControlOperationsRow {
         serde_json::to_string(&receipt)
             .map(Some)
             .map_err(|_| invalid(ValidationReason::InvalidState))
+    }
+}
+
+impl TargetRecord {
+    /// Validate one retained Control operation against the paired Canonical
+    /// cut, ordered by Space ID. Backup cannot pin unfinished operations.
+    pub fn verify_backup_operation(self, histories: &[ChangeCursor]) -> Result<(), PortError> {
+        let Self::ControlOperations {
+            operation_id,
+            command_key,
+            kind,
+            target_space,
+            state,
+            payload_hash,
+            payload,
+            canonical_receipt,
+            next_action,
+            updated_at,
+        } = self
+        else {
+            return Err(invalid(ValidationReason::InvalidState));
+        };
+        let row = ControlOperationsRow {
+            operation_id,
+            command_key,
+            kind,
+            target_space,
+            state,
+            payload_hash,
+            payload,
+            canonical_receipt,
+            next_action,
+            updated_at,
+        };
+        if row.state != "committed" {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        let receipt = row
+            .operation_receipt()?
+            .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+        let index = histories
+            .binary_search_by(|cursor| cursor.scope.space_id.cmp(&receipt.1.space_id))
+            .map_err(|_| invalid(ValidationReason::InvalidCutoff))?;
+        let cursor = &histories[index];
+        // Lifecycle receipts stay bound to the command's original history
+        // across restores. Only creation replay exposes the current history.
+        if row.kind == "create-space" {
+            cursor.scope.check(&receipt.1)?;
+        }
+        receipt.check_cut(cursor)
     }
 }
 

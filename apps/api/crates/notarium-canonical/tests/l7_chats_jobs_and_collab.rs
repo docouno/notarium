@@ -10183,67 +10183,106 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
         assert!(deep.entries.iter().any(|entry| entry.path == deep_path));
         deep.release().await.unwrap();
 
+        // The caller can run out of time between registration and page one.
+        // An abandoned manifest must also release its registered cut.
+        let mut short = ctx();
+        short.budget.remaining = Duration::from_millis(250);
+        let mut registered = false;
+        let stalled = tokio::time::timeout(
+            Duration::from_secs(3),
+            store.capture_archive_export_paged(&short, &claim, async {
+                registered = true;
+                std::future::pending().await
+            }),
+        )
+        .await
+        .expect("capture must stop at the caller deadline");
+        assert!(registered);
+        assert!(matches!(stalled, Err(PortError::DeadlineExceeded(_))));
+        let cuts = format!(
+            "UPDATE archive_export_cuts SET cutoff_seq=cutoff_seq WHERE space_id='{}'",
+            scope.space_id
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while store
+                .execute_diagnostic_write_sql_for_test(&cuts)
+                .await
+                .unwrap()
+                != 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("timed-out export cut leaked");
+
         let mut latest_leaf = None;
         let cut = store
-            .capture_archive_export_paged(&ctx(), &claim, async {
-                store
-                    .update_space_schema(
-                        ctx(),
-                        next_mutation(
-                            &scope,
-                            &owner,
-                            UpdateSpaceSchema {
-                                schema_note: sample_note_id(0xbd),
-                                parent: None,
-                                slug: "new-schema".into(),
-                                carrier: "# After the cut\n".into(),
-                                schema: BTreeMap::new(),
-                                expected_schema_revision: Some(installed_schema.schema_revision),
-                            },
-                        ),
-                    )
-                    .await?;
-                latest_leaf = Some(
+            .capture_archive_export_paged(
+                &ctx(),
+                &claim,
+                Box::pin(async {
                     store
-                        .append_chat(ctx(), append(entry.seq, "written after the cut"))
-                        .await?
-                        .value
-                        .seq,
-                );
-                store
-                    .rename_note(
-                        ctx(),
-                        next_mutation(
-                            &scope,
-                            &owner,
-                            notarium_core::ports::RenameNote {
-                                plan: None,
-                                note: first,
-                                slug: "after".into(),
-                                title: None,
-                            },
-                        ),
-                    )
-                    .await?;
-                store
-                    .create_note(
-                        ctx(),
-                        next_mutation(
-                            &scope,
-                            &owner,
-                            CreateNote {
-                                folder_page: false,
-                                note: sample_note_id(0xbc),
-                                parent: None,
-                                slug: "new-after-cut".into(),
-                                class: DocClass::UserDoc,
-                                carrier: "# New\n\nNot in the retained snapshot.\n".into(),
-                            },
-                        ),
-                    )
-                    .await?;
-                Ok(())
-            })
+                        .update_space_schema(
+                            ctx(),
+                            next_mutation(
+                                &scope,
+                                &owner,
+                                UpdateSpaceSchema {
+                                    schema_note: sample_note_id(0xbd),
+                                    parent: None,
+                                    slug: "new-schema".into(),
+                                    carrier: "# After the cut\n".into(),
+                                    schema: BTreeMap::new(),
+                                    expected_schema_revision: Some(
+                                        installed_schema.schema_revision,
+                                    ),
+                                },
+                            ),
+                        )
+                        .await?;
+                    latest_leaf = Some(
+                        store
+                            .append_chat(ctx(), append(entry.seq, "written after the cut"))
+                            .await?
+                            .value
+                            .seq,
+                    );
+                    store
+                        .rename_note(
+                            ctx(),
+                            next_mutation(
+                                &scope,
+                                &owner,
+                                notarium_core::ports::RenameNote {
+                                    plan: None,
+                                    note: first,
+                                    slug: "after".into(),
+                                    title: None,
+                                },
+                            ),
+                        )
+                        .await?;
+                    store
+                        .create_note(
+                            ctx(),
+                            next_mutation(
+                                &scope,
+                                &owner,
+                                CreateNote {
+                                    folder_page: false,
+                                    note: sample_note_id(0xbc),
+                                    parent: None,
+                                    slug: "new-after-cut".into(),
+                                    class: DocClass::UserDoc,
+                                    carrier: "# New\n\nNot in the retained snapshot.\n".into(),
+                                },
+                            ),
+                        )
+                        .await?;
+                    Ok(())
+                }),
+            )
             .await
             .unwrap();
         eprintln!("versioned export registration: {:?}", cut.snapshot_elapsed);
@@ -10360,6 +10399,20 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
             0
         );
         purge_cut.release().await.unwrap();
+
+        // Five heads include one purged note and a trashed old carrier.
+        // Two ordinary notes, the installed schema and one chat fit exactly.
+        let exact = store
+            .capture_archive_export_paged_with_limit(&ctx(), &claim, 4, async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(exact.entries.len(), 4);
+        exact.release().await.unwrap();
+        let too_many = store
+            .capture_archive_export_paged_with_limit(&ctx(), &claim, 3, async { Ok(()) })
+            .await
+            .map(drop);
+        assert_validation_err(&too_many, ValidationReason::BudgetExceeded);
 
         // Editing the carrier does not replace the installed schema. Keep
         // both versions at their respective paths only when they differ.
@@ -10695,12 +10748,16 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
                 .unwrap();
         }
         let titles = store
-            .capture_archive_export_paged(&ctx(), &claim, async {
-                let mut mutation = append(ThreadEntrySeq::ZERO, "after the title cut");
-                mutation.input.thread = changed.clone();
-                store.append_chat(ctx(), mutation).await?;
-                Ok(())
-            })
+            .capture_archive_export_paged(
+                &ctx(),
+                &claim,
+                Box::pin(async {
+                    let mut mutation = append(ThreadEntrySeq::ZERO, "after the title cut");
+                    mutation.input.thread = changed.clone();
+                    store.append_chat(ctx(), mutation).await?;
+                    Ok(())
+                }),
+            )
             .await
             .unwrap();
         for (id, title) in [(&changed, &escaped), (&unchanged, &plain)] {

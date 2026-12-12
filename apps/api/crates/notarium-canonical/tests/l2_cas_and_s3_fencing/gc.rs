@@ -172,15 +172,24 @@ async fn s3_confirmation_recovers_missing_put_versions_and_pins_the_held_read() 
             .unwrap(),
         0
     );
-    // A 412 against the same key cannot turn a stripped header into a
-    // fictional null version of a newly versioned object.
+    // Both failed attempts are fenced even though neither returned a ticket.
+    assert_eq!(
+        store
+            .execute_diagnostic_read_sql_for_test(
+                None,
+                "SELECT COUNT(*) FROM blob_publications WHERE state='retired'"
+            )
+            .await
+            .unwrap(),
+        2
+    );
     let failed_key = audit.recorded_cas_put_keys.lock().unwrap()[0].clone();
-    assert_validation_err(
-        &origin
+    assert!(matches!(
+        origin
             .put_part_if_absent_or_reconcile(&failed_key, &prepared.s3_parts()[0])
             .await,
-        ValidationReason::InvalidAuthority,
-    );
+        Err(PortError::Unavailable(_))
+    ));
 
     audit.strip_get_version.store(false, Ordering::SeqCst);
     let ticket = stage().await.unwrap();
@@ -193,11 +202,16 @@ async fn s3_confirmation_recovers_missing_put_versions_and_pins_the_held_read() 
     assert_eq!(versions.len(), 1);
     let version = versions[0].version_id.clone();
     assert_ne!(version, "null");
+    // A 412 against a live key cannot turn a stripped header into a
+    // fictional null version of a newly versioned object.
+    let retry = || origin.put_part_if_absent_or_reconcile(&key, &prepared.s3_parts()[0]);
+    audit.strip_get_version.store(true, Ordering::SeqCst);
+    assert_validation_err(&retry().await, ValidationReason::InvalidAuthority);
+    audit.strip_get_version.store(false, Ordering::SeqCst);
     // Reconcile a rejected duplicate PUT even if the first GET loses its
     // connection. A continuing outage stops after the second GET.
     let puts = || audit.recorded_cas_put_keys.lock().unwrap().len();
     let before = puts();
-    let retry = || origin.put_part_if_absent_or_reconcile(&key, &prepared.s3_parts()[0]);
     audit.interrupted_cas_reads.store(1, Ordering::SeqCst);
     assert_eq!(retry().await.unwrap().as_ref(), Some(&version));
     assert_eq!(puts(), before + 1);
@@ -205,7 +219,13 @@ async fn s3_confirmation_recovers_missing_put_versions_and_pins_the_held_read() 
     assert!(matches!(retry().await, Err(PortError::Unavailable(_))));
     assert_eq!(audit.interrupted_cas_reads.swap(0, Ordering::SeqCst), 1);
     assert_eq!(puts(), before + 2);
-    bind(&store, &scope, epoch, &NoteId::from_bytes([57; 16]), ticket).await;
+    let owner = NoteId::from_bytes([57; 16]);
+    bind(&store, &scope, epoch, &owner, ticket.clone()).await;
+    assert!(!ticket.discard_armed_for_test());
+    let reused = stage().await.unwrap();
+    assert_eq!(reused.publication_id(), ticket.publication_id());
+    assert!(!reused.discard_armed_for_test());
+    drop(reused);
     let id = BackupId::from_bytes([57; 16]);
     let ctx = maintenance_ctx(ServicePurpose::Backup);
     let mut source = store
@@ -223,6 +243,89 @@ async fn s3_confirmation_recovers_missing_put_versions_and_pins_the_held_read() 
     assert_eq!(reader.try_recv().unwrap().as_ref(), body);
     hold.release().await.unwrap();
     source.abort().await.unwrap();
+
+    // A later publication of this digest must reach GC without a lease change.
+    store
+        .release_blob_owner_references(&scope, epoch, BlobOwnerKind::NoteRevision, owner.as_str())
+        .await
+        .unwrap();
+    let sweep = || store.sweep_blob_gc(&ctx.budget, &scope, epoch, None);
+    assert_eq!(sweep().await.unwrap().quarantined, 1);
+    mature(&store).await;
+    assert_eq!(sweep().await.unwrap().retirements, 1);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !store.storage_cleanup_idle_for_test() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        store
+            .blob_publication_physically_removed_for_test(
+                &scope.space_id,
+                ticket.publication_id(),
+                prepared.digest(),
+                prepared.raw_size(),
+            )
+            .await
+            .unwrap()
+    );
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn s3_live_ticket_holds_back_gc_only_until_writer_takeover() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let config = fixtures
+        .open_pg_s3_config(sample_installation_id(60), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let (scope, epoch) = init_test_space(&store, 60).await;
+    let prepared = store.prepare_blob(&[60; 512]).unwrap();
+    let held = store.stage_blob(&scope, epoch, &prepared).await.unwrap();
+    let active = orphan(&store, &scope, epoch, 60).await;
+    assert_eq!(held.digest(), active.digest());
+
+    // Rechecking the same lease must leave the live private upload alone.
+    let revocation = maintenance_ctx(ServicePurpose::Revocation);
+    let budget = maintenance_ctx(ServicePurpose::Backup).budget;
+    let sweep = |epoch| store.sweep_blob_gc(&budget, &scope, epoch, None);
+    store
+        .advance_space_lease(&revocation, &scope, epoch)
+        .await
+        .unwrap();
+    let page = sweep(epoch).await.unwrap();
+    assert_eq!((page.inspected, page.quarantined), (1, 0));
+    assert!(page.failure.is_none());
+
+    // A crashed caller cannot drop its ticket. The new lease recovers its
+    // exact part keys and permits quarantine of the separate active winner.
+    let next = store
+        .advance_space_lease(&revocation, &scope, epoch.checked_next().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .blob_publication_physically_removed_for_test(
+                &scope.space_id,
+                held.publication_id(),
+                held.digest(),
+                held.raw_size(),
+            )
+            .await
+            .unwrap()
+    );
+    let owner = NoteId::from_bytes([61; 16]);
+    assert_validation_err(
+        &store
+            .commit_blob_reference_claim(&scope, next, claim(&owner, held), None, None)
+            .await,
+        ValidationReason::InvalidAuthority,
+    );
+    assert_eq!(sweep(next).await.unwrap().quarantined, 1);
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }
@@ -278,9 +381,11 @@ async fn postgres_only_disarms_the_upload_selected_by_a_confirmed_commit() {
     let (scope, epoch) = init_test_space(&store, 52).await;
     let body = b"two private uploads of the same content";
     let prepared = store.prepare_blob(body).unwrap();
-    let stage = || store.stage_batch_blob_for_test(&scope, epoch, &prepared);
-    let first = stage().await.unwrap();
-    let winner = stage().await.unwrap();
+    let first = store.stage_blob(&scope, epoch, &prepared).await.unwrap();
+    let winner = store
+        .stage_batch_blob_for_test(&scope, epoch, &prepared)
+        .await
+        .unwrap();
     assert_ne!(first.publication_id(), winner.publication_id());
     assert!(first.discard_armed_for_test() && winner.discard_armed_for_test());
 

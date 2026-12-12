@@ -145,6 +145,9 @@ impl ArchiveJobs {
                     after.as_ref(),
                 )
                 .await?;
+            if let Some(error) = page.failure {
+                cleanup_error.get_or_insert(error);
+            }
             for upload in page.uploads {
                 let cleanup = async {
                     self.artifacts.retire_abandoned(&upload, shutdown).await?;
@@ -480,7 +483,7 @@ impl ArchiveJobs {
                 .blocking({
                     let path = path.clone();
                     let root = root.clone();
-                    move |_| read_batch(&path, &root, applied + 1)
+                    move |cancellation| read_batch(&path, &root, applied + 1, cancellation)
                 })
                 .await?
                 .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
@@ -553,15 +556,13 @@ impl ArchiveJobs {
 
 impl ArchiveOperation for ArchiveJobs {
     fn execute<'a>(&'a self, job: &'a JobExecution) -> PortFuture<'a, JobCompletionOutcome> {
-        Box::pin(async move {
-            match &job.claim().job.kind {
-                ContentJobKind::Import { artifact } => self.import(job, artifact).await,
-                ContentJobKind::Export { .. } | ContentJobKind::ExportSpace { .. } => {
-                    self.export(job).await
-                }
-                _ => Err(invalid(ValidationReason::NotReady)),
+        match &job.claim().job.kind {
+            ContentJobKind::Import { artifact } => Box::pin(self.import(job, artifact)),
+            ContentJobKind::Export { .. } | ContentJobKind::ExportSpace { .. } => {
+                Box::pin(self.export(job))
             }
-        })
+            _ => Box::pin(std::future::ready(Err(invalid(ValidationReason::NotReady)))),
+        }
     }
 
     fn maintain<'a>(&'a self, shutdown: &'a Cancellation) -> PortFuture<'a, ()> {

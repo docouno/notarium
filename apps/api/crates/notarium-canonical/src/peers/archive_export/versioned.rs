@@ -17,6 +17,9 @@ use crate::{
 const PAGE: i64 = 256;
 const PAGE_BUDGET: Duration = Duration::from_millis(45);
 const TITLE_PAGE_BYTES: usize = 1024 * 1024;
+const MAX_EXPORT_FOLDERS: usize = 200_000;
+
+type SchemaCarrier = (String, ContentDigest);
 
 #[derive(Clone)]
 struct VersionedCut {
@@ -33,24 +36,24 @@ pub(super) async fn capture(
     claim: &ClaimedContentJob,
     hold: BackupId,
     encrypted: bool,
+    budget: ExportBudget<'_>,
     after_registration: impl std::future::Future<Output = Result<(), PortError>>,
-) -> Result<(SpaceSeq, u64, Vec<ExportEntry>, Duration), PortError> {
-    let mut budget = ctx.budget.clone();
-    budget.remaining = budget.remaining.min(PAGE_BUDGET);
+) -> Result<ExportManifest, PortError> {
     let scope = ctx.scope().clone();
     let epoch = store
-        .read_space_fast_or_pool(&scope.space_id, Some(&budget))
+        .read_space_fast_or_pool(&scope.space_id, Some(&budget.limited(PAGE_BUDGET)?))
         .await?
         .active_epoch;
     store.inner.check_writer_epoch(&scope.space_id, epoch)?;
-    let deadline = CommandDeadline::start(&budget, "register_versioned_export");
+    let registration = budget.limited(PAGE_BUDGET)?;
+    let deadline = CommandDeadline::start(&registration, "register_versioned_export");
     let auth = ctx.auth().clone();
     let claimant = claim.clone();
     let started = Instant::now();
-    let (cut, space) = store
+    let (cut, space, current_schema) = store
         .with_standalone_command(
             scope.space_id.clone(),
-            Some((&budget, deadline)),
+            Some((&registration, deadline)),
             Ok,
             move |tx| {
                 Box::pin(async move { register(tx, scope, epoch, &auth, &claimant, hold).await })
@@ -62,9 +65,7 @@ pub(super) async fn capture(
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
     after_registration.await?;
-    let budget = &ctx.budget;
     let folders = read_folders(store, budget, &cut).await?;
-    let current_schema = read_schema(store, budget, &cut).await?;
     let mut remaining = MAX_EXPORT_METADATA_BYTES;
     let mut files = read_notes(
         store,
@@ -76,13 +77,6 @@ pub(super) async fn capture(
         &mut remaining,
     )
     .await?;
-    if let Some((_, digest)) = current_schema {
-        charge_path(&mut remaining, SCHEMA_PATH)?;
-        files.push(ExportEntry {
-            path: SCHEMA_PATH.into(),
-            data: ExportData::Blob(digest),
-        });
-    }
     read_chats(
         store,
         budget,
@@ -103,7 +97,7 @@ async fn register(
     auth: &notarium_core::auth::EngineAuthContext,
     claim: &ClaimedContentJob,
     hold: BackupId,
-) -> Result<(VersionedCut, crate::SpaceRecord), PortError> {
+) -> Result<(VersionedCut, crate::SpaceRecord, Option<SchemaCarrier>), PortError> {
     let space = lock_and_check_space_tx(tx, &scope, epoch).await?;
     authorize_job_write_for_export(auth, &space)?;
     authorize_full_space_export(auth, &space.space)?;
@@ -122,6 +116,8 @@ async fn register(
         return Err(DomainError::ResourceNotFound.into());
     }
     let generation = privacy_generation_tx(tx, &scope.space_id).await?;
+    // A replacement may commit as soon as we release the Space lock.
+    let schema = read_schema(tx, &scope).await?;
     const INSERT: &str =
         "INSERT INTO archive_export_cuts(backup_id,space_id,cutoff_seq) VALUES($1,$2,$3)";
     match tx {
@@ -150,6 +146,7 @@ async fn register(
             root: space.root_folder_id.clone(),
         },
         space,
+        schema,
     ))
 }
 
@@ -186,13 +183,17 @@ async fn check_cut(tx: &mut BackendConn<'_>, cut: &VersionedCut) -> Result<(), P
 }
 
 fn page_sql(spec: &Versioned, pg: bool) -> String {
+    // An ordered, single-key range keeps PostgreSQL on (space_id, key)
+    // even before ANALYZE. An equality probe can pick a sibling index and
+    // filter every row in the space once per key in a fresh database.
     let as_of = |old: &str, live: &str| {
         format!(
             "COALESCE(
                 (SELECT {old} FROM archive_export_shadows old WHERE old.space_id=$1
                   AND old.backup_id=$3 AND old.entity_kind='{kind}' AND old.entity_id=k.id),
                 (SELECT {live} FROM {table} live WHERE live.space_id=$1
-                  AND live.{key}=k.id AND live.created_seq<=$2))",
+                  AND live.{key}>=k.id AND live.{key}<=k.id AND live.created_seq<=$2
+                  ORDER BY live.{key} LIMIT 1))",
             key = spec.key,
             table = spec.table,
             kind = spec.kind,
@@ -389,35 +390,25 @@ async fn last_key(
 // Each attempt checks the retained cut inside its own bounded transaction.
 async fn read_page<T, F>(
     store: &CanonicalStore,
-    budget: &CallBudget,
+    budget: ExportBudget<'_>,
     read: F,
 ) -> Result<T, PortError>
 where
     F: Clone
         + for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
 {
-    let started = Instant::now();
-    let mut page = budget.clone();
-    page.remaining = page.remaining.min(PAGE_BUDGET);
+    let page = budget.limited(PAGE_BUDGET)?;
     let result = store.with_read_tx_budget(Some(&page), read.clone()).await;
-    if matches!(result, Err(PortError::DeadlineExceeded(_)))
-        && budget.remaining > PAGE_BUDGET
-        && !budget.cancellation.is_cancelled()
-    {
-        page.remaining = budget
-            .remaining
-            .saturating_sub(started.elapsed())
-            .min(PAGE_BUDGET);
-        if !page.remaining.is_zero() {
-            return store.with_read_tx_budget(Some(&page), read).await;
-        }
+    if matches!(result, Err(PortError::DeadlineExceeded(_))) && page.remaining == PAGE_BUDGET {
+        let retry = budget.limited(PAGE_BUDGET)?;
+        return store.with_read_tx_budget(Some(&retry), read).await;
     }
     result
 }
 
 async fn visit_pages<T: DeserializeOwned>(
     store: &CanonicalStore,
-    budget: &CallBudget,
+    budget: ExportBudget<'_>,
     cut: &VersionedCut,
     kind: &str,
     mut visit: impl FnMut(String, T, Option<String>) -> Result<(), PortError>,
@@ -427,7 +418,6 @@ async fn visit_pages<T: DeserializeOwned>(
         .find(|spec| spec.kind == kind)
         .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
     type PageRow = (String, Option<String>, Option<String>);
-    let mut count = 0;
     let mut after = String::new();
     let mut last = None;
     loop {
@@ -477,13 +467,9 @@ async fn visit_pages<T: DeserializeOwned>(
             let Some(row) = row else {
                 continue;
             };
-            if count == MAX_EXPORT_ITEMS as usize {
-                return Err(invalid(ValidationReason::BudgetExceeded));
-            }
             let value =
                 serde_json::from_str(&row).map_err(|_| invalid(ValidationReason::InvalidState))?;
             visit(id, value, title)?;
-            count += 1;
         }
         if last.as_ref() == Some(&after) {
             return Ok(());
@@ -495,11 +481,14 @@ type FolderRow = (Option<String>, i64, String, String);
 
 async fn read_folders(
     store: &CanonicalStore,
-    budget: &CallBudget,
+    budget: ExportBudget<'_>,
     cut: &VersionedCut,
 ) -> Result<HashMap<String, FolderRow>, PortError> {
     let mut folders = HashMap::new();
     visit_pages(store, budget, cut, "folder", |id, row, _| {
+        if folders.len() >= MAX_EXPORT_FOLDERS {
+            return Err(invalid(ValidationReason::BudgetExceeded));
+        }
         folders.insert(id, row);
         Ok(())
     })
@@ -540,71 +529,50 @@ fn folder_path(
     Err(invalid(ValidationReason::InvalidArchive))
 }
 
-pub(super) const SCHEMA_DIGEST: &str = "SELECT content_blake3 FROM revisions
-    WHERE space_id=$1 AND entity_type='note' AND entity_key=$2 AND space_seq=$3 AND history_incarnation=$4";
-
 async fn read_schema(
-    store: &CanonicalStore,
-    budget: &CallBudget,
-    cut: &VersionedCut,
-) -> Result<Option<(String, ContentDigest)>, PortError> {
-    let mut current = None;
-    visit_pages::<(String, i64, i64)>(
-        store,
-        budget,
-        cut,
-        "schema",
-        |_, (note, active, sequence), _| {
-            if active == 1 && current.replace((note, sequence)).is_some() {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            Ok(())
-        },
-    )
-    .await?;
-    let Some((note, sequence)) = current else {
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+) -> Result<Option<SchemaCarrier>, PortError> {
+    macro_rules! read {
+        ($conn:expr) => {
+            sqlx::query_as(SCHEMA_CARRIER)
+                .bind(scope.space_id.as_str())
+                .bind(scope.incarnation.as_bytes().as_slice())
+                .fetch_optional(&mut **$conn)
+                .await
+        };
+    }
+    let row: Option<(String, Option<Vec<u8>>)> = match tx {
+        BackendConn::Sqlite(conn) => read!(conn),
+        BackendConn::Postgres(conn) => read!(conn),
+    }
+    .map_err(sql_error)?;
+    let Some((note, bytes)) = row else {
         return Ok(None);
     };
-    let schema_note = note.clone();
-    let cut = cut.clone();
-    let bytes: Option<Vec<u8>> = read_page(store, budget, move |tx| {
-        Box::pin(async move {
-            check_cut(tx, &cut).await?;
-            macro_rules! row {
-                ($conn:expr) => {
-                    sqlx::query_scalar(SCHEMA_DIGEST)
-                        .bind(cut.scope.space_id.as_str())
-                        .bind(note)
-                        .bind(sequence)
-                        .bind(cut.scope.incarnation.as_bytes().as_slice())
-                        .fetch_one(&mut **$conn)
-                        .await
-                };
-            }
-            match tx {
-                BackendConn::Sqlite(conn) => row!(conn),
-                BackendConn::Postgres(conn) => row!(conn),
-            }
-            .map_err(sql_error)
-        })
-    })
-    .await?;
     let hash = digest(bytes.ok_or_else(|| invalid(ValidationReason::InvalidDigest))?)?;
-    Ok(Some((schema_note, hash)))
+    Ok(Some((note, hash)))
 }
 
 type NoteRow = (String, String, String, Option<String>, String);
 
 async fn read_notes(
     store: &CanonicalStore,
-    budget: &CallBudget,
+    budget: ExportBudget<'_>,
     cut: &VersionedCut,
     folders: &HashMap<String, FolderRow>,
-    schema: Option<&(String, ContentDigest)>,
+    schema: Option<&SchemaCarrier>,
     encrypted: bool,
     remaining: &mut usize,
 ) -> Result<Vec<ExportEntry>, PortError> {
     let mut result = Vec::new();
+    if let Some((_, digest)) = schema {
+        charge_path(remaining, SCHEMA_PATH)?;
+        result.push(ExportEntry {
+            path: SCHEMA_PATH.into(),
+            data: ExportData::Blob(*digest),
+        });
+    }
     let mut cached_paths = HashMap::new();
     let mut cached_bytes = MAX_EXPORT_METADATA_BYTES;
     visit_pages::<NoteRow>(
@@ -640,6 +608,9 @@ async fn read_notes(
             if schema.is_some_and(|(note, carrier)| *note == id && *carrier == hash) {
                 return Ok(());
             }
+            if result.len() >= budget.max_files as usize {
+                return Err(invalid(ValidationReason::BudgetExceeded));
+            }
             let path = format!("{path}{name}.md");
             charge_path(remaining, &path)?;
             result.push(ExportEntry {
@@ -655,7 +626,7 @@ async fn read_notes(
 
 async fn read_chats(
     store: &CanonicalStore,
-    budget: &CallBudget,
+    budget: ExportBudget<'_>,
     cut: &VersionedCut,
     space: &crate::SpaceRecord,
     auth: &notarium_core::auth::EngineAuthContext,
@@ -664,7 +635,7 @@ async fn read_chats(
 ) -> Result<(), PortError> {
     type Head = (String, String, Option<String>, i64, i64, i64);
     let mut chats = BTreeMap::new();
-    let limit = MAX_EXPORT_ITEMS - files.len() as i64;
+    let limit = budget.max_files - files.len() as i64;
     visit_pages::<Head>(
         store,
         budget,
@@ -753,6 +724,7 @@ impl VersionedChatEntries {
         let thread = self.thread.clone();
         let next_entry_seq = self.next_entry_seq;
         let space_kind = self.space_kind;
+        let budget = ExportBudget::start(budget, "archive_export_chat_page");
         read_page(store, budget, move |tx| {
             Box::pin(async move {
                 check_cut(tx, &cut).await?;

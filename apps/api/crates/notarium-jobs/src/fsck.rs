@@ -330,9 +330,9 @@ fn verify_databases(
             )
         }
         BackupArtifactKind::PostgresSpoolV1 => {
-            let keys = verify_control_spool(control, manifest, keyring, budget)?;
             let (histories, revisions) =
                 verify_canonical_spool(canonical, manifest, budget, options, cas)?;
+            let keys = verify_control_spool(control, manifest, keyring, budget, &histories)?;
             (keys, histories, revisions)
         }
     };
@@ -361,44 +361,6 @@ pub(crate) fn inspect_sqlite(
     cancellation: &notarium_core::ports::Cancellation,
     index: Option<&mut CasIndex>,
 ) -> Result<SqliteFacts, PortError> {
-    let keys = with_database(control, manifest.control.bytes, cancellation, |db| {
-        check_sqlite_control(db)?;
-        check_integrity(db)?;
-        let (install, epoch, state): (String, i64, String) = db.query_row(
-            "SELECT installation_id,epoch_version,state FROM v1_storage_epoch WHERE singleton=1",
-            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-        ).map_err(sql_error)?;
-        if install != manifest.installation.as_str()
-            || epoch != i64::from(SUPPORTED_V1_EPOCH)
-            || state != "ready"
-        {
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-        let mut controls = db
-            .prepare(
-                "SELECT key_id,key_hash,generation,state,canary FROM secret_keyring
-             WHERE retired_at IS NULL ORDER BY generation LIMIT 4097",
-            )
-            .map_err(sql_error)?;
-        let mut rows = controls.query([]).map_err(sql_error)?;
-        let mut keys = Vec::new();
-        let mut bytes = 0;
-        while let Some(row) = rows.next().map_err(sql_error)? {
-            let key = BackupKeyRow {
-                key_id: row.get(0).map_err(sql_error)?,
-                key_hash: row.get(1).map_err(sql_error)?,
-                generation: row.get(2).map_err(sql_error)?,
-                state: row.get(3).map_err(sql_error)?,
-                canary: row.get(4).map_err(sql_error)?,
-            };
-            bytes += key.key_id.len() + key.key_hash.len() + key.state.len() + key.canary.len();
-            if keys.len() >= MAX_BACKUP_KEYS || bytes > MAX_BACKUP_KEY_FIELDS_BYTES {
-                return Err(invalid(ValidationReason::BudgetExceeded));
-            }
-            keys.push(key);
-        }
-        Ok(keys)
-    })?;
     let (histories, revisions) = with_database(
         canonical,
         manifest.canonical.bytes,
@@ -461,11 +423,81 @@ pub(crate) fn inspect_sqlite(
             Ok((history, revisions))
         },
     )?;
+    let keys = with_database(control, manifest.control.bytes, cancellation, |db| {
+        check_sqlite_control(db)?;
+        check_integrity(db)?;
+        verify_sqlite_operations(db, &histories, cancellation)?;
+        let (install, epoch, state): (String, i64, String) = db.query_row(
+            "SELECT installation_id,epoch_version,state FROM v1_storage_epoch WHERE singleton=1",
+            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).map_err(sql_error)?;
+        if install != manifest.installation.as_str()
+            || epoch != i64::from(SUPPORTED_V1_EPOCH)
+            || state != "ready"
+        {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        let mut controls = db
+            .prepare(
+                "SELECT key_id,key_hash,generation,state,canary FROM secret_keyring
+             WHERE retired_at IS NULL ORDER BY generation LIMIT 4097",
+            )
+            .map_err(sql_error)?;
+        let mut rows = controls.query([]).map_err(sql_error)?;
+        let mut keys = Vec::new();
+        let mut bytes = 0;
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            let key = BackupKeyRow {
+                key_id: row.get(0).map_err(sql_error)?,
+                key_hash: row.get(1).map_err(sql_error)?,
+                generation: row.get(2).map_err(sql_error)?,
+                state: row.get(3).map_err(sql_error)?,
+                canary: row.get(4).map_err(sql_error)?,
+            };
+            bytes += key.key_id.len() + key.key_hash.len() + key.state.len() + key.canary.len();
+            if keys.len() >= MAX_BACKUP_KEYS || bytes > MAX_BACKUP_KEY_FIELDS_BYTES {
+                return Err(invalid(ValidationReason::BudgetExceeded));
+            }
+            keys.push(key);
+        }
+        Ok(keys)
+    })?;
     Ok(SqliteFacts {
         keys,
         histories,
         revisions,
     })
+}
+
+pub(crate) fn verify_sqlite_operations(
+    db: &Connection,
+    histories: &[ChangeCursor],
+    cancellation: &notarium_core::ports::Cancellation,
+) -> Result<(), PortError> {
+    let mut query = db
+        .prepare(
+            "SELECT operation_id,command_key,kind,target_space,state,payload_hash,payload,
+                canonical_receipt,next_action,updated_at FROM control_operations",
+        )
+        .map_err(sql_error)?;
+    let mut rows = query.query([]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        check_cancelled(cancellation)?;
+        TargetRecord::ControlOperations {
+            operation_id: row.get(0).map_err(sql_error)?,
+            command_key: row.get(1).map_err(sql_error)?,
+            kind: row.get(2).map_err(sql_error)?,
+            target_space: row.get(3).map_err(sql_error)?,
+            state: row.get(4).map_err(sql_error)?,
+            payload_hash: row.get(5).map_err(sql_error)?,
+            payload: row.get(6).map_err(sql_error)?,
+            canonical_receipt: row.get(7).map_err(sql_error)?,
+            next_action: row.get(8).map_err(sql_error)?,
+            updated_at: row.get(9).map_err(sql_error)?,
+        }
+        .verify_backup_operation(histories)?;
+    }
+    Ok(())
 }
 
 fn check_integrity(db: &Connection) -> Result<(), PortError> {
@@ -578,6 +610,7 @@ fn verify_control_spool(
     manifest: &Manifest,
     keyring: &Path,
     budget: &CallBudget,
+    histories: &[ChangeCursor],
 ) -> Result<Vec<KeyCanary>, PortError> {
     let mut reader = SpoolReader::open(input.clone())?;
     let witness = reader.witness().clone();
@@ -594,6 +627,7 @@ fn verify_control_spool(
         check_cancelled(&budget.cancellation)?;
         checks.check_control(&row, None)?;
         match row {
+            TargetRecord::ControlOperations { .. } => row.verify_backup_operation(histories)?,
             TargetRecord::V1StorageEpoch {
                 installation_id,
                 state,

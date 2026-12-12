@@ -17,7 +17,7 @@ use notarium_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CanonicalStore, ClaimedContentJob,
+    BlobBackendConfig, CanonicalStore, ClaimedContentJob,
     blobs::{BlobCodecTag, lock_and_check_space_tx},
     codec::{
         MAX_MSGPACK_DECODE_BYTES, decode_msgpack_bounded, encode_msgpack_bounded,
@@ -800,7 +800,8 @@ impl CanonicalStore {
         {
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
-        let deadline = CommandDeadline::start(&ctx.budget, "apply_import_notes");
+        let mut deadline = CommandDeadline::start(&ctx.budget, "apply_import_notes");
+        let single = notes.len() == 1;
         let space = self
             .read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
             .await?;
@@ -835,11 +836,32 @@ impl CanonicalStore {
             if info.prepared_blob.compressed_size() > byte_limit {
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
-            let ticket = deadline
-                .prepare(&ctx.budget, || {
-                    self.stage_blob_for_batch(&space.scope, space.active_epoch, &info.prepared_blob)
-                })
-                .await?;
+            let stage = |sql_budget| {
+                self.stage_blob_for_batch_with_sql_budget(
+                    &space.scope,
+                    space.active_epoch,
+                    &info.prepared_blob,
+                    sql_budget,
+                )
+            };
+            let ticket = if single && let BlobBackendConfig::S3(config) = &self.inner.config.blobs {
+                // A single note cannot be split again. Allow the bucket check
+                // and a PUT plus a possible reconciliation GET per part.
+                let requests = 1 + 2 * info.prepared_blob.s3_parts.len() as u32;
+                let transfer = CallBudget {
+                    remaining: deadline
+                        .remaining(&ctx.budget)?
+                        .saturating_add(config.request_timeout.saturating_mul(requests)),
+                    ..ctx.budget.clone()
+                };
+                let ticket = CommandDeadline::start(&transfer, "stage_import_note")
+                    .prepare(&transfer, || stage(Some(&ctx.budget)))
+                    .await?;
+                deadline = CommandDeadline::start(&ctx.budget, "apply_import_notes");
+                ticket
+            } else {
+                deadline.prepare(&ctx.budget, || stage(None)).await?
+            };
             let slug = note.slug.clone();
             let mut intent = build_create_note_intent(
                 &space.scope,

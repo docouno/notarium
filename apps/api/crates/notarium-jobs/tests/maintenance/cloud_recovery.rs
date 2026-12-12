@@ -18,6 +18,7 @@ pub(super) async fn exercise(
     store: &CanonicalStore,
     control: &ControlBackup,
     scratch: &Path,
+    empty_database: &notarium_canonical::PgConnectConfig,
     target: CloudRestoreTarget,
 ) {
     let path = scratch.join("recovery.zip");
@@ -244,6 +245,15 @@ pub(super) async fn exercise(
         .unwrap();
     assert_eq!(retry().await.unwrap().histories, histories);
 
+    Box::pin(reject_invalid_receipts(
+        &mut db,
+        &target,
+        config.clone(),
+        empty_database,
+        scratch,
+    ))
+    .await;
+
     let mut alternate = config.clone();
     alternate.sql = SqlBackendConfig::postgres_default(target.database.clone(), "other_canonical");
     assert!(CanonicalRuntime::open(alternate).await.is_err());
@@ -278,6 +288,97 @@ pub(super) async fn exercise(
     .unwrap();
     assert!(absent);
     db.close().await.unwrap();
+}
+
+async fn reject_invalid_receipts(
+    db: &mut PgConnection,
+    source: &CloudRestoreTarget,
+    config: CanonicalConfig,
+    empty_database: &notarium_canonical::PgConnectConfig,
+    scratch: &Path,
+) {
+    let control = ControlStore::postgres(PostgresConfig::from_connect_options(
+        build_pg_connect_options(&source.database),
+    ))
+    .await
+    .unwrap();
+    let keys = Keyring::open(
+        control.clone(),
+        KeyringLocation::External(source.external_keyring.clone()),
+        budget(),
+    )
+    .await
+    .unwrap();
+    let backup = ControlBackup::new(
+        control.clone(),
+        keys,
+        source.scratch.clone(),
+        BackupConfig::default(),
+    )
+    .unwrap();
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let space = bootstrap_spaces(&store, &control).await;
+    let original: String = sqlx::query_scalar(
+        "SELECT canonical_receipt FROM v1_control.control_operations WHERE target_space=$1",
+    )
+    .bind(space.as_str())
+    .fetch_one(&mut *db)
+    .await
+    .unwrap();
+    let mut target = source.clone();
+    target.database = empty_database.clone();
+    target.object_store.application_prefix = "reject-receipts".into();
+    let mut fresh = PgConnection::connect_with(&build_pg_connect_options(empty_database))
+        .await
+        .unwrap();
+    let update =
+        "UPDATE v1_control.control_operations SET canonical_receipt=$1 WHERE target_space=$2";
+    for (forged, reason) in invalid_receipts(&original) {
+        let changed = sqlx::query(update)
+            .bind(forged)
+            .bind(space.as_str())
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        let path = scratch.join(codec::new_prefixed_hex_id("invalid-receipt-").unwrap());
+        run_backup(
+            authority(ServicePurpose::Backup),
+            &store,
+            &backup,
+            &path,
+            BackupOptions::default(),
+        )
+        .await
+        .unwrap();
+        let error = run_restore(
+            authority(ServicePurpose::Restore),
+            open(&path),
+            RestoreTarget::Cloud(Box::new(target.clone())),
+            BackupOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == reason),
+            "unexpected receipt verification error {error:?}",
+        );
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname IN ('notarium_restore','v1_canonical','v1_control'))",
+        ).fetch_one(&mut fresh).await.unwrap();
+        assert!(untouched);
+    }
+    sqlx::query(update)
+        .bind(original)
+        .bind(space.as_str())
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    fresh.close().await.unwrap();
+    drop(backup);
+    control.close().await;
+    runtime.shutdown().await.unwrap();
 }
 
 async fn pending(db: &mut PgConnection, canonical_loaded: bool) -> Vec<ChangeCursor> {

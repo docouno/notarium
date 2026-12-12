@@ -700,8 +700,9 @@ recoverable.
   idle cut when its deadline or logical WAL retention budget expires. Reusing
   already allocated WAL space still consumes that budget. PostgreSQL streams cursor
   rows in slices of up to 64 KiB. It stores room checkpoints without TOAST
-  compression so each slice can be read directly. Both participants release their source after
-  durable spool or abort. A canonical artifact ID resolves on its original spool
+  compression so each slice can be read directly. After flushing the complete
+  stream, Canonical confirms the PostgreSQL rollback before synchronizing the
+  spool file and publishing it. A canonical artifact ID resolves on its original spool
   volume, where lookup checks file size and BLAKE3 before returning the path.
   The registry keeps a durable spool after the caller claims its receipt. An
   unclaimed spool remains eligible for recovery and exact registry cleanup.

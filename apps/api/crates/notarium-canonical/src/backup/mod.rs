@@ -2423,8 +2423,14 @@ fn read_postgres_spool(
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
 
-    charge((table_count * std::mem::size_of::<DecodedPostgresSpoolTable>()) as u64)?;
-    let mut tables = Vec::with_capacity(if materialize { table_count } else { 0 });
+    // Only the materializing decoder retains table descriptors. A streaming
+    // reader starts a new allocation budget at each row, even across tables.
+    let mut tables = if materialize {
+        charge((table_count * std::mem::size_of::<DecodedPostgresSpoolTable>()) as u64)?;
+        Vec::with_capacity(table_count)
+    } else {
+        Vec::new()
+    };
     let mut u16_buf = [0u8; 2];
     let mut u64_buf = [0u8; 8];
     let mut tag_buf = [0u8; 1];
@@ -2435,7 +2441,9 @@ fn read_postgres_spool(
         if name_len != expected_table.name.len() {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
-        charge(expected_table.name.len() as u64)?;
+        if materialize {
+            charge(expected_table.name.len() as u64)?;
+        }
         let mut name_bytes = vec![0u8; expected_table.name.len()];
         reader.read_exact_body(&mut name_bytes, body_limit)?;
         let table_name = String::from_utf8(name_bytes)
@@ -2449,8 +2457,10 @@ fn read_postgres_spool(
         if col_count != expected_table.columns.len() {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
-        for col in expected_table.columns {
-            charge((std::mem::size_of::<String>() + col.name.len()) as u64)?;
+        if materialize {
+            for col in expected_table.columns {
+                charge((std::mem::size_of::<String>() + col.name.len()) as u64)?;
+            }
         }
 
         let pk: Vec<usize> = expected_table
@@ -4784,6 +4794,66 @@ mod witness_tests {
     use super::*;
     use notarium_core::ids::SpaceSeq;
 
+    fn spool_with_witness(wire: &[u8], include_clear: bool) -> Vec<u8> {
+        let mut spool = POSTGRES_SPOOL_V1_MAGIC.to_vec();
+        spool.extend_from_slice(&CANONICAL_SCHEMA_VERSION.to_be_bytes());
+        spool.extend_from_slice(manifest_checksum().as_bytes());
+        spool.extend_from_slice(&(wire.len() as u32).to_be_bytes());
+        spool.extend_from_slice(wire);
+        spool.extend_from_slice(&(CANONICAL_TABLES.len() as u32).to_be_bytes());
+        for table in CANONICAL_TABLES {
+            spool.extend_from_slice(&(table.name.len() as u16).to_be_bytes());
+            spool.extend_from_slice(table.name.as_bytes());
+            spool.extend_from_slice(&(table.columns.len() as u16).to_be_bytes());
+            let clear = table.name == "space_schema_clears" && include_clear;
+            if clear {
+                spool.push(1);
+                for value in [b"space".as_slice(), &[1; 16][..]] {
+                    spool.push(1);
+                    spool.extend_from_slice(&(value.len() as u64).to_be_bytes());
+                    spool.extend_from_slice(&(value.len() as u32).to_be_bytes());
+                    spool.extend_from_slice(value);
+                }
+                spool.push(1);
+                spool.extend_from_slice(&1u64.to_be_bytes());
+            }
+            spool.push(0);
+            spool.extend_from_slice(&u64::from(clear).to_be_bytes());
+        }
+        let digest = blake3::hash(&spool);
+        spool.extend_from_slice(digest.as_bytes());
+        spool
+    }
+
+    #[test]
+    fn streaming_pg_budget_counts_only_the_current_row() {
+        let wire = encode_pg_witness(&BackupWitness {
+            installation: InstallationId::from_bytes([1; 16]),
+            schema_version: CANONICAL_SCHEMA_VERSION,
+            canaries: Vec::new(),
+            histories: Vec::new(),
+        })
+        .unwrap();
+        let data = spool_with_witness(&wire, true);
+        let len = data.len() as u64;
+        let size = (size_of::<Vec<PostgresSpoolValue>>()
+            + 3 * size_of::<PostgresSpoolValue>()
+            + b"space".len()
+            + 16) as u64;
+        let scan = |limit| {
+            scan_postgres_spool_v1(&data[..], len, len, limit, |table, row| {
+                assert_eq!(table.name, "space_schema_clears");
+                assert_eq!(row.len(), 3);
+                Ok(())
+            })
+        };
+        scan(size).unwrap();
+        assert!(
+            matches!(scan(size-1), Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::BudgetExceeded)
+        );
+    }
+
     #[test]
     fn full_pg_witness_round_trips_with_a_smaller_row_budget() {
         let mut witness = BackupWitness {
@@ -4801,25 +4871,10 @@ mod witness_tests {
                 .collect(),
         };
         let wire = encode_pg_witness(&witness).unwrap();
-        let mut spool = POSTGRES_SPOOL_V1_MAGIC.to_vec();
-        spool.extend_from_slice(&CANONICAL_SCHEMA_VERSION.to_be_bytes());
-        spool.extend_from_slice(manifest_checksum().as_bytes());
-        spool.extend_from_slice(&(wire.len() as u32).to_be_bytes());
-        spool.extend_from_slice(&wire);
-        spool.extend_from_slice(&(CANONICAL_TABLES.len() as u32).to_be_bytes());
-        for table in CANONICAL_TABLES {
-            spool.extend_from_slice(&(table.name.len() as u16).to_be_bytes());
-            spool.extend_from_slice(table.name.as_bytes());
-            spool.extend_from_slice(&(table.columns.len() as u16).to_be_bytes());
-            spool.push(0);
-            spool.extend_from_slice(&0u64.to_be_bytes());
-        }
-        let digest = blake3::hash(&spool);
-        spool.extend_from_slice(digest.as_bytes());
+        let spool = spool_with_witness(&wire, false);
         let len = spool.len() as u64;
         assert!(wire.len() > 4 * 1024 * 1024);
-        let decoded =
-            scan_postgres_spool_v1(&spool[..], len, len, 1024 * 1024, |_, _| Ok(())).unwrap();
+        let decoded = scan_postgres_spool_v1(&spool[..], len, len, 1024, |_, _| Ok(())).unwrap();
         assert_eq!(decoded.histories, witness.histories);
         witness.histories.push(witness.histories[0].clone());
         assert!(encode_pg_witness(&witness).is_err());
